@@ -137,6 +137,12 @@
       "package": "tar",
       "expires": "2026-12-15",
       "reason": "Fixed only in tar 8. node-gyp 13.1.0 and app-builder-lib 26.18.0, the newest releases (checked 2026-12-03), still require tar 7, and tar 8's extract() called without a file returns a promise instead of the stream node-gyp pipes Node headers into. Reached only through electron-builder and node-gyp at build time, which extract Electron and Node header archives downloaded over HTTPS from their release servers, and not packaged into the app."
+    },
+    {
+      "advisory": "GHSA-9239-v992-p74f",
+      "package": "tar",
+      "expires": "2026-12-15",
+      "reason": "Fixed only in tar 8; every tar 7 release is affected. node-gyp 13.1.0 and app-builder-lib 26.18.0, the newest releases (checked 2026-12-05), still require tar ^7.5.7, and tar 8's extract() called without a file returns a promise instead of the stream node-gyp pipes Node headers into. A memory-exhaustion denial of service reached only through electron-builder and node-gyp at build time, which extract Electron and Node header archives downloaded over HTTPS from their release servers, and not packaged into the app."
     }
   ]
 }
