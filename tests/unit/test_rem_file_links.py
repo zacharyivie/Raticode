@@ -230,10 +230,11 @@ def test_a_linked_test_log_is_a_file_not_a_picture(tmp_path: Path):
     pixmap = _file(tmp_path / "evidence" / "frame.ppm", b"P6")
     text = " ".join(f"[{p.name}](<{p}>)" for p in (tap, clip, song, pixmap))
     types = {item["name"]: item["type"] for item in linked_files(text)}
+    # Python's own table says audio/x-flac; a system mime.types (Ubuntu's) says audio/flac.
+    assert types.pop(song.name) in {"audio/flac", "audio/x-flac"}
     assert types == {
         tap.name: "application/octet-stream",
         clip.name: "video/quicktime",
-        song.name: "audio/x-flac",
         pixmap.name: "application/octet-stream",
     }
 

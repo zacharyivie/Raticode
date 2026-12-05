@@ -1759,6 +1759,15 @@ async def test_codex_compaction_summary_hides_what_an_unattended_turn_hides(
     """Codex always has a shell, so its summarizer loses the home credential stores, the
     headless owner token and the session sockets, as an unattended Codex turn does."""
     folders, cookie = stand_in_session(monkeypatch, tmp_path)
+    # A Linux computer with bubblewrap, which covers the denied files past the one Codex's
+    # profile can take (codex_sandbox.split_denied). GitHub's runner has no bwrap.
+    which = shutil.which
+    monkeypatch.setattr(credential_mask.sys, "platform", "linux")
+    monkeypatch.setattr(
+        credential_mask.shutil,
+        "which",
+        lambda name, *args, **kwargs: "/usr/bin/bwrap" if name == "bwrap" else which(name),
+    )
     for store in (".ssh", ".aws", ".config/gh"):
         (Path.home() / store).mkdir(parents=True, exist_ok=True)
     token = data_dir / "headless" / "owner-token"

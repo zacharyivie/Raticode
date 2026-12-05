@@ -73,7 +73,7 @@ JSON_ROWS = [
     row("tickets decline REM-1 --expected-revision 1", "decline Rem's proposals"),
     row(
         "tickets projects {dir} --expected-revision 1",
-        "choose which projects Rem and workers may work in",
+        "choose which projects each Rem may work in",
     ),
     row("selfwork set --expected-revision 1 --enabled", "change Rem's self-work settings"),
     row("selfwork on", "change Rem's self-work settings"),
