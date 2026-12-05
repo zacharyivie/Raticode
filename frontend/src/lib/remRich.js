@@ -2,6 +2,7 @@
 // The phone app has a Kotlin twin of these rules (RemRich.kt), so both say the same thing.
 
 import { canRetryPrerequisite, plainMarkdown } from "./remHome.js";
+import { formatBytes } from "./sizeText.js";
 
 // Plan · Work · Check · Report, with the step a run is on.
 const STEP_KEYS = ["plan", "work", "check", "report"];
@@ -66,15 +67,8 @@ export function bodyWithoutCardLinks(body, result) {
   return kept.join("\n\n").trim();
 }
 
-function fileSize(bytes) {
-  const size = Number(bytes) || 0;
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${Math.round(size / 1024)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export function artifactLine(artifact) {
-  return [String(artifact.kind || "file").toUpperCase(), fileSize(artifact.size)].join(" · ");
+  return [String(artifact.kind || "file").toUpperCase(), formatBytes(artifact.size, "0 bytes")].join(" · ");
 }
 
 // "claude-sonnet-5-5 · 4.2 s" under a reply, when the desktop recorded it.
@@ -115,15 +109,82 @@ export function messageCopyText(message) {
   return [message?.body, message?.details].map(part => String(part ?? "").trim()).filter(Boolean).join("\n\n");
 }
 
-// Rem's presence in the header: what it is doing, as a state and a word.
-export function remPresence({ offline = false, replying = false, turnLabel = "", tasks = [], status = "" } = {}) {
-  if (offline) return { state: "offline", label: "Not connected" };
-  if (replying) return { state: "thinking", label: turnLabel ? `${turnLabel}…` : "Thinking…" };
-  if (/needs? you/.test(status)) return { state: "attention", label: status };
-  if (/^Working on/.test(status) || tasks.some(task => ["queued", "executing", "verifying", "repairing"].includes(task?.active_run?.state))) {
-    return { state: "working", label: status };
+// What a screen reader hears while Rem replies. Most turn labels finish "Rem is …"; a retry
+// notice ("Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)") or a waiting line
+// that names its Rems ("Cody is waiting for you to finish typing") is read as written.
+export function turnStatus(turnLabel = "") {
+  if (!turnLabel) return "Rem is replying";
+  return /^Rem\b/.test(turnLabel) || /\b(is|are) waiting\b/.test(turnLabel) ? turnLabel : `Rem is ${turnLabel.toLowerCase()}`;
+}
+
+// The message whose reply Cancel stops now, or "". Rem can be cancelled while it reads,
+// thinks and retries; once it acts on its reply (acting_on), the reply finishes, so a task it
+// starts is never undone. The backend decides the same way (rem_home.cancellable_request).
+export function cancellableReply(conversation) {
+  const pending = conversation?.pending;
+  if (conversation?.turn_state !== "replying" || !pending) return "";
+  if (pending === conversation.processed || pending === conversation.acting_on) return "";
+  return String(pending);
+}
+
+// The user's newest message whose reply they cancelled, or "". Its Edit puts it back in the
+// message box, and the edited message takes its place when sent. A message sent after it, or
+// one still sending or waiting, means it isn't the last unanswered one any more. The backend
+// checks the same before replacing it (rem_home.replace_cancelled_request).
+export function editableCancelledRequest(messages = [], conversation = null) {
+  if (conversation?.turn_state === "replying") return "";
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role !== "user") continue;
+    if (message.pending || message.failed || message.waiting) return "";
+    const id = String(message.id || "");
+    return messages.some(item => item?.id === `reply-${id}` && item.cancelled) ? id : "";
   }
-  return { state: "idle", label: status };
+  return "";
+}
+
+// Whether Edit and Take back show under [message]: one the user wrote, here or on their phone,
+// that waits on the server unread. Once Rem reads it they go, and the backend refuses both
+// (rem_home.ALREADY_READ). A message Raticode sent for the user isn't theirs to change.
+export function editableUnread(message) {
+  return message?.role === "user" && message.unread === true && !message.failed
+    && (!message.source || message.source === "phone");
+}
+
+// The newest of [messages] that shows Edit, for the Up arrow in an empty message box: one Rem
+// hasn't read, or [cancelled], the one whose reply was cancelled (editableCancelledRequest).
+// "" when none does.
+export function newestEditableMessage(messages = [], cancelled = "") {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (editableUnread(message) || (cancelled && message?.id === cancelled)) return String(message.id);
+  }
+  return "";
+}
+
+// What the message box says while it edits a message Rem hasn't read, and once Rem has read it
+// meanwhile, the backend's refusal (rem_home.ALREADY_READ).
+export const EDITING_UNREAD = "Editing a message Rem hasn't read. Sending replaces it.";
+export const ALREADY_READ = "Rem has already read this message. Cancel the reply to change it.";
+
+// What Rem's progress line says while it waits to read unread messages, when the backend
+// sends no label of its own.
+export const WAITING_LABEL = "Waiting for more messages";
+
+// The whole seconds left before Rem reads the unread messages it waits on, at [now] (ms), or
+// null with no countdown: Rem isn't waiting, or the user is typing and each keystroke
+// restarts the wait. The backend sends when the wait ends as read_due_at.
+export function readCountdown(conversation, now = Date.now()) {
+  if (conversation?.turn_state !== "waiting" || !conversation.read_due_at) return null;
+  const due = Date.parse(conversation.read_due_at);
+  if (!Number.isFinite(due)) return null;
+  return Math.max(0, Math.ceil((due - now) / 1000));
+}
+
+// What the waiting line says after its label: "reading in 7 s", then "reading now".
+export function readCountdownText(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  return seconds > 0 ? `reading in ${seconds} s` : "reading now";
 }
 
 // Follow-up prompts show only under the newest Rem message, and only until you answer.

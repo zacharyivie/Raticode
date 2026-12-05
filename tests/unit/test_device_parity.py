@@ -330,7 +330,7 @@ def test_global_phone_turn_selects_project_and_continues_with_desktop_policy(
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(rem_threads, "SwarmToolServer", FakeTools)
+    monkeypatch.setattr(rem_threads, "ToolServer", FakeTools)
     calls = []
 
     async def source(**kwargs: Any) -> Any:

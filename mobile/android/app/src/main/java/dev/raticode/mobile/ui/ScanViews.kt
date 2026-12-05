@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Pieces that make a detail screen readable at a glance, in the desktop's status colors ([orgColors]): a status chip, a grid
+ * Pieces that make a detail screen readable at a glance, in the desktop's status colors ([toneColors]): a status chip, a grid
  * of icon-and-value facts, explanations folded into a chip, long text folded to its first sentence, a column strip, cards
  * with a titled header and a bar of actions pinned under the page. Every folded text is still reachable with one tap, and
  * TalkBack reads each fact as "label: value".
@@ -62,8 +62,8 @@ internal object ScanText {
 
 /** A status that matters most on a page: bigger than [Pill], with a colored dot or icon, and its state in words. */
 @Composable
-internal fun StatusChip(text: String, tone: OrgTone, modifier: Modifier = Modifier, icon: ImageVector? = null) {
-    val (ink, fill) = orgColors(tone)
+internal fun StatusChip(text: String, tone: PillTone, modifier: Modifier = Modifier, icon: ImageVector? = null) {
+    val (ink, fill) = toneColors(tone)
     Row(modifier.semantics(mergeDescendants = true) {}.clip(RoundedCornerShape(50)).background(fill).heightIn(min = 28.dp).padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         if (icon != null) Icon(icon, null, Modifier.size(14.dp), tint = ink)
@@ -73,7 +73,7 @@ internal fun StatusChip(text: String, tone: OrgTone, modifier: Modifier = Modifi
 }
 
 /** One fact for [FactGrid]: an icon, a short label and its value. [onClick] makes the tile a button, such as one that opens a menu. */
-internal data class Fact(val icon: ImageVector, val label: String, val value: String, val tone: OrgTone? = null,
+internal data class Fact(val icon: ImageVector, val label: String, val value: String, val tone: PillTone? = null,
                          val tag: String = "", val onClickLabel: String? = null, val onClick: (() -> Unit)? = null)
 
 /** Facts two to a row, each a small tile, instead of a paragraph that has to be read to find them. */
@@ -93,7 +93,7 @@ internal fun FactGrid(facts: List<Fact>, modifier: Modifier = Modifier) {
 @Composable
 internal fun FactTile(fact: Fact, modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(12.dp)
-    val accent = fact.tone?.let { orgColors(it) }
+    val accent = fact.tone?.let { toneColors(it) }
     val tile = modifier.clip(shape).background(MaterialTheme.colorScheme.surface).border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
         .then(if (fact.onClick != null) Modifier.clickable(onClickLabel = fact.onClickLabel, role = Role.Button, onClick = fact.onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 10.dp, vertical = 8.dp)
@@ -117,10 +117,10 @@ internal fun FactTile(fact: Fact, modifier: Modifier = Modifier) {
  * but rarely needed, such as why a ticket was approved without you.
  */
 @Composable
-internal fun InfoChip(label: String, text: String, modifier: Modifier = Modifier, tone: OrgTone = OrgTone.IDLE, icon: ImageVector = ThreadIcons.Info,
+internal fun InfoChip(label: String, text: String, modifier: Modifier = Modifier, tone: PillTone = PillTone.IDLE, icon: ImageVector = ThreadIcons.Info,
                       tag: String = "infoChip") {
     var open by rememberSaveable(label, text) { mutableStateOf(false) }
-    val (ink, fill) = orgColors(tone)
+    val (ink, fill) = toneColors(tone)
     val shape = RoundedCornerShape(14.dp)
     Column(modifier.clip(shape).background(fill).clickable(role = Role.Button, onClickLabel = if (open) "Hide" else "Explain") { open = !open }
         .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }.testTag(tag).animateContentSize()
@@ -137,8 +137,8 @@ internal fun InfoChip(label: String, text: String, modifier: Modifier = Modifier
 
 /** A tinted line for something that needs attention, such as why a ticket is blocked. Short and colored, never a gray paragraph. */
 @Composable
-internal fun Callout(text: String, tone: OrgTone, modifier: Modifier = Modifier, icon: ImageVector = ThreadIcons.Waiting, title: String = "") {
-    val (ink, fill) = orgColors(tone)
+internal fun Callout(text: String, tone: PillTone, modifier: Modifier = Modifier, icon: ImageVector = ThreadIcons.Waiting, title: String = "") {
+    val (ink, fill) = toneColors(tone)
     val shape = RoundedCornerShape(12.dp)
     Row(modifier.fillMaxWidth().clip(shape).background(fill).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Icon(icon, null, Modifier.size(18.dp).padding(top = 1.dp), tint = ink)
@@ -151,10 +151,10 @@ internal fun Callout(text: String, tone: OrgTone, modifier: Modifier = Modifier,
 
 /** A card with an icon and title on top, like the desktop's panels; [trailing] holds a small action. */
 @Composable
-internal fun DetailCard(title: String, modifier: Modifier = Modifier, icon: ImageVector? = null, tone: OrgTone? = null,
+internal fun DetailCard(title: String, modifier: Modifier = Modifier, icon: ImageVector? = null, tone: PillTone? = null,
                         trailing: @Composable RowScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
     val shape = RoundedCornerShape(14.dp)
-    val accent = tone?.let { orgColors(it).first } ?: MaterialTheme.colorScheme.onSurfaceVariant
+    val accent = tone?.let { toneColors(it).first } ?: MaterialTheme.colorScheme.onSurfaceVariant
     Surface(shape = shape, color = MaterialTheme.colorScheme.surface, modifier = modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -194,8 +194,8 @@ internal fun SummaryText(text: String, modifier: Modifier = Modifier, tag: Strin
 internal fun StageStrip(column: String?, labels: Map<String, String>, modifier: Modifier = Modifier, stoppedAt: String? = null) {
     val blocked = column == "blocked"
     val at = ScanText.stepOf(if (blocked) stoppedAt else column)
-    val tone = when { blocked -> OrgTone.BAD; column == "done" -> OrgTone.DONE; column == "review" -> OrgTone.WAIT; column == "running" -> OrgTone.RUN; else -> OrgTone.ACCENT }
-    val lit = orgColors(tone).first
+    val tone = when { blocked -> PillTone.BAD; column == "done" -> PillTone.DONE; column == "review" -> PillTone.WAIT; column == "running" -> PillTone.RUN; else -> PillTone.ACCENT }
+    val lit = toneColors(tone).first
     val dim = MaterialTheme.colorScheme.outlineVariant
     val words = labels[column] ?: column.orEmpty()
     Column(modifier.fillMaxWidth().semantics(mergeDescendants = true) { contentDescription = "Stage: $words" }.testTag("stageStrip"),
@@ -221,14 +221,14 @@ internal fun StageStrip(column: String?, labels: Map<String, String>, modifier: 
 
 /** A tappable row for a related item: a status dot, an optional key, the title and its status in words. */
 @Composable
-internal fun LinkRow(title: String, status: String, tone: OrgTone, modifier: Modifier = Modifier, key: String = "", muted: Boolean = false,
+internal fun LinkRow(title: String, status: String, tone: PillTone, modifier: Modifier = Modifier, key: String = "", muted: Boolean = false,
                      onClick: (() -> Unit)? = null, trailing: @Composable RowScope.() -> Unit = {}) {
     val shape = RoundedCornerShape(10.dp)
     Row(modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
         .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClickLabel = "Open", onClick = onClick) else Modifier)
         .heightIn(min = 48.dp).padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.size(10.dp).clip(CircleShape).background(orgColors(tone).first).semantics { contentDescription = status })
+        Box(Modifier.size(10.dp).clip(CircleShape).background(toneColors(tone).first).semantics { contentDescription = status })
         Column(Modifier.weight(1f)) {
             if (key.isNotBlank()) Text(key, style = MaterialTheme.typography.labelSmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
@@ -255,8 +255,8 @@ internal fun ActionBar(modifier: Modifier = Modifier, content: @Composable RowSc
 
 /** A subtle tinted circle behind an icon, used to give list rows and headers a visual anchor. */
 @Composable
-internal fun IconBadge(icon: ImageVector, tone: OrgTone, size: androidx.compose.ui.unit.Dp = 36.dp) {
-    val (ink, fill) = orgColors(tone)
+internal fun IconBadge(icon: ImageVector, tone: PillTone, size: androidx.compose.ui.unit.Dp = 36.dp) {
+    val (ink, fill) = toneColors(tone)
     Box(Modifier.size(size).clip(CircleShape).background(fill), contentAlignment = Alignment.Center) {
         Icon(icon, null, Modifier.size(size * 0.5f), tint = ink)
     }

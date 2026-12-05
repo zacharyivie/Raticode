@@ -47,16 +47,16 @@ A letter before each file says what changed. Hover over it to see the word. A sc
 
 The Rem button drafts a message from the change. It doesn't replace reading the diff.
 
-Set up messages in **Settings > Rem > Commit messages**: the template, the provider and model that write them, and **Auto commit changes**. The default template is a `fix`, `feat`, `test` or `chore` subject followed by one to eight short change bullets.
+Set up messages in **Settings > Rem > Commits and landing > Commit messages**: the template, the provider and model that write them, and **Auto commit changes**. The default template is a `fix`, `feat`, `test` or `chore` subject followed by one to eight short change bullets.
 
 ### Remove Co-authored-by lines
 
-**Settings > Rem > Commit messages > Remove Co-authored-by lines** is off by default. Turn it on and Raticode deletes every line that starts with `Co-authored-by:` (any capitalization, any co-author) just before each commit is made. The rest of the message stays exactly as written, apart from blank lines the removal leaves at the end. A model never does this step. It's a small Python check that gives the same result every time.
+**Settings > Rem > Commits and landing > Remove Co-authored-by lines** is off by default. Turn it on and Raticode deletes every line that starts with `Co-authored-by:` (any capitalization, any co-author) just before each commit is made. The rest of the message stays exactly as written, apart from blank lines the removal leaves at the end. A model never does this step. It's a small Python check that gives the same result every time.
 
 It covers:
 
 - commits from the Source Control commit box, and **Auto commit changes**
-- `git commit` and `git merge` that Rem, its task workers, organization workers, swarm agents and workflow steps run in their own shell
+- `git commit` and `git merge` that Rem, its task workers and workflow steps run in their own shell
 - commits Raticode makes itself when it lands a ticket or keeps a workflow run's or Rem task's worktree changes
 
 Agents' own commits need Git 2.54 or later, which can run hooks named in Git settings. With an older Git, Settings says so, and only the commits from the other two items are checked. Raticode passes the hook to Claude Code in a second form that survives Claude Code's sandbox, and to Codex in the form its shell settings keep. Cursor, Copilot, OpenCode, Grok and Antigravity get the hook too, but commits from their shells haven't been tested yet. Commits you make yourself in a terminal outside Raticode aren't checked. The setting reaches a thread or task when it starts, so one already running keeps the choice it started with. Git doesn't run the check for `git commit --no-verify`, `cherry-pick`, `rebase` or `revert`, which copy messages from commits that already exist. A message made only of `Co-authored-by:` lines is left empty, and Git refuses to commit it.
@@ -71,6 +71,10 @@ The same switch is on the phone under **Desktop settings › Rem**.
 - Click a commit to expand its full message and files.
 - Filter by branch, or by message, author, branch name or ID.
 - **Load more history** loads older commits, up to 5,000.
+
+### A worker's branch that isn't shown yet
+
+A worker's turn keeps its new commits in [a folder of its own](../advanced/security.md#new-git-objects-go-to-a-per-turn-folder) until the turn ends. While it runs, its branch already points at a commit the repository doesn't have yet. History still shows every other branch and names the one it can't show in one line above the graph, for example *1 branch isn't shown yet: task-branch. Its newest commit is still with a worker.* The branch filter lists that branch greyed out with the same reason. When the turn ends and its commits join the repository, History shows the branch within 15 seconds, without a refresh. *New in Raticode 0.7.0.*
 
 Right-click a commit for **Open commit diff**, **Soft reset**, **Hard reset**, **Checkout new branch here**, **Create worktree here** and **Detach at commit**.
 
@@ -157,9 +161,9 @@ Ignored files such as builds and a linked `node_modules` go with the worktree fo
 
 The Worktrees list, branches, Changes and an open History view update on their own when:
 
-- worktrees are added, removed or pruned, including by agents, swarms and `git worktree` in a terminal
+- worktrees are added, removed or pruned, including by agents and `git worktree` in a terminal
 - commits or staged changes land
 
 Raticode watches only the repository's Git metadata, not your files. Edits to working files show up within a few seconds. **Refresh source control** reads everything again.
 
-[Swarms](../advanced/swarms.md) use review and assignment worktrees to keep parallel agent work apart. A worktree is still part of the same repository and shares its Git metadata.
+A worktree is still part of the same repository and shares its Git metadata.

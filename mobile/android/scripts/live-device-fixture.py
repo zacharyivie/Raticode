@@ -21,31 +21,6 @@ from gofer.ui.chat_steering import ChatSteering
 PORT = int(os.environ.get("RATICODE_FIXTURE_PORT", "38473"))
 OUT = os.environ.get("RATICODE_FIXTURE_OUT", "/tmp")
 
-class FixtureSwarms:
-    """In-memory swarm service for --remote. No agents, providers or workspaces run."""
-    def __init__(self, root):
-        self.root = str(pathlib.Path(root).resolve())
-        self.swarm = {"id": "fixture-swarm", "name": "Fixture swarm", "agents": [{"id": "lead", "name": "Lead"}],
-                      "run": {"state": "running", "task": "Prepare the fixture release", "progress": {"percent": 25.0},
-                              "agentStates": {"lead": {"state": "working"}},
-                              "messages": [{"senderId": "lead", "body": "Started the release checklist", "createdAt": "now"}]
-                              + ([{"senderId": "lead", "createdAt": "now", "body": "\n".join(
-                                  f"Step {n}: checked the release notes, the changelog and the version files for section {n}." for n in range(1, 16))}]
-                                 if "--ui-tour" in sys.argv else []),
-                              "humanInbox": [{"id": "ask", "state": "pending", "description": "Publish the fixture notes?",
-                                              "recommendedAction": "Publish", "createdAt": "now"}]}}
-    def list(self, root):
-        return [self.swarm] if str(pathlib.Path(root).resolve()) == self.root else []
-    def get(self, root, identifier, **_):
-        return self.swarm
-    def control(self, root, identifier, action, **_):
-        self.swarm["run"]["state"] = {"pause": "paused", "resume": "running", "stop": "stopped"}[action]
-    def message(self, root, identifier, payload):
-        self.swarm["run"]["messages"].append({"senderId": "user", "body": payload["body"], "createdAt": "now"})
-    def execution(self, root, identifier, payload):
-        self.swarm["run"]["humanInbox"][0]["state"] = "addressed"
-        self.swarm["run"]["messages"].append({"senderId": "user", "body": "Human response: " + (payload.get("instruction") or "Publish"), "createdAt": "now"})
-
 def work_transcript():
     """Mostly thought records, as a real worker writes them; see desktop_control._thread_entries."""
     def steps(prefix, count):
@@ -167,7 +142,7 @@ def explorer_fixture(base):
 
 
 def git_fixture(base):
-    """A repository with an upstream, one commit to push, a staged, a modified and a new file, and a worktree."""
+    """A repository with an upstream, one commit to push, a staged, a modified and a new file, and worktrees."""
     import subprocess
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_NAME="Fixture",
@@ -194,6 +169,13 @@ def git_fixture(base):
     git("switch", "-q", "main")
     (root / ".git" / "info" / "exclude").write_text(".worktrees/\n")
     git("worktree", "add", "-q", "-b", "feature/bar", str(root / ".worktrees" / "bar"))
+    # A worker's branch whose newest commit is still in its turn's own objects folder: History leaves it out and names it.
+    # Git itself, not a wrapper on PATH that might drop GIT_OBJECT_DIRECTORY for this repository.
+    git("worktree", "add", "-q", "-b", "agent/task", str(root / ".worktrees" / "task"))
+    held = base / "worker-objects"; held.mkdir(exist_ok=True)
+    real = pathlib.Path(subprocess.run(["git", "--exec-path"], check=True, capture_output=True, text=True, env=env).stdout.strip()) / "git"
+    subprocess.run([str(real), "-C", str(root / ".worktrees" / "task"), "commit", "-q", "--allow-empty", "-m", "Worker's unfinished turn"], check=True,
+                   capture_output=True, env={**env, "GIT_OBJECT_DIRECTORY": str(held), "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(root / ".git" / "objects")})
     (root / "app.kt").write_text("fun main() { println() }\n"); (root / "staged.kt").write_text("val x = 1\n"); git("add", "staged.kt")
     (root / "scratch.txt").write_text("scratch\n")
     (root / ".env").write_text("FIXTURE_TOKEN=not-a-real-secret\n")  # The phone may list it but never read it.
@@ -214,7 +196,7 @@ def fake_alert_filter(desktop, advertise):
     script = {
         "": ("m1", [item("round-0", "proposals", "proposals", "Fixture old round")]),
         "m0": ("m1", [item("round-0", "proposals", "proposals", "Fixture old round")]),
-        "m1": ("m2", [item("needs-1", "organization", "needs_you", "Fixture secret needs"), item("done-1", "task_update", "finished", "Fixture secret done"),
+        "m1": ("m2", [item("needs-1", "self_work", "needs_you", "Fixture secret needs"), item("done-1", "task_update", "finished", "Fixture secret done"),
                       item("round-1", "proposals", "proposals", "Fixture secret round"), item("round-0", "proposals", "proposals", "Fixture old round")]),
         "m2": ("m3", [item("round-1", "proposals", "proposals", "Fixture secret round")]),
         "m3": ("m4", [item("quiet-1", "task_update", "finished", "Fixture quiet finish")]),
@@ -597,7 +579,7 @@ async def main():
                 await asyncio.gather(forward(reader, outgoing), forward(upstream, writer, True))
             proxy_server = await asyncio.start_server(proxy, "127.0.0.1", PORT)
             port = proxy_server.sockets[0].getsockname()[1]
-        invitation = invitations.create("Disposable emulator desktop", {"host": "10.0.2.2", "port": port})
+        invitation = invitations.create("Disposable emulator desktop", {"host": "10.0.2.2", "port": port}, role="controller")
         pathlib.Path(OUT, "raticode-test-invitation.txt").write_text(invitation["uri"])
         application.lan_endpoint = {"host": "10.0.2.2", "port": port}
         if "--slow-files" in sys.argv:
@@ -692,36 +674,8 @@ async def main():
                             ApprovalStore(data).create_or_update(ApprovalRequest(workflow_id="fixture-deploy", run_id="run1", node_id="gate", message="Deploy the fixture build?"))
                             application.remote.data_dir = data
                             application.remote.decide_workflow = decide_workflow_approval_payload
-                            application.remote.swarms = FixtureSwarms(folder)
                             application.remote.enable(peer["device_id"], True)
                             if "--desktop" in sys.argv:
-                                from gofer.ui.organizations import OrganizationManager
-                                async def no_stream(**_):
-                                    if False:
-                                        yield {}
-                                orgs = OrganizationManager(pathlib.Path(folder) / "orgs", stream=no_stream, start_runtime=False)
-                                plain = {"name": "Fixture engineering", "projectRoots": [folder], "employees": [{"id": "lead", "name": "Fixture lead", "title": "CTO"}]}
-                                try:
-                                    org = orgs.call(folder, "user", {"action": "create", "params": {"config": {**plain, "mission": "Ship calm fixture releases",
-                                        "employees": [{"id": "lead", "name": "Fixture lead", "title": "CTO", "persona": "Careful and brief", "responsibilities": ["Plans releases"]},
-                                                      {"id": "builder", "name": "Fixture builder", "title": "Engineer", "reportsTo": "lead", "paused": True}]}}})
-                                except Exception:  # A desktop from before the five-section view knows only the plain fields.
-                                    org = orgs.call(folder, "user", {"action": "create", "params": {"config": plain}})
-                                orgs.call("", "user", {"action": "task_create", "organizationId": org["id"], "params": {"title": "Ship the fixture release", "assignee": "lead", "approvalRequired": True}})
-                                try:
-                                    # The five sections' plan: a project with a milestone serving an organization milestone, an epic and a note.
-                                    for kind, item in (("project", {"id": "fixture-app", "name": "Fixture app", "workspacePath": folder, "owner": "lead"}),
-                                                       ("milestone", {"id": "fixture-beta", "title": "Fixture beta", "dueAt": "2026-12-01"}),
-                                                       ("milestone", {"id": "fixture-logs", "title": "Fixture logs", "projectId": "fixture-app", "parentId": "fixture-beta"}),
-                                                       ("epic", {"id": "fixture-epic", "title": "Fixture epic", "milestoneId": "fixture-logs", "projectId": "fixture-app", "owner": "lead"})):
-                                        orgs.call("", "user", {"action": "plan_save", "organizationId": org["id"], "params": {"kind": kind, "item": item,
-                                            "expectedRevision": orgs.store.get("", org["id"])["revision"]}})
-                                    note = orgs.call("", "user", {"action": "knowledge_save", "organizationId": org["id"], "params": {"entry": {"kind": "finding",
-                                        "title": "Fixture finding", "topic": "Fixture", "summary": "What the fixture learned", "body": "The fixture body text.", "projectId": "fixture-app"}}})
-                                    orgs.call("", "user", {"action": "task_create", "organizationId": org["id"], "params": {"title": "Fixture epic ticket", "epicId": "fixture-epic",
-                                        "project": "fixture-app", "assignee": "lead", "status": "backlog", "knowledge": [note["id"]]}})
-                                except Exception as exc:
-                                    print(f"Fixture organization has no plan on this desktop: {type(exc).__name__}", file=sys.stderr)
                                 # The window's app log: a few entries at every level, then one more each second while the fixture runs.
                                 import json as log_json
                                 from datetime import datetime, timezone
@@ -744,7 +698,6 @@ async def main():
                                     # Previews come from a stand-in: the fixture never contacts real sites.
                                     application.desktop.fetch_preview = lambda url: {"url": url, "kind": "page", "title": "Fixture guide page",
                                         "description": "A page the fixture made up", "site_name": "Example", "image": ""}
-                                application.desktop.organizations = orgs
                                 application.desktop.usage = lambda: {"days": 30, "observed_at": "2026-10-27T09:00:00+00:00", "accounts": [{"provider": "codex", "label": "Codex",
                                     "status": "available", "reason": "", "windows": [{"label": "Weekly", "used_percent": 35, "resets_at": "2026-11-01T00:00:00+00:00"}]}],
                                     "activity": {"calls": 7, "input_tokens": 900, "output_tokens": 300, "providers": [{"provider": "codex", "calls": 7}]}}
@@ -817,11 +770,7 @@ async def main():
                         pathlib.Path(OUT, "raticode-test-browser.json").write_text(json.dumps({"opened": browser_opened}))
                     log_beats += 1
                     log_line("info", f"Fixture heartbeat {log_beats}")
-                    org_state = orgs.call("", "user", {"action": "read", "organizationId": org["id"], "params": {}})
-                    pathlib.Path(OUT, "raticode-test-desktop.json").write_text(json.dumps({"settings": window_settings, "rem": application.desktop.rem.calls,
-                        "organization": {"state": org_state["runtime"]["state"], "tasks": [{k: t[k] for k in ("title", "status", "approvedRevision", "planRevision")} for t in org_state["runtime"]["tasks"]],
-                            "workers": {e["id"]: e.get("paused") is True for e in org_state["config"]["employees"]},
-                            "notes": sorted(e["title"] for e in org_state["runtime"].get("knowledge", {}).values())}}))
+                    pathlib.Path(OUT, "raticode-test-desktop.json").write_text(json.dumps({"settings": window_settings, "rem": application.desktop.rem.calls}))
                 if "--history" in sys.argv and peer["device_id"] in granted:
                     from gofer.devices.workspace import wire_id
                     exported = application.workspace.export(peer["device_id"], wire_id("existing-renderer-thread"))

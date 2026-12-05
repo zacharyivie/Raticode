@@ -23,7 +23,6 @@ from tests.unit.test_rem_kanban import api_server as api_server
 from tests.unit.test_rem_kanban import application as application  # noqa: F401
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_rem_kanban import linked as linked
-from tests.unit.test_rem_kanban import org as org
 from tests.unit.test_rem_kanban import phone as phone
 
 
@@ -351,56 +350,11 @@ def test_rem_sets_the_link_from_chat(board):
     assert "loop" in text and ticket(home, "Base")["waits_for"] == []
 
 
-# Organization tickets ---------------------------------------------------------------
-
-
-def test_organization_tickets_wait_through_their_own_dependencies(board, org):
-    home, _, _ = board
-    manager, oid = org
-    created = [
-        manager.call(
-            "", "user", {"action": "task_create", "organizationId": oid, "params": {"title": t}}
-        )
-        for t in ("Schema", "Migration")
-    ]
-    tickets = {t["title"]: t for t in home.kanban.board()["tickets"] if t["scope"] != "rem"}
-    first, second = tickets["Schema"], tickets["Migration"]
-    home.kanban.edit(
-        "user",
-        {
-            "ticket_id": second["ticket_id"],
-            "scope": "organization",
-            "organization_id": oid,
-            "expected_revision": second["revision"],
-            "waits_for": [first["key"]],
-        },
-    )
-    task = next(
-        t for t in manager.store.get("", oid)["runtime"]["tasks"] if t["title"] == "Migration"
-    )
-    assert task["dependsOn"] == [created[0]["id"]]
-    shown = next(t for t in home.kanban.board()["tickets"] if t["title"] == "Migration")
-    assert [w["key"] for w in shown["waits_for"]] == [first["key"]] and shown["waiting"]
-    # Its organization refuses the same loops, and Rem's tickets aren't on its board.
-    schema = next(t for t in home.kanban.board()["tickets"] if t["title"] == "Schema")
-    payload = {
-        "ticket_id": schema["ticket_id"],
-        "scope": "organization",
-        "organization_id": oid,
-        "expected_revision": schema["revision"],
-    }
-    with pytest.raises(KanbanRefused, match="loop"):
-        home.kanban.edit("user", {**payload, "waits_for": [shown["key"]]})
-    add(home, "Rem's own")
-    with pytest.raises(KanbanRefused, match="isn't one of Eng’s tickets"):
-        home.kanban.edit("user", {**payload, "waits_for": ["REM-1"]})
-
-
 # Phone and HTTP --------------------------------------------------------------------
 
 
 def test_phone_sets_and_clears_what_a_ticket_waits_for(linked):
-    _, _, _, send, home, _, _, _ = linked
+    _, _, _, send, home, _ = linked
     add(home, "Phone first")
     later = add(home, "Phone later")
     edited = send(

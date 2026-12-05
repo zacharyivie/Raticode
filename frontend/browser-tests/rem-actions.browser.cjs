@@ -45,7 +45,7 @@ createRoot(document.getElementById("root")).render(<div style={{display:"flex",h
   <section style={{padding:40,width:400}}><h1 style={{fontSize:28,fontWeight:650}}>Rem actions</h1><p style={{margin:"16px 0"}}>A rat, a little magic, and a new direction for a conversation.</p>
     <div style={{display:"flex",alignItems:"center",gap:20,marginTop:32}}><RemActionIcon size={96}/><button className="rem-action-button grid h-8 w-8 place-items-center rounded border border-line bg-canvas" aria-label="Generate commit message with Rem"><RemActionIcon/></button></div>
     <p style={{fontSize:13,marginTop:24}}>Actual button size at right. The icon follows the app's text color.</p></section>
-  <ChatPane activeProjectRoot="/repo" recentProjectRoots={["/repo"]} width={440} assistantDefaults={{provider:"codex",model:"cli-default",avatarEnabled:false,swarmAccessEnabled:false}} />
+  <ChatPane activeProjectRoot="/repo" recentProjectRoots={["/repo"]} width={440} assistantDefaults={{provider:"codex",model:"cli-default",avatarEnabled:false}} />
 </div>);
 `;
 async function main() {

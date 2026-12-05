@@ -7,7 +7,7 @@ from contextlib import aclosing
 from typing import Any, Protocol
 from uuid import UUID
 
-from gofer.ui.swarm_tools import TOOL_FAILURE_HINT, SwarmToolServer
+from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 
 # The device protocol's job.submit intent limit; longer text fails on the wire.
 MAX_WORK_TEXT = 4000
@@ -160,7 +160,7 @@ async def stream_with_fleet_tools(
     if read_only_override is not None:
         read_only = read_only_override or read_only
     actions = FleetActions(control, read_only, file_scope)
-    server = SwarmToolServer()
+    server = ToolServer()
     url = server.register(
         actions.call,
         fleet_tools(read_only, file_scope),

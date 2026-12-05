@@ -8,12 +8,12 @@ if (process.env.GOFER_TERMINAL_ONLY === "1" || process.env.GOFER_PALETTE_ONLY ==
   }));
 }
 
-// The studio regressions exercise Swarms and Second Brain from the activity
-// rail, so turn on those experimental plugins unless a test has already stored
-// its own settings. Rem is always available.
+// The studio regressions exercise Second Brain from the activity rail, so turn
+// on that experimental plugin unless a test has already stored its own
+// settings. Rem is always available.
 if (!window.localStorage.getItem("raticode.settings.v1")) {
   window.localStorage.setItem("raticode.settings.v1", JSON.stringify({
-    version: 2, plugins: { enabled: { swarms: true, "second-brain": true } },
+    version: 2, plugins: { enabled: { "second-brain": true } },
   }));
 }
 

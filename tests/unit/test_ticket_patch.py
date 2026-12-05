@@ -2,29 +2,20 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from gofer.ui import ticket_patch
 from gofer.ui.rem_home_worktree import plan_worktree
+from tests.helpers.git import git
 
 ENV = {
     "GIT_AUTHOR_NAME": "t",
     "GIT_AUTHOR_EMAIL": "t@x",
     "GIT_COMMITTER_NAME": "t",
     "GIT_COMMITTER_EMAIL": "t@x",
-    "PATH": "/usr/bin:/bin",
-    "HOME": "/nonexistent",
 }
-
-
-def git(cwd: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, env=ENV, capture_output=True, text=True
-    )
-    return result.stdout.strip()
 
 
 def commit(cwd: Path, files: dict[str, str], message: str) -> str:
@@ -39,8 +30,7 @@ def commit(cwd: Path, files: dict[str, str], message: str) -> str:
 @pytest.fixture()
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key, value in ENV.items():
-        if key.startswith("GIT_"):
-            monkeypatch.setenv(key, value)
+        monkeypatch.setenv(key, value)
     root = tmp_path / "project"
     root.mkdir()
     git(root, "init", "-q", "-b", "dev")

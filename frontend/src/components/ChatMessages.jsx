@@ -6,6 +6,7 @@ import { clipboardAttachmentFiles, isChatImage, largePasteFile, readChatAttachme
 import { buildThoughtTrace } from "../lib/chatThreads.js";
 import { isForkableMessage } from "../lib/forkThread.js";
 import { MessageAttachments } from "./ChatComposer.jsx";
+import { MessageGallery } from "./MessageGallery.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
 import { clockTime, runLength } from "../lib/timeText.js";
 
@@ -92,7 +93,9 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = fal
     setEditing(false);
   }
 
+  // The message's pictures open as one set: arrows step through them.
   return (
+    <MessageGallery>
     <div
       data-message-id={message.id}
       data-history-anchor={message.id}
@@ -108,7 +111,7 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = fal
             : fromRem
             ? "border border-brand/40 bg-brand/10 text-ink"
             : message.role === "user"
-            ? "bg-brand text-white"
+            ? "bg-brand-solid text-on-brand"
             : "border border-line bg-white text-slate-700 shadow-sm"
         }`}
       >
@@ -199,7 +202,7 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = fal
                 {!isUser && message.kind !== "streaming" && (message.sources?.length || /youtu\.?be/.test(message.body))
                   ? <Suspense fallback={null}><ChatSources body={message.body} sources={message.sources} /></Suspense> : null}
                 {/* Files a worker's reply links to, shown like the user's attachments, as in Rem's chat. */}
-                {!isUser && message.linked_files?.length ? <div role="group" aria-label="Linked files"><MessageAttachments attachments={message.linked_files} onOpenLink={onOpenLink} /></div> : null}
+                {!isUser && message.linked_files?.length ? <div role="group" aria-label="Linked files"><MessageAttachments attachments={message.linked_files} onOpenLink={onOpenLink} htmlRows /></div> : null}
                 {!isUser && message.kind !== "streaming" ? (
                   <div className="mt-1 flex justify-end border-t border-line/70 pt-1">
                     <button
@@ -220,6 +223,7 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = fal
         )}
       </div>
     </div>
+    </MessageGallery>
   );
 });
 
@@ -699,7 +703,7 @@ export function shellTraceDetails(entry) {
 function TracePayload({ divided = false, label, value }) {
   return (
     <div className={`grid grid-cols-[2rem_minmax(0,1fr)] gap-2 px-2.5 py-2 ${divided ? "border-t border-line" : ""}`}>
-      <span className="pt-0.5 text-[9px] font-semibold uppercase tracking-[0.08em] text-muted">
+      <span className="pt-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted">
         {label}
       </span>
       <pre className="workflow-scrollbar max-h-40 min-w-0 overflow-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-4 text-slate-600 dark:text-[#b9b9b9]">

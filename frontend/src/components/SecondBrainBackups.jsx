@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArchiveRestore, FolderOpen, ShieldCheck } from "lucide-react";
-import { formatBytes, libraryDay } from "../lib/secondBrain.js";
+import { libraryDay } from "../lib/secondBrain.js";
+import { formatBytes } from "../lib/sizeText.js";
 import { dateTime } from "../lib/timeText.js";
 import { WEEKDAYS, archiveLabel, backupCounts, backupSettings, packageFit, scheduleLabel } from "../lib/secondBrainBackups.js";
 import { isSampleLibrary, startTask, updateBrain, useSecondBrain } from "../lib/secondBrainStore.js";

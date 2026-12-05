@@ -39,6 +39,7 @@ def bodies(store: RemHomeStore) -> list[str]:
         return [json.loads(row[0])["body"] for row in db.execute("SELECT body FROM messages")]
 
 
+# Checkpoints the backup store's WAL.
 def settle(data: Path) -> None:
     """Fold the WAL into the main file, as a clean shutdown does."""
     with closing(sqlite3.connect(data / backups.STORE_FILE)) as db:
@@ -377,6 +378,7 @@ def _rem_home(data: Path, *, start: bool = False) -> Any:
         authorize=lambda c, r: None,
         generate=lambda p, c, e: {"reply": "Hello.", "tasks": [], "memories": []},
         start=start,
+        quiet_seconds=0,
     )
 
 

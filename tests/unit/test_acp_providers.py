@@ -15,7 +15,6 @@ from gofer.rattish.provider_contracts import load_provider_contracts
 from gofer.rattish.provider_runtime import default_provider_subscriptions
 from gofer.rattish.runtime import execute_node
 from gofer.subscriptions.acp_providers import acp_command, stream_acp
-from gofer.ui.swarms import SwarmManager
 
 
 @pytest.fixture
@@ -132,31 +131,6 @@ async def test_agent_compile_preflight_and_runtime_require_native_profile(
     result = await execute_node(ir, "run", subscriptions=subscriptions, data_dir=data)
     assert result.outcome == "success", result
     assert "Exact goal" in protocol.read_text()
-
-
-@pytest.mark.parametrize("provider", ["grok"])
-def test_swarm_persists_explicit_permission_mode(provider, tmp_path):
-    manager = SwarmManager(tmp_path / "data", start_runtime=False)
-    try:
-        swarm = manager.create(
-            tmp_path,
-            {
-                "name": "Provider",
-                "agents": [
-                    {
-                        "name": "Lead",
-                        "role": "Coordinate",
-                        "provider": provider,
-                        "permissionMode": "cli-managed",
-                        "isOrchestrator": True,
-                    }
-                ],
-            },
-        )
-        assert swarm["agents"][0]["permissionMode"] == "cli-managed"
-        assert swarm["agents"][0]["provider"] == provider
-    finally:
-        manager.close()
 
 
 def test_acp_argv_uses_provider_protocol_and_no_session_reuse():
@@ -531,3 +505,45 @@ async def test_acp_prefers_resume_when_advertised(protocol, tmp_path):
             "data": base64.b64encode(image.read_bytes()).decode(),
         },
     ]
+
+
+async def test_execute_reports_transport_error_as_failed_result(monkeypatch, tmp_path):
+    from gofer.subscriptions import acp_providers
+    from gofer.subscriptions.acp_transport import AcpTransportError
+
+    closed: list[bool] = []
+
+    async def broken(provider, prompt, **kwargs):
+        try:
+            yield {"type": "session", "sessionId": "s"}
+            raise AcpTransportError("Grok closed the connection")
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(acp_providers, "stream_acp", broken)
+    subscription = acp_providers.AcpSubscription("grok")
+    monkeypatch.setattr(subscription, "_build_command", lambda *a, **k: ["/fake/grok"])
+    result = await subscription.execute("Hi", tmp_path, [], [], {})
+    assert result.success is False
+    assert result.output == result.message == "Grok closed the connection"
+    assert result.exit_code == 1
+    assert closed == [True]
+
+
+async def test_execute_falls_back_to_thoughts_when_final_has_no_body(monkeypatch, tmp_path):
+    from gofer.subscriptions import acp_providers
+
+    async def thinking(provider, prompt, **kwargs):
+        yield {"type": "thought", "text": "Looked at "}
+        yield {"type": "thought", "text": "the file."}
+        yield {"type": "final", "error": None, "message": {"body": ""}, "exitCode": 0}
+
+    seen: list[str] = []
+    monkeypatch.setattr(acp_providers, "stream_acp", thinking)
+    subscription = acp_providers.AcpSubscription("grok")
+    monkeypatch.setattr(subscription, "_build_command", lambda *a, **k: ["/fake/grok"])
+    result = await subscription.execute("Hi", tmp_path, [], [], {}, on_thought=seen.append)
+    assert result.success is True
+    assert result.output == "Looked at the file."
+    assert result.thoughts == seen == ["Looked at ", "the file."]
+    assert result.exit_code == 0

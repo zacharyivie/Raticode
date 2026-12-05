@@ -231,7 +231,7 @@ private fun AnswerField(initial: String, label: String, busy: Boolean, onSave: (
 }
 
 @Composable
-private fun WaitingDecision(decision: RemDecision, busy: Boolean, send: (String, RemDecision, String?) -> Unit, onOpen: (RemDecision) -> Unit,
+internal fun WaitingDecision(decision: RemDecision, busy: Boolean, send: (String, RemDecision, String?) -> Unit, onOpen: (RemDecision) -> Unit,
                             onTask: (String) -> Unit = {}) {
     var changing by rememberSaveable(decision.id) { mutableStateOf(false) }
     var declining by rememberSaveable(decision.id) { mutableStateOf(false) }
@@ -300,7 +300,7 @@ private fun DecisionButtons(canUse: Boolean, provisional: Boolean, busy: Boolean
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DecidedDecision(decision: RemDecision, busy: Boolean, send: (String, RemDecision, String?) -> Unit) {
+internal fun DecidedDecision(decision: RemDecision, busy: Boolean, send: (String, RemDecision, String?) -> Unit) {
     var editing by rememberSaveable(decision.id) { mutableStateOf(false) }
     var forgetting by rememberSaveable(decision.id) { mutableStateOf(false) }
     DecisionCardFrame("remDecisionDecided") {
@@ -335,7 +335,7 @@ private fun DecidedDecision(decision: RemDecision, busy: Boolean, send: (String,
 }
 
 @Composable
-private fun ClosedDecision(decision: RemDecision, busy: Boolean, send: (String, RemDecision, String?) -> Unit, onOpen: (RemDecision) -> Unit) {
+internal fun ClosedDecision(decision: RemDecision, busy: Boolean, send: (String, RemDecision, String?) -> Unit, onOpen: (RemDecision) -> Unit) {
     var forgetting by rememberSaveable(decision.id) { mutableStateOf(false) }
     DecisionCardFrame("remDecisionClosed") {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -362,7 +362,7 @@ private fun ClosedDecision(decision: RemDecision, busy: Boolean, send: (String, 
 }
 
 @Composable
-private fun ForgetDialog(decision: RemDecision, onDismiss: () -> Unit, onForget: () -> Unit) {
+internal fun ForgetDialog(decision: RemDecision, onDismiss: () -> Unit, onForget: () -> Unit) {
     val label = RemDecisions.removalLabel(decision)
     val text = if (RemDecisions.written(decision))
         "Workers and reviewers stop getting “${RemDecisions.answer(decision).take(200)}”. Its file ${decision.recordPath.take(200)} stays in the repository: Raticode rewrites it with status: rejected and commits that on the project's landing branch. The decision moves to History."
@@ -490,7 +490,7 @@ private fun GroupHeading(text: String) {
 @Composable
 private fun ConflictNote(replaces: List<String>, conflict: String) {
     if (replaces.isEmpty() && conflict.isBlank()) return
-    Callout(conflict.ifBlank { "These decisions conflict." }, OrgTone.WAIT, Modifier.testTag("remDecisionConflict"),
+    Callout(conflict.ifBlank { "These decisions conflict." }, PillTone.WAIT, Modifier.testTag("remDecisionConflict"),
         title = RemDecisions.replacesLine(replaces).ifBlank { "Decisions conflict" })
 }
 
@@ -499,13 +499,13 @@ private fun ConflictNote(replaces: List<String>, conflict: String) {
  * on the landing branch; a [warn]ing count (nothing to apply to, or files a Never path forbids) shows in the warning tone.
  */
 @Composable
-private fun ScopeChip(text: String, tone: OrgTone, count: String = "", warn: Boolean = false) {
-    val (ink, fill) = orgColors(tone)
+private fun ScopeChip(text: String, tone: PillTone, count: String = "", warn: Boolean = false) {
+    val (ink, fill) = toneColors(tone)
     val style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
     Row(Modifier.widthIn(max = 280.dp).clip(RoundedCornerShape(50)).background(fill).padding(horizontal = 8.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(text, Modifier.weight(1f, fill = false), color = ink, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (count.isNotBlank()) Text(count, color = if (warn) orgColors(OrgTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant,
+        if (count.isNotBlank()) Text(count, color = if (warn) toneColors(PillTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = if (warn) FontWeight.Bold else FontWeight.Normal), maxLines = 1)
     }
 }
@@ -528,9 +528,9 @@ private fun ScopeChips(record: RemDecisionRecord, counts: RemDecisionPathCounts?
         contentDescription = listOfNotNull(appliesNotes.takeIf { it.isNotEmpty() }?.joinToString(", ", "Applies to ") { (g, n) -> spoken(g, n) },
             neverNotes.takeIf { it.isNotEmpty() }?.joinToString(", ", "Never ") { (g, n) -> spoken(g, n) }, if (more > 0) "$more more" else null).joinToString(". ")
     }, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        appliesNotes.forEach { (glob, note) -> ScopeChip(glob, OrgTone.ACCENT, note.text, note.warn) }
-        neverNotes.forEach { (glob, note) -> ScopeChip("Never: $glob", OrgTone.BAD, note.text, note.warn) }
-        if (more > 0) ScopeChip("+$more more", OrgTone.IDLE)
+        appliesNotes.forEach { (glob, note) -> ScopeChip(glob, PillTone.ACCENT, note.text, note.warn) }
+        neverNotes.forEach { (glob, note) -> ScopeChip("Never: $glob", PillTone.BAD, note.text, note.warn) }
+        if (more > 0) ScopeChip("+$more more", PillTone.IDLE)
     }
 }
 
@@ -540,11 +540,11 @@ private fun ScopeChips(record: RemDecisionRecord, counts: RemDecisionPathCounts?
  */
 @Composable
 private fun RecordFileNotes(decision: RemDecision) {
-    if (decision.editedOutside) Callout("Raticode reads your changes to the file and keeps this entry in step.", OrgTone.WAIT,
+    if (decision.editedOutside) Callout("Raticode reads your changes to the file and keeps this entry in step.", PillTone.WAIT,
         Modifier.testTag("remDecisionEditedOutside"), icon = ThreadIcons.Info, title = "Edited outside Raticode")
     RemDecisions.fileNote(decision)?.let { (title, text) ->
-        if (decision.recordRestore) Callout(text, OrgTone.WAIT, Modifier.testTag("remDecisionRestore"), title = title)
-        else Callout(text, OrgTone.BAD, Modifier.testTag("remDecisionNotInRepo"), title = title)
+        if (decision.recordRestore) Callout(text, PillTone.WAIT, Modifier.testTag("remDecisionRestore"), title = title)
+        else Callout(text, PillTone.BAD, Modifier.testTag("remDecisionNotInRepo"), title = title)
     }
 }
 
@@ -583,15 +583,15 @@ private fun RecordSummary(decision: RemDecision, onOpen: (RemDecision) -> Unit) 
     DecisionCardFrame("remDecisionRecord") {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f)) { DecisionTags(decision) }
-            Pill(if (decision.status == "provisional") "Rem's, for now" else "In force", if (decision.status == "provisional") OrgTone.WAIT else OrgTone.DONE)
+            Pill(if (decision.status == "provisional") "Rem's, for now" else "In force", if (decision.status == "provisional") PillTone.WAIT else PillTone.DONE)
         }
         Text(RemDecisions.answer(decision), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
         decision.record?.let { ScopeChips(it, decision.pathCounts, max = 3) }
-        if (decision.editedOutside) Text("Edited outside Raticode", style = MaterialTheme.typography.labelSmall, color = orgColors(OrgTone.WAIT).first)
+        if (decision.editedOutside) Text("Edited outside Raticode", style = MaterialTheme.typography.labelSmall, color = toneColors(PillTone.WAIT).first)
         if (decision.recordRestore) Text("File differs from the approved text", Modifier.testTag("remDecisionRestore"),
-            style = MaterialTheme.typography.labelSmall, color = orgColors(OrgTone.WAIT).first, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            style = MaterialTheme.typography.labelSmall, color = toneColors(PillTone.WAIT).first, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (decision.recordPath.isBlank()) Text("Not in the repo yet" + decision.recordError.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty(),
-            style = MaterialTheme.typography.labelSmall, color = orgColors(OrgTone.BAD).first, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            style = MaterialTheme.typography.labelSmall, color = toneColors(PillTone.BAD).first, maxLines = 2, overflow = TextOverflow.Ellipsis)
         else Text(decision.recordPath, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         TextButton(onClick = { onOpen(decision) }, modifier = Modifier.testTag("remDecisionOpenRecord").semantics {
@@ -712,7 +712,7 @@ private fun RecordForm(mode: String, decision: RemDecision, revision: Long, busy
             problem = RemDecisions.listProblem(forbids)) { forbids = it }
         RemDecisions.pathWarnings(decision.pathCounts, applies, forbids).takeIf { it.isNotEmpty() }?.let { warnings ->
             Text(warnings.joinToString("\n"), Modifier.testTag("remDecisionPathWarnings"), style = MaterialTheme.typography.bodySmall,
-                color = orgColors(OrgTone.WAIT).first)
+                color = toneColors(PillTone.WAIT).first)
         }
         RecordField("What changed? (optional)", note, RemDecisions.NOTE_MAX, "remDecisionFieldNote") { note = it }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

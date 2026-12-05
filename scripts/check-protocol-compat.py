@@ -2,7 +2,9 @@
 """Check that messages from the last desktop release still fit the current protocol.
 
 A phone or desktop that hasn't updated keeps sending what its release's fixtures show.
-Reads the fixtures from the newest v* tag with git and needs no network.
+Reads the fixtures from the newest v* tag with git and needs no network. Messages of a
+feature Raticode removed (``RETIRED`` and ``retired_organizations``) are skipped: the desktop answers them as
+unsupported, like any request it doesn't know.
 
 Without a v* tag it fails, because CI fetches the tags and a missing tag there is a
 setup error. ``--skip-without-tags`` prints that it skipped and why instead: a local
@@ -23,6 +25,29 @@ from jsonschema import Draft202012Validator
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL = "src/gofer/devices/protocol/v2"
 NAMED_SCHEMAS = ("invitation", "frame", "session")
+# Message types of removed features, which the current protocol no longer has. Swarms
+# were removed after 0.6.2.
+RETIRED = frozenset({"swarm.snapshot", "swarm.request", "swarm.control", "swarm.message"})
+
+
+def retired_organizations(record: dict) -> bool:
+    """A request for Organizations, removed after 0.6.2: its desktop.read and
+    desktop.action ops, an organization's placement, Run there for its ticket and its
+    tickets. The desktop answers them "Organizations was removed"; this copies
+    gofer.devices.application.retired_organizations_request, which this script can't
+    import without the package."""
+    if record.get("type") not in ("desktop.read", "desktop.action"):
+        return False
+    payload = record.get("payload") or {}
+    op = payload.get("op")
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    if isinstance(op, str) and op.startswith("organizations."):
+        return True
+    if op == "computers.place":
+        return str(params.get("consumer") or "").startswith("org:")
+    if op == "computers.run_there":
+        return "organization_id" in params
+    return params.get("scope") == "organization"
 
 
 def git(*args: str) -> str:
@@ -66,6 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         stem = Path(name).stem
         kind = stem if stem in NAMED_SCHEMAS else "event"
         record = json.loads(git("show", f"{tag}:{name}"))
+        if kind == "event" and (record.get("type") in RETIRED or retired_organizations(record)):
+            continue
         error = next(iter(validators[kind].iter_errors(record)), None)
         if error is not None:
             failures.append(f"{stem}: {error.message}")

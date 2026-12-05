@@ -10,6 +10,7 @@ from rich.table import Table
 
 from gofer.cli.output import wants_json
 from gofer.utils.paths import get_data_dir
+from gofer.utils.size_text import size_text
 
 app = typer.Typer(
     help=(
@@ -369,18 +370,7 @@ def clear_server_cache(
         _print_json({"server": name, "all": all_servers, "bytesFreed": freed})
         return
     target = "every MCP server's" if all_servers else f"MCP server {name}'s"
-    console.print(f"Cleared {target} package cache ({_size_text(freed)} freed).")
-
-
-def _size_text(size: int) -> str:
-    if size < 1000:
-        return f"{size} bytes"
-    value = float(size)
-    for unit in ("KB", "MB", "GB"):
-        value /= 1000
-        if value < 1000:
-            break
-    return f"{value:.1f} {unit}"
+    console.print(f"Cleared {target} package cache ({size_text(freed)} freed).")
 
 
 @mcp_app.command("remove")

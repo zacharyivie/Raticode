@@ -13,8 +13,7 @@ history and nothing new is written:
 - the usage ledger, for the tokens each ticket's runs used.
 
 A ticket counts in a period when it reached Done (accepted) or Blocked there. It passed first
-time when it was accepted with no repair and the user didn't step in. Organization tickets keep
-their own records and aren't counted.
+time when it was accepted with no repair and the user didn't step in.
 
 These numbers are for the user only: Settings › Usage, ``Raticode usage verified``, the phone's
 Usage page and the self-work report card. They are never put into Rem's or a worker's prompt,

@@ -1,6 +1,7 @@
 // File inputs: a workflow input whose schema is {"type": "string", "format": "file"}.
 // The backend lists them with type "file" and file: {accept, maxSize}; the value is a path.
 // The run copies the file into its own folder when it starts, so this only checks early.
+import { formatBytes } from "./sizeText.js";
 
 const DEFAULT_FILE_MAX_SIZE = 20 * 1024 * 1024;
 
@@ -28,16 +29,9 @@ export function workflowsForFile(workflows, projectRoot = "") {
     .flatMap((workflow) => fileInputNames(workflow).map((input) => ({ workflow, input })));
 }
 
-export function formatFileSize(size) {
-  for (const [unit, scale] of [["GB", 1024 ** 3], ["MB", 1024 ** 2], ["KB", 1024]]) {
-    if (size >= scale) return `${(size / scale).toFixed(1).replace(/\.0$/, "")} ${unit}`;
-  }
-  return `${size} byte${size === 1 ? "" : "s"}`;
-}
-
 export function describeFileInput(spec) {
   const { accept, maxSize } = fileInputOptions(spec);
-  const limit = `up to ${formatFileSize(maxSize)}`;
+  const limit = `up to ${formatBytes(maxSize)}`;
   return accept.length ? `${accept.join(", ")}, ${limit}` : `Any file ${limit}`;
 }
 
@@ -60,7 +54,7 @@ export function fileInputProblem(spec, file) {
   if (!file) return "";
   const { accept, maxSize } = fileInputOptions(spec);
   if (Number.isFinite(file.size) && file.size > maxSize) {
-    return `${file.name} is ${formatFileSize(file.size)}, more than the ${formatFileSize(maxSize)} this input takes`;
+    return `${file.name} is ${formatBytes(file.size)}, more than the ${formatBytes(maxSize)} this input takes`;
   }
   if (!fileAccepted(accept, file.name, file.type)) {
     // Extensions alone can't tell a MIME pattern; leave that to the run's check.

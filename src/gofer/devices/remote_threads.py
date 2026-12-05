@@ -14,6 +14,7 @@ import json
 import queue
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import aclosing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -247,8 +248,11 @@ class RemoteThreads:
             return
         if note:
             yield {"type": "thought", "text": note}
-        async for event in self._turn(peer, name, remote, text, cancel_event, started):
-            yield event
+        # Closing this stream closes the turn now, so its cancel goes out before
+        # aclose returns instead of whenever the turn is garbage collected.
+        async with aclosing(self._turn(peer, name, remote, text, cancel_event, started)) as turn:
+            async for event in turn:
+                yield event
 
     async def _turn(
         self,

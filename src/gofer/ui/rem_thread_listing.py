@@ -1,4 +1,4 @@
-"""How many threads Rem's prompts list, and the lookup that finds the rest.
+"""How many threads and workflows Rem's prompts list, and the lookups that find the rest.
 
 The desktop sends every thread it has (``workspace_snapshot``), and Rem's recall ranks
 every task thread linked from its chat. Listing them all made each chat reply, worker
@@ -6,16 +6,23 @@ answer and conversation decision carry hundreds of threads. The prompts keep the
 ``DESKTOP_LISTED`` most recently updated desktop threads and the ``LINKED_LISTED`` best
 linked threads, with how many there are in all; a threads lookup searches the rest by
 title and project. Reading a linked thread by its ID doesn't depend on either list.
+Workflows are listed by name and status (``workflow_listing``); a workflow runs lookup
+reads their recent runs.
 """
 
 from __future__ import annotations
 
+from collections.abc import Container, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-DESKTOP_LISTED = 25
+# 25 until 1 Dec 2026, when the desktop's threads were 2.8% of a chat reply's prompt.
+DESKTOP_LISTED = 10
 LINKED_LISTED = 15
+# What Rem's prompts show of each workflow in an open project. Each one's latest run went
+# too until 1 Dec 2026; the workflow runs lookup reads runs with their errors.
+WORKFLOW_FIELDS = ("id", "name", "projectRoot", "status")
 FOUND_THREADS = 20
 
 
@@ -110,3 +117,12 @@ def find_threads(
         return {"threads": [], "note": "No thread matched."}
     found.sort(key=lambda entry: stamp(entry.get("updated_at")), reverse=True)
     return {"threads": found[:FOUND_THREADS], "more": max(0, len(found) - FOUND_THREADS)}
+
+
+def workflow_listing(payloads: Iterable[Any], roots: Container[str]) -> list[dict[str, Any]]:
+    """The workspace's ``workflows``: each workflow in an open project, in brief."""
+    return [
+        {key: workflow.get(key) for key in WORKFLOW_FIELDS}
+        for workflow in payloads
+        if isinstance(workflow, dict) and workflow.get("projectRoot") in roots
+    ]

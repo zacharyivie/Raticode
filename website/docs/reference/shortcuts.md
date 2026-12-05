@@ -25,6 +25,7 @@ These are the default bindings. **Settings > Keybindings** shows your current as
 | Show code editor | Mod+2 |
 | Toggle project pane | Ctrl+B |
 | Toggle Rem | Ctrl+L |
+| Reload window, the same as **View > Reload Window** (from 0.7.0). A focused terminal or code editor keeps the key, so the shell's reverse search still works, and while a web tab is showing it reloads only that page, as the [Browser](#browser) table says | Mod+R |
 | Run workflow | Mod+Enter |
 | Toggle bottom panel | Mod+` |
 | New terminal | Ctrl+T |
@@ -46,7 +47,7 @@ Run starts executable work. Check which workflow is active before using its shor
 Press **Mod+Shift+P** for the command palette. It lists every command in **Settings > Keybindings** with the key it has now, plus commands that have no key:
 
 - **New workflow**, **All workflow runs** and **Pause all triggers** (it reads **Resume all triggers** while they're paused).
-- A **Go to** entry for every plugin in the activity rail: **Go to Rem**, **Go to Workflows**, **Go to File explorer**, **Go to Browser tabs**, **Go to Search**, **Go to Source control**, **Go to Kanban**, **Go to Posts**, **Go to Swarms**, **Go to Organizations** and **Go to Second Brain**. Each opens the plugin as its rail button does, and Go to Rem opens Rem's home. Common words find them too, such as `git` for Source control, `tickets` for Kanban and `find` for Search. Posts, Swarms, Organizations and Second Brain appear only once they're on in **Settings > Developer > Feature Preview**. A plugin you hid from the rail stays in the list, greyed out, until you show it again in **Settings > Plugins**.
+- A **Go to** entry for every plugin in the activity rail: **Go to Rem**, **Go to Workflows**, **Go to File explorer**, **Go to Browser tabs**, **Go to Search**, **Go to Source control**, **Go to Kanban**, **Go to Posts** and **Go to Second Brain**. Each opens the plugin as its rail button does, and Go to Rem opens Rem's home. Common words find them too, such as `git` for Source control, `tickets` for Kanban and `find` for Search. Posts and Second Brain appear only once they're on in **Settings > Developer > Feature Preview**. A plugin you hid from the rail stays in the list, greyed out, until you show it again in **Settings > Plugins**.
 - **Settings:** followed by a section name, such as **Settings: Devices**, opens Settings at that section.
 
 Press **Mod+P** for quick open. It searches the open project's files, its workflows, the titles of your Rem threads on this computer, the tickets on the [global board](../rem/board.md) and the Settings sections. Files come from git: tracked files and new files git doesn't ignore. A folder outside git is read directly, skipping `node_modules`, `.venv`, `dist` and `build`. Quick open shows at most 20,000 files and says so when a project has more.
@@ -217,6 +218,11 @@ Ctrl+Enter (Cmd+Enter on macOS) in the commit message box commits the staged cha
 ## Rem composer
 
 Enter sends a message, or submits a steering message while a turn is running. Shift+Enter inserts a newline. From the new-thread composer, Ctrl+Enter starts a thread in the background.
+
+| Action | Default |
+| --- | --- |
+| Edit your newest message Rem hasn't read, in Rem's empty message box. Does the same as that message's **Edit** ([details](../rem/home.md#how-rem-reads-your-messages)); with nothing to edit, or in a thread's message box, the key does what it always does. *New in 0.7.0.* | Up arrow |
+| Complete the highlighted Rem's name after you type `@`, such as `@Ha` to `@Hamtaro`. Up and Down move through the names and Escape closes the list ([details](../rem/rems.md#who-answers-a-message)). *New in 0.7.0.* | Enter or Tab |
 
 The composer owns these keys even if a global command has a similar binding. See [Chat and threads](../rem/chat.md) for steering and stop behavior.
 

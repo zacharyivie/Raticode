@@ -29,6 +29,8 @@ data class DesktopFeatures(
     val threadRead: Boolean = false,
     /** The desktop takes thread.manage `delete_permanently`. */
     val threadPurge: Boolean = false,
+    /** The desktop takes `thread.edit` and `thread.fork`. */
+    val threadEditFork: Boolean = false,
     /** The desktop answers `provider.accounts` and takes an `account` with thread creation and settings. */
     val threadAccounts: Boolean = false,
     /** The desktop takes `provider.account.sign_in`; needs [threadAccounts]. */
@@ -69,16 +71,8 @@ data class DesktopFeatures(
     val computerPlacement: Boolean = false,
     /** The desktop takes Run there (`computers.run_there`). */
     val runThere: Boolean = false,
-    /** The desktop takes the five-section Organizations actions. */
-    val organizationsV2: Boolean = false,
-    /** The desktop takes `organizations.schedule`; needs [organizationsV2]. */
-    val organizationSchedule: Boolean = false,
-    /** The desktop takes `organizations.backlog_pull`; needs [organizationsV2]. */
-    val organizationBacklogPull: Boolean = false,
-    /** The desktop takes `organizations.requests`; needs [organizationsV2]. */
-    val organizationRequests: Boolean = false,
-    /** The desktop takes `organizations.auto_mode`; needs [organizationsV2]. */
-    val organizationAutoMode: Boolean = false,
+    /** The desktop has several Rems: it answers [Rems.READ] and takes [Rems.CHANGE]. */
+    val rems: Boolean = false,
     /** The desktop has the global board and Rem's self-work. */
     val kanban: Boolean = false,
     /** The board lists its people and the desktop takes `kanban.participant`; needs [kanban]. */
@@ -103,6 +97,7 @@ data class DesktopFeatures(
             draftDeltas = overview.draftDeltas,
             threadRead = overview.threadRead,
             threadPurge = overview.threadPurge,
+            threadEditFork = overview.threadEditFork,
             threadAccounts = overview.threadAccounts,
             accountSignIn = overview.threadAccounts && overview.accountSignIn,
             remNotices = overview.remNotices,
@@ -123,11 +118,7 @@ data class DesktopFeatures(
             computers = overview.computers,
             computerPlacement = overview.computerPlacement,
             runThere = overview.runThere,
-            organizationsV2 = overview.organizationsV2,
-            organizationSchedule = overview.organizationsV2 && overview.organizationSchedule,
-            organizationBacklogPull = overview.organizationsV2 && overview.organizationBacklogPull,
-            organizationRequests = overview.organizationsV2 && overview.organizationRequests,
-            organizationAutoMode = overview.organizationsV2 && overview.organizationAutoMode,
+            rems = overview.rems,
             kanban = overview.kanban,
             kanbanParticipants = overview.kanban && overview.kanbanParticipants,
             kanbanComments = overview.kanban && overview.kanbanComments,

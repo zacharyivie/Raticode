@@ -122,18 +122,13 @@ internal object RemTaskStatus {
         activity.kind == Kind.ATTENTION && activity.state != "held" && task.lastRun?.needsUser != true
     }
 
-    /** The header's one phrase about what Rem is doing, as the desktop's statusLine says it. */
-    fun summary(tasks: List<RemTask>): String {
-        val kinds = tasks.map { activity(it) { _, _ -> "" } }
-        val working = kinds.count { it.kind == Kind.RUNNING || it.kind == Kind.QUEUED }
-        val attention = tasks.zip(kinds).count { (task, activity) -> activity.kind == Kind.ATTENTION && task.lastRun?.needsUser != false }
-        return when {
-            attention > 0 -> "$attention ${if (attention == 1) "thing needs" else "things need"} you"
-            working > 0 -> "Working on $working ${if (working == 1) "thing" else "things"}"
-            kinds.any { it.kind == Kind.SCHEDULED } -> "All caught up"
-            else -> "Here when you need me"
-        }
-    }
+    /**
+     * How many things each Rem is working on now, by Rem id, as the desktop's workingCounts: its own tasks with a run
+     * going or queued to start. A Rem with none isn't listed. Each picture in the Rem tab's header shows its Rem's number.
+     */
+    fun workingCounts(tasks: List<RemTask>): Map<String, Int> = tasks
+        .filter { activity(it) { _, _ -> "" }.kind.let { kind -> kind == Kind.RUNNING || kind == Kind.QUEUED } }
+        .groupingBy { it.remId }.eachCount()
 
     /**
      * What each condition of a waiting task shows next to its title, as the desktop's prerequisites(). A named task must
@@ -157,17 +152,17 @@ internal object RemTaskStatus {
     }
 
     /**
-     * A self-work report item's outcome as the run state behind its glyph and the words beside it. The report is a record
-     * of a period that ended, so nothing spins.
+     * A self-work report item's outcome as the run state behind its glyph and the words beside it, in the report's own
+     * words as on the desktop (Blocked, Failed). The report is a record of a period that ended, so nothing spins.
      */
     fun selfWorkOutcome(outcome: String): Pair<String, RunInfo> = when (outcome) {
         "finished" -> "succeeded" to RunInfo("Finished", Tone.SUCCESS, active = false, spinning = false)
         "running" -> "executing" to RunInfo("Still running", Tone.ACTIVE, active = false, spinning = false)
         "paused" -> "paused" to RunInfo("Paused", Tone.NEUTRAL, active = false, spinning = false)
-        "blocked" -> "blocked" to RunInfo("Needs you", Tone.ATTENTION, active = false, spinning = false)
-        "failed" -> "failed" to RunInfo("Didn't finish", Tone.DANGER, active = false, spinning = false)
+        "blocked" -> "blocked" to RunInfo("Blocked", Tone.ATTENTION, active = false, spinning = false)
+        "failed" -> "failed" to RunInfo("Failed", Tone.DANGER, active = false, spinning = false)
         "stopped" -> "cancelled" to RunInfo("Stopped", Tone.NEUTRAL, active = false, spinning = false)
-        else -> "" to RunInfo(outcome.replaceFirstChar { it.uppercase() }, Tone.NEUTRAL, active = false, spinning = false)
+        else -> "" to RunInfo(outcome, Tone.NEUTRAL, active = false, spinning = false)
     }
 
     /** The note under a waiting task's conditions: named tasks must succeed, everything else only has to happen. */

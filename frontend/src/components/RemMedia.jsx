@@ -1,11 +1,16 @@
-// Files Rem attached to a reply. Pictures and videos show inline and open large
-// when clicked; every file's name still opens it in the editor. Rem checked these
+// Files Rem attached to a reply. Pictures and videos show inline as equal tiles and open
+// large when clicked (pictures step through the message's others), an HTML page gets one
+// row with Preview and Open (HtmlPreview.jsx), every other file's name opens it in the
+// editor, and files that have gone are listed together last. Rem checked these
 // files when it wrote the reply (rem_home.reply_files), and the desktop reads them
 // through the same media preview the editor uses.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, ImageOff, Play } from "lucide-react";
 import MediaViewer from "./MediaViewer.jsx";
-import { formatAttachmentBytes } from "../lib/chatAttachments.js";
+import { HtmlFileRow, isHtmlFile } from "./HtmlPreview.jsx";
+import { GoneAttachments, isMissingFileError } from "./AttachmentTiles.jsx";
+import { useGalleryPicture } from "./MessageGallery.jsx";
+import { formatBytes } from "../lib/sizeText.js";
 import { mediaKind } from "../lib/mediaKind.js";
 
 function replyMediaKind(file) {
@@ -38,22 +43,29 @@ function useMediaPreview(path) {
       previewId = payload?.id || "";
       if (disposed) { release(previewId); return; }
       setState(payload?.url ? { url: payload.url, error: "" } : { url: "", error: "unavailable" });
-    }, () => { if (!disposed) setState({ url: "", error: "missing" }); });
+    }, error => { if (!disposed) setState({ url: "", error: isMissingFileError(error) ? "missing" : "unavailable" }); });
     return () => { disposed = true; release(previewId); };
   }, [path]);
   return state;
 }
 
 export function ReplyFiles({ files, onOpenLink }) {
-  const media = files.filter(file => replyMediaKind(file));
-  const others = files.filter(file => !replyMediaKind(file));
+  const [gone, setGone] = useState(() => new Set());
+  const markGone = useCallback(path => setGone(current => current.has(path) ? current : new Set(current).add(path)), []);
+  const media = files.filter(file => replyMediaKind(file) && !gone.has(file.path));
+  const pages = files.filter(file => !replyMediaKind(file) && isHtmlFile(file));
+  const others = files.filter(file => !replyMediaKind(file) && !isHtmlFile(file));
   return <>
-    {media.length ? <div className="rem-media-list" aria-label="Pictures and videos">
-      {media.map(file => <ReplyMedia key={file.path} file={file} onOpenLink={onOpenLink} />)}
+    {media.length ? <div className="rem-media-list" aria-label="Pictures and videos" data-single={media.length === 1 || undefined}>
+      {media.map(file => <ReplyMedia key={file.path} file={file} onOpenLink={onOpenLink} onGone={markGone} />)}
+    </div> : null}
+    {pages.length ? <div className="mt-2 grid max-w-[560px] gap-1.5" aria-label="Pages">
+      {pages.map(file => <HtmlFileRow key={file.path} file={file} onOpenLink={onOpenLink} />)}
     </div> : null}
     {others.length ? <div className="rem-files" aria-label="Attached files">
       {others.map(file => <FileButton key={file.path} file={file} onOpenLink={onOpenLink} />)}
     </div> : null}
+    {gone.size ? <div className="mt-2"><GoneAttachments files={files.filter(file => gone.has(file.path))} /></div> : null}
   </>;
 }
 
@@ -61,24 +73,29 @@ function FileButton({ file, onOpenLink }) {
   return <button type="button" onClick={() => onOpenLink?.(file.path)} title={file.path}>
     <FileText size={14} aria-hidden="true" />
     <span>{file.name}</span>
-    <small>{formatAttachmentBytes(file.size)}</small>
+    <small>{formatBytes(file.size)}</small>
   </button>;
 }
 
-function ReplyMedia({ file, onOpenLink }) {
+function ReplyMedia({ file, onOpenLink, onGone }) {
   const kind = replyMediaKind(file);
   const preview = useMediaPreview(file.path);
   const [broken, setBroken] = useState(false);
   const [duration, setDuration] = useState(0);
   const [open, setOpen] = useState(false);
+  const node = useRef(null);
   useEffect(() => { setBroken(false); setDuration(0); }, [preview.url]);
+  // A file that has gone joins the message's other gone files.
+  useEffect(() => { if (preview.error === "missing") onGone?.(file.path); }, [preview.error, file.path, onGone]);
+  const openInGallery = useGalleryPicture({ url: kind === "image" && !broken ? preview.url : "", name: file.name, node,
+    actions: close => onOpenLink ? [{ label: "Open in editor", onClick: () => { close(); onOpenLink(file.path); } }] : [] });
   const noun = kind === "video" ? "video" : "picture";
   const problem = preview.error === "missing" ? `This ${noun} is no longer on this computer.`
     : preview.error || broken ? `This ${noun} can't be previewed here. Open it from its name below.` : "";
-  return <figure className="rem-media" data-kind={kind}>
+  return <figure ref={node} className="rem-media" data-kind={kind}>
     {problem ? <div className="rem-media-note" role="note"><ImageOff size={16} aria-hidden="true" /><span>{problem}</span></div>
       : !preview.url ? <span className="rem-media-loading" role="img" aria-label={`Loading ${file.name}`} />
-        : <button type="button" className="rem-media-frame" aria-label={kind === "video" ? `Play ${file.name}` : `View ${file.name} larger`} onClick={() => setOpen(true)}>
+        : <button type="button" className="rem-media-frame" aria-label={kind === "video" ? `Play ${file.name}` : `View ${file.name} larger`} onClick={() => (openInGallery ? openInGallery() : setOpen(true))}>
           {kind === "video" ? <>
             {/* The first frame stands in as the poster; the player opens on click. */}
             <video aria-hidden="true" muted playsInline preload="metadata" tabIndex={-1} src={`${preview.url}#t=0.1`}

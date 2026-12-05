@@ -101,8 +101,10 @@ _TEXT_FIELDS = {
     "chat.submit": ("text",),
     "job.submit": ("intent",),
     "approval.resolve": ("instruction",),
-    "swarm.message": ("body",),
     "thread.create": ("title",),
+    # An edit's new text runs as a turn. A fork carries no new text: the message it
+    # resends was screened when it was first sent, or came from the desktop.
+    "thread.edit": ("text",),
 }
 
 

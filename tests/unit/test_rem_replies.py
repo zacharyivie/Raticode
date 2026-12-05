@@ -35,6 +35,12 @@ def _request(prompt: str) -> dict[str, Any]:
     return cast(dict[str, Any], context["current_request"])
 
 
+def _listed(prompt: str, task: dict[str, Any]) -> str:
+    """The handle the prompt's task list shows [task] under."""
+    context, _ = json.JSONDecoder().raw_decode(prompt, prompt.index('{"projects"'))
+    return str(next(t["id"] for t in context["tasks"] if t["title"] == task["title"]))
+
+
 def _message(home: RemHome, identity: str) -> dict[str, Any]:
     return next(m for m in home.store.conversation()["messages"] if m["id"] == identity)
 
@@ -130,8 +136,9 @@ def test_a_reply_to_any_kind_of_message_works(home: RemHome, tmp_path: Path):
         "files": 1,
     }
     assert _message(home, "r-3")["referenced"]["body"] == "My own words"
-    # The task card's link reaches Rem, so it can follow up on that task.
-    assert _request(prompts[1])["replying_to"]["work"]["task_id"] == task["id"]
+    # The task card's link reaches Rem, so it can follow up on that task: the same handle
+    # the task list shows it under.
+    assert _request(prompts[1])["replying_to"]["work"]["task_id"] == _listed(prompts[1], task)
 
 
 def test_a_missing_message_is_shown_and_told_to_rem_as_unavailable(home: RemHome):
@@ -155,13 +162,15 @@ def test_a_message_rem_may_no_longer_read_stays_hidden_from_it(home: RemHome, tm
         home._reply()
         return cast(dict[str, Any], _request(prompts[-1])["replying_to"])
 
-    assert ask("u-1")["work"]["task_id"] == task["id"]
+    assert ask("u-1")["work"]["task_id"] == _listed(prompts[-1], task)
     # The project was closed in Raticode: the same limits as recall apply.
     _open(home)
-    assert ask("u-2") == {"id": card, "unavailable": True}
+    hidden = ask("u-2")
+    assert hidden["unavailable"] is True and set(hidden) == {"id", "unavailable"}
     _open(home, tmp_path)
     home.edit_task(task["id"], {"request_id": "delete"}, "delete")
-    assert ask("u-3") == {"id": card, "unavailable": True}
+    hidden = ask("u-3")
+    assert hidden["unavailable"] is True and set(hidden) == {"id", "unavailable"}
     # The chat still shows what the message said.
     assert _message(home, "u-3")["referenced"]["title"] == task["title"]
 

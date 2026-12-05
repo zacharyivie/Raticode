@@ -1,23 +1,10 @@
 // Pure helpers for the integrated browser's chrome. Kept free of React so
 // the address bar, downloads and Rem indicators are easy to test.
+import { formatBytes } from "./sizeText.js";
 
 const MAX_SAVED_ENTRIES = 25;
 const MAX_SAVED_PAGE_STATE = 16 * 1024;
 const MAX_SAVED_HISTORY_CHARS = 200 * 1024;
-
-export function formatBytes(value) {
-  const bytes = Number(value);
-  if (!Number.isFinite(bytes) || bytes < 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let size = bytes / 1024;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit += 1;
-  }
-  return `${size >= 10 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
-}
 
 export function formatZoom(factor) {
   const value = Number(factor);

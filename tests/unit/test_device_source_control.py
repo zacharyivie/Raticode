@@ -344,6 +344,65 @@ def test_history_of_a_plain_folder_says_why(desk):
     assert refused == {"ok": False, "code": "unavailable", "detail": module.NOT_REPOSITORY}
 
 
+def test_history_names_a_branch_whose_commit_is_still_with_a_worker(desk, tmp_path):
+    """A worker's turn writes its commits to an objects folder of its own and copies them
+    in when it ends. Until then History shows the rest and names the waiting branch."""
+    _, _, send, roots, ids = desk
+    root = roots["Notes"]
+    repository(root)
+    run(root, "tag", "-a", "v1", "-m", "version")
+    worker, quarantine = tmp_path / "worker", tmp_path / "quarantine"
+    quarantine.mkdir()
+    run(root, "worktree", "add", "-q", "-b", "task-branch", str(worker))
+    # Git itself: a git wrapper on PATH may drop GIT_OBJECT_DIRECTORY for other repositories.
+    real_git = Path(run(root, "--exec-path").strip()) / ("git.exe" if os.name == "nt" else "git")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_AUTHOR_NAME="Ada",
+        GIT_AUTHOR_EMAIL="ada@example.com",
+        GIT_COMMITTER_NAME="Ada",
+        GIT_COMMITTER_EMAIL="ada@example.com",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_OBJECT_DIRECTORY=str(quarantine),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES=str(root / ".git" / "objects"),
+    )
+    subprocess.run(
+        [str(real_git), "-C", str(worker), "commit", "-q", "--allow-empty", "-m", "Worker commit"],
+        check=True,
+        env=env,
+    )
+    project = ids["Notes"]
+
+    graph = plain(send("desktop.read", "source_control.history", {"project_id": project})["value"])
+    assert [c["subject"] for c in graph["commits"]] == ["Print two", "First commit"]
+    assert graph["unavailable"] == [
+        {"id": "refs/heads/task-branch", "name": "task-branch", "type": "local"}
+    ]
+    assert {r["id"] for r in graph["refs"]} == {"refs/heads/main", "refs/tags/v1"}
+    assert graph["commits"][0]["is_head"]
+    # The annotated tag sits on the commit it points at.
+    assert "refs/tags/v1" in graph["commits"][0]["labels"]
+    # A filter the phone saved while the branch was there still reads.
+    only = plain(
+        send(
+            "desktop.read",
+            "source_control.history",
+            {"project_id": project, "refs": ["refs/heads/task-branch", "refs/heads/main"]},
+        )["value"]
+    )
+    assert [c["subject"] for c in only["commits"]] == ["Print two", "First commit"]
+    view = plain(send("desktop.read", "source_control.read", {"project_id": project})["value"])
+    assert {b["name"] for b in view["branches"]} == {"main", "task-branch"}
+
+    # The turn ends and its objects join the repository.
+    shutil.copytree(quarantine, root / ".git" / "objects", dirs_exist_ok=True)
+    graph = plain(send("desktop.read", "source_control.history", {"project_id": project})["value"])
+    assert graph["unavailable"] == []
+    assert graph["commits"][0]["subject"] == "Worker commit"
+    assert "refs/heads/task-branch" in graph["commits"][0]["labels"]
+
+
 def test_history_reads_never_change_the_repository(desk):
     _, _, send, roots, ids = desk
     root = roots["Notes"]
@@ -361,3 +420,23 @@ def test_history_reads_never_change_the_repository(desk):
     )
     after = {p: p.stat().st_mtime_ns for p in (root / ".git").rglob("*") if p.is_file()}
     assert after == before
+
+
+ROOT = Path(__file__).parents[2]
+RESULT = ROOT / "src/gofer/devices/protocol/v2/fixtures/desktop.result.source-control-history.json"
+
+
+def test_history_result_fixture_has_the_real_answers_fields(desk):
+    """The protocol's history answer and the phone's test copy carry what history() returns."""
+    _, _, send, roots, ids = desk
+    repository(roots["Notes"])
+    run(roots["Notes"], "tag", "v1")
+    params = {"project_id": ids["Notes"]}
+    real = plain(send("desktop.read", "source_control.history", params)["value"])
+    body = json.loads(json.loads(RESULT.read_text())["payload"]["body"])
+    assert body.keys() == real.keys()
+    assert body["refs"][0].keys() == real["refs"][0].keys()
+    assert body["commits"][0].keys() == real["commits"][0].keys()
+    assert body["unavailable"] and set(body["unavailable"][0]) == {"id", "name", "type"}
+    phone = ROOT / "mobile/android/app/src/test/resources/desktop/source-control-history.json"
+    assert json.loads(phone.read_text()) == body

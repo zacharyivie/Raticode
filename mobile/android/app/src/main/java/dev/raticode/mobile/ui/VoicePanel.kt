@@ -43,6 +43,8 @@ import androidx.compose.ui.unit.dp
 import dev.raticode.mobile.data.LongText
 import dev.raticode.mobile.live.PhoneAction
 import dev.raticode.mobile.live.RemHome
+import dev.raticode.mobile.live.RemRich
+import dev.raticode.mobile.live.RemTyping
 import dev.raticode.mobile.live.FileKinds
 import dev.raticode.mobile.live.UploadQueue
 import dev.raticode.mobile.voice.DeskReadiness
@@ -122,6 +124,11 @@ private object Look {
 fun VoicePanel(controller: VoiceController, actions: VoiceActions) {
     val state = controller.state
     val quiet = remember { MutableInteractionSource() }
+    // While the microphone listens, Rem waits for you to finish before it reads your messages.
+    val listening by rememberUpdatedState((state as? VoiceState.Listening)?.paused == false)
+    LaunchedEffect(controller) {
+        while (true) { controller.client.remDictating(listening); kotlinx.coroutines.delay(RemTyping.LOOK_MS) }
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         // Tapping outside closes, like other assistants. Screen readers use the close button instead.
         Spacer(Modifier.matchParentSize().background(Color.Black.copy(alpha = .3f))
@@ -162,6 +169,7 @@ internal fun status(controller: VoiceController, state: VoiceState): String = wh
         when {
             !VoiceLogic.accepted(home, state.request) && !controller.client.connected -> "Queued on this phone"
             home?.turnState == "replying" -> home.turnLabel.ifBlank { "Rem is thinking" }
+            home?.turnState == RemHome.WAITING -> home.turnLabel.ifBlank { "Waiting for more messages" }
             else -> "Waiting for Rem"
         }
     }
@@ -223,7 +231,7 @@ private fun Body(controller: VoiceController, state: VoiceState, actions: VoiceA
             Surface(color = Look.Raised, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
                 Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                     if (text.isEmpty()) Text("Message Rem", style = MaterialTheme.typography.bodyLarge, color = Look.Muted)
-                    BasicTextField(text, { text = it.take(LongText.MAX_CHARS) },
+                    BasicTextField(text, { controller.client.remTyped(text, it); text = it.take(LongText.MAX_CHARS) },
                         Modifier.fillMaxWidth().heightIn(min = 24.dp).focusRequester(focus).testTag("voiceInput")
                             .semantics { contentDescription = "Message to Rem" },
                         textStyle = MaterialTheme.typography.bodyLarge.merge(TextStyle(color = Look.Ink)), cursorBrush = SolidColor(Look.AccentLight), maxLines = 8)
@@ -270,9 +278,16 @@ private fun Body(controller: VoiceController, state: VoiceState, actions: VoiceA
             val locked = context.getSystemService(KeyguardManager::class.java).isDeviceLocked
             if (draft.isNotBlank() && VoiceLogic.showReply(locked, VoicePrefs.whileLocked(context))) Text(draft, style = MaterialTheme.typography.bodyLarge)
             else Thinking()
-            val queued = !VoiceLogic.accepted(controller.client.desktopViews["rem.home"] as? RemHome, state.request) && !controller.client.connected
+            val home = controller.client.desktopViews["rem.home"] as? RemHome
+            val queued = !VoiceLogic.accepted(home, state.request) && !controller.client.connected
             if (queued) Note("Queued · sends when your desktop is reachable")
-            Controls(actions, extra = { Tool(VoiceIcons.Chat, "Open Rem's chat", "voiceOpenChat", onClick = actions::openRem) })
+            // Rem holds your messages until you've finished, as in the chat: say so, with the seconds left.
+            else if (home?.turnState == RemHome.WAITING) Note(RemRich.progressLine(home, rememberReadSecondsLeft(home)), tag = "voiceReadWait")
+            val readNow = RemRich.readNowRequest(home)?.takeIf { controller.client.connected }
+            Controls(actions, extra = { Tool(VoiceIcons.Chat, "Open Rem's chat", "voiceOpenChat", onClick = actions::openRem) },
+                // Read now: Rem reads every unread message at once instead of after the wait, as in the chat. The wait
+                // line and this pill go the moment it's tapped (LiveClient.readRemNow).
+                end = { readNow?.let { Pill("Read now", "voiceReadNow") { controller.client.readRemNow() } } })
         }
         is VoiceState.Replied -> {
             Said(state.text, controller.sentAsFile)

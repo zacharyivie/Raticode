@@ -79,7 +79,6 @@ def test_folders_named_through_constants_are_managed() -> None:
     from gofer.core.agent_credentials import DATA_CREDENTIAL_FOLDERS
     from gofer.core.provider_accounts import account_folder_names
     from gofer.core.rem_library import SKILLS_FOLDER
-    from gofer.ui import organization_repository
     from gofer.ui.browser_tools import GRANTS_DIR
     from gofer.ui.headless import HEADLESS_DIRNAME
     from gofer.ui.rem_home_worktree import plan_worktree
@@ -87,8 +86,6 @@ def test_folders_named_through_constants_are_managed() -> None:
     names = {
         API_DIR_NAME,
         SKILLS_FOLDER,
-        organization_repository.FOLDER,
-        organization_repository.WORKTREES,
         GRANTS_DIR,
         HEADLESS_DIRNAME,
         *DATA_CREDENTIAL_FOLDERS,
@@ -98,7 +95,6 @@ def test_folders_named_through_constants_are_managed() -> None:
     worktree_folders = set(
         re.findall(r'plan_worktree\([^)]*?folder="([^"]+)"', _source_text(), re.DOTALL)
     )
-    assert "organization-worktrees" in worktree_folders
     assert {name for name in names | worktree_folders if not is_managed_data_folder(name)} == set()
 
 

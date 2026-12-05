@@ -24,6 +24,7 @@ from gofer.ui.brain_documents import checked_archive
 from gofer.utils.atomic_output import atomic_binary_output
 from gofer.utils.drive_format import write_error_message
 from gofer.utils.instants import stored_instant
+from gofer.utils.size_text import size_text
 
 FREQUENCIES = ("daily", "weekly")
 MAX_KEEP = 60
@@ -61,15 +62,6 @@ SHRINK_RATIO = 0.5
 # The counts compared, as (key on the backup record, word people read).
 COUNTS = (("files", "files"), ("documents", "documents"), ("size", "bytes"))
 KEPT_SMALLER = "kept, much smaller than the last backup"
-
-
-def format_size(size: int) -> str:
-    value = float(size)
-    for unit in ("bytes", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{int(value)} {unit}" if unit == "bytes" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} GB"
 
 
 def backup_settings(brain: dict[str, Any]) -> dict[str, Any]:
@@ -286,7 +278,7 @@ def count_summary(record: dict[str, Any]) -> str:
     return (
         f"{int(record.get('files') or 0):,} files, "
         f"{int(record.get('documents') or 0):,} documents, "
-        f"{format_size(int(record.get('size') or 0))}"
+        f"{size_text(int(record.get('size') or 0))}"
     )
 
 

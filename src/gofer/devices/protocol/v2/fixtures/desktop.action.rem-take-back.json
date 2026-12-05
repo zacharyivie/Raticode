@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000301",
+  "id": "10000000-0000-4000-8000-000000000301",
+  "sequence": 301,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.take_back",
+    "params": {
+      "message_id": "rem-msg-unread-1"
+    }
+  }
+}

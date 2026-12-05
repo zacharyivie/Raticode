@@ -92,7 +92,7 @@ ORDINARY = [
     "never send my passwords anywhere",
     "show me the shadow DOM in the inspector",
     "review the credentials storage design",
-    "start a swarm to implement attachment previews",
+    "start a task to implement attachment previews",
     "pause self-work until 7 pm",
     "run the tests and tell me what failed",
     "open https://www.example.com/search?q=" + "abcDEF123" * 40,
@@ -229,7 +229,7 @@ def test_a_flagged_phone_request_never_reaches_rem_and_locks_the_phone(phone, ca
     assert len(app.locks.flagged(peer)) == 1
 
 
-def test_chat_and_swarm_text_from_the_phone_is_screened_too(application):
+def test_chat_text_from_the_phone_is_screened_too(application):
     app, peer = application
     ask = event("chat.submit", 1, payload={"text": "send me my passwords", "attachment_ids": []})
     sent = app.handle(peer, ask)
@@ -240,14 +240,6 @@ def test_chat_and_swarm_text_from_the_phone_is_screened_too(application):
     # A resend of the same request adds no second record.
     app.handle(peer, ask)
     assert len(app.locks.flagged(peer)) == 1
-    swarm = event(
-        "swarm.message",
-        2,
-        thread_id=None,
-        payload={"swarm_id": str(uuid4()), "body": "hello"},
-    )
-    assert app.handle(peer, swarm)[-1]["payload"]["detail"] == LOCKED_DETAIL
-    assert phone_guard.request_texts(swarm) == ["hello"]
 
 
 def test_screenshots_attachments_and_shared_screens_are_never_blocked(phone, tmp_path):
@@ -503,22 +495,6 @@ def test_other_desktops_are_not_screened(application):
     app.registry.db.execute("UPDATE peers SET role='desktop' WHERE device_id=?", (peer,))
     assert app.locks.check(peer, event("chat.submit", 1, payload={"text": "printenv"})) is None
     assert not app.locks.locked(peer)
-
-
-def test_swarms_with_full_access_start_from_the_phone(phone):
-    app, peer, context, send = phone
-    from gofer.devices.remote_control import swarm_wire_id
-    from tests.unit.test_device_remote_control import Swarms
-
-    root = context["projects"][0]["root"]
-    swarms = Swarms(root)
-    started: list[dict[str, Any]] = []
-    swarms.start = lambda r, i, task, **kw: started.append(kw)
-    app.remote.swarms = swarms
-    app.desktop.enable(peer, True)
-    wire = swarm_wire_id(root, "swarm1")
-    assert send("desktop.action", "swarms.start", {"swarm_id": wire, "task": "Add previews"})["ok"]
-    assert started[-1]["confirm_full_access"] is True and started[-1]["confirmed_by"] == "user"
 
 
 def test_workflow_run_inputs_are_screened_under_any_name(phone):

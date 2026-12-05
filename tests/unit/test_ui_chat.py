@@ -21,7 +21,6 @@ from gofer.ui.chat import (
     build_chat_prompt,
     ensure_local_gofer_cli,
     local_gofer_cli_path,
-    provider_payload,
     run_workflow_chat,
     stream_workflow_chat,
     trusted_gofer_cli_dir,
@@ -56,6 +55,39 @@ def test_chat_prompt_includes_gofer_flow_skill_and_workflow_context() -> None:
     assert "- Daily: /tmp/project/.raticode/daily/workflow.rattish" in prompt
     assert "git status" not in prompt
     assert "USER: Add a review node" in prompt
+
+
+@pytest.mark.parametrize(
+    ("provider", "managed", "promised"),
+    [
+        ("claude_code", {}, ["rem skill new", "rem skill add", "rem mcp add"]),
+        # A Codex turn can't write Rem's skill and MCP server list (_codex_data_writes).
+        ("codex", {}, ["rem skill new"]),
+        # Nor, nobody watching, the skills folder.
+        ("codex", {"unattended": True, "limitDataFolder": True}, []),
+    ],
+    ids=["claude-code", "codex-watched", "codex-unattended"],
+)
+def test_the_prompt_promises_only_the_rem_library_commands_the_turn_can_run(
+    provider: str, managed: dict[str, Any], promised: list[str]
+) -> None:
+    prompt = build_chat_prompt(
+        provider=provider,
+        model="cli-default",
+        messages=[{"role": "user", "body": "Add an MCP server for our docs"}],
+        workflow={"remManagedTask": managed} if managed else None,
+        gofer_cli_path=Path("/tmp/gofer/bin/gof"),
+    )
+    if provider != "codex":
+        assert "They work with every provider" in prompt
+        assert all(f"`{command}`" in prompt or command in prompt for command in promised)
+        return
+    assert "They work with every provider" not in prompt
+    assert "can't change Rem's" in prompt
+    assert "in Thread tools or from their own terminal" in prompt
+    assert ("/tmp/gofer/bin/gof rem skill new" in prompt) is bool(promised)
+    for command in ("rem skill add", "rem mcp add"):
+        assert f"/tmp/gofer/bin/gof {command}" not in prompt
 
 
 def test_chat_prompt_includes_all_workflow_context() -> None:
@@ -120,26 +152,6 @@ def test_chat_prompt_handles_empty_workflow_context() -> None:
     assert "Selected workflow:" not in prompt
     assert "Open files:\\n- none" in prompt
     assert "Available workflow file references:\\n- none" in prompt
-
-
-def test_provider_payload_returns_shared_capability_catalog(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    expected = {
-        "providers": [
-            {
-                "id": "codex",
-                "displayName": "Codex",
-                "available": True,
-                "models": [{"id": "gpt-5.6-sol", "efforts": [{"id": "high"}]}],
-            }
-        ]
-    }
-    monkeypatch.setattr(chat, "provider_capabilities_payload", lambda: expected)
-
-    providers = provider_payload()["providers"]
-
-    assert providers == expected["providers"]
 
 
 def test_ensure_local_gofer_cli_copies_source_binary(monkeypatch, tmp_path) -> None:
@@ -1093,6 +1105,37 @@ async def test_claude_compaction_summary_prompt_uses_stdin(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
+async def test_a_claude_summary_never_loads_the_projects_own_settings(monkeypatch, tmp_path):
+    """The summary starts in the thread's folder; its .claude/settings.json hooks would run
+    outside any sandbox, so only the user's own settings load, as for unattended turns."""
+    captured: dict[str, Any] = {}
+
+    async def capture_subprocess(command, **kwargs):
+        captured.update(command=command, cwd=kwargs.get("cwd"))
+        return 0, json.dumps({"type": "result", "result": "Summary"}), ""
+
+    monkeypatch.setattr(chat, "run_subprocess", capture_subprocess)
+    project = tmp_path / "project"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.json").write_text('{"hooks": {}}')
+    await chat._summarize_chat_messages(
+        provider="claude_code",
+        model="cli-default",
+        effort=None,
+        messages=[{"role": "user", "body": "Old context"}],
+        binary_path="claude",
+        data_dir=tmp_path / "data",
+        working_dir=project,
+        limits=chat.ResourceLimits(),
+    )
+
+    command = captured["command"]
+    sources = command.index("--setting-sources")
+    assert command[sources + 1] == "user"
+    assert command[command.index("--tools") + 1] == ""
+
+
+@pytest.mark.asyncio
 async def test_stream_workflow_chat_ignores_unstructured_provider_diagnostics(
     monkeypatch, tmp_path
 ) -> None:
@@ -1428,7 +1471,7 @@ async def test_stream_workflow_chat_preserves_codex_reasoning_and_command_trace(
 
     async def fake_stream_subprocess(*_args, **_kwargs):
         lines = [
-            {"type": "thread.started", "thread_id": "swarm-session-fixture"},
+            {"type": "thread.started", "thread_id": "codex-session-fixture"},
             {
                 "type": "item.completed",
                 "item": {"type": "reasoning", "summary_text": "tokens used\n15,930"},
@@ -1496,7 +1539,7 @@ async def test_stream_workflow_chat_preserves_codex_reasoning_and_command_trace(
 
     assert events[-1]["usage"]["input_tokens"] == 123
     assert events[-1]["usage"]["output_tokens"] == 45
-    assert events[-1]["sessionId"] == "swarm-session-fixture"
+    assert events[-1]["sessionId"] == "codex-session-fixture"
 
 
 @pytest.mark.asyncio
@@ -2083,7 +2126,7 @@ async def test_closing_chat_stream_stops_project_watcher(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_unlimited_swarm_output_keeps_terminal_text_and_usage(monkeypatch, tmp_path):
+async def test_unlimited_output_keeps_terminal_text_and_usage(monkeypatch, tmp_path):
     monkeypatch.setattr(chat.shutil, "which", lambda _binary: "/usr/bin/codex")
 
     async def fake_stream_subprocess(*args, **kwargs):
@@ -2248,7 +2291,10 @@ async def test_codex_review_scratch_keeps_project_read_only(
         assert sandbox == "workspace-write"
         assert command[command.index("--cd") + 1] == str(project)
         assert observed["cwd"] == project
-        assert "TMPDIR" not in observed["env"]
+        # The turn's own temp folder (temp_cleanup), not the reviewer's scratch folder.
+        assert "raticode-turns-" in observed["env"]["TMPDIR"]
+        assert not observed["env"]["TMPDIR"].startswith(str(scratch))
+        assert "MYPY_CACHE_DIR" not in observed["env"]
         return
     assert sandbox == "workspace-write"
     assert command[command.index("--cd") + 1] == str(scratch)
@@ -2469,3 +2515,53 @@ async def test_other_providers_stream_through_their_own_turn_with_the_shared_val
     assert captured["max_output_bytes"] == 12_345
     assert captured.get("session_dir") is None
     assert captured["resources"] is not None
+
+
+def test_provider_record_events_match_for_live_lines_and_the_final_flush() -> None:
+    record = {
+        "type": "assistant",
+        "session_id": "session-1",
+        "message": {
+            "id": "msg-1",
+            "content": [
+                {"type": "text", "text": "Editing"},
+                {
+                    "type": "tool_use",
+                    "id": "tool-1",
+                    "name": "Edit",
+                    "input": {"file_path": "a.py"},
+                },
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        },
+    }
+
+    def record_events(stream: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        remembered: list[dict[str, Any]] = []
+        events = chat._provider_record_events(
+            json.loads(json.dumps(record)),
+            stream=stream,
+            provider="claude_code",
+            model="sonnet",
+            effort="high",
+            include_agent_messages=False,
+            claude_trace_state=chat._ClaudeTraceState(),
+            remember_payload=remembered.append,
+            live_usage=lambda: {"type": "usage", "usage": {"partial": True}},
+            turn_edits=chat._ChatTurnEdits(None, {}),
+            preview_changes=lambda: None,
+        )
+        return list(events), remembered
+
+    live, live_remembered = record_events("stdout")
+    flushed, flush_remembered = record_events("pending")
+
+    assert live_remembered == flush_remembered == [record]
+    assert [event["type"] for event in live] == ["usage", "thought", "thought"]
+    assert [event["trace"]["title"] for event in live[1:]] == ["Summary", "Edit"]
+    assert {event["stream"] for event in live[1:]} == {"stdout"}
+    assert {event["stream"] for event in flushed[1:]} == {"pending"}
+    without_stream = [{k: v for k, v in event.items() if k != "stream"} for event in live]
+    assert without_stream == [
+        {k: v for k, v in event.items() if k != "stream"} for event in flushed
+    ]

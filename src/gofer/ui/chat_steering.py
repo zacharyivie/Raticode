@@ -313,22 +313,6 @@ class ChatSteering:
                             if "resources" in records[key]:
                                 workflow = kwargs.get("workflow") or {}
                                 resources = copy.deepcopy(records[key]["resources"])
-                                swarm_url = kwargs.get("trusted_swarm_url")
-                                if swarm_url:
-                                    managed = [
-                                        server
-                                        for server in (workflow.get("remResources") or {}).get(
-                                            "mcpServers", []
-                                        )
-                                        if server.get("name") == "swarm"
-                                        and server.get("url") == swarm_url
-                                    ]
-                                    if managed:
-                                        resources["mcpServers"] = [
-                                            server
-                                            for server in resources["mcpServers"]
-                                            if server["name"] != "swarm"
-                                        ] + copy.deepcopy(managed)
                                 kwargs["workflow"] = {
                                     **workflow,
                                     "remResources": resources,

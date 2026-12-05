@@ -14,6 +14,7 @@ const KINDS = [
 
 // Files the preview can show as text, by extension; anything else is checked for text.
 const TEXT_SHEETS = new Set(["csv", "tsv"]);
+const HTML_PAGES = new Set(["html", "htm"]);
 
 export function fileExtension(name) {
   const base = String(name || "").split(/[\\/]/).at(-1);
@@ -39,11 +40,12 @@ export function fileKind(name, type = "") {
   return { kind, label };
 }
 
-// How the preview shows a file: media (picture, video or sound), text, or a card that
-// offers to open it elsewhere.
+// How the preview shows a file: media (picture, video or sound), a page (HTML drawn as
+// it looks, see htmlPreview.js), text, or a card that offers to open it elsewhere.
 export function previewMode(name, type = "") {
   const { kind } = fileKind(name, type);
   if (kind === "image" || kind === "video" || kind === "audio") return kind;
+  if (HTML_PAGES.has(fileExtension(name)) || (!fileExtension(name) && String(type || "").toLowerCase().split(";")[0].trim() === "text/html")) return "html";
   if (kind === "text" || kind === "code" || TEXT_SHEETS.has(fileExtension(name))) return "text";
   if (kind === "file" && String(type || "").startsWith("text/")) return "text";
   return "other";

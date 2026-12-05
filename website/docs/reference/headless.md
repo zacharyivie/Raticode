@@ -6,7 +6,7 @@ pageClass: docs-layout
 
 # Headless backend
 
-`Raticode serve --headless` runs the Raticode backend with no desktop window, on servers, remote boxes and containers. Rem, tickets, Organizations, workflows and triggers keep working. Scripts on the same computer reach the backend's API with a token file.
+`Raticode serve --headless` runs the Raticode backend with no desktop window, on servers, remote boxes and containers. Rem, tickets, workflows and triggers keep working. Scripts on the same computer reach the backend's API with a token file.
 
 ::: info New in 0.5.3
 Headless mode arrived in Raticode 0.5.3. Earlier versions have only `Raticode ui serve`, which needs the desktop window for Rem.
@@ -66,12 +66,11 @@ The desktop window normally tells Rem which projects, provider and resources to 
   "provider": "codex",
   "model": "cli-default",
   "projects": ["/srv/repos/api", { "root": "/srv/repos/web", "name": "Web" }],
-  "brain": { "enabled": true, "root": "/srv/second-brain" },
-  "swarm_access": false
+  "brain": { "enabled": true, "root": "/srv/second-brain" }
 }
 ```
 
-- The file takes the same fields the desktop sends: `provider`, `model`, `effort`, `chat_provider`, `chat_model`, `chat_effort`, `projects`, `resources`, `brain`, `report_theme`, `conversation_archive_root`, `browser_target`, `swarm_access`, `command_slots` and `kanban_board`.
+- The file takes the same fields the desktop sends: `provider`, `model`, `effort`, `chat_provider`, `chat_model`, `chat_effort`, `projects`, `resources`, `brain`, `report_theme`, `conversation_archive_root`, `browser_target`, `command_slots` and `kanban_board`.
 - Project and Second Brain folders must be existing absolute paths.
 - Rem gets access to every folder the file lists, so the file must belong to you and must not be writable by other accounts.
 - Without the file, the backend still starts and queued Rem tasks say they're waiting for it.
@@ -85,7 +84,7 @@ The desktop window normally tells Rem which projects, provider and resources to 
 The secrets folder is new in Raticode 0.5.5.
 :::
 
-Some features keep their secrets in the system keychain: the [Jev](../workflows/jev.md) key, Organizations secrets and webhook signing secrets, usage reporting credentials, and the [workflow secrets](../workflows/inputs.md#secrets) `secret["NAME"]` reads. Servers and containers often have no keychain. A headless backend can read these secrets from a folder of files instead:
+Some features keep their secrets in the system keychain: the [Jev](../workflows/jev.md) key, usage reporting credentials, and the [workflow secrets](../workflows/inputs.md#secrets) `secret["NAME"]` reads. Servers and containers often have no keychain. A headless backend can read these secrets from a folder of files instead:
 
 ```bash
 Raticode serve --headless --secrets-dir ~/.config/raticode/secrets
@@ -96,25 +95,15 @@ Raticode serve --headless --secrets-dir ~/.config/raticode/secrets
 - The folder must belong to that account or to root, and other accounts must not be able to add files to it. Otherwise the backend doesn't start.
 - The keychain comes first. A file is used only when the keychain can't give that secret.
 - Raticode only reads the folder. It never writes a secret there, or anywhere else, in plain text. It never reads a secret from an environment variable or a command-line argument: `$CREDENTIALS_DIRECTORY` names only the folder, and the backend removes it from the environment of the providers, workers and commands it starts.
-- Saving still needs the keychain. **Save** in Settings, `Raticode provider jev set-key`, **Save secret** in Workflow settings, `Raticode rattish secrets set` and storing an Organizations credential fail with a message that names `--secrets-dir`. To change a secret, replace its file. Raticode reads the file again each time it needs the secret, so no restart is needed.
+- Saving still needs the keychain. **Save** in Settings, `Raticode provider jev set-key`, **Save secret** in Workflow settings, and `Raticode rattish secrets set` fail with a message that names `--secrets-dir`. To change a secret, replace its file. Raticode reads the file again each time it needs the secret, so no restart is needed.
 
 | File | Secret |
 | --- | --- |
 | `jev-key` | The Jev API key |
-| `org-secret-ACCOUNT` | An Organizations secret or webhook signing secret. `ACCOUNT` is the secret reference's account, with each `/` written as `.` |
 | `usage-PROVIDER-FIELD` | A usage reporting credential, such as `usage-openai_api-admin_api_key`. For a provider profile, `usage-PROVIDER-PROFILE-FIELD` |
 | `workflow-secret-NAME` | The value `secret["NAME"]` reads in a workflow, such as `workflow-secret-SERVICE_TOKEN`. `NAME` is the secret's name exactly as the workflow writes it |
 
 Usage reporting reads these fields: `claude_code` `oauth_token`; `cursor` `admin_api_key` and `email`; `openai_api` `admin_api_key` and `project_id`; `anthropic_api` `admin_api_key` and `workspace_id`.
-
-An Organizations secret reference names an account. On a server, add a reference whose account is your file's name without `org-secret-`:
-
-```bash
-Raticode api POST /organizations -f action=secret_reference -f organizationId=ORG_ID \
-  -f params.id=github -f params.account=github-token
-```
-
-The backend then reads `org-secret-github-token` wherever a worker's grant uses `secret://github`, or a webhook uses the `github` reference.
 
 A workflow secret needs no setup beyond the file. `secret["SERVICE_TOKEN"]` checks a value saved in the keychain first, then `workflow-secret-SERVICE_TOKEN` in the folder, then the `SERVICE_TOKEN` environment variable. **Workflow settings > Secrets** marks a name the folder provides as **Secrets folder** and lists the folder's workflow secrets, read-only. A file that breaks the rules above stops the run at preflight with a message naming the file; the environment variable isn't used in its place. See [Secrets](../workflows/inputs.md#secrets).
 
@@ -148,9 +137,6 @@ Encrypt each secret for your user. `systemd-ask-password` asks without showing t
 mkdir -p ~/.config/raticode/credentials
 systemd-ask-password -n "Jev key:" \
   | systemd-creds --user encrypt --name=jev-key - ~/.config/raticode/credentials/jev-key.cred
-systemd-ask-password -n "GitHub token:" \
-  | systemd-creds --user encrypt --name=org-secret-github-token - \
-      ~/.config/raticode/credentials/org-secret-github-token.cred
 systemd-ask-password -n "SERVICE_TOKEN:" \
   | systemd-creds --user encrypt --name=workflow-secret-SERVICE_TOKEN - \
       ~/.config/raticode/credentials/workflow-secret-SERVICE_TOKEN.cred
@@ -165,7 +151,6 @@ Description=Raticode headless backend
 [Service]
 ExecStart=/usr/local/bin/Raticode serve --headless
 LoadCredentialEncrypted=jev-key:%h/.config/raticode/credentials/jev-key.cred
-LoadCredentialEncrypted=org-secret-github-token:%h/.config/raticode/credentials/org-secret-github-token.cred
 LoadCredentialEncrypted=workflow-secret-SERVICE_TOKEN:%h/.config/raticode/credentials/workflow-secret-SERVICE_TOKEN.cred
 Restart=on-failure
 
@@ -225,16 +210,6 @@ volumes:
 - In a Swarm stack (`docker stack deploy`), Docker does apply `uid`, `gid` and `mode`. Set `uid: "1000"`, `gid: "1000"` and `mode: 0400` on each secret. The default mode, 0444, lets other accounts read the file, so Raticode refuses it.
 - `docker exec raticode Raticode doctor` lists what the backend can and can't use.
 
-## Turn on Organizations
-
-Organizations are a Feature Preview. A headless backend doesn't read the desktop app's Settings choice, so start it with the environment variable:
-
-```bash
-RATICODE_EXPERIMENTAL_ORGANIZATIONS=1 Raticode serve --headless
-```
-
-Without it, `Raticode org` commands exit 5. `Raticode doctor` shows whether the variable is set in the environment you run it from.
-
 ## Agent tokens
 
 The owner token can do anything you can do in the desktop app. For scripts, CI jobs and agents, create a limited agent token instead:
@@ -251,10 +226,10 @@ Raticode tokens revoke ci
 
 An agent token acts with Rem's authority, not yours:
 
-- Starting an organization, granting it full access or lifting holds records a consent request that you approve in the Organizations tab. An agent token can't approve it, approve Kanban proposals, store credentials or approve workflow approval gates. It also can't give an organization a folder inside Raticode's data folder.
+- It can't approve Kanban proposals, store credentials or approve workflow approval gates.
 - It can't send Rem messages, create or change Kanban tickets, or control Rem's tasks and memories, because Rem treats those as your requests. Rem's self-work, for example, starts To-do tickets on its own.
 - It can't change Rem's settings, self-work settings, provider settings or sign-ins, Rem's skills and MCP servers, or retention. It can't pair or control devices, manage folder grants, start chat threads, or read the owner token.
-- It can't create, edit, run, queue, resume, stop or delete workflows, change their triggers, approve a changed workflow version for a trigger, or create, start or control swarms. Editing a workflow and then running it would let it run any command it wrote, with your account.
+- It can't create, edit, run, queue, resume, stop or delete workflows, change their triggers, or approve a changed workflow version for a trigger. Editing a workflow and then running it would let it run any command it wrote, with your account.
 - It can't change Second Brain libraries.
 - It can't read a Second Brain with **Allow cloud processing** off. Searching one, or listing its projects, topics or report and job sources, gets HTTP 403 with the code `brain_private`, and so does opening, relating or connecting a document stored in one. In `Raticode brain list` such a brain shows its name and the state `private`, with no folder, documents, reports or tasks.
 - It can't open, relate or connect a document [left out of search](../knowledge/second-brain.md#folder-rules), even with `--private-brains`. It gets HTTP 403 with the code `document_left_out`, and left-out documents don't appear in another document's related files or connections.
@@ -268,14 +243,13 @@ Raticode tokens create notes-index --output ~/notes-index.token --private-brains
 
 The choice is stored with the token's hash, and `Raticode tokens list` shows it. Tokens without `--private-brains` stay closed to private brains. The **Settings > Memory** folder counts as private here too while its brain has **Allow cloud processing** off.
 
-It can read workflows, runs, triggers, swarms, tickets, organizations and other state. The exceptions are Rem's context, Rem's MCP server list (`/api/rem-resources`), whose addresses and arguments can hold keys, your provider accounts with their emails, plans and any phone sign-in's link and code (`/api/provider/accounts`), and usage-reporting credentials (`/api/usage/credentials`). Beyond reads, an agent token can only:
+It can read workflows, runs, triggers, tickets and other state. The exceptions are Rem's context, Rem's MCP server list (`/api/rem-resources`), whose addresses and arguments can hold keys, your provider accounts with their emails, plans and any phone sign-in's link and code (`/api/provider/accounts`), and usage-reporting credentials (`/api/usage/credentials`). Beyond reads, an agent token can only:
 
 - Check a workflow without saving it: analyze a draft of its source, preview a bundle import or a trigger.
 - Read a ticket's timeline and search or read Second Brains that allow cloud processing.
-- Use Organizations as Rem would. Changes that need your consent become consent requests you approve in the Organizations tab.
 - Propose [social posts](../advanced/posts.md) and revise its own proposals before you decide. Approving and publishing stay yours.
 
-Any other change, including endpoints added in later versions, is refused with HTTP 403 (`agent_token_forbidden`) until Raticode allows it for agent tokens on purpose.
+Any other change, including endpoints added in later versions, is refused with HTTP 403 (`agent_token_forbidden`) until Raticode allows it for agent tokens on purpose. Reads work the same way: Raticode lists each endpoint an agent token may read, so an endpoint added in a later version stays closed to agent tokens, even for reading, until Raticode opens it to them.
 
 ## What Rem's workers can reach
 
@@ -289,7 +263,7 @@ Inside such a session:
 - A worker you deliberately give an agent token file can use it with `--token-file`.
 
 ::: warning This isn't a sandbox
-A worker runs as your account, so it could read any file your account can, including `owner-token`. Keep agent token files out of the projects Rem works in. To keep workers away from the owner token completely, run the backend under its own account.
+A worker runs as your account, so it could read any file your account can, including `owner-token`. Unattended turns are the exception: Claude Code's sandbox hides the whole data folder, and from 0.7.0 unattended Codex turns and, on Linux, unattended Cursor, Copilot, OpenCode, Antigravity and Grok turns can't read `owner-token` either (see [Credential folders no agent can reach](../advanced/security.md#credential-folders-no-agent-can-reach)). Turns you watch and workflow `bash` and `python` steps still can. Keep agent token files out of the projects Rem works in. To keep workers away from the owner token completely, run the backend under its own account.
 :::
 
 ## In a container
@@ -332,9 +306,8 @@ docker exec raticode Raticode doctor
 - `/data` holds the data folder: workflows, runs, Rem, tickets and the `headless/` files. `/home/raticode` keeps provider CLI sign-ins across container rebuilds.
 - Sign each provider CLI in once from a shell in the container, `docker exec -it raticode bash`, following that CLI's own instructions.
 - Write [Rem's settings](#give-rem-its-settings) to `/data/headless/rem-settings.json`, listing the project folders you mounted, such as `/srv/repos/api`. Then restart the container.
-- To turn on [Organizations](#turn-on-organizations), add `-e RATICODE_EXPERIMENTAL_ORGANIZATIONS=1` to `docker run`.
 - To use your own owner token, mount a file owned by the container's `raticode` user with mode 600 and add `--token-file /run/secrets/raticode-token` to the command. Scripts in the container then need the same `--token-file`.
 - A container has no keychain. Give the backend the Jev key and other keychain secrets with [Docker secrets](#with-docker-secrets).
 - For scripts that shouldn't act as you, create an [agent token](#agent-tokens) with `docker exec raticode Raticode tokens create ci --output /data/ci.token` and pass it with `--token-file`.
 
-Self-work and running organizations spend provider quota with nobody watching, so leave them off unless you mean to use them.
+Self-work spends provider quota with nobody watching, so leave it off unless you mean to use it.

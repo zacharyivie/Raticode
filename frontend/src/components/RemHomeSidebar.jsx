@@ -1,21 +1,33 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCheck, ChevronDown, ChevronRight, MoreHorizontal, Play, Plus, Square, Target, X } from "lucide-react";
-import { dismissibleUpdates, groupTasks, statusLine } from "../lib/remHome.js";
-import { acknowledgeAllRemRuns, connectRemHome, deleteRemTask, dismissSideNotice, openNewTask, openTaskSheet, showRemMessage, tellSidePane, useRemHome } from "../lib/remHomeStore.js";
-import { modeLabel, saveSelfWork, selfWorkToggle, useKanban } from "../lib/remKanban.js";
-import { taskObjective } from "../lib/remObjectives.js";
+import { dismissibleUpdates, groupTasks, taskMessageId, workingCounts } from "../lib/remHome.js";
+import { acknowledgeAllRemRuns, changeObjectivesOf, connectRemHome, deleteRemTask, dismissSideNotice, getState, openNewTask, openTaskSheet, scrollRemChatTo, setRemFilter, settleRemGroup, showRemMessage, tellSidePane, useRemHome } from "../lib/remHomeStore.js";
+import { modeLabel, selfWorkToggle, useRemsSelfWork } from "../lib/remKanban.js";
+import { everyRemObjectives, taskObjective } from "../lib/remObjectives.js";
+import { hasAddedRems, remById, replyingRems } from "../lib/rems.js";
 import { RemMenu, TaskGlyph, taskActions, typeLabel } from "./RemHomeParts.jsx";
-import RemObjectives from "./RemObjectives.jsx";
+import RemObjectives, { AddedRemObjectives } from "./RemObjectives.jsx";
+import RemPicture from "./RemPicture.jsx";
+import RemStrip, { RemBadge } from "./RemStrip.jsx";
 import RemDecisions from "./RemDecisions.jsx";
 import TaskSheet from "./RemTaskSheet.jsx";
 import RatFaceIcon from "./RatFaceIcon.jsx";
 import { useMinuteClock } from "../lib/timeText.js";
 import "./RemHome.css";
 
-// Opening a task replaces this list with its details; the main area stays as it is.
-function TaskRow({ task, activity }) {
+// Opening a task replaces this list with its details, and the chat, where it shows, jumps
+// at once to the message that started it, opening the replies it is in. Another plugin in
+// the main area stays. Edit in its menu only opens the task.
+// [rem] is the Rem responsible for it, shown as a name tag while there are several Rems.
+function TaskRow({ task, activity, rem = null }) {
   const [confirming, setConfirming] = useState(false);
-  const open = () => openTaskSheet(task.id);
+  const edit = () => openTaskSheet(task.id);
+  const open = () => {
+    edit();
+    const { replyExtras, messages } = getState();
+    const id = taskMessageId(task, [...replyExtras, ...messages]);
+    if (id) scrollRemChatTo(id);
+  };
   if (confirming) {
     return <li className="rem-task-row" data-confirming="true">
       <p>Delete <strong>{task.title}</strong>?{activity.kind === "running" || activity.kind === "queued" ? " Its current run stops." : ""}</p>
@@ -30,11 +42,11 @@ function TaskRow({ task, activity }) {
   return <li className="rem-task-row" data-kind={activity.kind} data-tone={activity.tone}>
     <button type="button" className="rem-task-open" title={`${typeLabel(task.type)} · ${task.title}${objective ? `\nFor objective: ${objective.text}` : ""}`} onClick={open}>
       <span className="rem-task-glyph"><TaskGlyph activity={activity} type={task.type} /></span>
-      <span className="rem-task-text"><strong>{task.title}</strong><small>{activity.label}</small>
+      <span className="rem-task-text"><strong>{task.title}</strong><small>{rem ? <RemBadge rem={rem} /> : null}{activity.label}</small>
         {objective ? <small className="rem-task-objective"><Target size={10} aria-hidden="true" /><span>{objective.text}</span></small> : null}
       </span>
     </button>
-    <RemMenu label={`${task.title} actions`} className="rem-task-menu" trigger={<MoreHorizontal size={15} />} items={taskActions(task, activity, { onEdit: open, onDelete: () => setConfirming(true) })} />
+    <RemMenu label={`${task.title} actions`} className="rem-task-menu" trigger={<MoreHorizontal size={15} />} items={taskActions(task, activity, { onEdit: edit, onDelete: () => setConfirming(true) })} />
   </li>;
 }
 
@@ -53,48 +65,60 @@ function DismissAll({ group, now }) {
   </button>;
 }
 
-function Group({ group, now }) {
+// `reveal` is a request to show this group (showRemGroup): it opens, scrolls into view
+// and takes focus.
+function Group({ group, now, reveal, remOf = null }) {
   const [open, setOpen] = useState(group.id !== "done");
+  const heading = useRef(null);
+  useEffect(() => {
+    if (!reveal) return;
+    setOpen(true);
+    heading.current?.scrollIntoView?.({ block: "start" });
+    heading.current?.focus?.({ preventScroll: true });
+    settleRemGroup(reveal.seq);
+  }, [reveal]);
   return <section className="rem-side-group" aria-label={group.label}>
     <div className="rem-side-group-head">
-      <button type="button" className="rem-side-group-heading" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button ref={heading} type="button" className="rem-side-group-heading" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
         <span>{group.label}</span><small>{group.items.length}</small>
       </button>
       {group.id === "attention" ? <DismissAll group={group} now={now} /> : null}
     </div>
-    {open ? <ul>{group.items.map(({ task, activity }) => <TaskRow key={task.id} task={task} activity={activity} />)}</ul> : null}
+    {open ? <ul>{group.items.map(({ task, activity }) => <TaskRow key={task.id} task={task} activity={activity} rem={remOf ? remOf(task) : null} />)}</ul> : null}
   </section>;
 }
 
-// Start or stop self-work, under Rem's name so it's always in view. Off, Start begins work now;
-// on, it shows what self-work is doing and stops it, and while self-work waits for quiet
-// minutes, Start now skips the wait. A failed poll keeps the last state quietly; only a failed
-// click shows its error.
-function SelfWorkToggle({ kanban }) {
-  const { selfWork, error, run } = kanban;
+// Start or stop one Rem's self-work, under its name so it's always in view. Off, Start begins
+// work now; on, it shows what self-work is doing and stops it, and while self-work waits for
+// quiet minutes, Start now skips the wait. A failed poll keeps the last state quietly; only a
+// failed click shows its error. [rem] tags it with the Rem's name while every Rem's shows,
+// and then its line folds into the button's tooltip to keep the list short.
+function SelfWorkToggle({ rem, view, save, tagged = false }) {
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const toggle = selfWorkToggle(selfWork);
+  const [error, setError] = useState("");
+  const toggle = selfWorkToggle(view, rem?.name);
   if (!toggle) return null;
   const Icon = toggle.on ? Square : Play;
   const send = async change => {
     setBusy(true);
-    try { setFailed(!(await run(() => saveSelfWork(change)))); } finally { setBusy(false); }
+    try { const saved = await save(change); setError(saved === true ? "" : saved); } finally { setBusy(false); }
   };
-  return <div className="rem-self-work" data-on={toggle.on || undefined} data-mode={toggle.mode} data-testid="rem-self-work">
+  const line = tagged ? null : toggle.detail;
+  return <div className="rem-self-work" data-on={toggle.on || undefined} data-mode={toggle.mode} data-rem={rem?.id} data-testid="rem-self-work">
     <button type="button" className="rem-self-work-toggle" disabled={busy} onClick={() => send(toggle.change)}
-      title={toggle.on ? "Turn self-work off. Work already running finishes." : "Start self-work now, without waiting for quiet minutes. It keeps going until you stop it, and your objectives stay as they are."}>
+      title={[toggle.on ? `Turn ${rem?.name || "Rem"}'s self-work off. Work already running finishes.` : `Start ${rem?.name || "Rem"}'s self-work now, without waiting for quiet minutes. It keeps going until you stop it, and the objectives stay as they are.`, tagged ? toggle.detail : ""].filter(Boolean).join("\n")}>
       <Icon size={12} fill="currentColor" aria-hidden="true" />
       <span>{toggle.label}</span>
       {toggle.on ? <small className="rem-self-work-mode">{modeLabel(toggle.mode)}</small> : null}
+      {tagged ? <RemBadge rem={rem} /> : null}
     </button>
-    {toggle.detail || toggle.startNow ? <p className="rem-self-work-line" title={toggle.detail}>
-      {toggle.detail}
+    {line || toggle.startNow ? <p className="rem-self-work-line" title={line || undefined}>
+      {line}
       {toggle.startNow ? <> <button type="button" className="rem-self-work-now" disabled={busy} onClick={() => send(toggle.startNow)}
         title="Start self-work now instead of waiting for quiet minutes">Start now</button></> : null}
     </p> : null}
-    {failed && error ? <p role="alert" className="rem-self-work-error">{error}</p> : null}
+    {error ? <p role="alert" className="rem-self-work-error">{error}</p> : null}
   </div>;
 }
 
@@ -109,13 +133,30 @@ function SideNotice({ message }) {
 
 export default function RemHomeSidebar({ active, open, onOpen, projectOptions = [], projectRoot = "" }) {
   const store = useRemHome();
-  // Self-work's state, with Rem's projects and their levels of effort, for the toggle and
-  // the projects under Objectives.
-  const kanban = useKanban(active, 5000);
   // Re-render relative times ("in 5 min") without waiting for new server data.
   const now = useMinuteClock(30000);
   useEffect(() => (active ? connectRemHome() : undefined), [active]);
-  const groups = useMemo(() => groupTasks(store.tasks, now), [store.tasks, now]);
+  const added = hasAddedRems(store.rems);
+  // The Rem picked at the top of this pane, Rem's chat or its settings pane (one choice for
+  // all three): its objectives, self-work and tasks show. None picked shows every Rem's.
+  const filter = added && store.rems.some(rem => rem.id === store.remFilter) ? store.remFilter : null;
+  const picked = filter ? remById(store.rems, filter) : null;
+  const shownIds = picked ? picked.id : store.rems.map(rem => rem.id).join(" ");
+  const ids = useMemo(() => shownIds.split(" "), [shownIds]);
+  // Each shown Rem's self-work, with its projects, levels of effort and objectives.
+  const selfWork = useRemsSelfWork(ids, { active });
+  const tasks = useMemo(() => (filter ? store.tasks.filter(task => (task.rem_id || "rem") === filter) : store.tasks), [store.tasks, filter]);
+  const groups = useMemo(() => groupTasks(tasks, now), [tasks, now]);
+  // How many things each Rem is working on, counted from every Rem's tasks for the pictures.
+  const working = useMemo(() => workingCounts(store.tasks, now), [store.tasks, now]);
+  // With several Rems, each task and objective carries the name of the Rem responsible.
+  const remOf = useCallback(task => remById(store.rems, task.rem_id || "rem", store.remsFormer), [store.rems, store.remsFormer]);
+  const reveal = store.groupRequest;
+  // Asked for a group that isn't there once the tasks are in, such as Needs you with
+  // nothing in it: drop the request so it doesn't scroll later.
+  useEffect(() => {
+    if (reveal && store.status !== "loading" && !groups.some(group => group.id === reveal.id)) settleRemGroup(reveal.seq);
+  }, [reveal, store.status, groups]);
   const tickets = useMemo(() => ({ ...store.taskTickets, ...store.chatTickets }), [store.taskTickets, store.chatTickets]);
   const panel = `rem-side min-h-0 min-w-0 flex-1 flex-col text-ink ${active ? "flex" : "hidden"}`;
   if (store.sheet) {
@@ -124,30 +165,62 @@ export default function RemHomeSidebar({ active, open, onOpen, projectOptions = 
       <TaskSheet key={store.sheet.mode === "task" ? store.sheet.taskId : "new"} sheet={store.sheet} tasks={store.tasks} projectOptions={projectOptions} now={now} messages={store.messages} onShowMessage={showRemMessage} active={active} tickets={tickets} />
     </section>;
   }
+  const who = picked ? picked.name : "Rem";
   return <section id="sidebar-panel-rem" role="tabpanel" aria-labelledby="sidebar-tab-rem" hidden={!active} className={panel}>
+    {added ? <RemStrip rems={store.rems} selected={filter} shows="work" className="rem-side-strip" replying={replyingRems(store.conversation, store.rems)} working={working} onSelect={setRemFilter} /> : null}
     <div className="rem-side-heading">
       <button type="button" className="rem-side-home" aria-current={open ? "true" : undefined} onClick={() => onOpen?.()}>
-        <span className="rem-side-avatar"><RatFaceIcon size={20} /></span>
-        <span><strong>Rem</strong><small>{store.status === "offline" ? "Not connected" : statusLine(store.tasks, now)}</small></span>
+        <span className="rem-side-avatar">{picked && !picked.default ? <RemPicture rem={picked} size={22} /> : <RatFaceIcon size={20} />}</span>
+        <strong>{added && !picked ? "All Rems" : who}</strong>
       </button>
       <button type="button" className="rem-side-icon" aria-label="New task" title="New task" onClick={openNewTask}><Plus size={16} /></button>
     </div>
-    <SelfWorkToggle kanban={kanban} />
+    <div className="rem-self-works" data-count={ids.length}>
+      {ids.map(id => <SelfWorkToggle key={id} rem={added ? remById(store.rems, id) : null} tagged={added && !picked} view={selfWork.views[id]} save={change => selfWork.save(id, change)} />)}
+    </div>
     <SideNotice message={store.sideNotice} />
     <div className="rem-side-scroll">
-      {store.status === "ready" || store.objectives.items.length ? <RemObjectives objectives={store.objectives} tasks={store.tasks} projects={kanban.selfWork?.projects}
-        onEffort={async (root, percent) => {
-          const saved = await kanban.run(() => saveSelfWork({ project_effort: { [root]: percent }, expected_revision: kanban.selfWork?.settings?.revision }));
-          if (!saved) tellSidePane("Couldn't change the level of effort: the self-work settings changed meanwhile or the computer refused it. Check it and try again.");
-        }} /> : null}
+      <SideObjectives store={store} picked={picked} added={added} selfWork={selfWork} />
       {store.decisions.items.length ? <RemDecisions decisions={store.decisions} project={projectRoot} /> : null}
       {store.status === "loading" && !store.tasks.length ? <p role="status" className="rem-side-hint">Checking in with Rem…</p>
-        : groups.length ? groups.map(group => <Group key={group.id} group={group} now={now} />)
+        : groups.length ? groups.map(group => <Group key={group.id} group={group} now={now} reveal={reveal?.id === group.id ? reveal : null} remOf={added ? remOf : null} />)
           : <div className="rem-side-empty">
-            <p>Nothing on Rem’s plate yet.</p>
+            <p>{added && !picked ? "Nothing on any Rem’s plate yet." : `Nothing on ${who}’s plate yet.`}</p>
             <p>Ask in the conversation, or add a task that runs on a schedule.</p>
             <button type="button" onClick={openNewTask}><Plus size={14} aria-hidden="true" />New task</button>
           </div>}
     </div>
   </section>;
+}
+
+// Objectives by project for the Rem picked, or for every Rem when none is. Rem's own list
+// comes from the side pane's store, which shows changes at once and pages; an added Rem's is
+// read with its id; every Rem's together is merged from their self-work views, each row tagged
+// with its Rem and its changes sent to that Rem.
+function SideObjectives({ store, picked, added, selfWork }) {
+  const { views, save, refresh } = selfWork;
+  const merged = useMemo(() => (added && !picked ? everyRemObjectives(store.rems.map(rem => ({ rem, view: views[rem.id] }))) : null), [added, picked, store.rems, views]);
+  if (picked && !picked.default) return <AddedRemObjectives key={picked.id} rem={picked} tasks={store.tasks} badge={picked} onError={tellSidePane} />;
+  if (merged) {
+    const change = async (next, item) => {
+      const rem = item?.rem;
+      if (!rem) return null;
+      try {
+        const answer = await changeObjectivesOf(rem.id, next, views[rem.id]?.objectives?.revision ?? 0);
+        void refresh();
+        return answer ?? true;
+      } catch (failure) {
+        tellSidePane(`Couldn't change ${rem.name}'s objectives: ${failure.message}`);
+        return null;
+      }
+    };
+    return <RemObjectives everyone objectives={merged.objectives} projects={merged.projects} tasks={store.tasks} onChange={change} />;
+  }
+  if (store.status !== "ready" && !store.objectives.items.length) return null;
+  const view = views.rem;
+  return <RemObjectives objectives={store.objectives} tasks={store.tasks} projects={view?.projects} badge={added ? remById(store.rems, "rem") : null}
+    onEffort={async (root, percent) => {
+      const saved = await save("rem", { project_effort: { [root]: percent }, expected_revision: view?.settings?.revision });
+      if (saved !== true) tellSidePane("Couldn't change the level of effort: the self-work settings changed meanwhile or the computer refused it. Check it and try again.");
+    }} />;
 }

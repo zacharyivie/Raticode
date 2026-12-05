@@ -21,7 +21,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -30,6 +29,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from gofer.core.file_locks import exclusive_file_lock
 from gofer.core.secrets_folder import (
     SECRETS_DIR_OPTION,
     SecretsFolderError,
@@ -181,27 +181,8 @@ def _save(data_dir: Path | None, secrets: dict[str, dict[str, str]]) -> None:
 @contextmanager
 def _index_lock(data_dir: Path | None) -> Iterator[None]:
     """Serialize index changes across processes (the app and the CLI) and threads."""
-    path = _index_path(data_dir).with_name(f".{INDEX_FILE}.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _lock:
-        descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if sys.platform == "win32":
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-        finally:
-            os.close(descriptor)
+    with _lock, exclusive_file_lock(_index_path(data_dir).with_name(f".{INDEX_FILE}.lock")):
+        yield
 
 
 def _in_folder(name: str) -> bool:

@@ -1,10 +1,10 @@
 ---
-title: Headless CLI for workflows, Organizations and more
-description: Script workflow runs, Organizations, swarms, Second Brain, providers, usage and live threads through a running Raticode backend, and keep their settings in files.
+title: Headless CLI for workflows, projects and more
+description: Script workflow runs, Second Brain, providers, usage and live threads through a running Raticode backend, and keep their settings in files.
 pageClass: docs-layout
 ---
 
-# Headless CLI for workflows, Organizations and more
+# Headless CLI for workflows, projects and more
 
 ::: info New in 0.5.3
 These commands arrived in Raticode 0.5.3. Earlier versions don't have them.
@@ -16,7 +16,7 @@ These commands let a script, a CI job or a remote box use Raticode without the d
 - The CLI never opens the backend's databases itself.
 - The CLI finds a [headless backend](./headless.md) on its own. It can't find the desktop app's backend yet, because the app doesn't publish its address or token. With only the desktop app running, these commands can't reach it.
 - There are no menus, prompts or screens. A command makes one request, or a few, and prints the result.
-- Decisions that need you, such as starting an organization, have no command. They stay in the app.
+- Decisions that need you, such as landing a ticket's branch, have no command. They stay in the app.
 
 Related pages:
 
@@ -29,12 +29,12 @@ On a server or in a container, start a [headless backend](./headless.md). It wri
 
 ```bash
 Raticode serve --headless &
-Raticode org list
+Raticode rattish runs
 ```
 
 - Every command takes the same connection options as `Raticode api`: `--endpoint`, `--token-file` and `--data-dir`. None accepts the token itself on the command line.
 - Inside a Rem worker session the CLI doesn't pick up the owner token. Give agents a limited [agent token](./headless.md#agent-tokens) instead.
-- A server usually has no system keychain, so the Jev key, Organizations and webhook secrets, usage reporting credentials and workflow secrets can't be saved there. Give the backend a read-only [secrets folder](./headless.md#secrets-without-a-keychain) instead (from 0.5.5): `Raticode serve --headless --secrets-dir PATH`, or systemd's `LoadCredentialEncrypted=` with no option. `Raticode doctor` lists which secret-backed features can't work.
+- A server usually has no system keychain, so the Jev key, usage reporting credentials and workflow secrets can't be saved there. Give the backend a read-only [secrets folder](./headless.md#secrets-without-a-keychain) instead (from 0.5.5): `Raticode serve --headless --secrets-dir PATH`, or systemd's `LoadCredentialEncrypted=` with no option. `Raticode doctor` lists which secret-backed features can't work.
 - Output is one JSON envelope on stdout: `{"ok", "command", "data", "error", "warnings"}`. Messages for people go to stderr. `--output text` prints a readable table.
 - Exit codes are the [backend client's codes](./cli.md#output-and-exit-codes): 0 done, 1 failed, 2 invalid input, 3 not found, 4 conflict or stale revision, 5 not allowed, 6 no backend, 7 waiting on you, 8 timed out.
 
@@ -112,98 +112,6 @@ Bundles:
 - The backend only writes into folders it trusts: its own data folder or a project the desktop approved. Any other folder is refused with exit 5.
 - Export needs the backend on the same computer. The backend writes the bundle into its data folder first, and the CLI moves it to `-f`.
 
-## Organizations
-
-::: info Feature Preview
-Organizations are experimental. The backend serves them only when it runs with `RATICODE_EXPERIMENTAL_ORGANIZATIONS=1`; otherwise these commands exit 5.
-:::
-
-`Raticode org` reads and configures organizations. It can't start, pause or resume one, decide consent requests, or approve, review or reopen a ticket's work. Those stay in the [Organizations tab](../advanced/organizations.md), where you can review what you're approving.
-
-```bash
-Raticode org list
-Raticode org show ORG_ID
-Raticode org history ORG_ID
-Raticode org events ORG_ID --after 120
-Raticode org projects ORG_ID
-Raticode org employees list ORG_ID
-Raticode org employees hold ORG_ID builder
-Raticode org employees release ORG_ID builder
-Raticode org employees account ORG_ID builder work      # or: default
-```
-
-`release` refuses a worker that runs without a sandbox (`danger-full-access` or `bypassPermissions`), just as the phone does. Release those in the app, where you can see their access.
-
-Tickets and knowledge:
-
-```bash
-Raticode org tickets list ORG_ID --status todo
-Raticode org tickets create ORG_ID --title "Fix flaky test" --request-id t-123
-Raticode org tickets update ORG_ID TICKET_ID --expected-revision 3 --set status=todo
-Raticode org tickets comment ORG_ID TICKET_ID --body "Seen again in CI"
-Raticode org tickets changes ORG_ID TICKET_ID
-Raticode org tickets run-there ORG_ID TICKET_ID
-Raticode org knowledge search ORG_ID "release checklist"
-Raticode org knowledge read ORG_ID ENTRY_ID
-Raticode org knowledge save ORG_ID -f decision.json
-```
-
-- `org tickets run-there` is **Run there** on a ticket that waits for room while a paired desktop has room for it: `org show --output text` lists each suggestion. It only points the ticket at the fleet execution target you already made on that desktop for the ticket's worker. Without one it refuses with what to grant. See [Run waiting work on a paired desktop](../rem/home.md#run-waiting-work-on-a-paired-desktop).
-- A new ticket starts in backlog. It runs once it reaches `todo`: you move it, or a free worker [pulls it](../advanced/organizations.md#pull-from-backlog) when backlog pulls are on.
-- `--request-id` makes `create` and `comment` safe to retry.
-- `update` takes the ticket's `revision` and exits 4 if the ticket changed since.
-
-The work schedule:
-
-```bash
-Raticode org schedule show ORG_ID > schedule.json
-Raticode org schedule apply ORG_ID -f schedule.json
-```
-
-The file holds the blocks, the time zone and the revision it was read at. If the organization changed in between, `apply` exits 4 and changes nothing.
-
-Whether free workers pull accepted Backlog tickets into To do:
-
-```bash
-Raticode org backlog-pulls ORG_ID          # show the setting
-Raticode org backlog-pulls ORG_ID --off    # leave Backlog for you to move
-Raticode org backlog-pulls ORG_ID --on
-```
-
-[Auto mode](../advanced/organizations.md#auto-mode), where Rem decides the organization's
-requests. Only you can turn it on or off: the command refuses inside a Raticode agent turn, and
-`--on` needs `--yes` to confirm what it allows.
-
-```bash
-Raticode org auto-mode ORG_ID              # show it, why it stopped, and Rem's recent decisions
-Raticode org auto-mode ORG_ID --on --yes
-Raticode org auto-mode ORG_ID --off
-```
-
-Credentials for workers and webhooks live in the system keychain. On a server without one, put each in an `org-secret-ACCOUNT` file in the backend's [secrets folder](./headless.md#secrets-without-a-keychain) and add a secret reference with that account (from 0.5.5):
-
-```bash
-Raticode api POST /organizations -f action=secret_reference -f organizationId=ORG_ID \
-  -f params.id=github -f params.account=github-token
-```
-
-## Swarms
-
-`Raticode swarm` reads swarms and changes their settings. It never starts one, sends it messages or changes a running one. Swarms belong to a project folder, so every command takes `--project`.
-
-```bash
-Raticode swarm list --project ~/code/app
-Raticode swarm show SWARM_ID --project ~/code/app
-Raticode swarm history SWARM_ID --project ~/code/app
-Raticode swarm export SWARM_ID --project ~/code/app -f reviewers.json
-Raticode swarm apply --project ~/code/app -f reviewers.json
-Raticode swarm delete SWARM_ID --project ~/code/app --yes
-```
-
-- `apply` updates the swarm named in the file, or creates one when the file has no `swarmId`.
-- Pause a running swarm in the app before changing its settings.
-- `delete` removes the swarm and its run records. Its git worktrees and branches stay.
-
 ## Second Brain
 
 ```bash
@@ -261,7 +169,7 @@ Raticode provider account add personal --provider codex --copy-setup
 Raticode provider account list --provider claude_code --format json
 Raticode provider account status work
 Raticode provider account rename work office
-Raticode provider account import-setup office --from ~/team-claude-setup
+Raticode provider account import-setup office --from ~/claude-setup-backup
 Raticode provider account copy-setup office --check
 Raticode provider account copy-setup office
 Raticode provider account rm office
@@ -334,7 +242,7 @@ Raticode devices list
 Raticode computers list
 Raticode computers set 4
 Raticode computers placement
-Raticode computers place org:ORGANIZATION_ID manual --computer ID --shared ID
+Raticode computers place rem manual --computer ID --shared ID
 Raticode computers order ID ID
 Raticode threads follow CONVERSATION_ID TURN_ID
 Raticode threads steering CONVERSATION_ID
@@ -345,9 +253,9 @@ Raticode threads stop CONVERSATION_ID TURN_ID
 - `projects list` lists the project folders that hold registered workflows.
 - `projects setup PATH` shows a project's [worktree setup](../studio/worktree-setup.md) and whether you approved it. Without a path it lists setups waiting for approval.
 - `devices list` shows paired phones and computers. Pairing stays in Settings.
-- `computers list` shows each computer Raticode can run work on (this one and each paired desktop) with its state, worker limit, running workers, CPU and memory pressure, and room for new workers. With `--output text`, a **Running workers** list below the table gives each computer's workers by kind, such as `2 organization workers, 1 Rem task, 1 swarm turn`, and names each of this computer's workers. JSON has the same as `running_by_kind` and `running_work`. [Computers and their load](../rem/home.md#computers-and-their-load) explains the numbers.
+- `computers list` shows each computer Raticode can run work on (this one and each paired desktop) with its state, worker limit, running workers, CPU and memory pressure, and room for new workers. With `--output text`, a **Running workers** list below the table gives each computer's workers by kind, such as `3 Rem tasks, 1 phone turn`, and names each of this computer's workers. JSON has the same as `running_by_kind` and `running_work`. [Computers and their load](../rem/home.md#computers-and-their-load) explains the numbers.
 - `computers set N` changes this computer's worker limit, the same number as Settings > Computers > **Worker limit**: 0 to 16, where 0 picks one from the cores and memory. Change a paired desktop's limit on that desktop.
-- `computers placement` shows the strategy (overflow, balanced or manual) and assigned computers for Rem and each organization. `computers place rem|org:ID STRATEGY` changes one; manual takes one or more `--computer` IDs, and `--shared` marks a computer that another manual placement may also have. [Where work runs](../rem/home.md#where-work-runs) explains the rules.
+- `computers placement` shows the strategy (overflow, balanced or manual) and assigned computers for Rem. `computers place rem STRATEGY` changes it; manual takes one or more `--computer` IDs, and `--shared` marks a computer that another manual placement may also have. [Where work runs](../rem/home.md#where-work-runs) explains the rules.
 - `computers order ID...` sets your order of computers, first to fill first, the same order as the arrows in Settings > Computers. Computers you leave out come after the ones you name. An ID that isn't one of your computers is refused.
 - `threads follow` prints a turn's events as they arrive and ends when the turn does.
 - The thread list lives in the desktop window, not the backend, so the CLI can't list or start threads yet. Moving that list into the backend is a planned follow-up.
@@ -359,17 +267,11 @@ Each kind of setting has a pair of commands. Write a file with the first, keep i
 
 | Settings | Write a file | Apply a file |
 | --- | --- | --- |
-| Organization configuration | `Raticode org config ORG_ID -f org.json` | `Raticode org apply -f org.json` |
-| Organization package (Agent Companies format) | `Raticode org export ORG_ID -f org.zip` | `Raticode org import org.zip` |
-| Work schedule | `Raticode org schedule show ORG_ID` | `Raticode org schedule apply ORG_ID -f schedule.json` |
-| Swarm | `Raticode swarm export SWARM_ID --project P -f swarm.json` | `Raticode swarm apply --project P -f swarm.json` |
 | Workflow triggers | `Raticode rattish triggers export WORKFLOW -f triggers.json` | `Raticode rattish triggers apply WORKFLOW -f triggers.json` |
 | Workflow | `Raticode rattish export WORKFLOW -f w.raticode` | `Raticode rattish import w.raticode --project P` |
 | Rem's settings | `Raticode rem settings export` | `Raticode rem settings apply -f rem.json` |
 | Self-work | `Raticode selfwork export` | `Raticode selfwork apply -f self-work.json` |
 
-- `org config` records the revision it read, and `org apply` sends it back. Applying an old file after someone else changed the organization fails with exit 4 instead of undoing their change.
-- A file without an `organizationId` creates a new, paused organization. Applying a configuration never starts anything.
 - Without `-f`, the export commands put the document in the envelope's `data`. The apply commands accept the plain document or a saved envelope.
 
 ## Decisions that stay with you
@@ -380,8 +282,6 @@ The backend treats every request that carries your token as you. So inside a Rem
 - `rattish runs land` and `discard`
 - `rattish triggers approve`, `rotate-token`, `webhook-port PORT`, `budget` with a limit, `resume --all`, `--run-edits-without-approval` on `add` or `update`, and a trigger's daily limits or Time limit raised or removed with `add` or `update` (lowering them still works)
 - `rattish secrets set` and `remove`
-- `org apply`, `org employees release`, Auto mode changes and sending a ticket to another computer
-- `swarm apply` and `delete`
 - `provider set`
 - `provider jev set-key`, `check`, `remove-key`, `enable` and `disable`
 - Rem's settings, a ticket marked done by hand, approving or declining proposals, project choices and self-work settings
@@ -392,7 +292,6 @@ The backend treats every request that carries your token as you. So inside a Rem
 `Raticode api` follows the same rule inside a Rem or worker turn:
 
 - It sends only what a limited [agent token](./headless.md#agent-tokens) may do.
-- It never sends an organization's start, pause, resume, consent decision, launch, review or credential action, whichever token it holds.
 - Everything else is refused with exit 5 (`user_only`) before anything is sent. Run those from your own terminal or in the app.
 
 Inside such a turn the CLI also refuses your owner token, whether it comes from the data folder, `RATICODE_TOKEN`, `RATICODE_TOKEN_FILE` or `--token-file`.
@@ -407,18 +306,13 @@ Some of the app's endpoints have no CLI command on purpose. Each has a reason:
 
 | Reason | What it covers |
 | --- | --- |
-| `org-run-control` | Starting, pausing or resuming an organization or its heartbeats, and deciding consent requests. This needs your separate authorization, so it stays in the Organizations tab. |
-| `consent-gated` | Changes the app asks your consent for: archiving an organization, restoring an earlier revision of one, routines, webhooks, GitHub imports and execution decisions. |
-| `user-decision` | Your decisions on tickets: approving a plan, accepting or sending back a review, landing a ticket's branch, requesting changes from its patch, and reopening a ticket. Each one lets agents start work or changes your branches, so make them in the ticket's sheet on the Kanban board or in the Organizations tab. |
-| `runs-agents` | Starting or steering agent work outside a workflow run: starting, controlling or messaging a swarm, and an organization's wake, launches, checks and retries. |
-| `worker-tools` | Tools an organization worker uses during its own run, such as claims, artifacts and memory. |
+| `user-decision` | Your decisions on tickets: approving a plan, accepting or sending back a review, landing a ticket's branch, requesting changes from its patch, and reopening a ticket. Each one lets agents start work or changes your branches, so make them in the ticket's sheet on the Kanban board. |
 | `thread-list` | Starting, listing, searching, archiving or deleting threads, from the app or a phone. The thread list lives in the desktop window; moving it into the backend is a planned follow-up. |
 | `folder-approval` | Opening a project or a Second Brain folder. The backend accepts these only with the desktop's folder approval. |
 | `desktop-auth` | The desktop's own security handshakes (folder grants, trusted folders, the window's session token). |
 | `pairing` | Pairing and paired-device actions. They need the Settings screen. |
 | `provider-sign-in` | Provider sign-in, which opens a browser. |
 | `credentials` | Saving account credentials or secrets. Credentials never go through command-line arguments. |
-| `webhook-ingress` | Webhook endpoints that outside services call. |
 | `window-ui` | The desktop window's own screens: attachments, previews, voice input, the studio editor, themes, its terminal, clipboard, logs and developer tools. Scripts edit `workflow.rattish` and use `Raticode rattish` instead. |
 | `file-explorer` | The desktop window's file explorer, editor and project search. Scripts read and write project files directly. |
 | `window-settings` | App settings the desktop window owns, such as voice tidy, commit messages, report format, the conversation archive folder, the data folder and Feature Preview choices. |
@@ -442,23 +336,18 @@ Anything else the backend serves that has no command of its own is still reachab
 | `Raticode rattish runs list`, `Raticode rattish runs rerun`, `Raticode rattish runs changes`, `Raticode rattish runs land`, `Raticode rattish runs discard`, `Raticode rattish runs failure`, `Raticode rattish logs`, `Raticode rattish events` | [Workflows](#workflows) |
 | `Raticode rattish approvals`, `Raticode rattish approve`, `Raticode rattish reject` | [Workflows](#workflows) |
 | `Raticode rattish export`, `Raticode rattish import`, `Raticode rattish triggers export`, `Raticode rattish triggers apply` | [Workflows](#workflows) |
-| `Raticode org list`, `Raticode org show`, `Raticode org history`, `Raticode org events`, `Raticode org projects` | [Organizations](#organizations) |
-| `Raticode org config`, `Raticode org apply`, `Raticode org export`, `Raticode org import` | [Settings as files](#settings-as-files) |
-| `Raticode org employees list`, `Raticode org employees hold`, `Raticode org employees release`, `Raticode org employees account` | [Organizations](#organizations) |
-| `Raticode org schedule show`, `Raticode org schedule apply`, `Raticode org backlog-pulls`, `Raticode org auto-mode` | [Organizations](#organizations) |
-| `Raticode org tickets list`, `Raticode org tickets create`, `Raticode org tickets update`, `Raticode org tickets comment`, `Raticode org tickets changes`, `Raticode org tickets run-there` | [Organizations](#organizations) |
-| `Raticode org knowledge search`, `Raticode org knowledge read`, `Raticode org knowledge save` | [Organizations](#organizations) |
-| `Raticode swarm list`, `Raticode swarm show`, `Raticode swarm history`, `Raticode swarm export`, `Raticode swarm apply`, `Raticode swarm delete` | [Swarms](#swarms) |
 | `Raticode brain list`, `Raticode brain documents`, `Raticode brain search`, `Raticode brain read`, `Raticode brain save`, `Raticode brain projects` | [Second Brain](#second-brain) |
 | `Raticode provider list`, `Raticode provider models`, `Raticode provider status`, `Raticode provider set`, `Raticode usage show`, `Raticode usage refresh`, `Raticode usage alerts`, `Raticode usage verified` | [Providers, models and usage](#providers-models-and-usage) |
 | `Raticode provider jev status`, `Raticode provider jev set-key`, `Raticode provider jev check`, `Raticode provider jev remove-key`, `Raticode provider jev enable`, `Raticode provider jev disable` | [Jev classifier](#jev-classifier) |
 | `Raticode social propose`, `Raticode social list`, `Raticode social show`, `Raticode social accounts`, `Raticode social templates`, `Raticode social times` | [Social posts](#social-posts) |
 | `Raticode projects list`, `Raticode projects setup`, `Raticode devices list`, `Raticode computers list`, `Raticode computers set`, `Raticode computers placement`, `Raticode computers place`, `Raticode computers order` | [Projects, devices, computers and live threads](#projects-devices-computers-and-live-threads) |
 | `Raticode threads follow`, `Raticode threads steering`, `Raticode threads steer`, `Raticode threads stop` | [Projects, devices, computers and live threads](#projects-devices-computers-and-live-threads) |
-| `Raticode rem say`, `Raticode rem messages`, `Raticode rem search`, `Raticode rem follow`, `Raticode rem notices` | [Rem from the CLI](./cli-rem.md) |
+| `Raticode rem say`, `Raticode rem cancel-reply`, `Raticode rem read-now`, `Raticode rem take-back`, `Raticode rem conversation-thread`, `Raticode rem messages`, `Raticode rem search`, `Raticode rem follow`, `Raticode rem notices` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem settings show`, `Raticode rem settings export`, `Raticode rem settings apply` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem memories list`, `Raticode rem memories add`, `Raticode rem memories edit`, `Raticode rem memories forget`, `Raticode rem memories mode`, `Raticode rem memories undo` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem decisions list`, `Raticode rem decisions show`, `Raticode rem decisions use`, `Raticode rem decisions change`, `Raticode rem decisions edit`, `Raticode rem decisions replace`, `Raticode rem decisions reject`, `Raticode rem decisions reopen`, `Raticode rem decisions forget`, `Raticode rem decisions retire`, `Raticode rem decisions add`, `Raticode rem decisions scan`, `Raticode rem decisions paths`, `Raticode rem decisions confirm-edit`, `Raticode rem decisions cancel-edit` | [Decisions from the CLI](./cli-rem.md#decisions) |
+| `Raticode rem landing show`, `Raticode rem landing set` | [Landing from the CLI](./cli-rem.md#landing) |
+| `Raticode rem rems list`, `Raticode rem rems add`, `Raticode rem rems edit`, `Raticode rem rems remove` | [Rems from the CLI](./cli-rem.md#rems) |
 | `Raticode rem tasks list`, `Raticode rem tasks show`, `Raticode rem tasks create`, `Raticode rem tasks edit`, `Raticode rem tasks run`, `Raticode rem tasks pause`, `Raticode rem tasks resume`, `Raticode rem tasks delete`, `Raticode rem tasks wait`, `Raticode rem tasks wake`, `Raticode rem tasks make-workflow`, `Raticode rem tasks switch-over` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem runs show`, `Raticode rem runs pause`, `Raticode rem runs resume`, `Raticode rem runs cancel`, `Raticode rem runs acknowledge`, `Raticode rem runs acknowledge-all`, `Raticode rem runs retry-review`, `Raticode rem runs wake`, `Raticode rem runs run-there`, `Raticode rem thread show`, `Raticode rem thread send`, `Raticode rem context` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode tickets list`, `Raticode tickets show`, `Raticode tickets create`, `Raticode tickets edit`, `Raticode tickets move`, `Raticode tickets assign`, `Raticode tickets comment`, `Raticode tickets comments`, `Raticode tickets approve`, `Raticode tickets decline`, `Raticode tickets projects` | [Tickets from the CLI](./cli-rem.md#tickets) |
@@ -468,7 +357,7 @@ Anything else the backend serves that has no command of its own is still reachab
 
 `docs/cli-parity.json` in the repository lists what the app can do and names the CLI command that covers each part, or the reason above that it has none:
 
-- every backend endpoint, with one entry per action where a field in the request picks the action, such as each ticket change, each paired-device setting and each swarm control;
+- every backend endpoint, with one entry per action where a field in the request picks the action, such as each ticket change and each paired-device setting;
 - every operation and message type a phone can send, and every reply the desktop sends back;
 - every request the desktop window sends to its own Electron process, so features that live only in the window are listed too.
 

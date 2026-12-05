@@ -18,7 +18,7 @@ test('the main content is restored apart from the sidebar activity', () => {
   assert.equal(restore('rem').mainContent, 'rem');
   assert.equal(restore('rem').activity, 'source-control');
   assert.equal(restore('second-brain').mainContent, 'second-brain');
-  // A swarm or organization must be chosen again, so the editor is restored.
+  // A view this version no longer has, such as the removed Organizations, restores the editor.
   assert.equal(restore('organizations').mainContent, 'editor');
   // Sessions saved before this field existed follow the sidebar activity.
   assert.equal(restore(undefined).mainContent, '');

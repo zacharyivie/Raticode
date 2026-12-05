@@ -220,6 +220,24 @@ def test_files_rems_messages_link_to_show_as_attachments(tmp_path: Path):
     ]
 
 
+def test_a_linked_test_log_is_a_file_not_a_picture(tmp_path: Path):
+    # On 2026-12-01 a reply linked two .tap test logs. Python's type table says
+    # image/vnd.tencent.tap, so the chat drew them as pictures and asked the desktop for
+    # a media preview it couldn't give, logging an error each time it drew them.
+    tap = _file(tmp_path / "evidence" / "proving-sandbox-base-cc74390c.tap", b"TAP version 13")
+    clip = _file(tmp_path / "evidence" / "clip.MOV", b"mov")
+    song = _file(tmp_path / "evidence" / "take.flac", b"flac")
+    pixmap = _file(tmp_path / "evidence" / "frame.ppm", b"P6")
+    text = " ".join(f"[{p.name}](<{p}>)" for p in (tap, clip, song, pixmap))
+    types = {item["name"]: item["type"] for item in linked_files(text)}
+    assert types == {
+        tap.name: "application/octet-stream",
+        clip.name: "video/quicktime",
+        song.name: "audio/x-flac",
+        pixmap.name: "application/octet-stream",
+    }
+
+
 def test_the_desktop_chat_shows_linked_files_under_rems_message(api, tmp_path: Path):
     request, service = api
     shot = _file(tmp_path / "shots" / "home.png", b"png")

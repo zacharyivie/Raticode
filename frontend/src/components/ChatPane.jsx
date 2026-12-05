@@ -1,13 +1,14 @@
 // Rem's chat pane: the thread list, the open conversation and its composer.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronDown, FolderOpen, GitBranch, History, Info, Loader2, Paperclip, Plus, Search } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, FolderOpen, GitBranch, History, Info, Loader2, MessagesSquare, Paperclip, Plus, Search } from "lucide-react";
 import { apiUrl } from "../lib/api.js";
 import { askRemWebPageAttachment } from "../lib/browserAskRem.js";
 import { CHAT_IMAGE_WARNING_MS, chatMessageForRequest, clipboardAttachmentFiles, isChatImage, largePasteFile, providerSupportsChatImages, readChatAttachments, transferContainsFiles, uploadChatAttachments } from "../lib/chatAttachments.js";
 import { deleteChatDraft, getChatDraft, setChatDraft, threadDraftKey } from "../lib/chatDrafts.js";
 import { notifyThreadTurn } from "../lib/backgroundNotices.js";
-import { archiveThreadFromStorage, buildChatItems, bumpChatThread, chatStorageKeyFor, chatStreamRequestBody, chatThreadIndex, chatWorkflowContextForThread, deleteStoredChatThread, formatThreadDate, isThoughtGroupExpanded, loadAllChatThreads, loadChatMessages, loadChatThread, parseChatStreamEvent, permanentDeleteMessage, persistChatThreads, purgeThreadFromArchive, removeTrailingDuplicateOutputThought, scopeChatThreadToProject, threadReadPatch, threadTitleFromMessage, uniqueClientId, withLiveReply } from "../lib/chatThreads.js";
+import { archiveThreadFromStorage, buildChatItems, bumpChatThread, chatStorageKeyFor, chatStreamRequestBody, chatThreadIndex, chatWorkflowContextForThread, deleteStoredChatThread, formatThreadDate, isThoughtGroupExpanded, loadAllChatThreads, loadChatMessages, loadChatThread, parseChatStreamEvent, permanentDeleteMessage, persistChatThreads, purgeThreadFromArchive, scopeChatThreadToProject, threadReadPatch, threadTitleFromMessage, uniqueClientId, withLiveReply } from "../lib/chatThreads.js";
 import { fetchChatTurn } from "../lib/chatTransport.js";
+import { handleChatTurnEvent, withAssistantMessage } from "../lib/chatTurnEvents.js";
 import { ndjsonBatches } from "../lib/ndjson.js";
 import { generateConventionalCommit } from "../lib/commitMessage.js";
 import { createConversationCache } from "../lib/conversationCache.js";
@@ -27,7 +28,7 @@ import { accountChangeWarning, accountMenu, accountSwitchLabel, DEFAULT_SIGN_IN,
 import { archiveRetentionDays, cachedThreadScopes, expiredArchivedThreads, organizeThreads } from "../lib/threadActivity.js";
 import { threadActionPatch } from "../lib/threadSelection.js";
 import { signInProviderAccount, useProviderAccountList } from "../lib/useProviderAccountList.js";
-import { pathValue, pathWithin, samePath, uniquePaths } from "../lib/workspacePaths.js";
+import { pathValue, pathWithin, samePath } from "../lib/workspacePaths.js";
 import ChatComposer from "./ChatComposer.jsx";
 import { ForkableMessage, ThoughtGroup } from "./ChatMessages.jsx";
 import { useConfirm } from "./ConfirmDialog.jsx";
@@ -52,7 +53,7 @@ function notifyDeviceTurn(metadata, ended) {
 
 export function ChatPane({
   onShowRem,
-  swarmProjectPaths = [],
+  onShowConversations,
   activeWorkflowId,
   activeProjectRoot,
   assistantDefaults = {},
@@ -202,7 +203,7 @@ export function ChatPane({
   useEffect(() => { persistChatThreads(threads); }, [threads]);
   useEffect(() => {
     const receive = ({ detail }) => {
-      const { messages, running, activeTurn, completed } = detail;
+      const { messages, running, activeTurn, completed, replaceFrom } = detail;
       let { metadata } = detail;
       if (remThreadWasCleared(metadata.id)) return;
       if (!chatAbortControllersRef.current[metadata.id] && typeof running === "boolean") {
@@ -227,6 +228,7 @@ export function ChatPane({
         setProviderId(metadata.provider || "codex");
         setModel(metadata.model || "");
       }
+      if (replaceFrom) conversationCacheRef.current.cut(metadata.id, replaceFrom);
       if (messages.length) conversationCacheRef.current.hydrate(metadata.id, messages, { recent: true, device: true, authoritative: Boolean(metadata.managedRunId) });
       if (!chatAbortControllersRef.current[metadata.id] && typeof running === "boolean") {
         if (activeTurn && (!activeChatTurnsRef.current[metadata.id] || activeChatTurnsRef.current[metadata.id].remote)) activeChatTurnsRef.current[metadata.id] = { turnId: activeTurn, ready: true, remote: true };
@@ -851,7 +853,6 @@ export function ChatPane({
     if (originalMessage) setExpandedThoughtGroups({});
     if (!options.background) setBackgroundChatAnnouncement("");
     setChatAnnouncementByThread((current) => ({ ...current, [targetThreadId]: "" }));
-    let contextBoundaryId = userMessage.id;
     const thoughtGroupId = uniqueClientId();
     // Web pages Rem reads become source cards under its reply.
     const sourceTools = import("../lib/chatSources.js").catch(() => null);
@@ -863,33 +864,23 @@ export function ChatPane({
       }));
     }
     let turnSummaryReceived = false;
-    let resumeAvailable = false;
     // "done" or "failed" once the turn ends; a stopped turn stays "".
     let turnOutcome = "";
     function appendAssistantMessage(body, kind = "final", extra = {}) {
       if (deletedChatThreadIdsRef.current.has(targetThreadId)) return;
-      const assistantMessageId = uniqueClientId();
-      updateThreadMessages(targetThreadId, (current) => {
-        const previous = current.at(-1);
-        if (kind === "thought" && extra.deltaStreamId &&
-            previous?.kind === "thought" && previous.groupId === extra.groupId &&
-            previous.deltaStreamId === extra.deltaStreamId) {
-          return [...current.slice(0, -1), { ...previous, body: previous.body + body }];
-        }
-        const currentMessages = kind === "final"
-          ? removeTrailingDuplicateOutputThought(current, body, thoughtGroupId)
-          : current;
-        return [
-          ...currentMessages,
-          {
-            id: assistantMessageId,
-            role: "assistant",
-            kind,
-            body,
-            ...extra,
-          },
-        ];
-      });
+      const message = { id: uniqueClientId(), role: "assistant", kind, body, ...extra };
+      updateThreadMessages(targetThreadId, current => withAssistantMessage(current, message, thoughtGroupId));
+    }
+
+    // A stopped or failed turn still gets a summary when no event sent one.
+    function endTurnWithoutResult() {
+      if (!turnSummaryReceived) appendTurnSummary({ completedAt: new Date().toISOString(), durationMs: Date.now() - clientTurnStartedAt });
+    }
+    function setTurnIdle(hasNewResponse = false) {
+      setChatStateByThread(current => ({
+        ...current,
+        [targetThreadId]: { sending: false, error: chatStorageErrorsRef.current[targetThreadId] || "", hasNewResponse },
+      }));
     }
 
     function appendTurnSummary(event) {
@@ -904,13 +895,26 @@ export function ChatPane({
     }
 
     const abortController = new AbortController();
-    const activeTurn = { turnId: uniqueClientId(), generation: 0, ready: false };
+    const activeTurn = {
+      turnId: uniqueClientId(), generation: 0, ready: false,
+      finalReceived: false, resumeAvailable: false, contextBoundaryId: userMessage.id,
+    };
+    const turnEvents = {
+      threadId: targetThreadId, selection, thoughtGroupId, turnSummaryId, startedAt: clientTurnStartedAt, newId: uniqueClientId,
+      appendAssistantMessage, appendTurnSummary, attachTurnSources, setThreads,
+      updateThreadMessages: update => updateThreadMessages(targetThreadId, update),
+      setLiveTurn: update => setLiveTurnByThread(current => ({ ...current, [targetThreadId]: update(current[targetThreadId]) })),
+      setAnnouncement: text => setChatAnnouncementByThread(current => ({ ...current, [targetThreadId]: text })),
+      scopeThread: (thread, root, name) => scopeChatThreadToProject(thread, root, workflows, null, name),
+      spawnThread: event => remContextActionsRef.current.spawnThread(event, targetThread),
+      checkpoint: (transcript, boundaryId) => void repository.checkpoint(targetThreadId, transcript, boundaryId)
+        .catch(error => reportStorageFailure(targetThreadId, error)),
+      recordSteering: receipt => recordSteering(targetThreadId, receipt),
+      stopAssistant: () => stopAssistant(targetThreadId),
+    };
     activeChatTurnsRef.current[targetThreadId] = activeTurn;
     chatAbortControllersRef.current[targetThreadId] = abortController;
     try {
-      if (assistantDefaults.swarmAccessEnabled !== false && workflowContext.projectRoot) {
-        await window.goferDesktop?.workspace?.trustProjectRoot?.(workflowContext.projectRoot);
-      }
       if (memorySettings.secondBrainEnabled) await window.goferDesktop?.workspace?.trustProjectRoot?.(memorySettings.secondBrainRoot);
       const requestMessages = await repository.context(targetThreadId, nextMessages, Boolean(originalMessage));
       if (activeTurn.stopRequested) throw new DOMException("Rem stopped", "AbortError");
@@ -946,16 +950,6 @@ export function ChatPane({
           workflow: {
             ...workflowContext,
             remThreads: { global: targetThread.scopeMode === "global", projects: threadProjects, spawned: Boolean(targetThread.parentThreadId) },
-            remSwarmAccess: {
-              enabled: assistantDefaults.swarmAccessEnabled !== false,
-              grantId: window.goferDesktop?.workspace?.pathGrantForApi?.(workflowContext.projectRoot),
-              ...(assistantDefaults.swarmAccessEnabled !== false ? {
-                workspaceGrants: Object.fromEntries(uniquePaths(swarmProjectPaths).flatMap(path => {
-                  const grant = window.goferDesktop?.workspace?.pathGrantForApi?.(path);
-                  return grant ? [[path, grant]] : [];
-                })),
-              } : {}),
-            },
             remReportTheme: reportThemeContext(memorySettings),
             remSecondBrain: selectedBrainConfig,
             remResources: turnResources,
@@ -975,184 +969,40 @@ export function ChatPane({
         throw new Error("Chat API did not provide a response stream");
       }
 
-      let finalReceived = false;
       const reader = response.body.getReader();
-
-      for await (const lines of ndjsonBatches(reader)) {
+      for await (const batch of ndjsonBatches(reader)) {
         conversationCacheRef.current.batch(() => {
-          for (const line of lines) {
-            const event = parseChatStreamEvent(line);
-            if (!event) continue;
-            if (event.turnId && event.turnId !== activeTurn.turnId) continue;
-            if (event.type === "turn") {
-              if (event.generation < activeTurn.generation) continue;
-              activeTurn.generation = event.generation;
-              activeTurn.ready = true;
-              if (activeTurn.stopRequested) void stopAssistant(targetThreadId);
-              continue;
-            }
-            if (event.type === "steering") {
-              recordSteering(targetThreadId, event.receipt);
-              continue;
-            }
-            if (event.generation != null && event.generation !== activeTurn.generation) continue;
-            if (event.type === "interrupted") {
-              activeTurn.generation += 1;
-              const transcript = Array.isArray(event.messages) ? event.messages : [];
-              const start = transcript.findLastIndex(message => message.role === "system");
-              const additions = transcript.slice(start < 0 ? transcript.length : start)
-                .map(message => ({ ...message, id: uniqueClientId(), kind: message.role === "system" ? "continuation-context" : undefined,
-                  ...(message.role === "user" ? { remModelSelection: selection } : {}),
-                }));
-              if (event.partial?.changes) appendAssistantMessage("", "turn-summary", {
-                changes: event.partial.changes, completedAt: event.partial.completedAt, durationMs: event.partial.durationMs,
-              });
-              if (additions.length) {
-                updateThreadMessages(targetThreadId, current => [...current, ...additions]);
-                contextBoundaryId = additions.at(-1).id;
-                void repository.checkpoint(targetThreadId, transcript, contextBoundaryId)
-                  .catch(error => reportStorageFailure(targetThreadId, error));
-              }
-              continue;
-            }
-            if (event.type === "stopped") throw new DOMException("Rem stopped", "AbortError");
-
-            if (event.type === "project-scope") {
-              setThreads(current => current.map(thread => thread.id === targetThreadId
-                ? scopeChatThreadToProject(thread, event.projectRoot, workflows, null, event.projectName) : thread));
-              continue;
-            }
-            if (event.type === "new-thread") {
-              remContextActionsRef.current.spawnThread(event, targetThread);
-              continue;
-            }
-            if (event.type === "thought") {
-              const deltaStreamId = typeof event.deltaStreamId === "string" ? event.deltaStreamId : "";
-              const thought = deltaStreamId ? String(event.text ?? "") : String(event.text ?? "").trim();
-              if (!thought) continue;
-              appendAssistantMessage(thought, "thought", {
-                groupId: thoughtGroupId,
-                deltaStreamId: deltaStreamId || undefined,
-                trace: event.trace && typeof event.trace === "object" ? event.trace : undefined,
-            });
-          } else if (event.type === "recovery") {
-            const body = event.partial?.body ?? "";
-            if (body.trim()) appendAssistantMessage(body, "final", { interrupted: true });
-            if (event.partial?.changes) appendAssistantMessage("", "turn-summary", {
-              id: uniqueClientId(), changes: event.partial.changes,
-              completedAt: event.partial.completedAt, durationMs: event.partial.durationMs,
-            });
-            appendAssistantMessage(event.message || "Rem is resuming the interrupted response.", "system", { role: "system" });
-            setChatAnnouncementByThread(current => ({ ...current, [targetThreadId]: event.message }));
-          } else if (event.type === "compaction") {
-            const compactedMessages = Array.isArray(event.messages)
-              ? event.messages
-              : null;
-            if (compactedMessages) {
-              void repository.checkpoint(targetThreadId, compactedMessages, contextBoundaryId)
-                .catch(error => reportStorageFailure(targetThreadId, error));
-              appendAssistantMessage(event.message || "Rem context compacted. Earlier messages are saved.", "system", { role: "system" });
-            } else {
-              appendAssistantMessage(
-                event.message || "Compacting Rem context",
-                "system",
-                { role: "system" },
-              );
-            }
-          } else if (event.type === "final") {
-            finalReceived = true;
-            const body = event.message?.body ?? "";
-            if (body.trim()) {
-              appendAssistantMessage(body, "final");
-              attachTurnSources(body);
-            }
-            appendTurnSummary(event);
-            setLiveTurnByThread((current) => ({ ...current, [targetThreadId]: null }));
-          } else if (event.type === "changes") {
-            setLiveTurnByThread((current) => ({
-              ...current,
-              [targetThreadId]: {
-                ...(current[targetThreadId] ?? {}),
-                id: turnSummaryId,
-                role: "assistant",
-                kind: "turn-summary",
-                running: true,
-                startedAt: current[targetThreadId]?.startedAt ?? clientTurnStartedAt,
-                changes: event.changes,
-              },
-            }));
-          } else if (event.type === "error") {
-            resumeAvailable = event.resumeAvailable === true;
-            const body = event.message?.body ?? "";
-            if (body.trim()) appendAssistantMessage(body, "final", { interrupted: true });
-            appendTurnSummary(event);
-            setLiveTurnByThread((current) => ({ ...current, [targetThreadId]: null }));
-            throw new Error(event.error || "Rem failed");
-          }
-        }
+          for (const line of batch) handleChatTurnEvent(parseChatStreamEvent(line), activeTurn, turnEvents);
         });
       }
 
-      if (!finalReceived) {
+      if (!activeTurn.finalReceived) {
         throw new Error("Rem stream ended without a final response");
       }
       if (deletedChatThreadIdsRef.current.has(targetThreadId)) return;
       turnOutcome = "done";
-      setChatStateByThread((current) => ({
-        ...current,
-        [targetThreadId]: {
-          sending: false,
-          error: chatStorageErrorsRef.current[targetThreadId] || "",
-          hasNewResponse: activeThreadIdRef.current !== targetThreadId,
-        },
-      }));
+      setTurnIdle(activeThreadIdRef.current !== targetThreadId);
       if (activeThreadIdRef.current !== targetThreadId) {
         setBackgroundChatAnnouncement(`Rem response complete in ${targetThreadTitle}.`);
       }
-      setChatAnnouncementByThread((current) => ({
-        ...current,
-        [targetThreadId]: "Rem response complete.",
-      }));
+      turnEvents.setAnnouncement("Rem response complete.");
       void onResponseComplete?.(workflowContext.projectRoot);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         if (deletedChatThreadIdsRef.current.has(targetThreadId)) return;
         appendAssistantMessage("Rem stopped.", "final");
-        if (!turnSummaryReceived) {
-          appendTurnSummary({
-            completedAt: new Date().toISOString(),
-            durationMs: Date.now() - clientTurnStartedAt,
-          });
-        }
-        setChatStateByThread((current) => ({
-          ...current,
-          [targetThreadId]: { sending: false, error: chatStorageErrorsRef.current[targetThreadId] || "", hasNewResponse: false },
-        }));
+        endTurnWithoutResult();
+        setTurnIdle();
         setLiveTurnByThread((current) => ({ ...current, [targetThreadId]: null }));
-        setChatAnnouncementByThread((current) => ({
-          ...current,
-          [targetThreadId]: "Rem stopped.",
-        }));
+        turnEvents.setAnnouncement("Rem stopped.");
         return;
       }
       if (deletedChatThreadIdsRef.current.has(targetThreadId)) return;
       turnOutcome = "failed";
       setLiveTurnByThread((current) => ({ ...current, [targetThreadId]: null }));
-      if (!turnSummaryReceived) {
-        appendTurnSummary({
-          completedAt: new Date().toISOString(),
-          durationMs: Date.now() - clientTurnStartedAt,
-        });
-      }
-      appendAssistantMessage(error instanceof Error ? error.message : "Unable to send message", "error", { role: "system", resumeAvailable });
-      setChatStateByThread((current) => ({
-        ...current,
-        [targetThreadId]: {
-          sending: false,
-          hasNewResponse: false,
-          error: chatStorageErrorsRef.current[targetThreadId] || "",
-        },
-      }));
+      endTurnWithoutResult();
+      appendAssistantMessage(error instanceof Error ? error.message : "Unable to send message", "error", { role: "system", resumeAvailable: activeTurn.resumeAvailable });
+      setTurnIdle();
     } finally {
       if (chatAbortControllersRef.current[targetThreadId] === abortController) {
         if (!deletedChatThreadIdsRef.current.has(targetThreadId)) {
@@ -1848,6 +1698,17 @@ export function ChatPane({
       />
       <div className="flex h-[54px] shrink-0 items-center justify-between border-b border-line px-3.5">
         <div className="flex min-w-0 items-center gap-1 text-xs font-semibold text-muted">
+          {onShowConversations ? (
+            <button
+              aria-label="Show conversations"
+              className="studio-icon-button -ml-1 grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted transition hover:bg-slate-100 hover:text-ink"
+              title="Show conversations"
+              type="button"
+              onClick={onShowConversations}
+            >
+              <MessagesSquare aria-hidden="true" size={16} />
+            </button>
+          ) : null}
           {onShowRem ? (
             <button
               aria-label="Back to Rem"
@@ -2240,7 +2101,7 @@ function ThreadRenameDialog({ thread, onClose, onRename }) {
       />
       <div className="mt-4 flex justify-end gap-2">
         <button type="button" className="h-9 rounded-lg border border-line px-3 text-sm hover:bg-slate-50" onClick={onClose}>Cancel</button>
-        <button type="submit" disabled={!name.trim()} className="h-9 rounded-lg bg-brand px-3 text-sm font-medium text-white disabled:opacity-60">Save</button>
+        <button type="submit" disabled={!name.trim()} className="h-9 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand disabled:opacity-60">Save</button>
       </div>
     </form>
   </Dialog>;

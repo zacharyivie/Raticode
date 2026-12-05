@@ -9,12 +9,21 @@ PASS or FAIL line for each, then the output of any check that failed:
 - ``ruff check src tests``
 - ``mypy src tests``
 - the repository-wide test files in ``REPO_WIDE_TESTS``
-- tests of changed modules: the test files under ``tests/`` that import a
-  ``src/gofer/**/*.py`` module ``git diff --name-only <base>...HEAD`` lists, as
-  ``import gofer.a.b``, ``from gofer.a.b import ...`` or ``from gofer.a import b``,
-  less the files ``REPO_WIDE_TESTS`` already runs. It prints SKIP when no such module
-  changed or no test imports one, and when more than ``MAX_CHANGED_MODULE_TESTS``
-  files match: run the full suite then.
+- tests of changed modules, from the files ``git diff --name-only <base>...HEAD``
+  lists, less the files ``REPO_WIDE_TESTS`` already runs:
+
+  - the test files under ``tests/`` that import a changed ``src/gofer/**/*.py``
+    module, as ``import gofer.a.b``, ``from gofer.a.b import ...`` or
+    ``from gofer.a import b``
+  - every changed ``tests/**/test_*.py`` file that still exists
+  - the test files under ``tests/`` that import a changed ``tests/helpers`` module
+    the same ways (``from tests.helpers.brain_library import ...``) or name its file,
+    as tests that run a helper as a script do
+
+  It prints SKIP when none of those changed or no test imports one, and tells you to
+  run the full suite instead when more than ``MAX_CHANGED_MODULE_TESTS`` files match
+  or the branch changes a file every test loads: a ``conftest.py``,
+  ``tests/helpers/__init__.py`` or a helper a ``conftest.py`` loads as a plugin.
 - ``scripts/check-website-docs.py``
 - ``scripts/check-commit-messages.py``: no commit message credits an AI tool
 - ``scripts/check-dead-code.py``: no function, class, constant, export, frontend module,
@@ -26,6 +35,23 @@ PASS or FAIL line for each, then the output of any check that failed:
   file under ``frontend/``. Otherwise it prints SKIP and says no frontend files changed.
   It fails when ``frontend/node_modules`` is missing: run ``npm ci`` in ``frontend/``
   (or link the main checkout's ``node_modules`` into a worktree) first.
+- frontend tests of changed files, in ``frontend/`` with the flags of
+  ``npm run test:serial`` plus ``--test-force-exit``, so a test that leaves a handle
+  open can't hang the run:
+
+  - every changed ``frontend/src/**/*.test.mjs`` and ``frontend/electron/**/*.test.cjs``
+    file that still exists
+  - the test files among those whose relative ``require()`` or ``import`` specifier
+    names a changed file under ``frontend/src`` or ``frontend/electron`` (direct
+    importers only)
+
+  The files in the ``SEPARATE`` list of ``frontend/electron/tests/run-tests.cjs``
+  drive real Firefox, Chrome and Edge, Xvfb or git, so they are left out and named in
+  a SKIP line that says to run ``npm test``. It prints SKIP when nothing matches, and
+  tells you to run the full suite instead when more than ``MAX_FRONTEND_TESTS`` files
+  match. It uses the Node version in ``.nvmrc`` when nvm has it installed, else
+  ``node`` from ``PATH``, and fails like the frontend lint when ``frontend/node_modules``
+  is missing.
 
 It doesn't replace the full suite, which is still the rule for changes to shared
 workflow execution, scheduling or CLI behavior. ``tests/unit/test_check_dev.py``
@@ -50,6 +76,8 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import posixpath
+import re
 import subprocess
 import sys
 import time
@@ -79,7 +107,19 @@ REPO_WIDE_TESTS = (
     "tests/unit/test_check_dev.py",
     # Seeded mutants of every *.rattish file in the repository (about 3 s).
     "tests/unit/test_rattish_fuzz.py",
+    # Scans every file in tests/unit for copies of the shared helpers (about 3 s).
+    "tests/unit/test_shared_test_helpers.py",
     "tests/unit/test_cli_client.py::test_no_command_accepts_a_credential_on_the_command_line",
+    # Scans every module in src/gofer for provider groups typed out beside provider_groups.
+    "tests/unit/test_provider_groups.py::test_no_provider_group_is_typed_out_beside_provider_groups",
+    # These walk every module in src/gofer, so no single change imports them: whole-file
+    # writes, data folder names, the one git runner, the retired TOML engine's modules and
+    # SQLite connections that close.
+    "tests/unit/test_file_writes_guard.py",
+    "tests/unit/test_data_folders.py",
+    "tests/unit/test_git_repository_programs.py::test_backend_git_commands_all_go_through_the_one_runner",
+    "tests/unit/test_legacy_import_boundary.py",
+    "tests/unit/test_sqlite_connections_close.py",
 )
 
 PYTEST_WORKERS = "4"
@@ -89,8 +129,11 @@ FAILED_OUTPUT_LINES = 80
 SKIPPED = "Skipped: "
 FRONTEND = "frontend"
 FRONTEND_LINT = ["npm", "run", "lint"]
+NO_NODE_MODULES = f"{FRONTEND}/node_modules is missing: run npm ci in {FRONTEND} first."
 SOURCE_PACKAGE = Path("src")
 TESTS = "tests"
+TEST_HELPERS = Path(TESTS, "helpers")
+CONFTEST = "conftest.py"
 CHANGED_MODULE_TESTS = "tests of changed modules"
 # More test files than this is a change wide enough for the full suite.
 MAX_CHANGED_MODULE_TESTS = 150
@@ -98,6 +141,31 @@ FULL_SUITE_RULE = (
     'run the full suite instead (AGENTS.md, "Before landing on `dev`": '
     '"It doesn\'t replace the full suite").'
 )
+FRONTEND_TESTS = "frontend tests of changed files"
+MAX_FRONTEND_TESTS = 60
+# The test files `npm test` runs in their own processes, in frontend/.
+FRONTEND_TEST_RUNNER = Path(FRONTEND, "electron/tests/run-tests.cjs")
+# `npm run test:serial`'s flags, plus a force exit so an open handle can't hang it.
+FRONTEND_TEST_ARGS = [
+    "--require",
+    "./electron/tests/test-tmp.cjs",
+    "--test",
+    "--experimental-test-isolation=none",
+    "--test-reporter=spec",
+    "--test-force-exit",
+]
+# Where frontend test files live, with their name ending, relative to the checkout.
+FRONTEND_TEST_FOLDERS = (
+    (Path(FRONTEND, "src"), ".test.mjs"),
+    (Path(FRONTEND, "electron"), ".test.cjs"),
+)
+# A relative module specifier: require("./x"), import x from "../x", import("./x"),
+# import "./x" and export ... from "./x".
+FRONTEND_SPECIFIER = re.compile(
+    r"""(?:\brequire\s*\(\s*|\bimport\s*\(\s*|\bfrom\s*|\bimport\s*)(['"`])(\.\.?/[^'"`\n]+)\1"""
+)
+# The endings Node tries for an extensionless require().
+FRONTEND_EXTENSIONS = ("", ".js", ".cjs", ".mjs", ".jsx", ".json", "/index.js")
 
 
 @dataclass(frozen=True)
@@ -108,6 +176,8 @@ class Check:
     folder: str = "."
     # Set when the result is known without running the command: (passed, output).
     outcome: tuple[bool, str] | None = None
+    # What a check that still runs leaves out and why, printed as a "Skipped: " line.
+    left_out: str | None = None
 
 
 @dataclass(frozen=True)
@@ -232,9 +302,116 @@ def frontend_lint_check(root: Path, base: str) -> Check:
         skipped = f"{SKIPPED}no frontend files changed since {base}."
         return Check(name, FRONTEND_LINT, FRONTEND, outcome=(True, skipped))
     if not (root / FRONTEND / "node_modules").is_dir():
-        missing = f"{FRONTEND}/node_modules is missing: run npm ci in {FRONTEND} first."
-        return Check(name, FRONTEND_LINT, FRONTEND, outcome=(False, missing))
+        return Check(name, FRONTEND_LINT, FRONTEND, outcome=(False, NO_NODE_MODULES))
     return Check(name, FRONTEND_LINT, FRONTEND)
+
+
+def find_node(root: Path, env: dict[str, str] | None = None) -> str:
+    """nvm's node for the version in ``.nvmrc`` when it's installed, else ``node``."""
+    env = os.environ if env is None else env
+    try:
+        version = (root / ".nvmrc").read_text(encoding="utf-8").strip().removeprefix("v")
+    except OSError:
+        return "node"
+    nvm = Path(env.get("NVM_DIR") or Path(env.get("HOME", "~"), ".nvm")).expanduser()
+    node = nvm / "versions/node" / f"v{version}" / "bin/node"
+    return str(node) if version and node.is_file() else "node"
+
+
+def separate_frontend_tests(root: Path) -> list[str]:
+    """The ``SEPARATE`` list of run-tests.cjs, relative to frontend/."""
+    source = (root / FRONTEND_TEST_RUNNER).read_text(encoding="utf-8")
+    block = re.search(r"^const SEPARATE = \[(.*?)^\];", source, re.MULTILINE | re.DOTALL)
+    if block is None:
+        return []
+    entries = (line.split("//", 1)[0] for line in block.group(1).splitlines())
+    return [found for line in entries for found in re.findall(r"""["']([^"']+)["']""", line)]
+
+
+def is_frontend_test_file(path: str) -> bool:
+    """Whether ``path`` is a ``frontend/src/**/*.test.mjs`` or
+    ``frontend/electron/**/*.test.cjs`` file."""
+    file = Path(path)
+    return "node_modules" not in file.parts and any(
+        file.is_relative_to(folder) and file.name.endswith(ending)
+        for folder, ending in FRONTEND_TEST_FOLDERS
+    )
+
+
+def frontend_imports(test_file: str, source: str) -> set[str]:
+    """The checkout paths ``source``'s relative specifiers could name, each with the
+    endings Node tries."""
+    folder = posixpath.dirname(test_file)
+    named = set()
+    for match in FRONTEND_SPECIFIER.finditer(source):
+        target = posixpath.normpath(posixpath.join(folder, match.group(2).split("?", 1)[0]))
+        named.update(target + ending for ending in FRONTEND_EXTENSIONS)
+    return named
+
+
+def frontend_tests_importing(root: Path, modules: set[str]) -> list[str]:
+    """Frontend test files that import one of ``modules`` (checkout paths) directly."""
+    found = []
+    for folder, ending in FRONTEND_TEST_FOLDERS:
+        for path in sorted((root / folder).rglob(f"*{ending}")):
+            test_file = path.relative_to(root).as_posix()
+            if not is_frontend_test_file(test_file):
+                continue
+            source = path.read_text(encoding="utf-8", errors="replace")
+            if frontend_imports(test_file, source) & modules:
+                found.append(test_file)
+    return found
+
+
+def frontend_tests_check(root: Path, base: str, node: str = "node") -> Check:
+    """``node --test`` in frontend/ on the changed frontend test files and the test
+    files that import a changed frontend module, less run-tests.cjs's SEPARATE list."""
+    name = FRONTEND_TESTS
+    not_run = [node, *FRONTEND_TEST_ARGS]
+    try:
+        files = changed_files(root, base)
+    except (OSError, RuntimeError) as error:
+        message = f"Couldn't list the files changed since {base}: {error}"
+        return Check(name, not_run, FRONTEND, outcome=(False, message))
+    sources = (f"{FRONTEND}/src/", f"{FRONTEND}/electron/")
+    modules = {file for file in files if file.startswith(sources)}
+    if not modules:
+        skipped = f"{SKIPPED}no frontend/src or frontend/electron file changed since {base}."
+        return Check(name, not_run, FRONTEND, outcome=(True, skipped))
+    if not (root / FRONTEND / "node_modules").is_dir():
+        return Check(name, not_run, FRONTEND, outcome=(False, NO_NODE_MODULES))
+    try:
+        separate = separate_frontend_tests(root)
+    except OSError as error:
+        message = f"Couldn't read the SEPARATE list in {FRONTEND_TEST_RUNNER}: {error}"
+        return Check(name, not_run, FRONTEND, outcome=(False, message))
+    if not separate:
+        message = f"Found no SEPARATE list in {FRONTEND_TEST_RUNNER}; update check-dev.py."
+        return Check(name, not_run, FRONTEND, outcome=(False, message))
+    changed_tests = {
+        file for file in modules if is_frontend_test_file(file) and (root / file).is_file()
+    }
+    selected = changed_tests.union(frontend_tests_importing(root, modules))
+    in_frontend = sorted(Path(file).relative_to(FRONTEND).as_posix() for file in selected)
+    left_out = [file for file in in_frontend if file in separate]
+    tests = [file for file in in_frontend if file not in separate]
+    note = None
+    if left_out:
+        note = (
+            f"{', '.join(left_out)} run real browsers, Xvfb or git in their own process "
+            f"(SEPARATE in {FRONTEND_TEST_RUNNER.name}): run npm test in {FRONTEND} for them."
+        )
+    if not tests:
+        skipped = note or "no frontend test file changed or imports a changed frontend module."
+        return Check(name, not_run, FRONTEND, outcome=(True, f"{SKIPPED}{skipped}"))
+    command = [*not_run, *tests]
+    if len(tests) > MAX_FRONTEND_TESTS:
+        skipped = (
+            f"{SKIPPED}{len(tests)} frontend test files changed or import a changed module, "
+            f"more than {MAX_FRONTEND_TESTS}: {FULL_SUITE_RULE}"
+        )
+        return Check(name, command, FRONTEND, outcome=(True, skipped))
+    return Check(name, command, FRONTEND, left_out=note)
 
 
 def module_name(path: str) -> str | None:
@@ -246,6 +423,20 @@ def module_name(path: str) -> str | None:
     if parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
+
+
+def helper_module(path: str) -> str | None:
+    """``tests.helpers.x`` for ``tests/helpers/x.py``; None for its ``__init__.py``."""
+    file = Path(path)
+    if file.suffix != ".py" or file.parent != TEST_HELPERS or file.stem == "__init__":
+        return None
+    return f"{TESTS}.helpers.{file.stem}"
+
+
+def is_test_file(path: str) -> bool:
+    """Whether ``path`` is a ``tests/**/test_*.py`` file."""
+    file = Path(path)
+    return file.parts[0] == TESTS and file.name.startswith("test_") and file.suffix == ".py"
 
 
 def _imports_any(source: str, modules: set[str]) -> bool:
@@ -266,41 +457,93 @@ def _imports_any(source: str, modules: set[str]) -> bool:
     return False
 
 
-def tests_importing(root: Path, modules: set[str]) -> list[str]:
-    """Test files under ``tests/`` that import one of ``modules``, relative to ``root``."""
+def tests_importing(
+    root: Path, modules: set[str], file_names: frozenset[str] = frozenset()
+) -> list[str]:
+    """Test files under ``tests/`` that import one of ``modules`` or name one of
+    ``file_names``, relative to ``root``."""
     leaves = {module.rsplit(".", 1)[-1] for module in modules}
     found = []
     for path in sorted((root / TESTS).rglob("test_*.py")):
         source = path.read_text(encoding="utf-8", errors="replace")
         # Every form names the module's last part, so most files skip the parse.
-        if any(leaf in source for leaf in leaves) and _imports_any(source, modules):
+        imports = any(leaf in source for leaf in leaves) and _imports_any(source, modules)
+        if imports or any(file_name in source for file_name in file_names):
             found.append(path.relative_to(root).as_posix())
     return found
+
+
+def loaded_by_every_test(root: Path, files: Sequence[str], helpers: dict[str, str]) -> list[str]:
+    """The changed ``files`` that every test below them loads.
+
+    That is each ``conftest.py``, ``tests/helpers/__init__.py`` and each changed helper
+    (``helpers`` maps its module to its file) that a ``conftest.py`` imports or loads
+    as a plugin.
+    """
+    wide = [
+        file
+        for file in files
+        if Path(file).name == CONFTEST or Path(file) == TEST_HELPERS / "__init__.py"
+    ]
+    conftests = [
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in sorted((root / TESTS).rglob(CONFTEST))
+    ]
+    for module, file in helpers.items():
+        if any(_imports_any(source, {module}) for source in conftests) or any(
+            module in _string_constants(source) for source in conftests
+        ):
+            wide.append(file)
+    return wide
+
+
+def _string_constants(source: str) -> set[str]:
+    """The string literals in ``source``, such as the entries of ``pytest_plugins``."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    return {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
 
 
 def changed_module_tests_check(
     root: Path, base: str, python: str, *, parallel_tests: bool
 ) -> Check:
-    """pytest on the test files that import a ``src/gofer`` module the branch changes."""
+    """pytest on the changed test files and the test files that import a changed
+    ``src/gofer`` module or ``tests/helpers`` module."""
     name = CHANGED_MODULE_TESTS
+    not_run = [python, "-m", "pytest"]
     try:
         files = changed_files(root, base)
     except (OSError, RuntimeError) as error:
         message = f"Couldn't list the files changed since {base}: {error}"
-        return Check(name, [python, "-m", "pytest"], outcome=(False, message))
-    modules = {module for file in files if (module := module_name(file))}
-    if not modules:
-        skipped = f"{SKIPPED}no src/gofer Python files changed since {base}."
-        return Check(name, [python, "-m", "pytest"], outcome=(True, skipped))
+        return Check(name, not_run, outcome=(False, message))
+    helpers = {module: file for file in files if (module := helper_module(file))}
+    if wide := loaded_by_every_test(root, files, helpers):
+        skipped = f"{SKIPPED}{', '.join(wide)} changed, which every test loads: {FULL_SUITE_RULE}"
+        return Check(name, not_run, outcome=(True, skipped))
+    modules = {module for file in files if (module := module_name(file))} | set(helpers)
+    changed_tests = {file for file in files if is_test_file(file) and (root / file).is_file()}
+    if not modules and not changed_tests:
+        skipped = f"{SKIPPED}no src/gofer module, test file or test helper changed since {base}."
+        return Check(name, not_run, outcome=(True, skipped))
+    helper_files = frozenset(Path(file).name for file in helpers.values())
     already_run = {entry for entry in REPO_WIDE_TESTS if "::" not in entry}
-    tests = [test for test in tests_importing(root, modules) if test not in already_run]
+    selected = changed_tests.union(tests_importing(root, modules, helper_files))
+    tests = sorted(selected - already_run)
     if not tests:
-        skipped = f"{SKIPPED}no test file outside REPO_WIDE_TESTS imports a changed module."
-        return Check(name, [python, "-m", "pytest"], outcome=(True, skipped))
+        skipped = (
+            f"{SKIPPED}no test file outside REPO_WIDE_TESTS changed or imports a changed module."
+        )
+        return Check(name, not_run, outcome=(True, skipped))
     command = pytest_command(python, tests, parallel_tests=parallel_tests)
     if len(tests) > MAX_CHANGED_MODULE_TESTS:
         skipped = (
-            f"{SKIPPED}{len(tests)} test files import the changed modules, more than "
+            f"{SKIPPED}{len(tests)} test files changed or import a changed module, more than "
             f"{MAX_CHANGED_MODULE_TESTS}: {FULL_SUITE_RULE}"
         )
         return Check(name, command, outcome=(True, skipped))
@@ -369,6 +612,8 @@ def run_all(
     for result in results:
         if result.skip_reason:
             write(f"{result.check.name}: {result.skip_reason}")
+        if result.check.left_out:
+            write(f"{result.check.name}: {SKIPPED}{result.check.left_out}")
     failed = [result for result in results if not result.passed]
     for result in failed:
         lines = result.output.rstrip().splitlines()
@@ -390,8 +635,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--base",
         default="dev",
         help=(
-            "branch the website docs, commit message, changed module tests and frontend "
-            "lint checks compare against"
+            "branch the website docs, commit message, changed module tests, frontend "
+            "lint and frontend tests checks compare against"
         ),
     )
     parser.add_argument("--python", help="Python with ruff, mypy and pytest installed")
@@ -403,6 +648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         *build_checks(python, args.base, parallel_tests=parallel_tests),
         changed_module_tests_check(ROOT, args.base, python, parallel_tests=parallel_tests),
         frontend_lint_check(ROOT, args.base),
+        frontend_tests_check(ROOT, args.base, find_node(ROOT)),
     ]
     env = check_env()
     print(f"Checking {ROOT} with {python}", flush=True)

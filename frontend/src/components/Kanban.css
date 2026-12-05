@@ -1,4 +1,4 @@
-/* The global Kanban board reuses the Organizations board (.oh); these add what's different. */
+/* The global Kanban board builds on the shared ticket board (.oh, TicketBoard.css); these add what is different. */
 .kb .oh-top { flex-wrap: wrap; }
 .kb .oh-top h1 { flex: none; overflow: visible; }
 .kb-view { padding: 14px 18px; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -79,14 +79,15 @@
 .rem-away-actions { display: flex; gap: 10px; margin-top: 4px; }
 .rem-away-actions button { background: none; border: 0; padding: 0; cursor: pointer; color: inherit; text-decoration: underline; font: inherit; }
 
-/* People: Rem and every organization's workers, like users in ticket software. */
+/* People: the board's participants, like users in ticket software. */
 .kb-stack { display: inline-flex; align-items: center; padding-left: 6px; }
 .kb-stack button { margin-left: -6px; padding: 0; border-radius: 50%; border: 2px solid var(--canvas) !important; background: none; line-height: 0; }
 .kb-stack button[aria-pressed="true"] { border-color: var(--accent) !important; position: relative; z-index: 1; }
 .kb-stack .kb-more { width: 28px; height: 28px; background: var(--todo-soft); color: var(--todo); font-size: 10.5px; font-weight: 700; line-height: 1; }
 .kb-scope { display: flex; gap: 5px; align-items: flex-start; margin: 0; font-size: 11px; color: var(--review); line-height: 1.3; }
 .kb-scope svg { margin-top: 1px; }
-.oh-card .kb-scope span, .oh-card .kb-wait-notice span { min-width: 0; overflow-wrap: anywhere; }
+/* The icon stays at the top while the text beside it stops at 2 lines; the tooltip and the open ticket have the rest. */
+.oh-card .kb-scope span, .oh-card .kb-wait-notice span { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .kb-field { display: grid; gap: 4px; font-size: 12px; font-weight: 600; }
 .kb-people { display: grid; gap: 18px; align-content: start; max-width: 980px; }
 .kb-people-lead { margin: 0; }
@@ -109,6 +110,15 @@
   .kb-person { grid-template-columns: 28px minmax(0, 1fr); }
   .kb-person-projects, .kb-person-line { grid-column: 2; }
 }
+
+/* A ticket's evidence: the files its workers linked, as tiles, each with who and when. */
+.kb-evidence h3 { display: flex; align-items: center; gap: 5px; }
+.kb-evidence-count { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 99px; background: var(--soft); color: var(--accent); font-size: 10.5px; line-height: 16px; text-align: center; }
+.kb-evidence-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-start; }
+.kb-evidence-item { display: grid; gap: 3px; min-width: 0; max-width: 100%; }
+.kb-evidence-meta { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding-left: 2px; font-size: 10.5px; color: var(--muted); }
+.kb-evidence-thread { color: var(--accent); font-size: 10.5px; }
+.kb-evidence-thread:hover { text-decoration: underline; }
 
 /* A ticket's history: a thin rail with one dot per entry, colored by the column it moved to. */
 .kb-timeline { gap: 8px; }
@@ -147,6 +157,12 @@
 .kb-objective { display: flex; gap: 5px; align-items: flex-start; margin: 0; font-size: 11px; color: var(--muted); line-height: 1.3; }
 .kb-objective svg { flex: none; margin-top: 1px; color: var(--accent); }
 .kb-objective.is-off svg { color: var(--faint); }
+/* The project a ticket is assigned to, on its card beside the key, readable at a glance. */
+.kb-project { display: inline-flex; align-items: center; gap: 4px; min-width: 0; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--muted); font-weight: 600; line-height: 1.6; }
+.kb-project > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-project svg { flex: none; color: var(--accent); }
+.kb-project.is-none { background: transparent; color: var(--faint); font-weight: 400; }
+.kb-project.is-none svg { color: var(--faint); }
 .kb-objective span { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .kb-waits { display: flex; gap: 5px; align-items: flex-start; margin: 0; font-size: 11px; color: var(--muted); line-height: 1.3; }
 .kb-waits svg, .kb-wait-notice svg { flex: none; margin-top: 1px; }
@@ -162,10 +178,10 @@
 .kb-wait-list li.is-done .kb-wait-title { color: var(--muted); }
 .rem-away-runs button { background: none; border: 0; padding: 0; cursor: pointer; color: inherit; font: inherit; text-align: left; text-decoration: underline dotted; text-underline-offset: 3px; }
 .rem-away-runs button:hover { text-decoration-style: solid; }
-/* The card whose sheet is open, marked like the selected node in an organization chart. */
-/* A blocked, running or in-review card keeps its colored left edge. */
+/* The card whose sheet is open. */
+/* A blocked or running card keeps its colored left edge. */
 .oh-card[aria-current="true"] { border-top-color: var(--accent); border-right-color: var(--accent); border-bottom-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
-.oh-card[aria-current="true"]:not(.flagged):not(.is-running):not(.is-review) { border-left-color: var(--accent); }
+.oh-card[aria-current="true"]:not(.flagged):not(.is-running) { border-left-color: var(--accent); }
 .kb-facts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; font-size: 12.5px; }
 .kb-facts div { display: flex; gap: 6px; }
 .kb-facts dt { color: var(--muted); font-weight: 600; }

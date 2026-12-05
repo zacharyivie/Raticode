@@ -425,7 +425,8 @@ private fun HistoryTab(graph: SourceHistory, refs: List<String>?, onRefs: (List<
         LazyColumn(Modifier.fillMaxSize().testTag("sourceHistory"), contentPadding = PaddingValues(bottom = 16.dp)) {
             item(key = "controls") {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BranchFilter(graph.refs, refs, onRefs)
+                    BranchFilter(graph.refs, graph.unavailable, refs, onRefs)
+                    SourceControl.unavailableNote(graph.unavailable).takeIf { it.isNotEmpty() }?.let { Note(it, Modifier.testTag("historyUnavailable")) }
                     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
                     OutlinedTextField(query, { onQuery(it.take(200)) }, Modifier.fillMaxWidth().testTag("historySearch"), singleLine = true,
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
@@ -451,7 +452,7 @@ private fun HistoryTab(graph: SourceHistory, refs: List<String>?, onRefs: (List<
 }
 
 @Composable
-private fun BranchFilter(all: List<SourceRef>, refs: List<String>?, onRefs: (List<String>?) -> Unit) {
+private fun BranchFilter(all: List<SourceRef>, unavailable: List<UnavailableRef>, refs: List<String>?, onRefs: (List<String>?) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val current = all.firstOrNull { it.current }
     Box {
@@ -470,6 +471,15 @@ private fun BranchFilter(all: List<SourceRef>, refs: List<String>?, onRefs: (Lis
             if (all.any { it.type == "tag" }) choice("Tags", listOf("tag"))
             HorizontalDivider()
             all.filter { it.type == "local" }.take(60).forEach { choice(it.name + if (it.current) " (current)" else "", listOf(it.id)) }
+            // Listed so the branch isn't simply gone, but there is nothing to show for it yet.
+            unavailable.filter { it.type == "local" }.take(20).forEach { ref ->
+                DropdownMenuItem(text = {
+                    Column {
+                        Text(ref.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(SourceControl.unavailableReason(ref.type), style = MaterialTheme.typography.bodySmall)
+                    }
+                }, onClick = {}, enabled = false)
+            }
         }
     }
 }

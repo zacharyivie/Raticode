@@ -19,9 +19,7 @@
       "default_max_threads": 4,
       "running_by_kind": {
         "rem": 1,
-        "phone": 0,
-        "organizations": 1,
-        "swarms": 0
+        "phone": 1
       },
       "running_work": [
         {
@@ -29,8 +27,8 @@
           "label": "Fix the login page"
         },
         {
-          "kind": "organizations",
-          "label": "Acme · Ada"
+          "kind": "phone",
+          "label": "phone turn"
         }
       ],
       "catalog": null,
@@ -54,10 +52,8 @@
       "max_threads_setting": null,
       "default_max_threads": null,
       "running_by_kind": {
-        "rem": 1,
-        "phone": 0,
-        "organizations": 2,
-        "swarms": 0
+        "rem": 2,
+        "phone": 1
       },
       "running_work": null,
       "catalog": {

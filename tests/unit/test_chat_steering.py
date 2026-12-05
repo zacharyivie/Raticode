@@ -18,10 +18,7 @@ def request(text: str = "Use the new direction", request_id: str = "request-1") 
     }
 
 
-@pytest.mark.parametrize("managed_swarm", [False, True])
-async def test_steering_applies_latest_resources_without_changing_turn_scope(
-    tmp_path, managed_swarm
-):
+async def test_steering_applies_latest_resources_without_changing_turn_scope(tmp_path):
     from gofer.core.prompt_envelope import AgentResources, resource_cli_args
 
     coordinator = ChatSteering(tmp_path)
@@ -37,9 +34,6 @@ async def test_steering_applies_latest_resources_without_changing_turn_scope(
         "remSecondBrain": {"enabled": True, "root": "/notes"},
         "remResources": {"shell": False, "web": False},
     }
-    swarm_url = "http://127.0.0.1:1234/managed" if managed_swarm else None
-    if swarm_url:
-        original["remResources"]["mcpServers"] = [{"name": "swarm", "url": swarm_url}]
     invocations = []
 
     async def fake(**kwargs):
@@ -63,7 +57,6 @@ async def test_steering_applies_latest_resources_without_changing_turn_scope(
             provider="codex",
             model="custom-model",
             permission_mode="read-only",
-            trusted_swarm_url=swarm_url,
         )
     ]
     assert events[-1]["type"] == "final"
@@ -78,8 +71,6 @@ async def test_steering_applies_latest_resources_without_changing_turn_scope(
     assert 'web_search="live"' in resource_cli_args("codex", resources)
     assert "features.shell_tool=true" in resource_cli_args("codex", resources)
     assert resources.mcpServers[0].name == "docs"
-    if managed_swarm:
-        assert resources.mcpServers[-1].url == swarm_url
     assert invocations[0]["workflow"]["remResources"]["web"] is False
     assert original["remResources"]["web"] is False
 

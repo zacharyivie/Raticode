@@ -11,14 +11,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from gofer.ui.swarm_tools import TOOL_FAILURE_HINT, SwarmToolServer
+from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
+from gofer.utils.git_worktrees import parse_worktree_list
 from gofer.utils.process import run_repository_git
 
 INSTRUCTIONS = """Rem thread tools are available. Open projects are listed below.
 Global scope uses the configured provider permissions and selected Rem resources.
 Use global tools such as Second Brain save_note without selecting a project.
-Organizations are global: use organization_action directly to manage them, without
-selecting a project. Do not modify repository files unless explicitly asked by the user.
+Do not modify repository files unless explicitly asked by the user.
 For requested project file work in global scope, call select_project first.
 Choose the project from the user's request; ask when ambiguous. After selecting, end this
 turn immediately without editing. Raticode continues the request in that project's directory.
@@ -100,17 +100,13 @@ def thread_tools(
 def _git_worktrees(project: Path) -> set[Path]:
     try:
         result = run_repository_git(
-            project, "worktree", "list", "--porcelain", timeout=GIT_TIMEOUT_SECONDS
+            project, "worktree", "list", "--porcelain", "-z", timeout=GIT_TIMEOUT_SECONDS
         )
     except (OSError, subprocess.TimeoutExpired):
         return set()
     if result.returncode:
         return set()
-    return {
-        Path(line.removeprefix("worktree ")).resolve()
-        for line in result.stdout.splitlines()
-        if line.startswith("worktree ")
-    }
+    return {Path(record.path).resolve() for record in parse_worktree_list(result.stdout)}
 
 
 class ThreadActions:
@@ -243,7 +239,7 @@ async def stream_with_thread_tools(
         return
     actions = ThreadActions(config, kwargs.get("messages") or [], worktrees=worktrees)
     base_instructions = INSTRUCTIONS + (WORKTREE_INSTRUCTIONS if worktrees else "")
-    server = SwarmToolServer()
+    server = ToolServer()
     url = server.register(
         actions.call,
         thread_tools(actions.global_scope, list(actions.projects.values()), worktrees=worktrees),
@@ -294,10 +290,6 @@ async def stream_with_thread_tools(
                 yield pending_final
             return
         project = actions.projects[action["projectRoot"]]
-        workflow["remSwarmAccess"] = {
-            **(workflow.get("remSwarmAccess") or {}),
-            "grantId": project.get("grantId"),
-        }
         workflow.update(
             projectRoot=project["root"],
             projectName=project["name"],
@@ -322,7 +314,6 @@ async def stream_with_thread_tools(
                     "projectRoot",
                     "projectName",
                     "remThreads",
-                    "remSwarmAccess",
                     "workflows",
                 )
             }

@@ -351,18 +351,16 @@ def test_room_sums_only_the_computers_a_strategy_may_use_and_names_the_full_ones
 
 
 def test_a_full_or_busy_computers_reason_says_what_fills_it():
-    kinds = (("rem", 1), ("phone", 0), ("organizations", 2), ("swarms", 1))
+    kinds = (("rem", 2), ("phone", 2))
     full = Computer("w", "Workstation", 4, running=4, running_by_kind=kinds)
     answer = place(Consumer("rem"), [full])
     assert answer.wait
     assert answer.reason == (
         "Waiting for a free worker: Workstation is full "
-        "(4 of 4 running: 2 organization workers, 1 Rem task, 1 swarm turn)"
+        "(4 of 4 running: 2 Rem tasks, 2 phone turns)"
     )
     busy = Computer("d", "Desk", 6, running=4, capacity=0, running_by_kind=kinds)
-    assert busy.state() == (
-        "Desk is busy (4 of 6 running: 2 organization workers, 1 Rem task, 1 swarm turn)"
-    )
+    assert busy.state() == ("Desk is busy (4 of 6 running: 2 Rem tasks, 2 phone turns)")
     # Counts that don't add up to the total (or none, from an older desktop) give the total.
     assert Computer("o", "Old", 2, running=2).state() == "Old is full (2 of 2 running)"
     stale = Computer("s", "Stale", 2, running=2, running_by_kind=(("rem", 1),))

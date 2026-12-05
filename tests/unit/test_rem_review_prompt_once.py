@@ -14,9 +14,10 @@ from typing import Any
 
 import pytest
 
-import gofer.ui.rem_home as rem_home_module
+import gofer.ui.rem_home_turn as rem_home_turn
 from gofer.ui.chat import build_chat_prompt
-from gofer.ui.rem_home import REVIEW_POINTER, REVIEW_REQUEST, RULES_FILE_READERS, RemHome
+from gofer.ui.rem_home import REVIEW_POINTER, REVIEW_REQUEST, RemHome
+from gofer.ui.rem_home_turn import RULES_FILE_READERS
 from gofer.ui.report_themes import report_theme_rules, write_rules_file
 from tests.unit.test_rem_home import home, recipe, wait_run  # noqa: F401
 from tests.unit.test_rem_task_prompt_once import PROVIDERS, task_prompt
@@ -150,7 +151,7 @@ def test_a_review_whose_rules_file_cant_be_written_carries_the_theme_as_before(
     def unwritable(folder: Path, config: Any) -> Path:
         raise PermissionError("read-only")
 
-    monkeypatch.setattr(rem_home_module, "write_rules_file", unwritable)
+    monkeypatch.setattr(rem_home_turn, "write_rules_file", unwritable)
     run, calls, _ = run_task(home, tmp_path, "codex", "Implement the feature")
     assert run["state"] == "succeeded"
     for call in calls:

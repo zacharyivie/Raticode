@@ -1,6 +1,5 @@
 """Project handoffs use a fresh provider invocation and bounded thread tools."""
 
-import subprocess
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -10,14 +9,11 @@ import pytest
 from gofer.core.prompt_envelope import AgentResources, resource_index
 from gofer.ui import rem_threads
 from gofer.ui.chat import _build_chat_command, build_chat_prompt
+from tests.helpers.git import git
 
 
 def config(global_scope: bool = True) -> dict[str, Any]:
     return {"global": global_scope, "projects": [{"root": "/mobile", "name": "Mobile"}]}
-
-
-def git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
 
 
 def repository(path: Path) -> Path:
@@ -90,7 +86,7 @@ async def test_global_handoff_restarts_in_selected_root_with_original_permission
         def close(self) -> None:
             self.closed = True
 
-    monkeypatch.setattr(rem_threads, "SwarmToolServer", FakeTools)
+    monkeypatch.setattr(rem_threads, "ToolServer", FakeTools)
     calls = []
 
     async def source(**kwargs: Any) -> Any:
@@ -153,7 +149,7 @@ async def test_global_research_retains_selected_resources_without_project_handof
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(rem_threads, "SwarmToolServer", FakeTools)
+    monkeypatch.setattr(rem_threads, "ToolServer", FakeTools)
     original = {
         "remThreads": config(),
         "remResources": {
@@ -251,7 +247,7 @@ async def test_failed_turn_does_not_apply_queued_action(monkeypatch: pytest.Monk
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(rem_threads, "SwarmToolServer", FakeTools)
+    monkeypatch.setattr(rem_threads, "ToolServer", FakeTools)
 
     async def source(**kwargs: Any) -> Any:
         FakeTools.callback("select_project", {"projectRoot": "/mobile"})
@@ -347,7 +343,7 @@ async def test_handoff_to_new_worktree_keeps_it_open_with_parent_grant(
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(rem_threads, "SwarmToolServer", FakeTools)
+    monkeypatch.setattr(rem_threads, "ToolServer", FakeTools)
     project = repository(tmp_path / "app")
     worktree = project / ".worktrees" / "fix"
     calls = []
@@ -364,7 +360,6 @@ async def test_handoff_to_new_worktree_keeps_it_open_with_parent_grant(
             "global": True,
             "projects": [{"root": str(project), "name": "app", "grantId": "g1"}],
         },
-        "remSwarmAccess": {"enabled": True, "grantId": "g1"},
     }
     events = [
         event
@@ -377,7 +372,6 @@ async def test_handoff_to_new_worktree_keeps_it_open_with_parent_grant(
     assert "worktrees" not in calls[0]
     continued = calls[1]["workflow"]
     assert continued["projectRoot"] == str(worktree.resolve())
-    assert continued["remSwarmAccess"]["grantId"] == "g1"
     assert [item["root"] for item in continued["remThreads"]["projects"]] == [
         str(project),
         str(worktree.resolve()),
@@ -406,7 +400,7 @@ async def test_continuation_prompt_says_the_selection_already_happened(
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(rem_threads, "SwarmToolServer", FakeTools)
+    monkeypatch.setattr(rem_threads, "ToolServer", FakeTools)
     calls = []
 
     async def source(**kwargs: Any) -> Any:

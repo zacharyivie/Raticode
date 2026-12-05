@@ -202,8 +202,15 @@ function downloadExtension(filename) {
   return index > 0 ? base.slice(index + 1) : "";
 }
 
-function isDangerousDownload(filename) {
-  return DANGEROUS_EXTENSIONS.has(downloadExtension(filename));
+// On Windows these change how programs beside them run: an app.exe.local folder or
+// app.exe.manifest next to an installer in Downloads loads other DLLs into it, and
+// desktop.ini or autorun-style .cfg/.ini files change what the folder runs or shows.
+// Chromium rates them dangerous on Windows only; elsewhere they are plain settings.
+const WINDOWS_DANGEROUS_EXTENSIONS = new Set(["cfg", "ini", "local", "manifest"]);
+
+function isDangerousDownload(filename, platform = process.platform) {
+  const extension = downloadExtension(filename);
+  return DANGEROUS_EXTENSIONS.has(extension) || (platform === "win32" && WINDOWS_DANGEROUS_EXTENSIONS.has(extension));
 }
 
 function sanitizeFilename(value, fallback = "download") {

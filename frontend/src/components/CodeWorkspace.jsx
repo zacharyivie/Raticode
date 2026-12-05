@@ -745,7 +745,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
                 {workflowTab ? <Workflow aria-hidden="true" className="shrink-0 text-brand" size={14} /> : <FileTypeIcon browserTab={tabMetadata} path={path} />}
                 <span className={`flex min-w-0 flex-col justify-center ${browserTab ? "flex-1" : ""} ${preview ? "italic" : ""}`}>
                   {folderLabel ? (
-                    <span className="max-w-full truncate text-[9px] font-normal leading-[11px] text-muted">
+                    <span className="max-w-full truncate text-[10px] font-normal leading-3 text-muted">
                       {folderLabel}
                     </span>
                   ) : null}
@@ -1055,7 +1055,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
         <div role="alert" className="absolute bottom-3 right-3 z-40 flex max-w-sm items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-ink shadow-lg">
           <Bot aria-hidden="true" className="shrink-0 text-amber-800" size={14} />
           <span className="min-w-0 flex-1">{hiddenApproval.agentLabel} needs your approval to {hiddenApproval.label || "continue"} in “{codeTabLabel(hiddenApproval.path, browserViewTabMetadata(browserTabs[hiddenApproval.path], browserViewStates[hiddenApproval.path]))}”.</span>
-          <button className="rounded-md bg-brand px-2.5 py-1 font-semibold text-white hover:opacity-90" type="button" onClick={() => onActivePathChange?.(hiddenApproval.path)}>Review</button>
+          <button className="rounded-md bg-brand-solid px-2.5 py-1 font-semibold text-on-brand hover:opacity-90" type="button" onClick={() => onActivePathChange?.(hiddenApproval.path)}>Review</button>
         </div>
       ) : null}
       <div
@@ -1309,7 +1309,7 @@ export function UnsavedChangesDialog({
           Discard changes
         </button>
         <button
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-brand px-3 text-xs font-semibold text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:opacity-60"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-brand-solid px-3 text-xs font-semibold text-on-brand hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:opacity-60"
           data-dialog-initial-focus
           disabled={saving}
           type="button"
@@ -1970,7 +1970,8 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
 
   useEffect(() => {
     const monacoTheme = theme === "dark" ? "gofer-rattish-dark" : "gofer-rattish-light";
-    import("../lib/monaco.js").then(({ loadRattishMonaco }) => loadRattishMonaco().editor.setTheme(monacoTheme));
+    // A failed editor load is shown by the editor's own load above, not as an unhandled rejection.
+    import("../lib/monaco.js").then(({ loadRattishMonaco }) => loadRattishMonaco().editor.setTheme(monacoTheme)).catch(() => {});
   }, [theme]);
 
   useEffect(() => {
@@ -1993,7 +1994,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
         html ? "" : `absolute top-3 ${markdown || svg ? "right-20" : "right-4"}`
       } ${
         diffMode
-          ? "bg-brand text-white"
+          ? "bg-brand-solid text-on-brand"
           : "bg-white text-ink hover:bg-slate-50 dark:bg-[#252526] dark:hover:bg-[#333337]"
       }`}
       title={diffMode ? "Hide file diff" : "Compare with HEAD"}
@@ -2195,7 +2196,10 @@ function MediaPreview({ path, active = true }) {
     readPreview(path).then((payload) => {
       previewId = payload?.id || "";
       if (disposed) { releasePreview(previewId); return; }
-      setState({ url: payload?.url || payload?.dataUrl || "", error: "", loading: false });
+      // The desktop answers unsupported for a file it can't show, such as a HEIC photo.
+      setState(payload?.unsupported
+        ? { url: "", error: "This file type does not have a media preview.", loading: false }
+        : { url: payload?.url || payload?.dataUrl || "", error: "", loading: false });
     }).catch((error) => {
       if (!disposed) setState({
         url: "",

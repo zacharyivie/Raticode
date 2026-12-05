@@ -509,7 +509,7 @@ def test_collection_exact_limit_is_accepted(collection) -> None:
 def test_canonical_mobile_contract_manifest() -> None:
     manifest = (CONTRACT / "SHA256SUMS").read_bytes()
     assert hashlib.sha256(manifest).hexdigest() == (
-        "1b1b24338945ce774c01b96a9d9445db8c0b0cc03894bf45fd7acb814d4a2f73"
+        "b087ebc03c8f6f352bd50287331b6cba13db4b9e549346f09bf09ce6b62450f0"
     )
     for line in manifest.decode().splitlines():
         digest, relative = line.split("  ", 1)
@@ -559,7 +559,7 @@ def test_desktop_catalog_fingerprint_is_a_hash_or_null() -> None:
 def test_desktop_rem_task_carries_a_full_prompt_within_one_event() -> None:
     from gofer.devices.application import _VALIDATOR
     from gofer.devices.framing import MAX_RECORD, encode_record
-    from gofer.devices.organization_jobs import (
+    from gofer.devices.job_extensions import (
         REM_TASK_BYTES,
         REM_TASK_CHECK,
         REM_TASK_CHECKS,

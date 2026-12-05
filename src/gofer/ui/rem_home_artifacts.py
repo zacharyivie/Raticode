@@ -19,7 +19,7 @@ from gofer.ui.report_outputs import (
     save_report_description,
     summary_schema,
 )
-from gofer.ui.swarm_tools import TOOL_FAILURE_HINT, SwarmToolServer
+from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 from gofer.utils.atomic_output import mkdir_without_links, open_binary_input
 
 if TYPE_CHECKING:
@@ -259,7 +259,7 @@ def artifact_tools(
             ) from exc
         return {**result, **described}
 
-    server = SwarmToolServer()
+    server = ToolServer()
     url = server.register(
         call,
         [

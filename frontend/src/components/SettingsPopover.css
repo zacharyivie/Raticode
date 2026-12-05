@@ -166,3 +166,155 @@
     linear-gradient(rgb(var(--color-brand) / .55), rgb(var(--color-brand) / .55)) 4px calc(100% - 5px) / calc(100% - 8px) 6px no-repeat,
     rgb(var(--color-brand) / .16);
 }
+
+/* Folding groups (Settings › Rem). The header is the toggle; a trailing control, such as
+   Self-work's switch, sits beside it so the commonest change needs no unfolding. */
+.settings-group + .settings-group {
+  border-top: 1px solid rgb(var(--color-line));
+}
+
+.settings-group-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-group-toggle {
+  display: flex;
+  width: 100%;
+  min-height: 48px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px 8px 2px;
+  border-radius: 6px;
+  color: rgb(var(--color-ink));
+  text-align: left;
+  outline: none;
+  transition: background-color 120ms ease;
+}
+
+.settings-group-toggle:hover { background: var(--settings-control-hover); }
+.settings-group-toggle:focus-visible { box-shadow: inset 0 0 0 2px rgb(var(--color-brand) / .5); }
+
+.settings-group-chevron {
+  flex-shrink: 0;
+  color: rgb(var(--color-muted));
+  transition: transform 140ms ease;
+}
+
+.settings-group[data-open="true"] > .settings-group-header .settings-group-chevron { transform: rotate(90deg); }
+
+.settings-group-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.settings-group-summary {
+  display: block;
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  color: rgb(var(--color-muted));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-group-trailing { flex-shrink: 0; }
+
+.settings-group-body { padding: 0 0 12px 24px; }
+
+@media (max-width: 600px) {
+  .settings-group-body { padding-left: 4px; }
+}
+
+/* A group inside a group: lighter, with its own thin rule. */
+.settings-group--nested { border-top: 1px dashed rgb(var(--color-line)); }
+.settings-group--nested .settings-group-toggle { min-height: 36px; padding-block: 6px; }
+.settings-group--nested .settings-group-body { padding-left: 22px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-group-chevron { transition: none; }
+}
+
+/* Settings › Rem › Rems: one compact row per Rem; the selected one opens its details below
+   it. The name is the button, stretched over the row's head. */
+.rems-list {
+  overflow: hidden;
+  border: 1px solid rgb(var(--color-line));
+  border-radius: 8px;
+}
+
+.rems-list-row + .rems-list-row { border-top: 1px solid rgb(var(--color-line)); }
+
+.rems-list-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: relative;
+  padding: 8px 10px;
+  transition: background-color 120ms ease;
+}
+
+.rems-list-row:hover > .rems-list-head { background: var(--settings-control-hover); }
+.rems-list-row[data-selected="true"] > .rems-list-head { background: rgb(var(--color-brand) / .08); }
+
+.rems-list-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgb(var(--color-ink));
+  text-align: left;
+  outline: none;
+}
+
+.rems-list-name::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.rems-list-name:focus-visible::after { box-shadow: inset 0 0 0 2px rgb(var(--color-brand) / .5); border-radius: 8px; }
+
+.rems-list-meta {
+  overflow: hidden;
+  font-size: 11px;
+  color: rgb(var(--color-muted));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rems-list-chevron {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: rgb(var(--color-muted));
+  transition: transform 140ms ease;
+}
+
+.rems-list-row[data-selected="true"] .rems-list-chevron { transform: rotate(90deg); }
+
+.rems-list-details {
+  padding: 4px 12px 12px 12px;
+  border-top: 1px solid rgb(var(--color-line));
+}
+
+.rems-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px dashed rgb(var(--color-line));
+  border-radius: 6px;
+  font-size: 12px;
+  color: rgb(var(--color-ink));
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.rems-add:hover { border-color: rgb(var(--color-muted)); background: var(--settings-control-hover); }
+.rems-add:focus-visible { outline: 2px solid rgb(var(--color-brand)); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rems-list-chevron { transition: none; }
+}

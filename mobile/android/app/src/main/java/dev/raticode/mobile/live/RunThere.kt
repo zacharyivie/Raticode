@@ -3,12 +3,11 @@ package dev.raticode.mobile.live
 import org.json.JSONObject
 
 /**
- * Run there: a paired desktop with room, offered to a Rem task or organization ticket that waits while its computer is full.
+ * Run there: a paired desktop with room, offered to a Rem task that waits while its computer is full.
  *
- * The desktop finds it and keeps it on the waiting run (`suggestion` in `rem.home`) or ticket (`suggestion` in
- * `organizations.read`). Nothing starts on the other desktop until the user taps **Run there**, which sends
- * `computers.run_there`. A Rem task gets pinned there; a ticket only gets the fleet execution target the owner already made
- * there for its worker. Without such a target [Suggestion.pick] is false and [Suggestion.grant] says what to grant.
+ * The desktop finds it and keeps it on the waiting run (`suggestion` in `rem.home`). Nothing starts on the other desktop
+ * until the user taps **Run there**, which sends `computers.run_there`, and the task gets pinned there. When the other
+ * desktop can't take it, [Suggestion.pick] is false and [Suggestion.grant] says what to grant.
  *
  * Only desktops reporting `run_there` in their overview take the action.
  */
@@ -39,11 +38,6 @@ object RunThere {
     fun forRun(runId: String, suggestion: Suggestion?, supported: Boolean): JSONObject? =
         if (!supported || suggestion == null || !suggestion.pick || runId.isBlank()) null
         else JSONObject().put("run_id", runId).put("computer_id", suggestion.computerId)
-
-    /** The request for an organization ticket, or null when there is nothing to pick. */
-    fun forTicket(organizationId: String, taskId: String, suggestion: Suggestion?, supported: Boolean): JSONObject? =
-        if (!supported || suggestion == null || !suggestion.pick || organizationId.isBlank() || taskId.isBlank()) null
-        else JSONObject().put("organization_id", organizationId).put("task_id", taskId).put("computer_id", suggestion.computerId)
 
     fun blocked(op: String, desktopRunsThere: Boolean) = op == OP && !desktopRunsThere
 }

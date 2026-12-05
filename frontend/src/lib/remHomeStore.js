@@ -8,6 +8,7 @@ import { mergeInServerOrder } from "./conversationCache.js";
 import { mergeTaskThreadMetadata, threadIndexEntry } from "./threadActivity.js";
 import { NO_OBJECTIVES, OBJECTIVES_PAGE, applyObjectiveChange, previewObjectiveChange, sameObjectives, withProjectPage } from "./remObjectives.js";
 import { CONFLICT_MESSAGE, GONE_MESSAGE, NO_DECISIONS, applyDecisionChange, sameDecisions, scanSummary, settleEditLocally } from "./remDecisions.js";
+import { DEFAULT_REMS, sameRems } from "./rems.js";
 import { backgroundNoticesAllowed, newRemReplies, showBackgroundNotice } from "./backgroundNotices.js";
 
 // Shared state for the Rem sidebar and conversation. The backend control service
@@ -29,7 +30,9 @@ function initialState() {
   // messages: what the chat shows, oldest first: `older` (pages read with Show earlier
   // messages), then the server's newest window, then unsent messages. `earlier` counts
   // the stored messages before the first one shown; olderTickets are the pages' tickets.
-  return { status: "loading", error: "", contextIssue: "", conversation: null, messages: [], older: [], earlier: 0, loadingEarlier: false, tasks: [], objectives: NO_OBJECTIVES, decisions: NO_DECISIONS, decisionsLoaded: false, chatTickets: NO_TICKETS, taskTickets: NO_TICKETS, olderTickets: NO_TICKETS, fixture: false, resetting: false, notice: "", sideNotice: "", sheet: null, composerRequest: null, messageRequest: null };
+  // replyExtras: roots and replies of the groups shown that aren't among messages
+  // (rem_chat_replies), from the window and the pages, so each group is whole.
+  return { status: "loading", error: "", contextIssue: "", conversation: null, messages: [], older: [], replyExtras: [], conversationThreads: [], earlier: 0, loadingEarlier: false, tasks: [], objectives: NO_OBJECTIVES, decisions: NO_DECISIONS, decisionsLoaded: false, chatTickets: NO_TICKETS, taskTickets: NO_TICKETS, olderTickets: NO_TICKETS, fixture: false, resetting: false, notice: "", sideNotice: "", sheet: null, composerRequest: null, messageRequest: null, groupRequest: null, rems: DEFAULT_REMS, remsFormer: {}, remFilter: null };
 }
 
 // Files attached in Rem's chat upload to this chat attachment thread.
@@ -50,6 +53,31 @@ const mirroredThreads = new Map();
 const threadSyncPending = new Map();
 const finishedThreadVersions = new Map();
 const threadSyncFailures = new Map();
+// How many task threads one poll reads at once. The first poll after the window opens
+// reads every task's thread. With about 1,350 of them sent together, Chromium refused
+// every other request from the window until they finished (ERR_INSUFFICIENT_RESOURCES),
+// including the app's own code that loads on demand, so Rem's view crashed. The browser
+// opens six connections to one server, so more at once would only wait in its queue.
+export const THREAD_SYNC_LIMIT = 6;
+
+// Promise.allSettled for `items`, running at most `limit` of them at a time. The
+// outcomes are in the order of `items`.
+export async function settleInTurns(items, limit, work) {
+  const outcomes = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        outcomes[index] = { status: "fulfilled", value: await work(items[index], index) };
+      } catch (reason) {
+        outcomes[index] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return outcomes;
+}
 // Content versions of what this window last applied. The backend answers
 // "unchanged" for a matching version, so a poll while nothing happens downloads,
 // parses and re-renders nothing. Older backends send no version.
@@ -58,7 +86,42 @@ let versions = { conversation: "", tasks: "", decisions: "" };
 // When the window moves on while earlier pages are loaded, the messages it let go of
 // join `older`, so no gap opens between the pages and the window.
 let serverWindow = [];
+// Roots and replies the pages read so far brought with them (the window's come with each poll).
+let pageExtras = [];
+let serverWindowExtras = [];
+// The reply extras the chat holds: the pages', then the window's, once each. The list kept
+// when nothing in it changed, so the chat doesn't redraw its groups for nothing.
+function mergedExtras(windowExtras, current) {
+  const byId = new Map();
+  for (const message of [...pageExtras, ...(windowExtras ?? [])]) byId.set(message.id, message);
+  const next = [...byId.values()];
+  return JSON.stringify(next) === JSON.stringify(current) ? current : next;
+}
 const threadVersions = new Map();
+// Each task thread's meta entry keeps the versions above as `remVersions`: { thread, run },
+// the snapshot version its local copy holds and the finished run it was read for. The
+// first poll after the store starts loads them, so a restart doesn't read every finished
+// thread again. `savedVersionsLoaded` names the threads already looked up; a thread with
+// no meta entry has no local copy and is read in full.
+const savedVersionsLoaded = new Set();
+const metaKeyFor = id => `gofer-flow-chat-thread-meta:${id}`;
+function savedMeta(id) {
+  try { return JSON.parse(window.localStorage.getItem(metaKeyFor(id)) || "null"); } catch { return null; }
+}
+function loadSavedVersions(id) {
+  if (savedVersionsLoaded.has(id)) return;
+  savedVersionsLoaded.add(id);
+  const saved = savedMeta(id)?.remVersions;
+  if (typeof saved?.thread !== "string" || !saved.thread) return;
+  if (!threadVersions.has(id)) threadVersions.set(id, saved.thread);
+  if (typeof saved.run === "string" && saved.run && !finishedThreadVersions.has(id)) finishedThreadVersions.set(id, saved.run);
+}
+const savedVersions = (thread, run) => (thread ? { thread, ...(run ? { run } : {}) } : undefined);
+function withSavedVersions(metadata, versions) {
+  const rest = { ...metadata };
+  delete rest.remVersions;
+  return versions ? { ...rest, remVersions: versions } : rest;
+}
 // Task threads last seen running, so a finish between polls still counts as completion.
 const runningThreads = new Set();
 const clearedThreads = new Set();
@@ -152,11 +215,14 @@ async function syncContext() {
 function setContextIssue(contextIssue) { if (state.contextIssue !== contextIssue) set({ contextIssue }); }
 
 // `poll` marks the routine refresh: an unchanged thread then costs nothing and
-// isn't announced again. Opening a thread always delivers its snapshot.
-export function syncRemThread(threadId, { poll = false } = {}) {
+// isn't announced again. Opening a thread always delivers its snapshot. `run` is the
+// finished-run version the poll read the thread for (null while it runs), saved with the
+// thread's copy. `index` collects the poll's thread index entries so the index is
+// written once per poll instead of once per thread.
+export function syncRemThread(threadId, { poll = false, run, index } = {}) {
   // Serialize reads and writes so a slow active snapshot cannot overwrite completion.
   const previous = threadSyncPending.get(threadId) || Promise.resolve();
-  const result = previous.catch(() => {}).then(() => syncThreadSnapshot(threadId, poll));
+  const result = previous.catch(() => {}).then(() => syncThreadSnapshot(threadId, { poll, run, index }));
   threadSyncPending.set(threadId, result);
   void result.finally(() => {
     if (threadSyncPending.get(threadId) === result) threadSyncPending.delete(threadId);
@@ -164,23 +230,50 @@ export function syncRemThread(threadId, { poll = false } = {}) {
   return result;
 }
 
-async function syncThreadSnapshot(threadId, poll) {
+const THREAD_INDEX_KEY = "gofer-flow-chat-threads";
+// Puts `entries` (id -> index entry, oldest sync first) at the front of the thread index
+// with one read and one write. Threads whose meta entry is gone meanwhile stay out.
+function writeThreadIndex(entries) {
+  const storage = window.localStorage;
+  const fresh = [...entries].filter(([id]) => storage.getItem(metaKeyFor(id)) !== null).map(([, entry]) => entry).reverse();
+  if (!fresh.length) return;
+  let index;
+  try { index = JSON.parse(storage.getItem(THREAD_INDEX_KEY) || "[]"); } catch { index = []; }
+  if (!Array.isArray(index)) index = [];
+  const ids = new Set(fresh.map(entry => entry.id));
+  storage.setItem(THREAD_INDEX_KEY, JSON.stringify([...fresh, ...index.filter(item => !ids.has(item?.id))]));
+}
+// Index entries polls have collected but not written yet; a history reset looks here too.
+const pendingIndexEntries = new Set();
+
+// Saves the thread's current versions in its meta entry when they changed. A thread
+// without a meta entry has no local copy, so nothing is saved for it.
+function saveThreadVersions(threadId, run) {
+  const meta = savedMeta(threadId);
+  if (!meta) return;
+  const next = savedVersions(threadVersions.get(threadId), run === undefined ? meta.remVersions?.run : run);
+  if (JSON.stringify(meta.remVersions) === JSON.stringify(next)) return;
+  window.localStorage.setItem(metaKeyFor(threadId), JSON.stringify(withSavedVersions(meta, next)));
+}
+
+async function syncThreadSnapshot(threadId, { poll, run, index }) {
   const generation = historyGeneration;
   if (state.resetting || clearedThreads.has(threadId)) return null;
   const { version = "", ...remote } = await request(`/threads/${encodeURIComponent(threadId)}`, { known: poll ? threadVersions.get(threadId) : "" });
   if (generation !== historyGeneration || state.resetting) return null;
-  if (remote.unchanged) return null;
+  if (remote.unchanged) { if (poll) saveThreadVersions(threadId, run); return null; }
   if (!remote.metadata) return null;
   const fingerprint = JSON.stringify(remote);
   const storage = window.localStorage;
-  const metaKey = `gofer-flow-chat-thread-meta:${threadId}`;
-  const saved = () => { try { return JSON.parse(storage.getItem(metaKey) || "null"); } catch { return null; } };
+  const metaKey = metaKeyFor(threadId);
+  const saved = () => savedMeta(threadId);
   if (mirroredThreads.get(threadId) === fingerprint) {
     if (version) threadVersions.set(threadId, version);
     // Everything here already has this snapshot; only a newly opened pane needs it.
-    if (poll) return null;
+    if (poll) { saveThreadVersions(threadId, run); return null; }
     // A newly mounted thread pane still needs the transcript and terminal state.
-    const detail = { ...remote, metadata: mergeTaskThreadMetadata(saved(), remote.metadata) };
+    const local = saved();
+    const detail = { ...remote, metadata: withSavedVersions(mergeTaskThreadMetadata(local, remote.metadata), local?.remVersions) };
     window.dispatchEvent(new CustomEvent("gofer:device-thread-sync", { detail }));
     return detail;
   }
@@ -194,9 +287,9 @@ async function syncThreadSnapshot(threadId, poll) {
   const completed = remote.running === false && (runningThreads.has(threadId)
     || added.some(message => ["final", "error", "stopped"].includes(message.kind)));
   // Reuse unchanged local copies so only new or edited messages are written.
-  const local = new Map(current.map(message => [String(message.id), message]));
+  const localMessages = new Map(current.map(message => [String(message.id), message]));
   const server = (remote.messages || []).map(message => {
-    const saved = local.get(String(message.id));
+    const saved = localMessages.get(String(message.id));
     return saved && JSON.stringify(saved) === JSON.stringify(message) ? saved : message;
   });
   const messages = mergeInServerOrder(current, server);
@@ -206,11 +299,14 @@ async function syncThreadSnapshot(threadId, poll) {
   await repository.save(threadId, messages, current, current, { resequence });
   if (generation !== historyGeneration || state.resetting) return null;
   // Read the desktop's copy after the awaits so a thread opened meanwhile stays read.
-  const metadata = mergeTaskThreadMetadata(saved(), remote.metadata, { activity: added.length > 0, completed });
+  const local = saved();
+  // The versions go in the same write as the metadata, after the messages are saved.
+  const versions = savedVersions(version, run === undefined ? local?.remVersions?.run : run);
+  const metadata = withSavedVersions(mergeTaskThreadMetadata(local, remote.metadata, { activity: added.length > 0, completed }), versions);
   storage.setItem(metaKey, JSON.stringify(metadata));
-  const index = JSON.parse(storage.getItem("gofer-flow-chat-threads") || "[]");
   const entry = threadIndexEntry(metadata);
-  storage.setItem("gofer-flow-chat-threads", JSON.stringify([entry, ...index.filter(item => item.id !== threadId)]));
+  if (index) { index.delete(threadId); index.set(threadId, entry); }
+  else writeThreadIndex([[threadId, entry]]);
   mirroredThreads.set(threadId, fingerprint);
   if (version) threadVersions.set(threadId, version);
   else threadVersions.delete(threadId);
@@ -250,13 +346,19 @@ export async function refreshRemHome() {
       // Nothing re-renders unless an earlier failed poll needs clearing.
       if (state.status !== "ready" || state.error) set({ status: "ready", error: "" });
     } else {
-      set(current => ({
+      // Read now pressed meanwhile: a poll that still has Rem waiting shows it reading.
+      set(current => withReadingNow({
         ...current,
         status: "ready",
         error: "",
         ...(conversation.unchanged ? {} : {
           conversation: conversation.conversation ?? current.conversation,
+          // Every Rem, the default first; an older backend sends none and only Rem shows.
+          rems: sameRems(conversation.rems, current.rems),
+          remsFormer: conversation.rems_former && typeof conversation.rems_former === "object" ? conversation.rems_former : current.remsFormer,
           ...windowedMessages(conversation, current),
+          // The Conversations pane's list, newest activity first, with changes not yet sent.
+          conversationThreads: withThreadChanges(serverThreads = conversation.conversation_threads ?? serverThreads),
           chatTickets: sameTickets(conversation.tickets, current.chatTickets),
         }),
         ...(tasks.unchanged ? {} : { tasks: withDismissals(mergeTasks(tasks.tasks ?? [], current.tasks), { settle: true }), taskTickets: sameTickets(tasks.tickets, current.taskTickets), objectives: shownObjectives(tasks.objectives) }),
@@ -278,12 +380,27 @@ export async function refreshRemHome() {
         for (const id of [run.thread_id, run.verification_thread_id].filter(Boolean)) if (!threads.has(id)) threads.set(id, version);
       }
     }
-    const outcomes = await Promise.allSettled([...threads].map(async ([id, version]) => {
-      if (version && finishedThreadVersions.get(id) === version) return;
-      await syncRemThread(id, { poll: true });
-      if (version) finishedThreadVersions.set(id, version);
-      else finishedThreadVersions.delete(id);
-    }));
+    // Versions saved with each thread's copy load the first time a poll sees the thread,
+    // so after a restart a finished thread whose run hasn't changed isn't read again.
+    for (const id of threads.keys()) loadSavedVersions(id);
+    const indexEntries = new Map();
+    pendingIndexEntries.add(indexEntries);
+    let outcomes;
+    try {
+      outcomes = await settleInTurns([...threads], THREAD_SYNC_LIMIT, async ([id, version]) => {
+        if (version && finishedThreadVersions.get(id) === version) return;
+        await syncRemThread(id, { poll: true, run: version, index: indexEntries });
+        if (version) finishedThreadVersions.set(id, version);
+        else finishedThreadVersions.delete(id);
+      });
+    } finally {
+      pendingIndexEntries.delete(indexEntries);
+    }
+    if (generation === historyGeneration && !state.resetting) {
+      for (const id of clearedThreads) indexEntries.delete(id);
+      try { writeThreadIndex(indexEntries); }
+      catch (error) { console.warn(`Rem couldn't update its thread list: ${error?.message || error}`); }
+    }
     // A thread copy that can't be saved (storage full, IndexedDB error) fails on every
     // poll; report each distinct problem once instead of dropping it.
     [...threads.keys()].forEach((id, index) => {
@@ -352,10 +469,13 @@ function windowedMessages(conversation, current) {
     }
   }
   serverWindow = window;
-  // Keep optimistic messages until the server reports their request. Messages sent
-  // while Rem was replying, from here or a phone, wait on the server and show as waiting.
-  const server = [...older, ...window, ...(conversation.waiting ?? []).map(message => ({ ...message, pending: true, waiting: true }))];
-  return { older, earlier, messages: mergeMessages(server, current.messages), ...(older.length ? {} : { olderTickets: NO_TICKETS }) };
+  serverWindowExtras = conversation.reply_extras ?? [];
+  // Keep optimistic messages until the server reports their request. Messages Rem hasn't
+  // read yet, from here or a phone, wait on the server: `unread` tells them apart from a
+  // message this window hasn't delivered, and they show as sent but not read.
+  const server = [...older, ...window, ...(conversation.waiting ?? []).map(message => ({ ...message, pending: true, waiting: true, unread: true }))];
+  if (cleared) pageExtras = [];
+  return { older, earlier, messages: mergeMessages(server, current.messages), replyExtras: mergedExtras(conversation.reply_extras, current.replyExtras), ...(older.length ? {} : { olderTickets: NO_TICKETS }) };
 }
 
 // Reads the page of Rem's chat before the oldest message shown (GET /api/rem/history,
@@ -376,10 +496,12 @@ export async function loadEarlierRemMessages({ through = null } = {}) {
       if (generation !== historyGeneration || state.resetting) return false;
       const fresh = (page.messages ?? []).filter(message => !state.messages.some(shown => shown.id === message.id));
       added += fresh.length;
+      pageExtras = [...(page.reply_extras ?? []), ...pageExtras];
       set(current => ({
         ...current,
         older: [...fresh, ...current.older],
         messages: [...fresh, ...current.messages],
+        replyExtras: mergedExtras(serverWindowExtras, current.replyExtras),
         earlier: Number(page.earlier) || 0,
         olderTickets: page.tickets && Object.keys(page.tickets).length ? { ...current.olderTickets, ...page.tickets } : current.olderTickets,
       }));
@@ -402,8 +524,9 @@ function mergeMessages(server, current) {
     const old = previous.get(message.id);
     return old && JSON.stringify(old) === JSON.stringify(message) ? old : message;
   });
-  // Unsent messages stay, so "Try again" is still there after the next poll.
-  return [...merged, ...current.filter(message => (message.pending || message.failed) && !known.has(message.request_id))];
+  // Unsent messages stay, so "Try again" is still there after the next poll. An unread one the
+  // server listed before is gone once it isn't listed: taken back, or replaced by its edit.
+  return [...merged, ...current.filter(message => ((message.pending && !message.unread) || message.failed) && !known.has(message.request_id))];
 }
 
 // Starts polling while a Rem surface is mounted. Event replay can replace this
@@ -428,8 +551,24 @@ export function openTaskSheet(taskId) { set({ sheet: { mode: "task", taskId } })
 export function openNewTask() { set({ sheet: { mode: "new" } }); announceTaskSheet(); }
 function announceTaskSheet() { globalThis.window?.dispatchEvent?.(new CustomEvent("gofer:rem-task-sheet")); }
 // Scrolls Rem's chat to a message, showing the chat first when it is hidden.
+// The picture clicked at the top of Rem's chat: the chat and the side pane show only that
+// Rem's messages and objectives. null shows every Rem.
+export function setRemFilter(remId) { set({ remFilter: remId || null }); }
+
+// An added Rem's objectives, read and changed with its id. The default Rem's go through the
+// side pane's own list above (changeRemObjectives), which shows changes at once.
+export async function loadObjectivesOf(remId) {
+  return request(`/objectives?rem_id=${encodeURIComponent(remId)}&limit=200`);
+}
+export async function changeObjectivesOf(remId, change, revision) {
+  return request("/objectives", { method: "POST", body: { ...change, rem_id: remId, limit: 200, expected_revision: revision } });
+}
+
+// Scrolls Rem's chat to a message where it shows, without bringing the chat forward in
+// place of what the main area shows (a task clicked in the side pane).
+export function scrollRemChatTo(id) { set({ messageRequest: { id, seq: ++sequence } }); }
 export function showRemMessage(id) {
-  set({ messageRequest: { id, seq: ++sequence } });
+  scrollRemChatTo(id);
   globalThis.window?.dispatchEvent?.(new CustomEvent("gofer:rem-show-message", { detail: { id } }));
 }
 // Words to find in Rem's whole saved chat, newest first. The desktop searches its own
@@ -440,7 +579,43 @@ export async function searchRemHistory(query, { before = null, limit = 50 } = {}
   return request(`/search?${params}`);
 }
 export function closeTaskSheet() { set({ sheet: null }); }
+// The tray's Open what needs you: the side pane's task list, scrolled to one group.
+// The group settles the request once it has shown itself, or the side pane does when
+// there is no such group.
+export function showRemGroup(id) { set({ sheet: null, groupRequest: { id, seq: ++sequence } }); }
+export function settleRemGroup(seq) { if (state.groupRequest?.seq === seq) set({ groupRequest: null }); }
 export function suggestMessage(text) { set({ composerRequest: { text, id: ++sequence } }); }
+// Pin, rename or mark read one conversation thread (the Conversations pane). The list shows
+// the change at once; a refusal puts it back and says why in the side pane.
+const threadChanges = new Map();
+let serverThreads = [];
+function withThreadChanges(threads) {
+  if (!threadChanges.size) return threads;
+  return threads.map(thread => {
+    const change = threadChanges.get(thread.id);
+    if (!change) return thread;
+    const next = { ...thread };
+    if ("pinned" in change) next.pinned = change.pinned;
+    if ("title" in change) { next.renamed = Boolean(change.title); if (change.title) next.title = change.title; }
+    if ("read" in change) next.unread = !change.read;
+    return next;
+  });
+}
+export async function changeConversationThread(id, change) {
+  if (state.fixture) serverThreads = state.conversationThreads;
+  threadChanges.set(id, { ...threadChanges.get(id), ...change });
+  set({ conversationThreads: withThreadChanges(serverThreads) });
+  if (state.fixture) { serverThreads = state.conversationThreads; threadChanges.delete(id); return; }
+  try {
+    await request(`/conversation-threads/${encodeURIComponent(id)}`, { method: "POST", body: change });
+    await refreshRemHome();
+  } catch (failure) {
+    tellSidePane(`Couldn't change that conversation thread: ${failure.message}`);
+  } finally {
+    threadChanges.delete(id);
+    set({ conversationThreads: withThreadChanges(serverThreads) });
+  }
+}
 export function focusRemComposer() { set({ composerRequest: { id: ++sequence } }); }
 function notify(message) { set({ notice: message }); }
 // A refusal of something the user did in the side pane, shown there: Rem's chat, where
@@ -467,14 +642,21 @@ async function command(run, failure, conflict = "") {
 // `screen` is a screenshot from Show Rem your screen (screenContext.js). It is held here
 // only until Rem accepts the message, so Try again can send it again; Rem uses it for one
 // reply and the message keeps only its name (screen_capture).
-export async function sendRemMessage(body, attachments = [], retryId = null, reference = null, screen = null) {
+// `replaces` is the ID of the user's message this one edits. One Rem hasn't read yet is swapped
+// for the edit where it stands. One whose reply they cancelled leaves the chat with Rem's
+// "Cancelled." note, and this one takes their place at the end.
+export async function sendRemMessage(body, attachments = [], retryId = null, reference = null, screen = null, replaces = null) {
   const text = body.trim();
   if (!text && !attachments.length && !screen) return false;
   const id = retryId || requestId("rem-msg");
   const link = reference?.id ? { refers_to: reference.id, referenced: reference } : {};
   const shown = screen ? { screen, screen_capture: screen.name } : {};
-  const pending = { id, request_id: id, role: "user", body: text, created_at: new Date().toISOString(), pending: true, ...(attachments.length ? { attachments } : {}), ...shown, ...link };
-  set(current => ({ ...current, messages: [...current.messages, pending] }));
+  const edit = replaces ? { replaces } : {};
+  const pending = { id, request_id: id, role: "user", body: text, created_at: new Date().toISOString(), pending: true, ...(attachments.length ? { attachments } : {}), ...shown, ...link, ...edit };
+  const replaced = replaces ? new Set([replaces, `reply-${replaces}`]) : null;
+  const unread = replaces && state.messages.some(message => message.id === replaces && message.unread);
+  set(current => ({ ...current, messages: unread ? current.messages.map(message => message.id === replaces ? pending : message)
+    : [...(replaced ? current.messages.filter(message => !replaced.has(message.id)) : current.messages), pending] }));
   if (state.fixture) {
     set(current => ({
       ...current,
@@ -489,8 +671,10 @@ export async function sendRemMessage(body, attachments = [], retryId = null, ref
     // Uploaded references replace local files, so a retry doesn't upload them again.
     const uploaded = await uploadChatAttachments(attachments, REM_ATTACHMENT_THREAD);
     if (uploaded !== attachments) patchMessage(id, { attachments: uploaded });
-    const payload = { request_id: id, body: text, ...(uploaded.length ? { attachments: uploaded } : {}), ...(link.refers_to ? { refers_to: link.refers_to } : {}), ...(screen ? { screen_image: await encodeScreen(screen) } : {}) };
-    return whenRemIsFree(id, () => request("/messages", { method: "POST", body: payload }));
+    const payload = { request_id: id, body: text, ...(uploaded.length ? { attachments: uploaded } : {}), ...(link.refers_to ? { refers_to: link.refers_to } : {}), ...edit, ...(screen ? { screen_image: await encodeScreen(screen) } : {}) };
+    // An edit isn't held back: a refusal (Rem read the message meanwhile) won't change by waiting.
+    const send = () => request("/messages", { method: "POST", body: payload });
+    return replaces ? send() : whenRemIsFree(id, send);
   }, "Rem didn't get that."));
   sendQueue = turn.catch(() => {});
   const result = await turn;
@@ -528,14 +712,154 @@ export function retryRemMessage(id) {
   const message = state.messages.find(item => item.id === id);
   if (!message) return;
   set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id) }));
-  void sendRemMessage(message.body, message.attachments || [], message.request_id || message.id, message.referenced, message.screen || null);
+  void sendRemMessage(message.body, message.attachments || [], message.request_id || message.id, message.referenced, message.screen || null, message.replaces || null);
 }
 
 // Moves an unsent message back into the composer to change it before sending.
 export function editRemMessage(id) {
   const message = state.messages.find(item => item.id === id);
   if (!message) return;
-  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest: { text: message.body, attachments: message.attachments || [], replyTo: message.referenced || null, screen: message.screen || null, id: ++sequence } }));
+  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest: { text: message.body, attachments: message.attachments || [], replyTo: message.referenced || null, screen: message.screen || null, replaces: message.replaces || null, id: ++sequence } }));
+}
+
+// Edit on the user's last message after they cancelled Rem's reply to it: the message goes back
+// in the message box, with its files and what it replied to. It stays in the chat until the
+// edit is sent, which takes its place and starts a new reply.
+export function editCancelledRemMessage(id) {
+  const message = state.messages.find(item => item.id === id);
+  if (!message) return;
+  set(current => ({ ...current, composerRequest: { text: message.body || "", attachments: message.attachments || [], replyTo: message.referenced || null, replaces: id, id: ++sequence } }));
+}
+
+// Edit under a message Rem hasn't read yet: its words, files and the message it replied to go
+// back in the message box, after anything typed there already. It stays in the chat, unread,
+// until the edit is sent, which takes its place and restarts Rem's wait to read.
+export function editUnreadRemMessage(id) {
+  const message = state.messages.find(item => item.id === id);
+  if (!message) return;
+  set(current => ({ ...current, composerRequest: { text: message.body || "", attachments: message.attachments || [], replyTo: message.referenced || null, replaces: id, unreadEdit: true, keep: true, id: ++sequence } }));
+}
+
+// Take back under a message Rem hasn't read yet (POST /api/rem/messages/<id>/take-back): Rem
+// never reads it, and its words, files and quote go back in the message box, after anything
+// typed there, so nothing is lost. Once Rem has read it the backend refuses and says why.
+export async function takeBackRemMessage(id) {
+  const message = state.messages.find(item => item.id === id);
+  if (!message || state.fixture) return false;
+  const result = await command(() => request(`/messages/${encodeURIComponent(id)}/take-back`, { method: "POST", body: {} }), "Couldn't take the message back.");
+  if (!result) return false;
+  const taken = result.taken_back || message;
+  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest: { text: taken.body || "", attachments: message.attachments || [], replyTo: message.referenced || null, keep: true, id: ++sequence } }));
+  return true;
+}
+
+// Cancel beside Rem's progress line (POST /api/rem/reply/cancel). It names the message the
+// user saw, so a newer reply is never stopped. A reply that finished or started acting on its
+// decision meanwhile is left alone; either way the refresh shows the chat as it is now.
+export async function cancelRemReply(messageId, remId = "") {
+  if (!messageId || state.fixture) return false;
+  // An added Rem's reply is cancelled in that Rem's own lane.
+  const body = remId && remId !== "rem" ? { message_id: messageId, rem_id: remId } : { message_id: messageId };
+  const result = await command(() => request("/reply/cancel", { method: "POST", body }), "Couldn't cancel the reply.");
+  return Boolean(result?.cancelled);
+}
+
+// Read now beside "Waiting for more messages" (POST /api/rem/read-now): Rem reads every unread
+// message at once, still together, instead of when the wait ends. While Rem replies the
+// backend changes nothing, since it reads them next anyway. Returns the messages read.
+// The chat changes at once, before the backend is even asked: the waiting line becomes
+// "Reading your messages" and the messages Rem reads get their double check. A poll from
+// before the read can't bring the wait back (withReadingNow), and a refusal puts the chat
+// back as it was and says why.
+export async function readRemNow() {
+  if (state.fixture || readingNow || state.conversation?.turn_state !== "waiting") return [];
+  const ids = readNowBatch(state.messages);
+  readingNow = { ids: new Set(ids), readAt: new Date().toISOString() };
+  set(withReadingNow);
+  const result = await command(() => request("/read-now", { method: "POST", body: {} }), "Rem couldn't read your messages now.");
+  readingNow = null;
+  const read = Array.isArray(result?.read) ? result.read : [];
+  // Nothing read (refused, or the backend was busy elsewhere): the wait shows again.
+  if (!read.length) set(withoutReadingNow);
+  return read;
+}
+
+// Read now on its way: the messages it reads and when it was pressed, or null.
+let readingNow = null;
+// What Read now's view covered, by the object shown in its place, so a refusal can undo it.
+const beforeReadingNow = new WeakMap();
+const MAX_READ_TOGETHER = 20;
+
+// The unread messages Read now has Rem read, picked as rem_unread.next_batch picks them: a
+// message Raticode sent for the user alone, else the typed ones from the first, at most
+// MAX_READ_TOGETHER, ending with one that shares the screen.
+function readNowBatch(messages) {
+  const batch = [];
+  for (const message of messages) {
+    if (!message.unread) continue;
+    const typed = message.source == null || message.source === "phone";
+    if (!typed) { if (!batch.length) batch.push(message.id); break; }
+    if (batch.length >= MAX_READ_TOGETHER) break;
+    batch.push(message.id);
+    if (message.screen_app || message.screen_capture) break;
+  }
+  return batch;
+}
+
+// The chat as Read now shows it while its request is out: Rem reading, no countdown, and the
+// messages it reads marked read. Once the server no longer says Rem waits, its view stands.
+function withReadingNow(current) {
+  if (!readingNow || current.conversation?.turn_state !== "waiting") return current;
+  const { ids, readAt } = readingNow;
+  const conversation = { ...current.conversation, turn_state: "replying", turn_label: ids.size > 1 ? "Reading your messages" : "Reading your message" };
+  delete conversation.read_due_at;
+  beforeReadingNow.set(conversation, current.conversation);
+  const messages = current.messages.map(message => {
+    if (!ids.has(message.id) || !message.unread) return message;
+    const shown = { ...message, unread: false, waiting: false, pending: false, read_at: readAt };
+    beforeReadingNow.set(shown, message);
+    return shown;
+  });
+  return { ...current, conversation, messages };
+}
+
+function withoutReadingNow(current) {
+  return {
+    ...current,
+    conversation: beforeReadingNow.get(current.conversation) ?? current.conversation,
+    messages: current.messages.map(message => beforeReadingNow.get(message) ?? message),
+  };
+}
+
+// Rem reads the user's unread messages together once they have stopped typing or dictating
+// for a while (POST /api/rem/typing tells it they haven't). Each keystroke or dictation
+// heartbeat calls this: the first goes at once, then at most one every TYPING_NOTE_MS while
+// it goes on, plus one at the end of that time if any came meanwhile, so the backend's
+// last-typed time stays close. It never waits behind a message being sent, and a failure
+// says nothing: the backend only waits less.
+const TYPING_NOTE_MS = 2000;
+const typingNote = { last: 0, timer: null, dictating: null };
+const typingNoteAllowed = () => !state.fixture && !state.resetting && !pendingClear && state.status !== "offline";
+function sendTypingNote(dictating) {
+  typingNote.last = Date.now();
+  void request("/typing", { method: "POST", body: dictating ? { dictating: true } : {} }).catch(() => {});
+}
+function flushTypingNote() {
+  typingNote.timer = null;
+  const dictating = typingNote.dictating;
+  typingNote.dictating = null;
+  if (dictating !== null && typingNoteAllowed()) sendTypingNote(dictating);
+}
+export function noteRemTyping({ dictating = false } = {}) {
+  if (!typingNoteAllowed()) return;
+  const wait = typingNote.last + TYPING_NOTE_MS - Date.now();
+  if (wait <= 0 && !typingNote.timer) { sendTypingNote(dictating); return; }
+  typingNote.dictating = Boolean(typingNote.dictating || dictating);
+  if (!typingNote.timer) typingNote.timer = window.setTimeout(flushTypingNote, Math.max(0, wait));
+}
+function resetTypingNote() {
+  if (typingNote.timer) globalThis.window?.clearTimeout?.(typingNote.timer);
+  Object.assign(typingNote, { last: 0, timer: null, dictating: null });
 }
 
 export async function sendManagedRemInstruction(threadId, body) {
@@ -1006,9 +1330,11 @@ export async function clearRemHistory() {
       : await request("/reset", { method: "POST", body: pendingClear.payload }));
     pendingClear.result = result;
     storage.setItem("gofer-flow-rem-reset-pending", JSON.stringify(pendingClear));
-    const index = JSON.parse(storage.getItem("gofer-flow-chat-threads") || "[]");
+    const index = JSON.parse(storage.getItem(THREAD_INDEX_KEY) || "[]");
     const removed = new Set(result.removed_thread_ids || []);
-    for (const entry of index) {
+    // A poll still running may have saved threads it hasn't added to the index yet.
+    const unindexed = [...pendingIndexEntries].flatMap(entries => [...entries.keys()]).map(id => ({ id }));
+    for (const entry of [...index, ...unindexed]) {
       const metadata = JSON.parse(storage.getItem(`gofer-flow-chat-thread-meta:${entry.id}`) || "null");
       if (metadata?.managedRunId) removed.add(entry.id);
     }
@@ -1019,17 +1345,19 @@ export async function clearRemHistory() {
     const repository = conversationRepository();
     for (const id of ids) {
       await repository.remove(id);
-      storage.removeItem(`gofer-flow-chat-thread-meta:${id}`);
+      // The meta entry holds the thread's saved versions, so they go with it.
+      storage.removeItem(metaKeyFor(id));
       mirroredThreads.delete(id);
       threadVersions.delete(id);
       finishedThreadVersions.delete(id);
+      savedVersionsLoaded.delete(id);
       runningThreads.delete(id);
       window.dispatchEvent(new CustomEvent("gofer:device-thread-deleted", { detail: { id } }));
     }
-    storage.setItem("gofer-flow-chat-threads", JSON.stringify(index.filter(entry => !removed.has(entry.id))));
+    storage.setItem(THREAD_INDEX_KEY, JSON.stringify(index.filter(entry => !removed.has(entry.id))));
     configuredContext = "";
     versions = { conversation: "", tasks: "", decisions: "" };
-    serverWindow = [];
+    serverWindow = []; serverWindowExtras = []; pageExtras = []; serverThreads = [];
     contextPending = Promise.resolve();
     pendingClear = null;
     storage.removeItem("gofer-flow-rem-reset-pending");
@@ -1059,14 +1387,14 @@ export async function openRemThread(threadId) {
   window.dispatchEvent(new CustomEvent("gofer:rem-open-thread", { detail: { threadId } }));
 }
 
-export function resetRemHomeStore() { ++historyGeneration; serverObjectives = NO_OBJECTIVES; for (const entry of pendingObjectives.splice(0)) entry.settle(null); sendingObjectives = null; dismissing.clear(); stopPolling?.(); stopPolling = null; state = initialState(); configuredContext = ""; versions = { conversation: "", tasks: "", decisions: "" }; serverWindow = []; threadVersions.clear(); mirroredThreads.clear(); finishedThreadVersions.clear(); runningThreads.clear(); clearedThreads.clear(); pendingClear = null; loadedObjectives = OBJECTIVES_PAGE; loadingObjectives = null; loadedProjectObjectives.clear(); loadingProjectObjectives.clear(); emit(); }
+export function resetRemHomeStore() { ++historyGeneration; resetTypingNote(); serverObjectives = NO_OBJECTIVES; for (const entry of pendingObjectives.splice(0)) entry.settle(null); sendingObjectives = null; dismissing.clear(); readingNow = null; stopPolling?.(); stopPolling = null; state = initialState(); configuredContext = ""; versions = { conversation: "", tasks: "", decisions: "" }; serverWindow = []; serverWindowExtras = []; pageExtras = []; serverThreads = []; threadVersions.clear(); savedVersionsLoaded.clear(); mirroredThreads.clear(); finishedThreadVersions.clear(); runningThreads.clear(); clearedThreads.clear(); pendingClear = null; loadedObjectives = OBJECTIVES_PAGE; loadingObjectives = null; loadedProjectObjectives.clear(); loadingProjectObjectives.clear(); emit(); }
 // Explicit fixtures for tests, the visual harness and development previews.
 // Production never seeds sample tasks or messages.
 export async function loadRemHomeFixture(scene = "busy") {
   stopPolling?.();
   stopPolling = null;
   versions = { conversation: "", tasks: "", decisions: "" };
-  serverWindow = [];
+  serverWindow = []; serverWindowExtras = []; pageExtras = []; serverThreads = [];
   const sample = await import("./remHomeSample.js");
   set({ ...initialState(), status: "ready", fixture: true, decisionsLoaded: true, ...sample.remHomeScene(scene) });
 }

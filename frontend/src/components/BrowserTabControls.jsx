@@ -21,7 +21,7 @@ export function BrowserEngineBadge({ engine }) {
   return (
     <span
       aria-label={engineLabel(value)}
-      className={`shrink-0 rounded border px-1 text-[9px] font-semibold leading-[13px] ${BADGE_TONES[value]}`}
+      className={`shrink-0 rounded border px-1 text-[10px] font-semibold leading-[13px] ${BADGE_TONES[value]}`}
       data-browser-engine={value}
       role="img"
       title={value === "gecko" ? "Raticode (gecko): Firefox's window, with its own tabs inside" : engineLabel(value)}

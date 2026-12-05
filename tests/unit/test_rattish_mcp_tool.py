@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from gofer.core import rem_library
+from gofer.core import credential_mask, rem_library
 from gofer.rattish import agent_sandbox, approved_files, mcp_cache, mcp_tool, trigger_approval
 from gofer.rattish.agent_sandbox import workflow_unsandboxed
 from gofer.rattish.compiler import CompileContext, RattishCompiler
@@ -786,7 +786,7 @@ def test_bwrap_hides_the_system_bus_and_name_lookup_sockets(
     bus, avahi, nscd = tmp_path / "dbus", tmp_path / "avahi", tmp_path / "nscd"
     for folder in (bus, avahi, nscd):
         folder.mkdir()
-    monkeypatch.setattr(mcp_tool, "SYSTEM_BUS_FOLDERS", (str(bus),))
+    monkeypatch.setattr(credential_mask, "SESSION_SOCKET_FOLDERS", (str(bus),))
     monkeypatch.setattr(mcp_tool, "RESOLVER_FOLDERS", (str(avahi), str(nscd)))
     monkeypatch.setattr(mcp_tool, "_hidden_paths", lambda data_dir: [])
     data = tmp_path / "data"
@@ -1485,3 +1485,18 @@ def test_real_sandbox_cli_lists_tools_with_and_without_network(
         listing = json.loads(result.output)
         assert listing["sandboxed"] is True
         assert [tool["name"] for tool in listing["tools"]] == ["write", "read", "connect", "fetch"]
+
+
+def test_closing_a_local_server_session_closes_its_output_pipes(tmp_path: Path) -> None:
+    script = "import sys; sys.stderr.write('starting\\n'); sys.stderr.flush(); sys.stdin.read()"
+    launch = mcp_tool.Launch(
+        argv=[sys.executable, "-c", script], env=dict(os.environ), cwd=tmp_path, sandboxed=False
+    )
+    session = mcp_tool.StdioSession(launch)
+    session.close()
+    process = session._process
+    assert process.returncode == 0
+    assert process.stdout is not None and process.stdout.closed
+    assert process.stderr is not None and process.stderr.closed
+    assert not any(reader.is_alive() for reader in session._readers)
+    assert session.stderr_tail() == "starting"

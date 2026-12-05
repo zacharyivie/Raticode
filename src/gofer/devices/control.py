@@ -140,7 +140,7 @@ class DeviceControl:
         self.chat_source: Any = None
         self.bridge: Any = None
         # The UI server's worker claims and this computer's ID, given to the phone
-        # bridge so phone turns are counted with Rem's and organizations' workers.
+        # bridge so phone turns are counted with Rem's workers.
         self.worker_claims: Any = None
         self.computer_id: Any = None
         self.remote_tasks: dict[tuple[str, str], concurrent.futures.Future[str]] = {}
@@ -889,17 +889,26 @@ class DeviceControl:
             rows = registry.db.execute(
                 "SELECT thread FROM device_workspace_threads WHERE peer=?", (peer,)
             )
-            return {
-                "threads": [
-                    workspace.export(peer, row[0])
-                    for row in rows
-                    if known.get(row[0]) != workspace.sync_token(peer, row[0])
-                ]
-            }
+            threads = [
+                workspace.export(peer, row[0])
+                for row in rows
+                if known.get(row[0]) != workspace.sync_token(peer, row[0])
+            ]
+            # Threads a phone change made room for, so the window sends them again later.
+            taken = workspace.taken_out(peer)
+            return {"threads": threads, **({"removed_threads": taken} if taken else {})}
 
     def _action_workspace_exchange(self, body: dict[str, Any]) -> dict[str, Any]:
+        running = body.get("running_threads")
         return self._app().workspace.exchange(
-            _peer(body), body["metadata"], body["messages"], body["context"], body.get("revision")
+            _peer(body),
+            body["metadata"],
+            body["messages"],
+            body["context"],
+            body.get("revision"),
+            frozenset(
+                str(item)[:160] for item in (running if isinstance(running, list) else [])[:10000]
+            ),
         )
 
     def _action_authorize_thread(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -1041,7 +1050,6 @@ class DeviceControl:
         self,
         *,
         providers: Any = None,
-        swarms: Any = None,
         data_dir: Path | None = None,
         decide_workflow: Any = None,
     ) -> None:
@@ -1050,7 +1058,6 @@ class DeviceControl:
             self.services.update(
                 {
                     "providers": providers,
-                    "swarms": swarms,
                     "data_dir": data_dir,
                     "decide_workflow": decide_workflow,
                 }
@@ -1063,7 +1070,6 @@ class DeviceControl:
         self.application.workspace.provider_source = self.services.get("providers")
         self.application.workspace.refresh_providers()
         remote = self.application.remote
-        remote.swarms = self.services.get("swarms")
         remote.data_dir = self.services.get("data_dir")
         remote.decide_workflow = self.services.get("decide_workflow")
         desktop = self.application.desktop
@@ -1071,7 +1077,6 @@ class DeviceControl:
         if desktop.rem is not None:
             # Rem tells the guard when it holds back files a phone asked for.
             desktop.rem.phone_guard = self.application.locks
-        desktop.organizations = self.services.get("organizations")
         desktop.usage = self.services.get("usage")
         desktop.computers = self.services.get("computers")
         desktop.posts.service = self.services.get("social")
@@ -1080,16 +1085,14 @@ class DeviceControl:
         self,
         *,
         rem: Any = None,
-        organizations: Any = None,
         usage: Any = None,
         social: Any = None,
         computers: Any = None,
     ) -> None:
-        """Rem, organizations, usage, posts and computers for phones allowed to use Raticode."""
+        """Rem, usage, posts and computers for phones allowed to use Raticode."""
         with self.lock:
             self.services.update(
                 rem=rem,
-                organizations=organizations,
                 usage=usage,
                 social=social,
                 computers=computers,

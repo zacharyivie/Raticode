@@ -58,7 +58,7 @@ export default function CommitMessageSettings({ capabilities }) {
   const models = selectedProvider?.models ?? [];
   const available = models.some(model => model.id === selection.model);
   const providers = capabilities.filter(provider => provider.enabled !== false && provider.available && provider.models?.length);
-  return <section className="space-y-2 border-t border-line pt-3">
+  return <section className="space-y-2 py-3">
     <h3 className="text-xs font-semibold">Commit messages</h3>
     <p className="text-xs text-muted">Choose which provider and model Rem uses to write commit messages.</p>
     <label className="block text-xs text-muted">Provider
@@ -93,7 +93,7 @@ export default function CommitMessageSettings({ capabilities }) {
         onChange={event => void save({ stripCoAuthors: event.target.checked })} />
       Remove Co-authored-by lines
     </label>
-    <p className="text-xs text-muted">Before each commit is made, delete every line that starts with Co-authored-by: and leave the rest of the message as written. Covers Source Control, Rem, its workers, organizations and workflows. A model never does this step. Threads already running keep the choice they started with.</p>
+    <p className="text-xs text-muted">Before each commit is made, delete every line that starts with Co-authored-by: and leave the rest of the message as written. Covers Source Control, Rem, its workers and workflows. A model never does this step. Threads already running keep the choice they started with.</p>
     {stripCoAuthors && stripStatus && stripStatus.agentCommitsChecked === false ? <p role="status" className="text-xs text-muted">This computer's Git is too old to check commits agents make in their own shell. Update Git to cover them; commits Raticode makes itself are still checked.</p> : null}
     {stripCoAuthors && stripStatus && stripStatus.agentCommitsChecked !== false && stripStatus.helperReady === false ? <p role="status" className="text-xs text-muted">Raticode's command-line helper isn't ready, so commits agents make in their own shell aren't checked yet. Commits Raticode makes itself are still checked.</p> : null}
     <label className="block text-xs text-muted">Message template

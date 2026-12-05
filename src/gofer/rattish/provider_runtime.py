@@ -5,13 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from gofer.core.provider_profiles import ProfileSubscription
-from gofer.subscriptions.acp_providers import AcpSubscription
-from gofer.subscriptions.antigravity import AntigravitySubscription
 from gofer.subscriptions.base import Subscription
-from gofer.subscriptions.claude_code import ClaudeCodeSubscription
-from gofer.subscriptions.cli_providers import CliSubscription
-from gofer.subscriptions.codex import CodexSubscription
-from gofer.subscriptions.direct_api import AnthropicApiSubscription, OpenAiApiSubscription
+from gofer.subscriptions.registry import provider_subscriptions
 
 
 def runtime_subscription_id(provider_id: str) -> ProfileSubscription:
@@ -34,13 +29,5 @@ def runtime_subscription_id(provider_id: str) -> ProfileSubscription:
 
 
 def default_provider_subscriptions() -> Mapping[str, Subscription]:
-    """Construct the provider runtimes supported by this Raticode installation."""
-    return {
-        "anthropic_api": AnthropicApiSubscription(),
-        "claude_code": ClaudeCodeSubscription(),
-        "codex": CodexSubscription(),
-        **{provider: CliSubscription(provider) for provider in ("cursor", "copilot", "opencode")},
-        "antigravity": AntigravitySubscription(),
-        "grok": AcpSubscription("grok"),
-        "openai_api": OpenAiApiSubscription(),
-    }
+    """Build a new runtime for each provider this Raticode installation supports."""
+    return provider_subscriptions()

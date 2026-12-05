@@ -20,4 +20,15 @@ internal object Outbox {
         state.put("outbox", kept)
         return true
     }
+
+    /**
+     * Drops swarm and Organizations requests an earlier version of this phone left queued. An older desktop would answer
+     * one with an event this phone no longer takes, which ends the session, and the reconnect would send the request again.
+     */
+    fun dropRemoved(state: JSONObject): Boolean = drop(state) {
+        val op = it.optJSONObject("payload")?.optString("op").orEmpty()
+        it.optString("type") in setOf("swarm.request", "swarm.control", "swarm.message")
+            || (it.optString("type") == "desktop.action" && op == "swarms.start")
+            || (it.optString("type") in setOf("desktop.read", "desktop.action") && op.startsWith("organizations."))
+    }
 }

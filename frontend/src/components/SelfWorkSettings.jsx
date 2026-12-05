@@ -1,111 +1,107 @@
 import { useEffect, useRef, useState } from "react";
 import { relativeWhen } from "../lib/remHome.js";
-import { openRemThread, request as remRequest } from "../lib/remHomeStore.js";
+import { openRemThread } from "../lib/remHomeStore.js";
 import { threadsLine } from "../lib/remObjectives.js";
-import { ALLOWANCE_MODES, activityLine, allowanceMode, allowancePaceLine, autoApproveHint, dailyAllowanceLine, hasAllowanceModes, paceRateWarning, autoApproveWarning, autoPullHint, boardOn, cancelSelfWorkWindow, cappedThreads, hasAutoApprove, modeLabel, remProjectChoices, saveParticipant, saveSelfWork, savedSwitchNote, saveSelfWorkStop, selfWorkAccountChange, selfWorkAccountRows, selfWorkLimitsLine, selfWorkLine, selfWorkStop, selfWorkWindows, lastStopLine, stopJudgmentLine, stopPayload, useKanban, windowDetail, withProject } from "../lib/remKanban.js";
+import { ALLOWANCE_MODES, activityLine, allowanceMode, allowancePaceLine, autoApproveHint, dailyAllowanceLine, hasAllowanceModes, paceRateWarning, autoApproveWarning, autoPullHint, boardOn, cancelSelfWorkWindow, cappedThreads, hasAutoApprove, modeLabel, participantFor, remProjectChoices, savedSwitchNote, saveSelfWorkStop, selfWorkAccountChange, selfWorkAccountRows, selfWorkLimitsLine, selfWorkLine, selfWorkStop, selfWorkWindows, lastStopLine, stopJudgmentLine, stopPayload, useSelfWorkSettings, windowDetail } from "../lib/remKanban.js";
 import { NumberControl, SwitchControl } from "./SettingControls.jsx";
-import SelfWorkReport from "./SelfWorkReport.jsx";
-import { ProjectObjectivesList } from "./RemObjectives.jsx";
+import { SettingsGroup } from "./SettingsGroup.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
 import "./Kanban.css";
 
-// Settings > Rem: self-work's switch, thread limit, backlog pulling and Rem's projects. They
-// live in Rem's backend, so they apply on every device and don't need the Kanban board.
-export default function SelfWorkSettings() {
-  const { board, selfWork: view, error, setError, refresh, run } = useKanban(true, 5000);
+// One Rem's self-work in its settings pane (the Rem plugin's right pane): two folding groups.
+// Self-work holds its switch (in the header, so turning it on needs no unfolding), thread
+// limit, backlog pulling, accounts, limits and when to stop; Projects holds the projects the
+// Rem works in on its own, with each one's level of effort and threads. Their objectives are
+// in the side pane. They live in Rem's backend, so they apply on every device and don't need
+// the Kanban board. They show from the last answer at once, without the board's tickets,
+// and each change shows before the backend answers (useSelfWorkSettings). [remId] and [name]
+// pick the Rem: the default Rem's are the plain routes, an added Rem's carry its id.
+export default function SelfWorkSettings({ remId = "rem", name = "Rem" }) {
+  const { board, selfWork: view, error, save, setProject, act } = useSelfWorkSettings(remId);
   if (!view) {
-    return <section id="settings-self-work" aria-label="Self-work" className="space-y-2 pb-3">
-      <h3 className="text-xs font-semibold">Self-work</h3>
-      {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : <p role="status" className="text-xs text-muted">Loading…</p>}
-    </section>;
+    const waiting = error ? <p role="alert" className="text-xs text-red-600">{error}</p> : <p role="status" className="text-xs text-muted">Loading…</p>;
+    return <>
+      <SettingsGroup id={`self-work-${remId}`} title="Self-work" sectionId="settings-self-work">{waiting}</SettingsGroup>
+      <SettingsGroup id={`projects-${remId}`} title="Projects" sectionId="settings-rem-projects">{waiting}</SettingsGroup>
+    </>;
   }
   const { settings, state, limits } = view;
   const tickets = boardOn(view);
   const capped = cappedThreads(view);
-  const save = change => run(() => saveSelfWork({ ...change, expected_revision: settings.revision }));
-  const rem = board?.participants?.find(person => person.kind === "rem") || null;
-  const choices = remProjectChoices(board);
+  const rem = participantFor(board, remId);
+  const choices = remProjectChoices(board, remId);
   const windows = selfWorkWindows(view);
   const switchNote = savedSwitchNote(view);
   const shares = new Map((view.projects || []).map(row => [row.root, row]));
-  // A change to one project's objectives, with the revision this page shows; the page reads
-  // the list back from the next self-work view.
-  const changeObjectives = async change => {
-    try {
-      const listed = await remRequest("/objectives", { method: "POST", body: { ...change, expected_revision: view.objectives?.revision ?? 0 } });
-      await refresh();
-      return listed ?? true;
-    } catch (failure) { setError(failure.message); return null; }
-  };
-  // Ask Rem for one project's objectives; the next self-work view shows how it goes.
-  const askObjectives = async root => {
-    await remRequest("/objectives/ask", { method: "POST", body: { project: root } });
-    await refresh();
-  };
-  return <section id="settings-self-work" aria-label="Self-work" className="space-y-3 pb-3" data-testid="self-work-settings">
-    <div className="flex items-center justify-between gap-2">
-      <h3 className="text-xs font-semibold">Self-work</h3>
-      <span className="kb-mode text-xs" data-mode={state.mode}>{modeLabel(state.mode)}</span>
-    </div>
-    <p className="text-xs text-muted" data-testid="self-work-line">{selfWorkLine(view)}</p>
-    {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : null}
-    <div className="flex items-start gap-3">
-      <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-ink">Work on my own after {settings.idle_minutes} quiet minutes</p>
-        <p className="text-[11px] text-muted">{tickets ? "Rem works through its To do tickets first, then the backlog or research, within its projects." : "The Kanban board is off, so Rem leaves tickets alone. It researches its projects and lists the ideas in the report below."}</p>
-        <p className="text-[11px] text-muted" data-testid="self-work-priority-hint">Work you ask for goes first: self-work pauses to make room and picks up again later. You can also tell Rem &ldquo;turn on self-work&rdquo;, &ldquo;stop self-work&rdquo;{windows ? <> or &ldquo;self-work from 11 PM to 7 AM&rdquo;</> : null}.</p>
-        {switchNote ? <p className="text-[11px] text-ink" data-testid="self-work-switch-note">{switchNote}</p> : null}
+  const header = <div className="flex items-center gap-2">
+    <span className="kb-mode text-xs" data-mode={state.mode}>{modeLabel(state.mode)}</span>
+    <SwitchControl label="Self-work" checked={settings.enabled} onChange={value => save({ enabled: value })} />
+  </div>;
+  return <>
+    <SettingsGroup id={`self-work-${remId}`} title="Self-work" defaultOpen summary={<span data-testid="self-work-line">{selfWorkLine(view) || `Works on its own after ${settings.idle_minutes} quiet minutes`}</span>}
+      trailing={header} sectionId="settings-self-work" testId="self-work-settings">
+      <div className="space-y-3">
+        {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : null}
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-ink">Work on my own after {settings.idle_minutes} quiet minutes</p>
+          <p className="text-[11px] text-muted">{tickets ? `${name} works through its To do tickets first, then the backlog or research, within its projects.` : `The Kanban board is off, so ${name} leaves tickets alone. It researches its projects and posts the ideas in Rem's chat.`}</p>
+          <p className="text-[11px] text-muted" data-testid="self-work-priority-hint">Work you ask for goes first: self-work pauses to make room and picks up again later. You can also tell {name} &ldquo;turn on self-work&rdquo;, &ldquo;stop self-work&rdquo;{windows ? <> or &ldquo;self-work from 11 PM to 7 AM&rdquo;</> : null}.</p>
+          {switchNote ? <p className="text-[11px] text-ink" data-testid="self-work-switch-note">{switchNote}</p> : null}
+        </div>
+        {windows ? <SelfWorkWindows windows={windows} onCancel={id => act(query => cancelSelfWorkWindow(id, query))} /> : null}
+        {selfWorkStop(view) ? <SelfWorkStop stop={selfWorkStop(view)} on={settings.enabled} send={change => act(query => saveSelfWorkStop(change, query))} /> : null}
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-medium text-ink">Max threads</p>
+            <p className="text-[11px] text-muted">{capped ? `Limited to ${capped} by the Worker limit in Settings › Computers.` : `How many tasks ${name} keeps going at once while you're away. Each computer's worker limit still caps all Rems together.`}</p>
+          </div>
+          <div className="w-20 shrink-0"><NumberControl value={settings.max_threads} min={limits.max_threads_min} max={limits.max_threads_max} onCommit={value => { if (value !== settings.max_threads) save({ max_threads: Math.round(value) }); }} /></div>
+        </div>
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-medium text-ink">Pull backlog tickets when threads are free</p>
+            <p className="text-[11px] text-muted" data-testid="self-work-auto-pull-hint">{autoPullHint(view)}</p>
+          </div>
+          <SwitchControl label="Pull backlog tickets" checked={settings.auto_pull_backlog} disabled={!tickets} onChange={value => save({ auto_pull_backlog: value })} />
+        </div>
+        {hasAutoApprove(view) ? <AutoApprove view={view} name={name} disabled={!tickets} save={save} /> : null}
+        <SelfWorkAccounts view={view} save={save} />
+        {"session_token_limit" in settings ? <SelfWorkLimits settings={settings} limits={limits} reason={state.limit_reason} today={state.daily_allowance} paced={state.allowance_pace} save={save} /> : null}
+        {state.activity?.length ? <ul className="kb-activity text-xs" aria-label="Now working on">{state.activity.map(item => <li key={item.thread_id || activityLine(item)}>
+          {item.thread_id ? <button type="button" onClick={() => openRemThread(item.thread_id)}>{activityLine(item)}</button> : <span>{activityLine(item)}</span>}
+        </li>)}</ul> : null}
+        {tickets && state.outside_projects ? <p className="text-[11px] text-muted">{state.outside_projects} {state.outside_projects === 1 ? "ticket is" : "tickets are"} outside {name}&rsquo;s projects.</p> : null}
+        {tickets && state.proposals_waiting ? <p className="text-[11px] text-muted">{state.proposals_waiting} {state.proposals_waiting === 1 ? "idea waits" : "ideas wait"} for your approval on the board.</p> : null}
       </div>
-      <SwitchControl label="Self-work" checked={settings.enabled} onChange={value => save({ enabled: value })} />
-    </div>
-    {windows ? <SelfWorkWindows windows={windows} onCancel={id => run(() => cancelSelfWorkWindow(id))} /> : null}
-    {selfWorkStop(view) ? <SelfWorkStop stop={selfWorkStop(view)} on={settings.enabled} send={change => run(() => saveSelfWorkStop(change))} /> : null}
-    <div className="flex items-start gap-3">
-      <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-ink">Max threads</p>
-        <p className="text-[11px] text-muted">{capped ? `Limited to ${capped} by the Worker limit in Settings › Computers.` : "How many tasks Rem keeps going at once while you're away."}</p>
+    </SettingsGroup>
+    <SettingsGroup id={`projects-${remId}`} title="Projects" defaultOpen summary={projectsLine(choices, name)} sectionId="settings-rem-projects" testId="rem-projects-settings">
+      <div className="space-y-3">
+        {rem ? <fieldset className="space-y-1" data-testid="self-work-projects">
+          <legend className="text-xs font-medium text-ink">{name}&rsquo;s projects</legend>
+          <p className="text-[11px] text-muted">{name} works on its own only in these. Work you ask for isn&rsquo;t limited. Each project&rsquo;s objectives and level of effort are in the side pane.</p>
+          {choices.length ? choices.map(choice => <label key={choice.root} className="flex items-center gap-2 text-xs text-ink" title={choice.root}>
+            <input type="checkbox" checked={choice.checked} disabled={!choice.checked && !choice.assignable}
+              onChange={event => setProject(choice.root, event.target.checked)} />
+            <span className="min-w-0 truncate">{choice.name}</span>
+            {choice.checked && shares.get(choice.root) ? <span className="ml-auto shrink-0 text-[11px] text-muted" data-testid="self-work-project-share">{shares.get(choice.root).effort_percent}% · {threadsLine(shares.get(choice.root))}</span> : null}
+            {choice.unavailable ? <span className="text-[11px] text-amber-700">Not available right now</span> : null}
+          </label>) : <p className="text-[11px] text-muted">Open a project in Raticode to choose it here.</p>}
+        </fieldset> : null}
       </div>
-      <div className="w-20 shrink-0"><NumberControl value={settings.max_threads} min={limits.max_threads_min} max={limits.max_threads_max} onCommit={value => { if (value !== settings.max_threads) save({ max_threads: Math.round(value) }); }} /></div>
-    </div>
-    <div className="flex items-start gap-3">
-      <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-ink">Pull backlog tickets when threads are free</p>
-        <p className="text-[11px] text-muted" data-testid="self-work-auto-pull-hint">{autoPullHint(view)}</p>
-      </div>
-      <SwitchControl label="Pull backlog tickets" checked={settings.auto_pull_backlog} disabled={!tickets} onChange={value => save({ auto_pull_backlog: value })} />
-    </div>
-    {hasAutoApprove(view) ? <AutoApprove view={view} disabled={!tickets} save={save} /> : null}
-    <SelfWorkAccounts view={view} save={save} />
-    {"session_token_limit" in settings ? <SelfWorkLimits settings={settings} limits={limits} reason={state.limit_reason} today={state.daily_allowance} paced={state.allowance_pace} save={save} /> : null}
-    {rem ? <fieldset className="space-y-1" data-testid="self-work-projects">
-      <legend className="text-xs font-medium text-ink">Rem&rsquo;s projects</legend>
-      <p className="text-[11px] text-muted">Rem works on its own only in these. Work you ask for isn&rsquo;t limited.</p>
-      {choices.length ? choices.map(choice => <label key={choice.root} className="flex items-center gap-2 text-xs text-ink" title={choice.root}>
-        <input type="checkbox" checked={choice.checked} disabled={!choice.checked && !choice.assignable}
-          onChange={event => run(() => saveParticipant(rem, withProject(rem.projects, choice.root, event.target.checked)))} />
-        <span className="min-w-0 truncate">{choice.name}</span>
-        {choice.checked && shares.get(choice.root) ? <span className="ml-auto shrink-0 text-[11px] text-muted" data-testid="self-work-project-share">{shares.get(choice.root).effort_percent}% · {threadsLine(shares.get(choice.root))}</span> : null}
-        {choice.unavailable ? <span className="text-[11px] text-amber-700">Not available right now</span> : null}
-      </label>) : <p className="text-[11px] text-muted">Open a project in Raticode to choose it here.</p>}
-    </fieldset> : null}
-    {view.projects?.length ? <fieldset className="space-y-1" data-testid="self-work-objectives">
-      <legend className="text-xs font-medium text-ink">Objectives</legend>
-      <p className="text-[11px] text-muted">Each project&rsquo;s own objectives steer only its tickets and research; the global ones in Rem&rsquo;s side pane steer every project. Its level of effort is its share of the threads, by threads held at once, not tasks finished. A project with nothing to start lends its threads to the others until it has work again.</p>
-      <ProjectObjectivesList objectives={view.objectives} projects={view.projects} onChange={changeObjectives} onAsk={askObjectives}
-        onEffort={(root, percent) => save({ project_effort: { [root]: percent } })} />
-    </fieldset> : null}
-    {state.activity?.length ? <ul className="kb-activity text-xs" aria-label="Now working on">{state.activity.map(item => <li key={item.thread_id || activityLine(item)}>
-      {item.thread_id ? <button type="button" onClick={() => openRemThread(item.thread_id)}>{activityLine(item)}</button> : <span>{activityLine(item)}</span>}
-    </li>)}</ul> : null}
-    {tickets && state.outside_projects ? <p className="text-[11px] text-muted">{state.outside_projects} {state.outside_projects === 1 ? "ticket is" : "tickets are"} outside Rem&rsquo;s projects.</p> : null}
-    {tickets && state.proposals_waiting ? <p className="text-[11px] text-muted">{state.proposals_waiting} {state.proposals_waiting === 1 ? "idea waits" : "ideas wait"} for your approval on the board.</p> : null}
-    <div className="text-xs"><SelfWorkReport report={view.report} title="Latest report" limit={12} /></div>
-  </section>;
+    </SettingsGroup>
+  </>;
+}
+
+// The Projects group's folded line: the Rem's projects by name.
+function projectsLine(choices, name = "Rem") {
+  const names = choices.filter(choice => choice.checked).map(choice => choice.name);
+  if (!names.length) return `${name} works on its own in no project yet`;
+  return `${name}’s projects: ${names.join(", ")}`;
 }
 
 // Approve its own backlog tickets: off by default and only ever turned on here, by the user,
 // after reading what it allows. Turning it off needs no confirmation.
-function AutoApprove({ view, disabled, save }) {
+function AutoApprove({ view, name = "Rem", disabled, save }) {
   const on = view.settings.auto_approve_proposals;
   const [asking, setAsking] = useState(false);
   const confirm = useRef(null);
@@ -121,10 +117,10 @@ function AutoApprove({ view, disabled, save }) {
         onChange={value => { if (value) setAsking(true); else if (asking) setAsking(false); else save({ auto_approve_proposals: false }); }} />
     </div>
     {asking ? <div role="group" aria-label="Confirm auto-approval" className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-2 text-[11px] text-ink" data-testid="self-work-auto-approve-confirm">
-      <p className="font-medium">Let Rem approve tickets it proposes?</p>
+      <p className="font-medium">Let {name} approve tickets it proposes?</p>
       <ul className="list-disc space-y-1 pl-4">{autoApproveWarning(view).map(line => <li key={line}>{line}</li>)}</ul>
       <div className="flex gap-2">
-        <button ref={confirm} type="button" className="h-7 rounded-md border border-brand bg-brand px-2 text-[11px] font-semibold text-white outline-none transition hover:opacity-90 focus-visible:ring-2 focus-visible:ring-brand/40" onClick={() => { setAsking(false); save({ auto_approve_proposals: true, confirm_auto_approve: true }); }}>Turn on</button>
+        <button ref={confirm} type="button" className="h-7 rounded-md border border-brand-solid bg-brand-solid px-2 text-[11px] font-semibold text-on-brand outline-none transition hover:opacity-90 focus-visible:ring-2 focus-visible:ring-brand/40" onClick={() => { setAsking(false); save({ auto_approve_proposals: true, confirm_auto_approve: true }); }}>Turn on</button>
         <button type="button" className="h-7 rounded-md border border-line bg-white px-2 text-[11px] font-semibold text-ink outline-none transition hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-brand/40" onClick={() => setAsking(false)}>Keep asking me</button>
       </div>
     </div> : null}
@@ -273,13 +269,13 @@ function AllowanceUse({ settings, limits, today, paced, row, save }) {
       <div className="min-w-0 flex-1">
         <p className="text-xs font-medium text-ink">Allowance use</p>
         <p className="text-[11px] text-muted">{mode === "pace"
-          ? "Starts new work only while the account is under a line that reaches the aim shortly before its weekly reset. Running work and your own work are never held."
+          ? "Starts new work only while the account is under a line that reaches the aim shortly before its weekly reset, and under its 5-hour window's own line when it has one. Running work and your own work are never held."
           : mode === "daily" ? "Caps how much of a weekly allowance self-work may use each day."
             : "Self-work uses the allowance whenever threads are free."}</p>
       </div>
       <div role="radiogroup" aria-label="Allowance use" className="inline-flex shrink-0 overflow-hidden rounded-md border border-line">
         {ALLOWANCE_MODES.map(([value, label]) => <button key={value} type="button" role="radio" aria-checked={mode === value} data-mode={value}
-          className={`h-7 px-2 text-[11px] font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-brand/40 ${mode === value ? "bg-brand text-white" : "bg-white text-muted hover:text-ink"}`}
+          className={`h-7 px-2 text-[11px] font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-brand/40 ${mode === value ? "bg-brand-solid text-on-brand" : "bg-white text-muted hover:text-ink"}`}
           onClick={() => { if (value !== mode) save({ allowance_mode: value }); }} {...allowanceUse(value)}>{label}</button>)}
       </div>
     </div>

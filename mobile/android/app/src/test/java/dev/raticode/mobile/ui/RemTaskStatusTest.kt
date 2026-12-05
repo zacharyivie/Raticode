@@ -95,12 +95,12 @@ class RemTaskStatusTest {
         assertTrue(RemTaskStatus.groups(emptyList(), stamp).isEmpty())
     }
 
-    @Test fun summaryMatchesTheDesktopStatusLine() {
-        assertEquals("1 thing needs you", RemTaskStatus.summary(listOf(task("b", last = run("blocked")), task("w", active = run("executing")))))
-        assertEquals("Working on 2 things", RemTaskStatus.summary(listOf(task("w", active = run("executing")), task("q", active = run("queued")))))
-        assertEquals("Working on 1 thing", RemTaskStatus.summary(listOf(task("w", active = run("executing")), task("f", last = run("failed", needsUser = false)))))
-        assertEquals("All caught up", RemTaskStatus.summary(listOf(task("n", next = "2026-11-10T09:00:00+00:00"))))
-        assertEquals("Here when you need me", RemTaskStatus.summary(emptyList()))
+    @Test fun eachRemCountsOnlyItsOwnRunningAndQueuedTasks() {
+        val tasks = listOf(task("a", active = run("executing")), task("b", active = run("queued")),
+            task("c", active = run("verifying")).copy(remId = "cody-f70f"), task("d", last = run("failed")).copy(remId = "cody-f70f"),
+            task("e", next = "2026-11-10T09:00:00+00:00").copy(remId = "pax-1"))
+        assertEquals(mapOf("rem" to 2, "cody-f70f" to 1), RemTaskStatus.workingCounts(tasks))
+        assertEquals(emptyMap<String, Int>(), RemTaskStatus.workingCounts(emptyList()))
     }
 
     @Test fun selfWorkReportStatesReadAsWhatHappenedToTheTicket() {

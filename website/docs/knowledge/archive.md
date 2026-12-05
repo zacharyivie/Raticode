@@ -77,4 +77,4 @@ A purge only deletes files from the archive folder. If the folder is in a Git re
 
 ## Backup
 
-Back up the archive folder and your projects separately. The archive keeps conversations. It doesn't back up provider sign-ins, Git repositories, swarm databases or all app settings. See [Permissions and local data](../advanced/security.md).
+Back up the archive folder and your projects separately. The archive keeps conversations. It doesn't back up provider sign-ins, Git repositories or all app settings. See [Permissions and local data](../advanced/security.md).

@@ -75,6 +75,93 @@ def test_one_oversized_thread_is_named_apart_from_a_full_phone(application, tmp_
         app.workspace.exchange(peer, {**meta, "id": "small"}, [], {}, None)
 
 
+def test_a_full_phone_makes_room_with_its_oldest_unpinned_threads(application, tmp_path):
+    """New threads reach a full phone; archived threads leave first, then the oldest."""
+    from gofer.devices.workspace import HISTORY_SHARE
+
+    app, peer = application
+    context, _, _ = share(app, peer, tmp_path, "template")
+    # Each thread holds about 8 MB, so eight fill the phone's 64 MB and a ninth doesn't fit.
+    body = "x" * 8_300_000
+
+    def send(
+        native: str, updated: str, group: str = "active", running: frozenset[str] = frozenset()
+    ) -> dict[str, Any]:
+        meta = {
+            "id": native,
+            "title": native,
+            "projectRoot": str(tmp_path),
+            "updatedAt": updated,
+            "pinned": group == "pinned",
+            "archived": group == "archived",
+            "mobileGroup": group,
+        }
+        message = [{"id": f"{native}-1", "role": "user", "body": body}]
+        result: dict[str, Any] = app.workspace.exchange(peer, meta, message, context, None, running)
+        return result
+
+    def stored(native: str) -> bool:
+        return app.workspace.value(peer, wire_id(native)) is not None
+
+    # A thread started on the phone, made to look like the oldest archived one.
+    created = app.handle(
+        peer,
+        event(
+            "thread.create",
+            thread_id=None,
+            payload={
+                "title": "Phone thread",
+                "template_thread_id": wire_id("template"),
+                **{k: context[k] for k in ("project_id", "resource_ids", "provider", "model")},
+            },
+        ),
+    )[0]
+    phone_thread = created["thread_id"]
+    with app.registry.transaction():
+        value = app.workspace.value(peer, phone_thread)
+        value["metadata"].update(updatedAt="2025-01-01", archived=True, mobileGroup="archived")
+        app.workspace.put(peer, phone_thread, value)
+    send("pinned", "2025-01-01", "pinned")
+    send("archived-older", "2026-06-01", "archived")
+    send("archived-newer", "2026-09-01", "archived")
+    send("active-oldest", "2026-01-01")
+    for index in range(4):
+        send(f"active-{index}", f"2026-10-0{index + 1}")
+    used = app.registry.db.execute(
+        "SELECT SUM(LENGTH(value)) FROM device_workspace_threads WHERE peer=?", (peer,)
+    ).fetchone()[0]
+    assert HISTORY_SHARE == 64 * 1024 * 1024
+    assert used + len(body) > HISTORY_SHARE, "The phone's 64 MB is full"
+
+    result = send("new", "2026-11-30")
+    assert result["thread_id"] == wire_id("new") and stored("new")
+    # The least recently updated archived thread went, though an active thread is older.
+    assert result["removed_threads"] == ["archived-older"]
+    assert not stored("archived-older") and not app.authorized(peer, wire_id("archived-older"))
+    assert stored("active-oldest") and stored("archived-newer")
+    # Pinned threads and threads started on the phone always stay.
+    assert stored("pinned") and app.workspace.value(peer, phone_thread) is not None
+    assert app.authorized(peer, phone_thread)
+
+    # A thread with a turn running stays too, so the oldest active threads go next: the
+    # template, never updated, then the oldest one. The phone's thread made from it stays.
+    result = send("newer", "2026-11-30T12:00", running=frozenset({"archived-newer"}))
+    assert result["removed_threads"] == ["template", "active-oldest"]
+    assert stored("archived-newer")
+    assert app.authorized(peer, phone_thread)
+
+    # Unchanged, a thread taken out can't push newer threads out, so it waits.
+    with pytest.raises(PairingError, match="^workspace_history_quota$"):
+        send("archived-older", "2026-06-01", "archived")
+    # Updated and newer again, it comes back: it was never denied.
+    back = send("archived-older", "2026-12-01")
+    assert "revoked" not in back
+    assert back["thread_id"] == wire_id("archived-older") and stored("archived-older")
+    assert app.authorized(peer, wire_id("archived-older"))
+    assert back["removed_threads"] == ["archived-newer"]
+    assert len(app.workspace.messages(peer, wire_id("archived-older"))[0]["body"]) == len(body)
+
+
 def test_phone_changes_model_without_changing_project_history_or_native_id(application, tmp_path):
     app, peer = application
     context, meta, shared = share(app, peer, tmp_path)

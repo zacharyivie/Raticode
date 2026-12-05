@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gofer.utils.size_text import size_text
+
 FILE_FORMAT = "file"
 # The same limit as one file attached to Rem's chat (CHAT_ATTACHMENT_MAX_FILE_BYTES).
 DEFAULT_MAX_SIZE = 20 * 1024 * 1024
@@ -156,15 +158,6 @@ def parse_size(value: Any) -> tuple[int | None, str | None]:
     return size, None
 
 
-def format_size(size: int) -> str:
-    """A size as people read it: ``20 MB``, ``1.5 KB``, ``312 bytes``."""
-    for unit, scale in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
-        if size >= scale:
-            text = f"{size / scale:.1f}".removesuffix(".0")
-            return f"{text} {unit}"
-    return f"{size} byte" + ("" if size == 1 else "s")
-
-
 def file_input_specs(ir: Mapping[str, Any]) -> dict[str, FileInputSpec]:
     """The workflow's file inputs by name."""
     specs: dict[str, FileInputSpec] = {}
@@ -209,7 +202,7 @@ def accept_text(spec: FileInputSpec) -> str:
 
 def describe(spec: FileInputSpec) -> str:
     """What the input takes, for help text: ``.pdf, image/* up to 20 MB``."""
-    limit = f"up to {format_size(spec.max_size)}"
+    limit = f"up to {size_text(spec.max_size)}"
     return f"{accept_text(spec)} {limit}" if spec.accept else f"Any file {limit}"
 
 
@@ -250,8 +243,8 @@ def check_file(
 def _check_size(spec: FileInputSpec, name: str, size: int) -> None:
     if size > spec.max_size:
         raise FileInputError(
-            f"File input {spec.name!r}: {name} is {format_size(size)}, more than the "
-            f"{format_size(spec.max_size)} this input takes."
+            f"File input {spec.name!r}: {name} is {size_text(size)}, more than the "
+            f"{size_text(spec.max_size)} this input takes."
         )
 
 
@@ -350,7 +343,7 @@ def _copy_into(source: Path, destination: Path, spec: FileInputSpec) -> str:
                 if copied > spec.max_size:
                     raise FileInputError(
                         f"File input {spec.name!r}: {source.name} grew past "
-                        f"{format_size(spec.max_size)} while it was copied."
+                        f"{size_text(spec.max_size)} while it was copied."
                     )
                 digest.update(chunk)
                 view = memoryview(chunk)

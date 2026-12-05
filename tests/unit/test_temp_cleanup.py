@@ -46,6 +46,8 @@ def _fresh(path: Path, now: float) -> None:
 def _sweep(root: Path, **options: object) -> temp_cleanup.TempCleanupResult:
     options.setdefault("held", [])
     options.setdefault("used_percent", lambda _path: 10.0)
+    # This computer's own memory must not decide the tests.
+    options.setdefault("memory_short", lambda: None)
     now = float(options.pop("now", time.time() + LATER))  # type: ignore[arg-type]
     return clean_worker_temp([root], now=now, **options)  # type: ignore[arg-type]
 
@@ -193,6 +195,37 @@ def test_a_full_temp_folder_clears_files_idle_for_an_hour(tmp_path: Path) -> Non
     assert not profile.exists()
 
 
+def test_nearly_full_swap_clears_files_idle_for_an_hour(tmp_path: Path) -> None:
+    """/tmp lives in RAM and swap, so idle caches go sooner while memory is short.
+
+    On 30 Nov 2026 swap was 100% full with /tmp only 73% full, and 11 GB of package
+    caches idle for 1.5 to 2.7 hours waited out the 3-hour rule.
+    """
+    root = _root(tmp_path)
+    cache = _profile(root / "uvc")
+    now = time.time() + 2 * HOUR
+
+    _sweep(root, now=now, used_percent=lambda _path: 73.0)
+    assert cache.exists()
+
+    _sweep(root, now=now, used_percent=lambda _path: 73.0, memory_short=lambda: "swap is 100% full")
+    assert not cache.exists()
+
+
+def test_memory_short_reads_swap_and_free_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gofer.core import command_slots
+
+    monkeypatch.setattr(command_slots, "swap_used_share", lambda: 0.5)
+    monkeypatch.setattr(command_slots, "memory_available_bytes", lambda: 16 * 1024**3)
+    monkeypatch.setattr(command_slots, "memory_total_bytes", lambda: 32 * 1024**3)
+    assert temp_cleanup._memory_short() is None
+    monkeypatch.setattr(command_slots, "swap_used_share", lambda: 0.85)
+    assert temp_cleanup._memory_short() == "swap is 85% full"
+    monkeypatch.setattr(command_slots, "swap_used_share", lambda: 0.5)
+    monkeypatch.setattr(command_slots, "memory_available_bytes", lambda: 2 * 1024**3)
+    assert temp_cleanup._memory_short() == "only 2.0 GB of memory is free"
+
+
 def test_a_folder_with_a_pipe_waits_longer(tmp_path: Path) -> None:
     root = _root(tmp_path)
     server = _profile(root / "raticode-dbus-AAAAAA")
@@ -315,3 +348,161 @@ def test_the_default_roots_are_the_sandbox_temp_folder_and_test_run_folders() ->
         Path("/var/tmp/raticode-tests-1000"),
         Path("/tmp/raticode-tests-1000"),
     ]
+
+
+# Chat snapshot folders ------------------------------------------------------------
+
+
+def _spool(folder: Path, name: str) -> Path:
+    path = folder / name
+    path.mkdir()
+    (path / "blob").write_bytes(b"z" * 4096)
+    return path
+
+
+def test_chat_snapshots_go_in_a_private_folder_named_after_their_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.ui.chat import _ChatSnapshot
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    snapshot = _ChatSnapshot()
+    spool = Path(snapshot.spool.name)
+    try:
+        assert spool.parent == tmp_path.resolve() / f"raticode-chat-{UID}"
+        assert spool.name.startswith(f"{os.getpid()}-")
+        assert spool.parent.stat().st_mode & 0o777 == 0o700
+    finally:
+        snapshot.spool.cleanup()
+
+
+def test_chat_snapshots_left_by_a_stopped_backend_are_removed(tmp_path: Path) -> None:
+    # A backend stopped mid-turn (an app restart) never removes its snapshot folders,
+    # and in a RAM-backed /tmp they took memory until the computer restarted.
+    folder, prefix = temp_cleanup.chat_spool_folder(tmp_path)
+    own = _spool(folder, f"{prefix}own")
+    live = _spool(folder, "4242-live")
+    stopped = _spool(folder, "999999-stopped")
+    other = _spool(folder, "not-a-snapshot")
+    result = temp_cleanup.clean_chat_spools(tmp_path, alive=lambda pid: pid == 4242, held=[])
+    assert result.removed == [stopped]
+    assert not stopped.exists()
+    assert own.is_dir() and live.is_dir() and other.is_dir()
+    assert result.freed_bytes >= 4096
+
+
+def test_older_chat_snapshots_in_the_temp_folder_go_by_age_and_use(tmp_path: Path) -> None:
+    # Made by a version before the private folder; a running older backend may still
+    # use one, so these follow the worker temp rules.
+    old = _spool(tmp_path, "raticode-chat-ab12cd34")
+    used = _spool(tmp_path, "raticode-chat-ef56gh78")
+    unrelated = _spool(tmp_path, "raticode-mcp-zz")
+    now = time.time()
+    fresh = temp_cleanup.clean_chat_spools(tmp_path, alive=lambda pid: True, held=[], now=now)
+    assert fresh.removed == [] and old.is_dir()
+    later = temp_cleanup.clean_chat_spools(
+        tmp_path, alive=lambda pid: True, held=[str(used / "blob")], now=now + LATER
+    )
+    assert later.removed == [old]
+    assert used.is_dir() and unrelated.is_dir()
+
+
+def test_chat_snapshots_skip_a_shared_folder_another_account_could_reach(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / f"raticode-chat-{UID}"
+    shared.mkdir(mode=0o700)
+    shared.chmod(0o777)
+    assert temp_cleanup.chat_spool_folder(tmp_path) == (tmp_path, "raticode-chat-")
+    stray = _spool(shared, "999999-stopped")
+    temp_cleanup.clean_chat_spools(tmp_path, alive=lambda pid: False, held=[])
+    assert stray.is_dir()
+
+
+# Turn temp folders ------------------------------------------------------------------
+
+
+def test_turn_temp_folders_go_on_disk_when_the_system_temp_is_ram(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A RAM-backed /tmp fills swap (30 Nov 2026); /var/tmp is on disk."""
+    disk = tmp_path / "var-tmp"
+    disk.mkdir()
+    monkeypatch.setattr(temp_cleanup.sys, "platform", "linux")
+    monkeypatch.setattr(temp_cleanup, "_ram_backed", lambda path: True)
+    assert temp_cleanup.turn_temp_base(Path("/tmp"), disk) == disk
+    # A temp folder chosen with TMPDIR, or a /tmp on disk, stays as it is.
+    assert temp_cleanup.turn_temp_base(tmp_path / "chosen", disk) == tmp_path / "chosen"
+    monkeypatch.setattr(temp_cleanup, "_ram_backed", lambda path: False)
+    assert temp_cleanup.turn_temp_base(Path("/tmp"), disk) == Path("/tmp")
+    # macOS and Windows temp folders are on disk already.
+    monkeypatch.setattr(temp_cleanup, "_ram_backed", lambda path: True)
+    monkeypatch.setattr(temp_cleanup.sys, "platform", "darwin")
+    assert temp_cleanup.turn_temp_base(Path("/tmp"), disk) == Path("/tmp")
+
+
+def test_ram_backed_reads_the_mount_table(tmp_path: Path) -> None:
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        "/dev/nvme0n1p2 / btrfs rw 0 0\ntmpfs /tmp tmpfs rw,nosuid 0 0\n"
+        "/dev/nvme0n1p2 /var/tmp btrfs rw 0 0\n"
+    )
+    assert temp_cleanup._ram_backed(Path("/tmp"), mounts)
+    assert not temp_cleanup._ram_backed(Path("/var/tmp"), mounts)
+    assert not temp_cleanup._ram_backed(Path("/tmp"), tmp_path / "missing")
+
+
+def test_a_turn_temp_folder_goes_when_its_turn_ends(tmp_path: Path) -> None:
+    token = temp_cleanup.turn_started()
+    env = temp_cleanup.turn_temp_environment(token, tmp_path)
+    folder = Path(env["TMPDIR"])
+    assert env == {"TMPDIR": str(folder), "TMP": str(folder), "TEMP": str(folder)}
+    assert folder.parent == tmp_path / temp_cleanup.TURN_TEMPS.format(user=UID)
+    assert oct(folder.parent.stat().st_mode & 0o777) == "0o700"
+    (folder / "pytest-of-me" / "run").mkdir(parents=True)
+    (folder / "pytest-of-me" / "run" / "big.bin").write_bytes(b"x" * 4096)
+    # A running turn's folder is never swept.
+    assert temp_cleanup.clean_turn_temps(tmp_path).removed == []
+    temp_cleanup.turn_finished(token)
+    assert not folder.exists()
+
+
+def test_a_turn_temp_folder_a_leftover_process_uses_stays_until_it_is_unused(
+    tmp_path: Path,
+) -> None:
+    token = temp_cleanup.turn_started()
+    folder = Path(temp_cleanup.turn_temp_environment(token, tmp_path)["TMPDIR"])
+    # A server the turn started and left running, working in its temp folder.
+    server = subprocess.Popen(["sleep", "60"], cwd=folder)
+    try:
+        temp_cleanup.turn_finished(token)
+        assert folder.is_dir()
+        assert temp_cleanup.clean_turn_temps(tmp_path).removed == []
+    finally:
+        server.kill()
+        server.wait()
+    assert temp_cleanup.clean_turn_temps(tmp_path).removed == [folder]
+
+
+def test_leftover_turn_temp_folders_of_stopped_backends_are_swept(tmp_path: Path) -> None:
+    root = tmp_path / temp_cleanup.TURN_TEMPS.format(user=UID)
+    root.mkdir(mode=0o700)
+    stopped = root / "999999-3-abcd"
+    other = root / "424242-1-efgh"
+    for folder in (stopped, other):
+        (folder / "cache").mkdir(parents=True)
+    # Another Raticode still running, such as a dev app beside the installed one.
+    result = temp_cleanup.clean_turn_temps(tmp_path, alive=lambda pid: pid == 424242)
+    assert result.removed == [stopped]
+    assert other.is_dir()
+
+
+def test_no_turn_temp_folder_where_the_root_is_shared(tmp_path: Path) -> None:
+    root = tmp_path / temp_cleanup.TURN_TEMPS.format(user=UID)
+    root.mkdir(mode=0o700)
+    root.chmod(0o777)
+    token = temp_cleanup.turn_started()
+    try:
+        assert temp_cleanup.turn_temp_environment(token, tmp_path) == {}
+    finally:
+        temp_cleanup.turn_finished(token)

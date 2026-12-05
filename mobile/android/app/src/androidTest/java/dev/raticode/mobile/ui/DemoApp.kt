@@ -356,17 +356,10 @@ private fun ActivityScreen(model: RemViewModel) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
         Text("While you're away", style = MaterialTheme.typography.headlineLarge)
         Text("Sample desktop activity. No agents are running through this app.")
-        model.swarms.forEach { swarm ->
-            Text(swarm.status, color = MaterialTheme.colorScheme.secondary)
-            Text(swarm.name, style = MaterialTheme.typography.titleLarge)
-            Text(swarm.detail)
-            LinearProgressIndicator(progress = { swarm.progress }, modifier = Modifier.fillMaxWidth())
-            HorizontalDivider()
-        }
         Text("Local outbox", style = MaterialTheme.typography.titleLarge)
         Text("${model.state.threads.sumOf { t -> t.messages.count { it.delivery == Delivery.QUEUED } }} queued • ${model.state.threads.sumOf { t -> t.messages.count { it.delivery == Delivery.FAILED } }} failed simulations")
         Button(shape = MaterialTheme.shapes.small, enabled = !model.busy && !model.state.simulateOffline, onClick = model::flush) { Text("Process local queue") }
-        Text("Real swarm updates, approval requests, and incoming files require the desktop adapter.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Real approval requests and incoming files require the desktop adapter.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

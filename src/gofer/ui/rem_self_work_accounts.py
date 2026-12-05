@@ -1,8 +1,8 @@
 """Which account self-work's limits watch: the one each self-started run uses.
 
 With Settings > Rem > Accounts on the default sign-in (or no accounts at all), self-work's
-daily cap reads Claude Code's default sign-in and its rate-limit stop reads the default
-sign-in of Rem's task provider, as before accounts.
+daily cap, pace and rate-limit stop read the default sign-in of the provider the Rem's
+tasks use: a Rem set to Codex reads Codex, never Claude Code.
 
 Self-work's own account choice for the provider decides first (``self_work_config``), then
 Settings > Rem > Accounts. With a named account, both read that account: its own weekly
@@ -55,14 +55,42 @@ def run_account(run: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def run_allowance(run: dict[str, Any]) -> tuple[str, str]:
+    """The (provider, account name) whose allowance a run uses; name "" for the default sign-in.
+
+    The account the run was given names its provider; a run given none uses the provider
+    its task chose, else the one in its Rem's settings when it was made.
+    """
+    used = run_account(run)
+    if used is not None:
+        return used
+    kept = run.get("provider_account")
+    provider = kept.get("provider") if isinstance(kept, dict) else None
+    if not provider:
+        recipe, config = run.get("recipe"), run.get("config")
+        provider = (
+            (recipe.get("provider") if isinstance(recipe, dict) else None)
+            or (config.get("provider") if isinstance(config, dict) else None)
+            or "codex"
+        )
+    return str(provider), ""
+
+
 def identity(name: str, data_dir: Path | None) -> str:
+    """An account's usage identity; "" for a provider's default sign-in."""
     from gofer.core.usage_ledger import profile_usage_identity
 
-    return profile_usage_identity(name, data_dir)
+    return profile_usage_identity(name, data_dir) if name else ""
 
 
 def key_of(provider: str, name: str, data_dir: Path | None) -> str:
     return daily.account_key(provider, identity(name, data_dir))
+
+
+def label(provider: str, name: str) -> str:
+    """ "Codex", or "Codex · work" for one of its accounts, as Settings > Usage names it."""
+    shown = daily.provider_label(provider)
+    return f"{shown} · {name}" if name else shown
 
 
 def track(
@@ -72,14 +100,32 @@ def track(
     names: dict[str, tuple[str, str]],
     clock: datetime,
     zone: ZoneInfo,
+    shares: Mapping[str, float] | None = None,
+    called: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Advance each account's daily count; returns a new state and never changes ``state``.
 
     ``readings`` holds each tracked account's newest weekly reading by key, ``busy`` the keys
     of accounts self-work has work running on, ``names`` each key's (provider, name).
+    ``shares`` and ``called`` are ``daily.advance``'s, by key. Claude Code's default
+    sign-in (``daily.TOP_KEY``) is counted at the top level of the state.
     """
+    shares, called = shares or {}, called or {}
+    top = {k: v for k, v in state.items() if k != "accounts"}
+    if daily.TOP_KEY in readings or daily.TOP_KEY in busy or top:
+        top = daily.advance(
+            top,
+            readings.get(daily.TOP_KEY),
+            daily.TOP_KEY in busy,
+            clock,
+            zone,
+            share=shares.get(daily.TOP_KEY, 1.0),
+            called=called.get(daily.TOP_KEY, 0.0),
+        )
     accounts = dict(state.get("accounts") or {}) if isinstance(state.get("accounts"), dict) else {}
     for key in set(accounts) | set(readings) | busy:
+        if key == daily.TOP_KEY:
+            continue
         sub = daily.account_state(state, key)
         if key not in names and not (sub.get("last") or {}).get("busy"):
             # The account was removed or renamed: its count no longer names anything.
@@ -95,6 +141,8 @@ def track(
             key in busy,
             clock,
             zone,
+            share=shares.get(key, 1.0),
+            called=called.get(key, 0.0),
         )
         last = updated.get("last") or {}
         seen = stored_instant(last.get("busy_until") or last.get("observed_at"), naive_as_utc=False)
@@ -102,7 +150,7 @@ def track(
             accounts.pop(key, None)
             continue
         accounts[key] = {**updated, "provider": provider, "name": name}
-    result = {k: v for k, v in state.items() if k != "accounts"}
+    result = dict(top)
     if accounts:
         result["accounts"] = accounts
     return result
@@ -133,9 +181,13 @@ def account_limit(
         if held:
             short = {
                 "pace_unknown": f"{name} has no current allowance reading",
-                "pace_ceiling": f"{name}'s 5-hour limit is nearly full",
                 "pace_starting": f"{name} is starting its window",
-            }.get(held[0], f"{name} is ahead of its pace line")
+            }.get(
+                held[0],
+                f"{name}'s 5-hour limit is ahead of its pace line"
+                if found.window is not None and found.window.kind == pacing.FIVE_HOUR
+                else f"{name} is ahead of its pace line",
+            )
             return f"{held[0]}:{provider}:{name}", held[1], short
     cap = pacing.daily_cap(settings)
     if cap:
@@ -337,15 +389,33 @@ def shown(
     return None
 
 
-def others(
-    state: dict[str, Any], skip: str, clock: datetime, zone: ZoneInfo
-) -> list[tuple[str, float]]:
-    """Other accounts self-work used today, as (name, percent), without the key ``skip``."""
+def used_today(
+    state: dict[str, Any], clock: datetime, zone: ZoneInfo
+) -> list[tuple[str, str, str, float]]:
+    """Every account this Rem's self-work used today, as (key, provider, name, percent).
+
+    Name "" is the provider's default sign-in. In key order, Claude Code's default first.
+    """
     found = []
+    top = daily.used_today(daily.account_state(state, daily.TOP_KEY), clock, zone)
+    if top > 0:
+        found.append((daily.TOP_KEY, daily.PROVIDER, "", top))
     for key, sub in sorted((state.get("accounts") or {}).items()):
-        if key == skip or not isinstance(sub, dict):
+        if not isinstance(sub, dict) or key == daily.TOP_KEY:
             continue
         used = daily.used_today(sub, clock, zone)
         if used > 0:
-            found.append((str(sub.get("name") or ""), used))
+            provider = str(sub.get("provider") or key.partition("|")[0])
+            found.append((key, provider, str(sub.get("name") or ""), used))
     return found
+
+
+def others(
+    state: dict[str, Any], skip: str, clock: datetime, zone: ZoneInfo
+) -> list[tuple[str, float, str]]:
+    """Other accounts self-work used today, as (name, percent, provider), without key ``skip``."""
+    return [
+        (name, used, provider)
+        for key, provider, name, used in used_today(state, clock, zone)
+        if key != skip
+    ]

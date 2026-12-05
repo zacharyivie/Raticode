@@ -4,10 +4,8 @@ import android.content.SharedPreferences
 import dev.raticode.mobile.live.BoardFilters
 import dev.raticode.mobile.live.GlobalBoardFilters
 import dev.raticode.mobile.live.Kanban
-import dev.raticode.mobile.live.OrganizationBoardFilters
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** What the board pages save and read back: a new page, or the app after a restart, reads the same preferences. */
@@ -45,7 +43,7 @@ class BoardFilterPrefsTest {
         val prefs = MemoryPrefs()
         assertEquals(GlobalBoardFilters(), BoardFilterPrefs.global(prefs))
         assertEquals("board", BoardFilterPrefs.tab(prefs))
-        val rem = GlobalBoardFilters(scope = Kanban.SCOPE_REM, assignee = Kanban.ANY, column = "running")
+        val rem = GlobalBoardFilters(assignee = Kanban.REM, column = "running")
         BoardFilterPrefs.save(prefs, rem)
         BoardFilterPrefs.saveTab(prefs, KanbanTabs.PROPOSED)
         // Leaving the board and coming back, or reopening the app, reads the same file.
@@ -57,26 +55,12 @@ class BoardFilterPrefsTest {
         assertEquals(GlobalBoardFilters(), BoardFilterPrefs.global(prefs))
     }
 
-    @Test fun eachOrganizationKeepsItsOwnFilters() {
+    @Test fun theRemovedOrganizationsSavedFiltersGoWithTheNextSave() {
         val prefs = MemoryPrefs()
-        BoardFilterPrefs.save(prefs, "acme", OrganizationBoardFilters(worker = "ana", needsMe = true))
-        BoardFilterPrefs.save(prefs, "beta", OrganizationBoardFilters(project = "site", column = "review"))
-        BoardFilterPrefs.save(prefs, GlobalBoardFilters(scope = "acme"))
-        assertEquals(OrganizationBoardFilters(worker = "ana", needsMe = true), BoardFilterPrefs.organization(prefs, "acme"))
-        assertEquals(OrganizationBoardFilters(project = "site", column = "review"), BoardFilterPrefs.organization(prefs, "beta"))
-        assertEquals(OrganizationBoardFilters(), BoardFilterPrefs.organization(prefs, "never-opened"))
-        assertEquals(GlobalBoardFilters(scope = "acme"), BoardFilterPrefs.global(prefs))
-    }
-
-    @Test fun manyOrganizationsDropTheOldestButNeverTheGlobalBoard() {
-        val prefs = MemoryPrefs()
-        BoardFilterPrefs.save(prefs, GlobalBoardFilters(scope = Kanban.SCOPE_REM), now = 0L)
-        BoardFilterPrefs.saveTab(prefs, KanbanTabs.PEOPLE)
-        for (i in 1..(BoardFilters.MAX_BOARDS + 5)) BoardFilterPrefs.save(prefs, "o$i", OrganizationBoardFilters(needsMe = true), now = 1000L + i)
-        assertEquals(BoardFilters.MAX_BOARDS + 2, prefs.values.size) // the organizations, the global board and its tab
-        assertEquals(GlobalBoardFilters(scope = Kanban.SCOPE_REM), BoardFilterPrefs.global(prefs))
-        assertEquals(KanbanTabs.PEOPLE, BoardFilterPrefs.tab(prefs))
-        assertTrue(prefs.contains(BoardFilters.organization("o${BoardFilters.MAX_BOARDS + 5}")))
-        assertFalse(prefs.contains(BoardFilters.organization("o1")))
+        prefs.values["organization:acme"] = "{\"needs_me\":true}"
+        prefs.values["organization:beta"] = "{}"
+        BoardFilterPrefs.save(prefs, GlobalBoardFilters(project = "Site"))
+        assertEquals(setOf(BoardFilters.GLOBAL), prefs.values.keys)
+        assertEquals(GlobalBoardFilters(project = "Site"), BoardFilterPrefs.global(prefs))
     }
 }

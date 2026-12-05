@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { describeFileInput, fileAccepted, fileInputNames, fileInputProblem, formatFileSize, workflowsForFile } from "./fileInputs.js";
+import { describeFileInput, fileAccepted, fileInputNames, fileInputProblem, workflowsForFile } from "./fileInputs.js";
 
 const spec = { type: "file", file: { accept: [".pdf", "image/*"], maxSize: 2048 } };
 
@@ -22,5 +22,4 @@ test("accept patterns and size limits match the backend's rules", () => {
   assert.match(fileInputProblem(spec, { name: "a.txt", size: 1, type: "text/plain" }), /isn't a kind of file/);
   assert.equal(fileInputProblem(spec, { name: "unknown", size: 1, type: "" }), "", "the run checks a type the window can't see");
   assert.equal(describeFileInput({ type: "file" }), "Any file up to 20 MB");
-  assert.equal(formatFileSize(1536), "1.5 KB");
 });

@@ -10,7 +10,6 @@ declined work again. Fake providers and isolated data only.
 import json
 import re
 import stat
-import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,6 +21,7 @@ from gofer.ui import rem_research_start as research_start
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_kanban import read_tickets
 from gofer.ui.rem_worker_background import CONTEXT_USAGE_FILE, run_folder
+from tests.helpers.git import git
 from tests.unit.test_rem_kanban import add, tick, wait_for
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_rem_self_work_windows import Clock
@@ -29,15 +29,6 @@ from tests.unit.test_self_work_fill import quiet
 from tests.unit.test_self_work_research_rounds import ANGLES, ideas, window
 
 FEATURES = ANGLES[0]
-
-
-def git(project: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(project), "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
 
 
 def commit(project: Path, message: str) -> str:

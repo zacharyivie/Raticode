@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The phone's model of the desktop's global board and Rem's self-work. Tickets come from every organization and from Rem.
+ * The phone's model of the desktop's global board and Rem's self-work.
  * The desktop owns the tickets, self-work's schedule and its limits and checks every action again; these rules only decide
  * what the phone offers. Nothing here is saved on the phone.
  */
@@ -21,31 +21,28 @@ object Kanban {
     const val PARTICIPANT = "kanban.participant"
     /** One ticket and its history: status changes with their reasons, and comments. */
     const val TIMELINE = "kanban.timeline"
+    /** The most Evidence tiles a ticket shows, as many as the desktop sends. */
+    const val MAX_EVIDENCE = 60
     val READS = setOf(BOARD, SELF_WORK, TIMELINE)
     val ACTIONS = setOf(TICKET, SETTINGS, SEEN, PARTICIPANT, STOP, OBJECTIVES)
     const val UPDATE_DESKTOP = "Update Raticode on your computer to use the global board and Rem's self-work here."
     const val UPDATE_PARTICIPANTS = "Update Raticode on your computer to see the board's people and their projects here."
     const val UPDATE_COMMENTS = "Update Raticode on your computer to see each ticket's history and comments here."
 
-    const val SCOPE_REM = "rem"
     /** The tag a guardrail retro puts on the tickets it proposes. */
     const val GUARDRAIL = "Guardrail"
-    const val SCOPE_ORG = "organization"
     /** The assignee ID that means Rem itself. */
     const val REM = "rem"
-    /** The scope filter that shows every ticket. */
+    /** The project filter that shows every ticket. */
     const val ALL = ""
     /** The assignee value for tickets with no one assigned. */
     const val UNASSIGNED = ""
     /** The assignee filter that shows every ticket. */
     const val ANY = "*"
-    /** An assignment choice that hands a Rem ticket to an organization, optionally with one of its workers after [HANDOVER_WORKER]. */
-    const val HANDOVER = "to:"
-    const val HANDOVER_WORKER = "\u0000"
 
     /** The global board has its own Blocked column, as on the desktop: work that is waiting, stopped or failed. */
     val COLUMNS = listOf("backlog", "todo", "running", "review", "blocked", "done")
-    val COLUMN_LABELS = OrganizationModel.COLUMN_LABELS + ("blocked" to "Blocked")
+    val COLUMN_LABELS = mapOf("backlog" to "Backlog", "todo" to "To do", "running" to "In progress", "review" to "In review", "blocked" to "Blocked", "done" to "Done")
     val STATUS_LABELS = mapOf("backlog" to "Backlog", "todo" to "To do", "in_progress" to "In progress", "in_review" to "In review",
         "blocked" to "Blocked", "done" to "Done", "cancelled" to "Cancelled")
     val PRIORITIES = listOf("low" to "Low", "medium" to "Medium", "high" to "High", "critical" to "Critical")
@@ -67,19 +64,25 @@ object Kanban {
 
     /** Proposed tickets wait for the user's answer in their own list. Cancelled tickets leave the board. */
     fun onBoard(ticket: KanbanTicket) = !ticket.proposed && column(ticket) != null
-    fun column(ticket: KanbanTicket) = if (ticket.status == "blocked") "blocked" else OrganizationModel.columnOf(ticket.status)
+    fun column(ticket: KanbanTicket) = when (ticket.status) {
+        "backlog" -> "backlog"; "todo" -> "todo"; "in_progress" -> "running"; "in_review" -> "review"; "blocked" -> "blocked"; "done" -> "done"; else -> null
+    }
+
+    /** Where a ticket may move, as [move] decides. */
+    sealed interface Move {
+        data class Allowed(val column: String, val pull: Boolean = false, val reopen: Boolean = false) : Move
+        data class Refused(val reason: String) : Move
+    }
 
     fun proposed(board: KanbanBoard) = board.tickets.filter { it.proposed && it.status != "cancelled" }
         .sortedWith(compareByDescending<KanbanTicket> { it.createdAt }.thenBy { it.id })
 
-    /** [scope] is [ALL], [SCOPE_REM] or an organization's ID. [assignee] is [ANY], [UNASSIGNED] or an assignee's ID. */
-    fun matches(ticket: KanbanTicket, scope: String, assignee: String) =
-        (scope == ALL || (scope == SCOPE_REM && ticket.isRem) || (!ticket.isRem && ticket.organizationId == scope)) &&
-            (assignee == ANY || ticket.assigneeId == assignee)
+    /** [assignee] is [ANY], [UNASSIGNED] or an assignee's ID. */
+    fun matches(ticket: KanbanTicket, assignee: String) = assignee == ANY || ticket.assigneeId == assignee
 
     /** [project] is a project's name, or [ALL] for every project. */
-    fun shown(board: KanbanBoard, scope: String, assignee: String, project: String = ALL): List<KanbanTicket> =
-        board.tickets.filter { onBoard(it) && matches(it, scope, assignee) && (project == ALL || it.project == project) }
+    fun shown(board: KanbanBoard, assignee: String, project: String = ALL): List<KanbanTicket> =
+        board.tickets.filter { onBoard(it) && matches(it, assignee) && (project == ALL || it.project == project) }
 
     /** The project filter's choices; empty when no ticket on the board names a project. */
     fun projectFilters(board: KanbanBoard): List<Pair<String, String>> {
@@ -94,74 +97,41 @@ object Kanban {
 
     private fun rank(priority: String) = when (priority) { "critical" -> 0; "high" -> 1; "medium" -> 2; "low" -> 3; else -> 2 }
 
-    /** The assignee filter's choices for [scope]. [ANY] shows every ticket. */
-    fun assigneeFilters(board: KanbanBoard, scope: String): List<Pair<String, String>> {
-        val inScope = when (scope) {
-            ALL -> board.organizations
-            SCOPE_REM -> emptyList()
-            else -> board.organizations.filter { it.id == scope }
-        }
-        val showRem = scope == ALL || scope == SCOPE_REM
-        return listOf(ANY to "Anyone", UNASSIGNED to "Unassigned") + (if (showRem) listOf(REM to "Rem") else emptyList()) +
-            inScope.flatMap { o -> o.employees.map { it.id to it.name.ifBlank { it.id } } }.distinctBy { it.first }
-    }
-
-    /** Who a new ticket in this place can be given to: Rem's tickets are Rem's; an organization has its workers. */
-    fun assignees(board: KanbanBoard, scope: String, organizationId: String): List<Pair<String, String>> {
-        if (scope == SCOPE_REM) return listOf(REM to "Rem")
-        val employees = board.organizations.firstOrNull { it.id == organizationId }?.employees.orEmpty()
-        return listOf(UNASSIGNED to "Unassigned") + employees.map { it.id to it.name.ifBlank { it.id } }
-    }
-
-    /** A Rem ticket can only be handed over while it isn't running and hasn't finished. */
-    fun canHandOver(ticket: KanbanTicket) = ticket.isRem && !ticket.proposed && !ticket.running && ticket.status in setOf("backlog", "todo", "blocked")
-
     /**
-     * Who an existing ticket can go to. An organization's ticket goes to its workers, never to Rem. A Rem ticket stays with
-     * Rem or is handed to an organization, which the desktop does by creating the ticket there and closing Rem's.
+     * The assignee filter's choices. [ANY] shows every ticket. Every ticket has a Rem, so [UNASSIGNED] shows only when a
+     * ticket on the board came without one; offered always, it would always show an empty board.
      */
-    fun assignChoices(board: KanbanBoard, ticket: KanbanTicket): List<Pair<String, String>> {
-        if (!ticket.isRem) return assignees(board, SCOPE_ORG, ticket.organizationId)
-        return listOf(REM to "Rem") + board.organizations.sortedBy { it.name.lowercase() }.flatMap { org ->
-            listOf("$HANDOVER${org.id}" to "${org.name} (no worker yet)") +
-                org.employees.map { "$HANDOVER${org.id}$HANDOVER_WORKER${it.id}" to "${org.name}: ${it.name}" }
-        }
-    }
+    fun assigneeFilters(board: KanbanBoard): List<Pair<String, String>> =
+        listOf(ANY to "Anyone") + (if (board.tickets.any { onBoard(it) && it.assigneeId == UNASSIGNED }) listOf(UNASSIGNED to "Unassigned") else emptyList()) +
+            people(board).map { it.id to it.name.ifBlank { it.id } }.ifEmpty { listOf(REM to "Rem") }
 
-    fun isHandOver(choice: String) = choice.startsWith(HANDOVER)
+    /** A ticket can go to someone else only while it isn't running and hasn't finished. */
+    fun canReassign(ticket: KanbanTicket) = !ticket.proposed && !ticket.running && ticket.status in setOf("backlog", "todo", "blocked")
 
-    /** Where a new ticket can go: Rem, then the organizations by name. */
-    fun places(board: KanbanBoard): List<Pair<String, String>> =
-        listOf(SCOPE_REM to "Rem") + board.organizations.sortedBy { it.name.lowercase() }.map { it.id to it.name.ifBlank { it.id } }
+    /** Who a ticket can be given to: the board's participants, Rem when the desktop doesn't list them. */
+    fun assignChoices(board: KanbanBoard): List<Pair<String, String>> =
+        people(board).map { it.id to it.name.ifBlank { it.id } }.ifEmpty { listOf(REM to "Rem") }
 
-    /** The scope filter's choices. */
-    fun scopes(board: KanbanBoard): List<Pair<String, String>> = listOf(ALL to "Everything") + places(board)
-
-    /** Where a ticket may move. A proposal has to be answered first; organization tickets follow their board's rules. */
-    fun move(ticket: KanbanTicket, column: String): OrganizationModel.Move? = when {
+    /** Where a ticket may move. A proposal has to be answered first. */
+    fun move(ticket: KanbanTicket, column: String): Move? = when {
         column == "blocked" && ticket.status == "blocked" -> null
-        column == "blocked" -> OrganizationModel.Move.Refused("Tickets move to Blocked on their own when their work is waiting, stopped or failed.")
-        ticket.proposed -> OrganizationModel.Move.Refused("Approve or decline this proposal first.")
-        ticket.isRem -> remMove(ticket, column)
-        ticket.running -> OrganizationModel.Move.Refused("This ticket is running. Pause the organization or wait for the run to finish.")
-        // Out of Blocked by reopening it straight into the chosen column, as the desktop does.
-        ticket.status == "blocked" && column in setOf("backlog", "todo") -> OrganizationModel.Move.Allowed(column, reopen = true)
-        else -> OrganizationModel.move(OrganizationTask(ticket.id, ticket.title, "", ticket.status, ticket.priority, ticket.assignee, ticket.revision,
-            ticket.running, false, ticket.status == "in_review", false, ticket.blockReason, "", "", emptyList()), column)
+        column == "blocked" -> Move.Refused("Tickets move to Blocked on their own when their work is waiting, stopped or failed.")
+        ticket.proposed -> Move.Refused("Approve or decline this proposal first.")
+        else -> remMove(ticket, column)
     }
 
     /** Rem's tickets reach Review on their own while their run's review checks the work, and only you mark one done by hand. */
-    private fun remMove(ticket: KanbanTicket, column: String): OrganizationModel.Move? {
+    private fun remMove(ticket: KanbanTicket, column: String): Move? {
         // A paused ticket keeps its run: moving it to In progress resumes that run, nothing else.
-        if (ticket.paused.isNotBlank()) return if (column == "running") OrganizationModel.Move.Allowed(column, pull = true)
-            else OrganizationModel.Move.Refused("This ticket's task is paused. Move it to In progress to resume it, or stop its run first.")
+        if (ticket.paused.isNotBlank()) return if (column == "running") Move.Allowed(column, pull = true)
+            else Move.Refused("This ticket's task is paused. Move it to In progress to resume it, or stop its run first.")
         if (column(ticket) == column) return null
-        if (ticket.running) return OrganizationModel.Move.Refused("This ticket is running. Stop its run or wait for it to finish.")
+        if (ticket.running) return Move.Refused("This ticket is running. Stop its run or wait for it to finish.")
         return when (column) {
-            "running" -> if (ticket.status in setOf("backlog", "todo")) OrganizationModel.Move.Allowed(column, pull = true)
-                else OrganizationModel.Move.Refused("Move it back to To do before starting it.")
-            "review" -> OrganizationModel.Move.Refused("Rem's tickets move to Review on their own while their run's review checks the work.")
-            else -> OrganizationModel.Move.Allowed(column, reopen = ticket.status in setOf("done", "blocked", "cancelled"))
+            "running" -> if (ticket.status in setOf("backlog", "todo")) Move.Allowed(column, pull = true)
+                else Move.Refused("Move it back to To do before starting it.")
+            "review" -> Move.Refused("Rem's tickets move to Review on their own while their run's review checks the work.")
+            else -> Move.Allowed(column, reopen = ticket.status in setOf("done", "blocked", "cancelled"))
         }
     }
 
@@ -174,7 +144,7 @@ object Kanban {
         val starting = column == "running" || column == "in_progress"
         return when {
             column == "cancelled" -> "$key cancelled."
-            starting && ticket.isRem -> "$key ${if (ticket.paused.isNotBlank()) "resumed" else "started"}."
+            starting -> "$key ${if (ticket.paused.isNotBlank()) "resumed" else "started"}."
             else -> "$key moved to ${label(column)}."
         }
     }
@@ -182,20 +152,14 @@ object Kanban {
     /**
      * Undo sends a ticket back with another move, so it's offered only where that move exists, as the desktop's
      * canUndoMove does: never after starting work, never for a paused ticket, and not back into In review or Blocked,
-     * which goes through a review. A ticket of unknown scope has no Undo. [ticket] is the ticket as it was before the
-     * move. Both apps are tested against protocol/probes/kanban-cases/undo-move.json.
+     * which goes through a review. [ticket] is the ticket as it was before the move. Both apps are tested against
+     * protocol/probes/kanban-cases/undo-move.json.
      */
-    fun canUndoMove(ticket: KanbanTicket, column: String): Boolean {
-        val back = when (ticket.scope) {
-            SCOPE_REM -> setOf("backlog", "todo", "done", "cancelled")
-            SCOPE_ORG -> setOf("backlog", "todo")
-            else -> emptySet()
-        }
-        return column != "running" && column != "in_progress" && ticket.paused.isBlank() && ticket.status in back
-    }
+    fun canUndoMove(ticket: KanbanTicket, column: String): Boolean =
+        column != "running" && column != "in_progress" && ticket.paused.isBlank() && ticket.status in setOf("backlog", "todo", "done", "cancelled")
 
-    /** Rem's ticket can be cancelled from its page while it isn't proposed, running, paused, done or cancelled already. */
-    fun canCancel(ticket: KanbanTicket) = ticket.isRem && !ticket.proposed && !ticket.running && ticket.paused.isBlank() &&
+    /** A ticket can be cancelled from its page while it isn't proposed, running, paused, done or cancelled already. */
+    fun canCancel(ticket: KanbanTicket) = !ticket.proposed && !ticket.running && ticket.paused.isBlank() &&
         ticket.status !in setOf("done", "cancelled")
 
     /** The move sent back to where [move] began, for Undo, at the revision the board showed after it. */
@@ -221,7 +185,7 @@ object Kanban {
 
     /** Tickets on the same board that wait for [ticket], open ones first, by number. Cancelled tickets are left out. */
     fun waitedOnBy(board: KanbanBoard, ticket: KanbanTicket): List<KanbanTicket> = board.tickets.filter { t ->
-        t.id != ticket.id && t.scope == ticket.scope && t.organizationId == ticket.organizationId && t.status != "cancelled" &&
+        t.id != ticket.id && t.status != "cancelled" &&
             t.waitsFor.any { it.id == ticket.id }
     }.sortedWith(compareBy<KanbanTicket> { it.status == "done" }.thenBy { it.key.substringAfterLast('-').toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it.id })
 
@@ -234,15 +198,13 @@ object Kanban {
 
     fun priorityLabel(priority: String) = PRIORITIES.firstOrNull { it.first == priority }?.second ?: priority.replaceFirstChar { it.uppercase() }
 
-    /** Whether the user can change what a ticket waits for. An organization changes a ticket's plan only while it isn't running. */
-    fun canEditWaits(ticket: KanbanTicket) = !ticket.proposed && ticket.status in OPEN &&
-        (ticket.isRem || (!ticket.running && ticket.paused.isBlank()))
+    /** Whether the user can change what a ticket waits for. */
+    fun canEditWaits(ticket: KanbanTicket) = !ticket.proposed && ticket.status in OPEN
 
-    /** Tickets this one could also wait for: the same owner's, not itself, not listed already and not cancelled, by number. */
+    /** Tickets this one could also wait for: not itself, not listed already and not cancelled, by number. */
     fun waitChoices(board: KanbanBoard, ticket: KanbanTicket): List<KanbanTicket> {
         val listed = ticket.waitsFor.map { it.id }.toSet()
-        return board.tickets.filter { it.id != ticket.id && it.id !in listed && it.scope == ticket.scope && it.organizationId == ticket.organizationId &&
-            it.status != "cancelled" && it.key.isNotBlank() }.sortedBy { it.key.substringAfterLast('-').toIntOrNull() ?: Int.MAX_VALUE }
+        return board.tickets.filter { it.id != ticket.id && it.id !in listed && it.status != "cancelled" && it.key.isNotBlank() }.sortedBy { it.key.substringAfterLast('-').toIntOrNull() ?: Int.MAX_VALUE }
     }
 
     /** The edit that replaces the whole list; the desktop refuses loops and tickets from another board. */
@@ -265,17 +227,13 @@ object Kanban {
 
     // People --------------------------------------------------------------------------------------------------------
 
-    /** Rem first, then each organization's agents by name, as a ticket tool lists its members. */
+    /** Rem first, then the others by name, as a ticket tool lists its members. */
     fun people(board: KanbanBoard): List<KanbanParticipant> = board.participants.sortedWith(
-        compareBy<KanbanParticipant> { !it.isRem }.thenBy { it.organizationName.lowercase() }.thenBy { it.name.lowercase() }.thenBy { it.id })
-
-    /** The list under its section titles: Rem's first, then one for each organization. */
-    fun peopleSections(people: List<KanbanParticipant>): List<Pair<String, List<KanbanParticipant>>> =
-        people.groupBy { if (it.isRem) "Rem" else it.organizationName.ifBlank { "Organization" } }.toList()
+        compareBy<KanbanParticipant> { !it.isRem }.thenBy { it.name.lowercase() }.thenBy { it.id })
 
     fun matchesPerson(person: KanbanParticipant, query: String): Boolean {
         val words = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val text = listOf(person.name, person.title, person.organizationName).joinToString(" ").lowercase()
+        val text = listOf(person.name, person.title).joinToString(" ").lowercase()
         return words.all { it in text }
     }
 
@@ -312,19 +270,17 @@ object Kanban {
     /** Whether this project can be ticked: it's offered to this person and is open now. Otherwise it can only be unticked. */
     fun canAdd(person: KanbanParticipant, project: KanbanProject) = project.available && project.id in person.assignable && project.id !in person.unavailable
 
-    /** The person a ticket is with: Rem for Rem's tickets, the assigned agent for an organization's. */
-    fun assignedPerson(board: KanbanBoard, ticket: KanbanTicket) =
-        if (ticket.isRem) person(board, REM)
-        else board.participants.firstOrNull { !it.isRem && it.organizationId == ticket.organizationId && it.employeeId == ticket.assigneeId }
+    /** The person a ticket is with: its assignee, or Rem when it has none the board lists. */
+    fun assignedPerson(board: KanbanBoard, ticket: KanbanTicket) = person(board, ticket.assigneeId) ?: person(board, REM)
 
-    /** A person's open tickets, running first. */
+    /** A person's open tickets, running first. Rem has every ticket no one else on the board holds. */
     fun openTicketsOf(board: KanbanBoard, person: KanbanParticipant): List<KanbanTicket> = ordered(board.tickets.filter { t ->
-        onBoard(t) && column(t) != "done" && (if (person.isRem) t.isRem else !t.isRem && t.organizationId == person.organizationId && t.assigneeId == person.employeeId)
+        onBoard(t) && column(t) != "done" && assignedPerson(board, t)?.id == person.id
     })
 
     /** Why self-work won't take one of Rem's tickets, in the desktop's terms. Empty when it can, or for tickets self-work doesn't choose. */
     fun outsideProject(ticket: KanbanTicket): String {
-        if (!ticket.isRem || ticket.status in setOf("done", "cancelled")) return ""
+        if (ticket.status in setOf("done", "cancelled")) return ""
         return when (ticket.selfWorkScope) {
             "no_project" -> "This ticket has no project, so Rem won't pick it up during self-work. Starting it yourself still works."
             "unassigned" -> "Rem isn't assigned to ${ticket.project.ifBlank { "this project" }}, so it won't pick this up during self-work. Starting it yourself still works."
@@ -341,34 +297,29 @@ object Kanban {
         return "Rem isn't assigned to ${projectName(board, projectId)}, so it won't pick this up during self-work."
     }
 
-    /** Where to look on the board for one person's tickets: the scope filter and the assignee filter. */
-    fun boardFilterFor(person: KanbanParticipant): Pair<String, String> =
-        if (person.isRem) SCOPE_REM to REM else person.organizationId to person.employeeId
+    /** Where to look on the board for one person's tickets: the assignee filter. */
+    fun boardFilterFor(person: KanbanParticipant): String = person.id
 
     // Requests ------------------------------------------------------------------------------------------------------
 
     /** A ticket's own address on the desktop, repeated on every action. */
-    private fun address(ticket: KanbanTicket, action: String) = JSONObject().put("action", action).put("ticket_id", ticket.id).put("scope", ticket.scope)
-        .put("expected_revision", ticket.revision).apply { if (!ticket.isRem) put("organization_id", ticket.organizationId) }
+    // A desktop from before Organizations was removed also needs scope rem on every ticket action.
+    private fun address(ticket: KanbanTicket, action: String) = JSONObject().put("action", action).put("ticket_id", ticket.id).put("scope", "rem")
+        .put("expected_revision", ticket.revision)
 
-    /** [place] is [SCOPE_REM] or an organization's ID. */
-    fun createParams(place: String, title: String, description: String, priority: String, column: String, assignee: String, kind: String = "develop", project: String = "") = JSONObject()
-        .put("action", "create").put("scope", if (place == SCOPE_REM) SCOPE_REM else SCOPE_ORG).put("title", title.trim().take(200))
+    fun createParams(title: String, description: String, priority: String, column: String, assignee: String, kind: String = "develop", project: String = "") = JSONObject()
+        .put("action", "create").put("scope", "rem").put("title", title.trim().take(TITLE_MAX))
         .put("description", description.trim().take(4000)).put("priority", priority).put("status", if (column == "todo") "todo" else "backlog")
+        .put("type", kind)
         .apply {
-            if (place == SCOPE_REM) { put("type", kind); if (project.isNotBlank()) put("project_id", project) } else put("organization_id", place)
+            if (project.isNotBlank()) put("project_id", project)
             if (assignee != UNASSIGNED) put("assignee_id", assignee)
         }
 
-    /** [choice] is an assignee's ID, or a handover from [assignChoices]. */
-    fun assignParams(ticket: KanbanTicket, choice: String): JSONObject {
-        val params = address(ticket, "assign")
-        if (!isHandOver(choice)) return params.put("assignee_id", choice)
-        val parts = choice.removePrefix(HANDOVER).split(HANDOVER_WORKER, limit = 2)
-        return params.put("to_organization_id", parts[0]).put("assignee_id", parts.getOrElse(1) { "" })
-    }
-    /** Rem's ticket changes its plan (title, details, priority, kind and Done when) while nothing runs on it, proposals included, as on the desktop. */
-    fun canEdit(ticket: KanbanTicket) = ticket.isRem && !ticket.running && ticket.paused.isBlank() && ticket.status in setOf("backlog", "todo", "blocked")
+    /** [choice] is an assignee's ID from [assignChoices]. */
+    fun assignParams(ticket: KanbanTicket, choice: String): JSONObject = address(ticket, "assign").put("assignee_id", choice)
+    /** A ticket changes its plan (title, details, priority, kind and Done when) while nothing runs on it, proposals included, as on the desktop. */
+    fun canEdit(ticket: KanbanTicket) = !ticket.running && ticket.paused.isBlank() && ticket.status in setOf("backlog", "todo", "blocked")
 
     /** The kinds the edit sheet offers: build, research and maintain, and an errand's own kind so it isn't lost. */
     fun editKinds(ticket: KanbanTicket) = KINDS.filter { it.first != "errand" || ticket.kind == "errand" }
@@ -389,6 +340,7 @@ object Kanban {
     /**
      * A draft moved onto [newer], a later copy of the ticket it started from ([start]): fields the user hasn't touched follow
      * [newer], what they typed stays, and the result starts from [newer]'s revision. Saving it then leaves the other change alone.
+     * Only for a draft without [draftConflicts]: a field both sides changed would otherwise keep what was typed over the other change.
      */
     fun rebaseDraft(start: TicketDraft, draft: TicketDraft, newer: TicketDraft) = TicketDraft(
         if (draft.title == start.title) newer.title else draft.title,
@@ -397,6 +349,35 @@ object Kanban {
         if (draft.kind == start.kind) newer.kind else draft.kind,
         if (draft.doneWhen == start.doneWhen) newer.doneWhen else draft.doneWhen,
         newer.revision)
+
+    /** The fields the edit sheet compares, by the desktop's names, each with its value as Save would send it. */
+    private val EDIT_FIELDS: List<Pair<String, (TicketDraft) -> String>> = listOf(
+        "title" to { it.title.trim() }, "description" to { it.description.trim() }, "priority" to { it.priority },
+        "type" to { it.kind }, "done_when" to { doneWhenText(it.doneWhen) })
+    private val EDIT_LABELS = mapOf("title" to "title", "description" to "description", "priority" to "priority", "type" to "kind", "done_when" to "Done when")
+
+    /**
+     * The fields the user changed that [newer] changed too, to something else, as on the desktop. Moving the draft onto [newer]
+     * would save over that change without a word, so the sheet stays on [start]'s revision and the desktop refuses Save.
+     */
+    fun draftConflicts(start: TicketDraft, draft: TicketDraft, newer: TicketDraft): List<String> = EDIT_FIELDS
+        .filter { (_, value) -> val before = value(start); val mine = value(draft); val theirs = value(newer)
+            mine != before && theirs != before && mine != theirs }
+        .map { it.first }
+
+    /** The desktop's sentence for [fields] that changed somewhere else while the sheet was open. */
+    fun draftConflictNotice(fields: List<String>) = "The ${fields.joinToString(" and ") { EDIT_LABELS[it] ?: it }} changed somewhere else " +
+        "while you were editing, so Save would undo that. Copy what you typed, then Cancel to see the new version."
+
+    /** The line under a field that changed somewhere else: what [field] is now in [newer], in the sheet's words. */
+    fun conflictLine(field: String, newer: TicketDraft): String {
+        val value = when (field) {
+            "priority" -> priorityLabel(newer.priority)
+            "type" -> kindLabel(newer.kind)
+            else -> EDIT_FIELDS.firstOrNull { it.first == field }?.second?.invoke(newer).orEmpty()
+        }
+        return if (value.isBlank()) "Now empty" else "Now: $value"
+    }
 
     /**
      * The edit for what changed between [start] (the ticket's fields when the sheet opened, or last rebased) and [draft], sent at
@@ -417,13 +398,94 @@ object Kanban {
     }
 
     fun moveParams(ticket: KanbanTicket, column: String) = address(ticket, "move").put("column", column)
-    fun commentParams(ticket: KanbanTicket, body: String) = address(ticket, "comment").put("body", body.trim())
-    /** The read for a ticket's history, by its board ID: `organization/ticket`, with no organization for Rem's. */
-    fun timelineParams(uid: String): JSONObject {
-        val organization = uid.substringBefore('/'); val id = uid.substringAfter('/')
-        return JSONObject().put("ticket_id", id).put("scope", if (organization.isBlank()) SCOPE_REM else SCOPE_ORG).put("organization_id", organization)
+    /** A priority from [PRIORITIES], set from the ticket's page without opening Edit. */
+    fun priorityParams(ticket: KanbanTicket, priority: String) = address(ticket, "edit").put("priority", priority)
+
+    // Changes shown on the tap ------------------------------------------------------------------------------------------
+
+    /** The key a change shown on the tap waits under, apart from the board's, so the board stays usable while it saves. */
+    const val CHANGE = "kanban.change"
+    /** Asks the desktop for the changed ticket alone. An older desktop ignores it and answers with the whole board. */
+    const val ONLY_TICKET = "ticket"
+    private val PLAN_FIELDS = setOf("title", "description", "type", "done_when", "project_id")
+
+    /**
+     * Whether [params] shows on the tap and saves in the background, one change at a time: a new assignee, a move, approve,
+     * decline, a priority or what the ticket waits for. Creating a ticket, a comment and the Edit sheet's save go as before.
+     */
+    fun showsAtOnce(params: JSONObject): Boolean = when (params.optString("action")) {
+        "assign", "move", "approve", "decline" -> true
+        "edit" -> (params.has("priority") || params.has("waits_for")) && PLAN_FIELDS.none(params::has)
+        else -> false
     }
-    fun timelineKey(params: JSONObject) = TIMELINE + ":" + params.optString("organization_id") + "/" + params.optString("ticket_id")
+
+    /** [ticket] as it shows while [params] saves. What it waits for shows with the desktop's answer, which has the titles. */
+    fun preview(ticket: KanbanTicket, params: JSONObject, board: KanbanBoard?): KanbanTicket = when (params.optString("action")) {
+        "assign" -> params.optString("assignee_id").let { id -> ticket.copy(assigneeId = id, assignee = board?.let { person(it, id) }?.name ?: ticket.assignee) }
+        "move" -> ticket.copy(status = params.optString("column").let { if (it == "running") "in_progress" else it })
+        "approve" -> ticket.copy(proposed = false, status = "todo")
+        "decline" -> ticket.copy(proposed = false, status = "cancelled")
+        "edit" -> if (params.has("priority")) ticket.copy(priority = params.optString("priority").let { if (it == "urgent") "critical" else it }) else ticket
+        else -> ticket
+    }
+
+    /** [ticket] with every change to it still saving laid over it, oldest first. */
+    fun shown(ticket: KanbanTicket, pending: List<KanbanChange>, board: KanbanBoard?): KanbanTicket =
+        pending.filter { it.ticketId == ticket.id }.fold(ticket) { shownSoFar, change -> preview(shownSoFar, change.params, board) }
+
+    /** [board] as the phone shows it: the desktop's last answer with each change still saving laid over its ticket. */
+    fun shownBoard(board: KanbanBoard?, pending: List<KanbanChange>): KanbanBoard? =
+        if (board == null || pending.isEmpty()) board else board.copy(tickets = board.tickets.map { shown(it, pending, board) })
+
+    /**
+     * What goes to the desktop when [change]'s turn comes: built then, not on the tap, with the ticket's newest revision on
+     * [board], so the second of two quick changes carries the revision the first left. It asks for that ticket alone.
+     */
+    fun changeRequest(change: KanbanChange, board: KanbanBoard?): JSONObject = JSONObject(change.params.toString()).apply {
+        board?.tickets?.firstOrNull { it.id == change.ticketId }?.let { put("expected_revision", it.revision) }
+        put("only", ONLY_TICKET)
+    }
+
+    /** What a change does, for the message when it can't be saved: "give REM-12 to Cody". */
+    fun changeLabel(ticket: KanbanTicket?, params: JSONObject, board: KanbanBoard?): String {
+        val key = ticket?.key?.ifBlank { null } ?: "this ticket"
+        return when (params.optString("action")) {
+            "assign" -> params.optString("assignee_id").let { id -> "give $key to ${board?.let { person(it, id) }?.name?.ifBlank { null } ?: id}" }
+            "move" -> when (val column = params.optString("column")) {
+                "cancelled" -> "cancel $key"
+                "in_progress", "running" -> "start $key"
+                else -> "move $key to ${label(column)}"
+            }
+            "approve" -> "approve $key"
+            "decline" -> "decline $key"
+            "edit" -> when {
+                params.has("priority") -> "set $key's priority to ${priorityLabel(params.optString("priority").let { if (it == "urgent") "critical" else it })}"
+                params.has("waits_for") -> "change what $key waits for"
+                else -> "change $key"
+            }
+            else -> "change $key"
+        }
+    }
+
+    /** The message a refused change leaves until it's dismissed, with the desktop's reason. */
+    fun refusedNotice(change: KanbanChange, detail: String) =
+        "Couldn't ${change.label}, so it's back as it was. ${detail.trim().ifBlank { "Your computer didn't save it." }}"
+
+    /** The changes left once [refused] was refused: it and every later change to the same ticket go back with it. */
+    fun afterRefusal(pending: List<KanbanChange>, refused: KanbanChange) = pending.filterNot { it.ticketId == refused.ticketId && it.seq >= refused.seq }
+
+    /** True for the desktop's one-ticket answer; an older desktop answers with the whole board instead. */
+    fun isTicketAnswer(body: JSONObject) = body.has("ticket") && !body.has("tickets")
+
+    /** [board] with a one-ticket answer laid in: the ticket replaces its old copy, or leaves the board when the answer is null. */
+    fun withAnswer(board: KanbanBoard, ticketId: String, body: JSONObject): KanbanBoard {
+        val fresh = body.optJSONObject("ticket")?.takeIf { it.optString("scope", "rem") == "rem" }?.let(::ticket)?.takeIf { it.id == ticketId }
+        return board.copy(tickets = if (fresh == null) board.tickets.filterNot { it.id == ticketId } else board.tickets.map { if (it.id == ticketId) fresh else it })
+    }
+    fun commentParams(ticket: KanbanTicket, body: String) = address(ticket, "comment").put("body", body.trim())
+    /** The read for a ticket's history, by its ID. */
+    fun timelineParams(id: String): JSONObject = JSONObject().put("ticket_id", id).put("scope", "rem")
+    fun timelineKey(params: JSONObject) = TIMELINE + ":" + params.optString("ticket_id")
 
     // Timeline ------------------------------------------------------------------------------------------------------
 
@@ -454,7 +516,24 @@ object Kanban {
         json.objects("comments").map { c -> TicketComment(c.optString("id"), c.optString("at"), c.optString("author", "system"), c.optString("author_name"),
             c.optString("kind", "comment"), c.optString("title"), c.optString("body"), c.optString("details"), c.optString("from"), c.optString("to"),
             c.objects("checks").map { TicketCheck(it.optString("name"), it.optString("result")) }.filter { it.name.isNotBlank() }, c.optString("thread_id")) },
-        json.optInt("earlier"), json.optBoolean("can_comment", true))
+        json.optInt("earlier"), json.optBoolean("can_comment", true),
+        if (json.has("evidence_files")) evidence(json) else null)
+
+    /** A ticket's Evidence, newest first: file links only, each with the ID that opens it. */
+    private fun evidence(json: JSONObject) = json.objects("evidence_files").mapNotNull { f ->
+        val id = f.optString("id").take(40).takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        (ChatLinks.classify(f.optString("href")) as? ChatLink.File)?.let { link ->
+            TicketEvidence(id, f.optString("name").take(160).ifBlank { link.name }, f.optLong("size").coerceAtLeast(0), link,
+                f.optString("at").take(40), f.optString("author").take(120).ifBlank { "Worker" }, f.optBoolean("missing"))
+        }
+    }.take(MAX_EVIDENCE)
+
+    /** Who linked an evidence file and when, such as "Worker · 5 min ago". */
+    fun evidenceLine(file: TicketEvidence, whenText: String) = listOf(file.author, whenText).filter { it.isNotBlank() }.joinToString(" · ")
+
+    /** How a tile names its ticket and file to the desktop; null when the ticket can't be named. */
+    fun evidenceSource(ticket: KanbanTicket, file: TicketEvidence): LinkSource? =
+        LinkSource.evidence(ticket.id, file.id)
     fun decideParams(ticket: KanbanTicket, approve: Boolean, reason: String = "") = address(ticket, if (approve) "approve" else "decline")
         .apply { if (!approve && reason.isNotBlank()) put("reason", reason.trim().take(1000)) }
 
@@ -479,12 +558,18 @@ object Kanban {
 
     fun dailyCapLabel(cap: Int) = if (cap <= 0) "Off" else "$cap%"
 
+    /**
+     * The lowest daily cap the row steps to. With Daily cap chosen it is 1%, as on the desktop: Off is a choice of
+     * Allowance use, and a cap of 0 would quietly turn it off. A desktop without that choice turns the cap off at 0.
+     */
+    fun dailyCapMin(settings: SelfWorkSettings): Int = if (settings.allowanceMode == "daily") 1 else 0
+
     /** How self-work uses a weekly allowance: one choice of three, in the desktop's order. */
     val ALLOWANCE_MODES = listOf("off" to "Off", "daily" to "Daily cap", "pace" to "Pace to reset")
 
     /** What the Allowance use row says under its title for the choice in effect. */
     fun allowanceDetail(mode: String): String = when (mode) {
-        "pace" -> "Starts new work only while the account is under a line that reaches the aim shortly before its weekly reset. Running work and your own work are never held."
+        "pace" -> "Starts new work only while the account is under a line that reaches the aim shortly before its weekly reset, and under its 5-hour window's own line when it has one. Running work and your own work are never held."
         "daily" -> "Caps how much of a weekly allowance self-work may use each day."
         else -> "Self-work uses the allowance whenever threads are free."
     }
@@ -577,18 +662,17 @@ object Kanban {
 
     // Parsing -------------------------------------------------------------------------------------------------------
 
-    fun parseBoard(json: JSONObject) = KanbanBoard(json.objects("tickets").map(::ticket).filter { it.id.isNotBlank() },
-        json.objects("organizations").map { o -> KanbanOrganization(o.optString("organization_id"), o.optString("name"), o.optString("state"),
-            o.objects("employees").map { KanbanEmployee(it.optString("employee_id"), it.optString("name"), it.optString("title")) }) }.filter { it.id.isNotBlank() },
-        json.optInt("earlier"), participants(json), json.objects("projects").map { KanbanProject(it.optString("project_id"), it.optString("name"), it.optBoolean("available", true), it.optString("organization_name")) }.filter { it.id.isNotBlank() },
+    // A desktop from before Organizations was removed may still send organization tickets and their workers: they are left out.
+    fun parseBoard(json: JSONObject) = KanbanBoard(json.objects("tickets").filter { it.optString("scope", "rem") == "rem" }.map(::ticket).filter { it.id.isNotBlank() },
+        json.optInt("earlier"), participants(json), json.objects("projects").map { KanbanProject(it.optString("project_id"), it.optString("name"), it.optBoolean("available", true)) }.filter { it.id.isNotBlank() },
         json.has("participants"))
 
-    private fun participants(json: JSONObject) = json.objects("participants").map { p -> KanbanParticipant(p.optString("participant_id"), p.optString("kind", "agent"),
-        p.optString("name"), p.optString("title"), p.optString("organization_id"), p.optString("organization_name"), p.optString("employee_id"), p.optBoolean("paused"),
-        p.strings("projects"), p.strings("assignable"), p.optInt("hidden_projects"), p.optLong("revision"), p.strings("unavailable")) }.filter { it.id.isNotBlank() }.distinctBy { it.id }
+    private fun participants(json: JSONObject) = json.objects("participants").filter { it.optString("kind", "rem") == "rem" }.map { p -> KanbanParticipant(p.optString("participant_id"), p.optString("kind", "rem"),
+        p.optString("name"), p.optString("title"), p.optBoolean("paused"),
+        p.strings("projects"), p.strings("assignable"), p.optInt("hidden_projects"), p.optLong("revision"), p.strings("unavailable"),
+        p.optString("picture").ifBlank { "rem" }.take(20)) }.filter { it.id.isNotBlank() }.distinctBy { it.id }
 
-    private fun ticket(t: JSONObject) = KanbanTicket(t.optString("ticket_id"), t.optString("scope", SCOPE_ORG), t.optString("organization_id"),
-        t.optString("organization_name"), t.optString("key"), t.optString("title"), t.optString("description"), t.optString("status"),
+    private fun ticket(t: JSONObject) = KanbanTicket(t.optString("ticket_id"), t.optString("key"), t.optString("title"), t.optString("description"), t.optString("status"),
         t.optString("priority", "medium").let { if (it == "urgent") "critical" else it }, t.optString("assignee_id"), t.optString("assignee"), t.optBoolean("proposed"), t.optString("proposal_reason"),
         t.optString("duplicate_of"), t.optString("created_by"), t.optString("created_at"), t.optString("updated_at"), t.optLong("revision", 1),
         t.optBoolean("running"), t.optString("block_reason"), t.optString("summary"), t.optString("type"), t.optString("project"), t.optString("project_id"), t.optString("self_work_scope"),
@@ -641,8 +725,8 @@ object Kanban {
                 st?.optJSONObject("allowance_pace")?.optString("message").orEmpty().take(400),
                 st?.optJSONObject("allowance_pace")?.let { it.optString("mode") == "pace" && !it.isNull("starts") && it.optInt("starts", 1) == 0 } ?: false),
             r?.let { report -> SelfWorkReport(report.optString("since"), report.optString("updated_at"), report.optBoolean("unseen"), report.optString("summary"),
-                report.objects("tickets_added").map { ReportTicket(it.optString("ticket_id"), it.optString("title"), it.optString("scope"),
-                    it.optString("organization_id"), it.optString("organization_name"), it.optBoolean("proposed"), it.optString("at"), it.optBoolean("auto_approved"),
+                report.objects("tickets_added").map { ReportTicket(it.optString("ticket_id"), it.optString("title"),
+                    it.optBoolean("proposed"), it.optString("at"), it.optBoolean("auto_approved"),
                     it.optString("computer_name").take(100)) },
                 report.objects("work_done").map { ReportWork(it.optString("ticket_id"), it.optString("title"), it.optString("state"), it.optString("summary"),
                     it.optString("thread_id"), it.optString("at")) },
@@ -721,6 +805,9 @@ object Kanban {
     /** `selfwork.settings` params that set one project's level of effort; the desktop rescales the others to total 100. */
     fun effortParams(settings: SelfWorkSettings, projectId: String, percent: Int) = JSONObject().put("expected_revision", settings.revision)
         .put("project_effort", JSONObject().put(projectId, percent.coerceIn(0, EFFORT_MAX)))
+
+    /** Where a self-work view is kept: [SELF_WORK] for Rem's, `selfwork.read:<id>` for an added Rem's own. */
+    fun selfWorkKey(remId: String?) = if (remId.isNullOrBlank() || remId == Rems.DEFAULT_ID) SELF_WORK else "$SELF_WORK:$remId"
 
     /** `selfwork.objectives` params that add an objective: a global one, or [projectId]'s own. Null with no text. */
     fun addObjectiveParams(objectives: SelfWorkObjectives, text: String, doneWhen: String, projectId: String? = null): JSONObject? {
@@ -818,7 +905,7 @@ object Kanban {
      * objectives are open, that self-work leaves it. Null when there is nothing to say, such as on a done ticket.
      */
     fun objectiveLine(ticket: KanbanTicket): TicketObjective? {
-        if (!ticket.isRem || ticket.status in setOf("done", "cancelled")) return null
+        if (ticket.status in setOf("done", "cancelled")) return null
         if (ticket.objective.isNotBlank()) return TicketObjective(false, ticket.objective, "Advances the self-work objective “${ticket.objective}”.")
         if (ticket.objectiveLeft.isNotBlank()) return TicketObjective(true, "Not on an objective: self-work leaves it", ticket.objectiveLeft)
         return null
@@ -919,21 +1006,24 @@ object Kanban {
 
 /** A ticket another one waits for. [status] is a board status, or `removed` when it no longer exists. */
 data class TicketWait(val id: String, val key: String, val title: String, val status: String)
-/** One ticket's history from the desktop, oldest first. [earlier] counts older entries left out. [ticket] is the ticket as the desktop has it now. */
-data class TicketTimeline(val ticket: KanbanTicket?, val comments: List<TicketComment>, val earlier: Int, val canComment: Boolean)
+/**
+ * One ticket's history from the desktop, oldest first. [earlier] counts older entries left out. [ticket] is the ticket as the desktop has it now.
+ * [evidence] is null from a desktop that doesn't gather the files its workers link.
+ */
+data class TicketTimeline(val ticket: KanbanTicket?, val comments: List<TicketComment>, val earlier: Int, val canComment: Boolean,
+                          val evidence: List<TicketEvidence>? = null)
+/** A file a ticket's worker linked in a reply. [missing] means it is gone from the desktop since. */
+data class TicketEvidence(val id: String, val name: String, val size: Long, val link: ChatLink.File, val at: String, val author: String, val missing: Boolean)
 /** A status change, with its reason from the run or review, or a comment. [author] is `system`, `rem`, `user` or `worker`. */
 data class TicketComment(val id: String, val at: String, val author: String, val authorName: String, val kind: String, val title: String,
                          val body: String, val details: String, val from: String, val to: String, val checks: List<TicketCheck>, val threadId: String = "")
 /** An acceptance check as the review judged it: `pass`, `fail` or not yet known. */
 data class TicketCheck(val name: String, val result: String)
-data class KanbanEmployee(val id: String, val name: String, val title: String)
-data class KanbanOrganization(val id: String, val name: String, val state: String, val employees: List<KanbanEmployee>)
-/** [organizationId] and [organizationName] are empty on Rem's own tickets. */
-data class KanbanTicket(val id: String, val scope: String, val organizationId: String, val organizationName: String, val key: String, val title: String,
+data class KanbanTicket(val id: String, val key: String, val title: String,
                         val description: String, val status: String, val priority: String, val assigneeId: String, val assignee: String, val proposed: Boolean,
                         val proposalReason: String, val duplicateOf: String, val createdBy: String, val createdAt: String, val updatedAt: String,
                         val revision: Long, val running: Boolean, val blockReason: String,
-                        /** What Rem's last run on it said; empty on organization tickets. */
+                        /** What Rem's last run on it said. */
                         val summary: String = "",
                         /** `develop`, `research`, `maintain` or `errand` on Rem's tickets. */
                         val kind: String = "",
@@ -941,13 +1031,13 @@ data class KanbanTicket(val id: String, val scope: String, val organizationId: S
                         val project: String = "",
                         /** The project's ID in this phone's catalog, when it has one. */
                         val projectId: String = "",
-                        /** Whether self-work can take it: `assigned`, `unassigned`, `unavailable` or `no_project`. Empty on organization tickets. */
+                        /** Whether self-work can take it: `assigned`, `unassigned`, `unavailable` or `no_project`. */
                         val selfWorkScope: String = "",
                         /** Its task is paused: "user", or "priority" when self-work made way for the user's own work. */
                         val paused: String = "",
                         /** Self-work approved it on its own, with auto-approval on; the user hasn't reviewed it. */
                         val autoApproved: Boolean = false,
-                        /** Tickets on the same board that must be Done before self-work, or its organization, starts this one. */
+                        /** Tickets on the same board that must be Done before self-work starts this one. */
                         val waitsFor: List<TicketWait> = emptyList(),
                         /** True while any of [waitsFor] isn't Done. */
                         val waiting: Boolean = false,
@@ -972,33 +1062,86 @@ data class KanbanTicket(val id: String, val scope: String, val organizationId: S
     val guardrail get() = Kanban.GUARDRAIL in tags
     /** [doneWhen]'s checks, one per non-empty line. */
     val doneWhenLines get() = doneWhen.lines().map { it.trim() }.filter { it.isNotEmpty() }
-    val isRem get() = scope == Kanban.SCOPE_REM
-    /** Ticket IDs are unique only within their organization; this one is unique on the board. */
-    val uid get() = "$organizationId/$id"
-    val owner get() = if (isRem) "Rem" else organizationName.ifBlank { "Organization" }
+    /** The ticket's ID, unique on the board. */
+    val uid get() = id
 }
 /** What the edit sheet holds for a Rem ticket: its five editable fields, and the ticket's revision they were read at. */
 data class TicketDraft(val title: String, val description: String, val priority: String, val kind: String, val doneWhen: String, val revision: Long)
 /** A move sent from this phone: [before] is the ticket as it was, [column] where it went. [back] marks an Undo. */
+/** A board change shown on the tap and saved in its turn: [seq] orders them, [label] names it if it's refused. */
+data class KanbanChange(val seq: Long, val ticketId: String, val params: JSONObject, val label: String)
+
+/**
+ * Board changes shown on the tap and saved one at a time, oldest first, as the desktop's board does. Each request is built
+ * when its turn comes, from the board as the desktop last answered, so it carries the ticket's newest revision. A refused
+ * change goes back with every later change to the same ticket. The client sends what [next] returns and reports each answer.
+ */
+class KanbanChangeQueue {
+    /** Every change not yet answered, the one on its way first. */
+    var pending: List<KanbanChange> = emptyList(); private set
+    /** The change on its way, if any. */
+    var sending: KanbanChange? = null; private set
+    private var seq = 0L
+
+    /** Adds a change to [ticket] (as shown, for its label) and says whether it can go now: nothing else is on its way. */
+    fun add(params: JSONObject, ticket: KanbanTicket?, board: KanbanBoard?): Boolean {
+        pending = pending + KanbanChange(++seq, params.optString("ticket_id"), JSONObject(params.toString()), Kanban.changeLabel(ticket, params, board))
+        return sending == null
+    }
+
+    /** The next change and its request, now on its way, or null when nothing is left. [board] is the desktop's last answer. */
+    fun next(board: KanbanBoard?): Pair<KanbanChange, JSONObject>? {
+        if (sending != null) return null
+        val head = pending.firstOrNull() ?: return null
+        sending = head
+        return head to Kanban.changeRequest(head, board)
+    }
+
+    /** The change on its way was saved; returns [board] with the desktop's answer in it, or null when it carried none. */
+    fun saved(board: KanbanBoard?, body: JSONObject): KanbanBoard? {
+        val head = sending ?: return null
+        sending = null
+        pending = pending.filterNot { it.seq == head.seq }
+        return when {
+            Kanban.isTicketAnswer(body) -> board?.let { Kanban.withAnswer(it, head.ticketId, body) }
+            // An older desktop ignores the one-ticket request and answers with the whole board.
+            body.has("tickets") -> Kanban.parseBoard(body)
+            else -> null
+        }
+    }
+
+    /** The change on its way was refused for [detail]: it and the later changes to its ticket go back. Returns the message. */
+    fun refused(detail: String): String? {
+        val head = sending ?: return null
+        sending = null
+        pending = Kanban.afterRefusal(pending, head)
+        return Kanban.refusedNotice(head, detail)
+    }
+
+    fun clear() { pending = emptyList(); sending = null }
+}
 data class KanbanMove(val before: KanbanTicket, val column: String, val back: Boolean = false) {
     fun params() = Kanban.moveParams(before, column)
 }
 /** [earlier] counts tickets the desktop left out to keep the answer small. */
-data class KanbanBoard(val tickets: List<KanbanTicket>, val organizations: List<KanbanOrganization>, val earlier: Int,
+data class KanbanBoard(val tickets: List<KanbanTicket>, val earlier: Int,
                        val participants: List<KanbanParticipant> = emptyList(), val projects: List<KanbanProject> = emptyList(),
                        /** False from a desktop that doesn't send participants yet. */
                        val participantsKnown: Boolean = false)
-/** [available] is false once the project is closed or gone on the computer. [organization] is the organization that owns it, if any. */
-data class KanbanProject(val id: String, val name: String, val available: Boolean = true, val organization: String = "")
+/** [available] is false once the project is closed or gone on the computer. */
+data class KanbanProject(val id: String, val name: String, val available: Boolean = true)
 /**
- * Someone on the board: Rem or an organization's agent. [projects] and [assignable] are catalog IDs; [hiddenProjects] counts
- * assigned projects this phone has no ID for. The desktop enforces these during self-work.
+ * Someone on the board. [projects] and [assignable] are catalog IDs; [hiddenProjects] counts assigned projects this phone
+ * has no ID for. The desktop enforces these during self-work.
  */
-data class KanbanParticipant(val id: String, val kind: String, val name: String, val title: String, val organizationId: String, val organizationName: String,
-                             val employeeId: String, val paused: Boolean, val projects: List<String>, val assignable: List<String>, val hiddenProjects: Int, val revision: Long,
+data class KanbanParticipant(val id: String, val kind: String, val name: String, val title: String, val paused: Boolean, val projects: List<String>, val assignable: List<String>, val hiddenProjects: Int, val revision: Long,
                              /** Assigned projects that can't be used now, such as one closed on the computer. */
-                             val unavailable: List<String> = emptyList()) {
+                             val unavailable: List<String> = emptyList(),
+                             /** Its picture's colour; each of the user's Rems is its own participant ([Rems]). */
+                             val picture: String = "rem") {
     val isRem get() = id == Kanban.REM
+    /** As a Rem for its picture and name. */
+    val person get() = RemPerson(id, name, picture, isDefault = isRem)
 }
 /**
  * [enabled] is the state in effect, on while a timed window runs; [savedEnabled] is the switch as saved, what self-work
@@ -1053,7 +1196,7 @@ data class SelfWorkState(val mode: String, val activeThreads: Int, val todoRemai
                          val allowancePace: String = "",
                          /** Pace to reset is holding new starts now. */
                          val paceHolding: Boolean = false)
-data class ReportTicket(val id: String, val title: String, val scope: String, val organizationId: String, val organizationName: String, val proposed: Boolean, val at: String,
+data class ReportTicket(val id: String, val title: String, val proposed: Boolean, val at: String,
                         val autoApproved: Boolean = false,
                         /** The paired desktop whose self-work pass proposed it, or empty. */
                         val computerName: String = "")

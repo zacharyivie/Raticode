@@ -926,15 +926,15 @@ def waiting_text(item: dict[str, Any]) -> str:
     return line
 
 
-def _words(text: Any) -> str:
+def plain_words(text: Any) -> str:
     """Text as plain lowercase words, so quotes, punctuation and spacing don't matter."""
     return " ".join(re.sub(r"[\W_]+", " ", str(text or "").casefold()).split())
 
 
 def said_in(said: str, message: str) -> bool:
     """Whether the words Rem quotes are in the user's message, and long enough to mean it."""
-    quoted = _words(said)
-    return len(quoted) >= SAID_MIN and quoted in _words(message)
+    quoted = plain_words(said)
+    return len(quoted) >= SAID_MIN and quoted in plain_words(message)
 
 
 def _snapshot(item: dict[str, Any]) -> dict[str, Any]:
@@ -1605,8 +1605,8 @@ def answer_from_chat(
     that are in ``message``, the user's own message. A decision already confirmed changes
     through an edit card the user presses OK on (``propose_edit``), never from a chat answer.
     """
-    quoted = _words(answer.said)
-    if not quoted or quoted not in _words(message):
+    quoted = plain_words(answer.said)
+    if not quoted or quoted not in plain_words(message):
         return None, "I didn't record that decision: your message doesn't say it."
     waiting = next((i for i in read(db, store)["items"] if i["id"] == answer.id), None)
     if waiting is not None and waiting["status"] not in OPEN | {"queued"}:

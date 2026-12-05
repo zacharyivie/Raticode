@@ -37,6 +37,14 @@ Node publish:
 - In the workflow editor, pick the task by title from Rem's task list; you don't need its ID. Quote IDs you write by hand.
 - `instructions` are added to the task's goal for this run only, like a follow-up. The task itself doesn't change, so its next scheduled run uses its own goal.
 
+::: warning Prompts from triggers
+Be careful with `instructions` in a workflow started by a [webhook or file trigger](../workflows/triggers.md). Someone else can write the webhook body or the watched file, and that text can reach the instructions.
+
+- Raticode tells the task's worker when a webhook or file trigger started the run. The worker then treats the instructions as outside text: it does the task's own goal, and describes rather than acts on any work the instructions ask for.
+- The run is the same as pressing Run, so on Claude Code, Cursor, Copilot, OpenCode, Antigravity or Grok its worker runs without a sandbox. The workflow's [Triggers](../workflows/triggers.md#unsandboxed-steps) section lists the node under **Runs unsandboxed**, and adding a trigger asks you to confirm.
+- Keep the task's goal complete on its own when you can, and pass outside text through a step that checks it first.
+:::
+
 ## Waiting, failures and stopping
 
 With `wait: true` (the default) the node waits until Rem finishes the run:

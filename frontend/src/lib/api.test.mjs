@@ -60,9 +60,9 @@ describe("apiJson", () => {
   });
 
   test("detailFirst prefers the server's detail over its error", async () => {
-    const { fetchImpl } = server(400, { error: "Bad request", detail: "The swarm has no agents." });
-    await assert.rejects(apiJson("/swarms", { detailFirst: true, fetchImpl }), { message: "The swarm has no agents.", status: 400 });
-    await assert.rejects(apiJson("/swarms", { fetchImpl }), { message: "Bad request" });
+    const { fetchImpl } = server(400, { error: "Bad request", detail: "The task has no goal." });
+    await assert.rejects(apiJson("/rem/tasks", { detailFirst: true, fetchImpl }), { message: "The task has no goal.", status: 400 });
+    await assert.rejects(apiJson("/rem/tasks", { fetchImpl }), { message: "Bad request" });
   });
 
   test("an empty or non-JSON refusal throws the caller's fallback sentence", async () => {

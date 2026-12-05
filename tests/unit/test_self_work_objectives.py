@@ -937,9 +937,9 @@ def test_the_period_report_names_objectives_and_tickets_left_alone(board):
     report, message = closed
     assert report["counts"]["off_objective"] == 1
     body = message["body"]
-    assert "left 1 ticket off the objectives alone" in body
-    assert "“Render the side pane lazily” (REM-1), for “Improve Raticode UI responsiveness”" in body
-    assert "- Left where they are, not advancing an open objective: REM-2" in body
+    assert "- Left alone, off the objectives: 1" in body
+    assert "Render the side pane lazily" not in body
+    assert report["off_objective"] == ["REM-2"]
 
 
 def test_a_ticket_judged_for_older_objectives_or_text_is_judged_again():

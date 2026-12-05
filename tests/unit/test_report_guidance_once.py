@@ -25,7 +25,7 @@ from gofer.ui.report_outputs import serve_reports, with_report_outputs
 from gofer.ui.report_themes import read_theme_file
 from gofer.ui.second_brain import with_second_brain
 from tests.unit.test_rem_home import home, recipe, wait_run  # noqa: F401 - the home fixture
-from tests.unit.test_swarm_tools import request
+from tests.unit.test_tool_server import request
 
 DESIGN = "Orbit Lab: graphite surfaces, signal-orange accents and a faint starfield grid."
 THEME = {"enabled": True, "format": "html", "theme": "custom-orbit", "instructions": DESIGN}

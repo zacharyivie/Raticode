@@ -21,13 +21,11 @@ from typing import Any, ParamSpec
 import anyio
 
 from gofer.core.prompt_envelope import prompt_envelope
+from gofer.core.provider_groups import NATIVE_FORK_PROVIDERS
 from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links, open_binary_input
 from gofer.utils.paths import get_data_dir
 
 P = ParamSpec("P")
-# Providers whose CLI can copy a saved session into a new one. Cursor, Copilot,
-# Antigravity and Grok's ACP mode have no fork, so their forks re-send history.
-NATIVE_FORK_PROVIDERS = {"claude_code", "codex", "opencode"}
 RECOVERY_DELAYS = (1.0, 3.0)
 RECOVERY_PROMPT = (
     "Your previous response was interrupted by a provider error. Continue the original task "

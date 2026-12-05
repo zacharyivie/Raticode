@@ -147,7 +147,7 @@ Websites and your network can still see what you do.
 ## Downloads
 
 - Files go to your Downloads folder, unless you turn on **Ask where to save each download**.
-- Files that can run code always wait for you to keep them. That includes disk images (`.iso`, `.img`, `.vhd`, `.vhdx`) and app packages (`.msix`, `.appx`, `.snap`), which install or mount code when opened.
+- Files that can run code always wait for you to keep them. That includes disk images (`.iso`, `.img`, `.vhd`, `.vhdx`) and app packages (`.msix`, `.appx`, `.snap`), which install or mount code when opened. On Windows, `.local`, `.manifest`, `.ini` and `.cfg` files wait too, since they change how a program beside them in Downloads runs.
 - Files a page builds itself, such as a chat you export from Open WebUI or ChatGPT, download the same way in every browser.
 - In Raticode (chromium), right-click a link and choose **Save link as…** to pick the folder.
 
@@ -263,6 +263,12 @@ A page can stop while you're away, for example after the computer sleeps, or get
 - A page that stops again right after reloading gets three automatic reloads within two minutes, each a little later than the last. After that the tab shows **This page keeps stopping** with a **Reload** button.
 
 Rem's tabs keep showing **This page crashed**, so Rem can see it. Firefox, Chrome and Edge tabs keep their own messages, such as the one shown while you sign in in a separate window. Raticode (gecko) shows Firefox's own crash and slow-page notices.
+
+## Firefox, Chrome or Edge stops at start
+
+When Chrome, Edge or Firefox stops before its first tab opens, the tab says why in the browser's own words. It shows the browser's last FATAL or ERROR line and the exit code or signal, such as **Chrome exited before it was ready (SIGABRT). No usable sandbox!…**
+
+**No usable sandbox** means Chrome or Edge can't start its sandbox on this computer. Ubuntu 23.10 and later cause this by restricting unprivileged user namespaces with AppArmor. Raticode never starts Chrome or Edge with `--no-sandbox`, since the sandbox is what keeps a page that breaks into the browser away from your files. Chromium's [AppArmor user namespace restrictions](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) page explains why it happens and how to allow the browser.
 
 ## A page doesn't load
 

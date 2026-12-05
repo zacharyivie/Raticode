@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { menuModels } from "./providerModels.js";
+import { antigravityFamily, menuModels } from "./providerModels.js";
 
 const provider = {
   models: [
@@ -21,4 +21,15 @@ test("a saved alias stays visible where it is selected", () => {
 
 test("a missing provider has no models", () => {
   assert.deepEqual(menuModels(undefined, "haiku"), []);
+});
+
+// agy 1.5.24 lists gemini-4-hydrogen-xhigh, and Google's docs name gemini-4-neon-xhigh for
+// Neon's Extra High level: a saved xhigh ID belongs to its model, with xhigh as its effort.
+test("a saved Antigravity xhigh model ID picks its model and the Extra High effort", () => {
+  const models = [{ id: "gemini-4-neon-high", displayName: "Gemini 4 Neon" }, { id: "gemini-4-hydrogen-high", displayName: "Gemini 4 Hydrogen" }];
+  assert.deepEqual(antigravityFamily(models, "gemini-4-neon-xhigh"), { family: models[0], effort: "xhigh" });
+  assert.deepEqual(antigravityFamily(models, "gemini-4-hydrogen-low"), { family: models[1], effort: "low" });
+  assert.deepEqual(antigravityFamily(models, "gemini-4-neon-high"), { family: models[0], effort: "" });
+  assert.deepEqual(antigravityFamily(models, "gemini-4-carbon-xhigh"), { family: null, effort: "" });
+  assert.deepEqual(antigravityFamily(models, ""), { family: null, effort: "" });
 });

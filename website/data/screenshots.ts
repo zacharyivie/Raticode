@@ -36,9 +36,6 @@ export const screenshots = {
   board: {
     alt: "The Kanban board with five tickets for the acme-storefront project, two in Backlog and three in To do, and Rem's report of the tickets it added.",
   },
-  organizations: {
-    alt: 'The Workers chart of a paused organization named Acme Studio: you as owner, an engineering lead, and a builder, a reviewer and a researcher who report to the lead.',
-  },
   'browser-tabs': {
     alt: 'The Browser plugin with five tabs in one tab bar, each with a badge for the browser it runs in: Acme Storefront (chromium), Acme docs (Firefox), Release notes (chromium), Acme status (Chrome) and Release notes (gecko). The active Raticode (chromium) tab shows a demo coffee shop page below the address bar.',
   },
@@ -64,7 +61,7 @@ export const screenshots = {
     width: 720,
     height: 1600,
     widths: [360, 720],
-    alt: "Rem's Tasks on the phone, grouped like the desktop. Under Working on: Audit the phone UI against the desktop (running the unit tests) and Check last night's backups (waiting for a free slot). Under Needs you: a branch question in amber and a failed build in red. Coming up: a weekly dependency report. Rem, Threads, Orgs, Swarms and More are on the bottom bar.",
+    alt: "Rem's Tasks on the phone, grouped like the desktop. Under Working on: Audit the phone UI against the desktop (running the unit tests) and Check last night's backups (waiting for a free slot). Under Needs you: a branch question in amber and a failed build in red. Coming up: a weekly dependency report.",
   },
   'phone-browser-tabs': {
     width: 720,
@@ -95,15 +92,6 @@ export const screenshots = {
   },
   'ticket-history': {
     alt: 'The Kanban board with ticket REM-4, "Add tests for holiday shipping", open on the right. Its History and comments show the review blocking it with one failed check out of four, your comment asking for Thanksgiving to be computed, your move back to To do, and the next run moving to In review and then Done with all four checks passed.',
-  },
-  'selfwork-settings': {
-    width: 780,
-    height: 650,
-    widths: [780],
-    alt: 'Settings, Rem tab, Self-work section: Work on my own after 15 quiet minutes is on, Max threads is 2, Pull backlog tickets when threads are free is off, and acme-storefront is ticked under Rem\'s projects. Below are the running task and the latest report of tickets added, finished and blocked.',
-  },
-  'org-work-schedule': {
-    alt: 'The Organization tab of Acme Studio with "New feature work" in a pill next to its name. The Work schedule panel shows 7 blocks in Europe/London: New feature work now until 17:00, Application hardening next, a 24-hour bar of the daily blocks, and the weekly release, monthly dependency audit and quarterly security review below.',
   },
   'brain-map': {
     alt: 'The Second Brain map for a demo notes folder: four topic bubbles sized by document count, joined by one solid written link and dashed suggested links. The selected topic, Product page, lists its six documents and marks Product page speed as the most connected.',

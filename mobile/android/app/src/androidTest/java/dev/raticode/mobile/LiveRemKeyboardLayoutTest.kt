@@ -90,10 +90,12 @@ class LiveRemKeyboardLayoutTest {
         val keyboardTop = windowHeight - keyboard()
         val box = bounds(compose.onNodeWithTag("remComposer"))
         val list = bounds(compose.onNodeWithTag("remMessages"))
-        val header = bounds(compose.onNodeWithTag("remStatusHeader"))
+        val header = bounds(compose.onNodeWithTag("remHeader"))
+        val pictures = bounds(compose.onNodeWithTag("remStrip"))
+        val tasks = bounds(compose.onNodeWithTag("remTasks"))
         val search = bounds(compose.onNodeWithTag("remSearch"))
         val memory = bounds(compose.onNodeWithTag("remMemory"))
-        val facts = "$label: window=${windowWidth}x$windowHeight keyboardTop=$keyboardTop box=$box list=$list header=$header search=$search memory=$memory density=$density"
+        val facts = "$label: window=${windowWidth}x$windowHeight keyboardTop=$keyboardTop box=$box list=$list header=$header pictures=$pictures tasks=$tasks search=$search memory=$memory density=$density"
 
         // The message box rests on the keyboard, not a keyboard's height above it.
         expect("Message box below the keyboard's top. $facts", box.bottom <= keyboardTop + 1)
@@ -110,19 +112,20 @@ class LiveRemKeyboardLayoutTest {
         val needed = text.getLineBottom(minOf(text.lineCount, 4) - 1) + 24 * density
         expect("Box is ${dp(box.height)} dp, its ${text.lineCount} lines need ${dp(needed)} dp. $facts", box.height >= needed)
 
-        // The header: name and status, then search and Memory, side by side and on the screen.
-        expect("Status runs under search. $facts", header.right <= search.left + 1)
+        // The header: the Rems' pictures, then Tasks, search and Memory, side by side and on the screen.
+        expect("Pictures run under Tasks. $facts", pictures.right <= tasks.left + 1)
+        expect("Tasks runs under search. $facts", tasks.right <= search.left + 1)
         expect("Search runs under Memory. $facts", search.right <= memory.left + 1)
         expect("Memory runs off the screen. $facts", memory.right <= windowWidth + 1)
-        for ((name, tag) in listOf("Search" to "remSearch", "Memory" to "remMemory")) {
+        for ((name, tag) in listOf("Tasks" to "remTasks", "Search" to "remSearch", "Memory" to "remMemory")) {
             val touch = compose.onNodeWithTag(tag).fetchSemanticsNode().touchBoundsInRoot
             expect("$name is smaller than a touch target. $facts", dp(touch.width) >= 47f && dp(touch.height) >= 47f)
         }
-        // The status keeps room to be read.
-        expect("Status squeezed to ${dp(header.width)} dp. $facts", dp(header.width) >= 150f)
+        // Rem's picture keeps room to be seen.
+        expect("Pictures squeezed to ${dp(pictures.width)} dp. $facts", dp(pictures.width) >= 48f)
         compose.onNodeWithContentDescription("Memory").assertHasClickAction()
         expect("Header is ${dp(header.height)} dp tall. $facts", dp(header.height) <= 96f)
-        expect("The status no longer opens Tasks. $facts", runCatching { compose.onNodeWithTag("remStatusHeader").assertHasClickAction() }.isSuccess)
+        expect("Tasks no longer opens. $facts", runCatching { compose.onNodeWithTag("remTasks").assertHasClickAction() }.isSuccess)
     }
 
     /**

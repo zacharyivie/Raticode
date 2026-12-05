@@ -4,7 +4,7 @@ import org.json.JSONObject
 
 /**
  * One thing for this phone's alerts. [kind] is `reply` or `task_update` for Rem's chat messages, `proposals` for one self-work
- * round's batch, `organization` for an organization's task, `workflow` for a message a workflow sent to the phone and `decision`
+ * round's batch, `self_work` for a self-work ticket that finished or needs the user, `workflow` for a message a workflow sent to the phone and `decision`
  * for a question of Rem's that waits for the user while no task stops for it (auto mode). [reason] is the alert switch it counts
  * under, empty when it counts because this phone asked for the work. A workflow message names its [workflowId] and [runId], which a
  * tap opens. [moreFromRun] is set on a run's one "And N more from this run" notice: N, the messages past the desktop's per-run cap
@@ -33,7 +33,8 @@ object RemNoticeText {
     const val HISTORY = 12
     private const val MARK_MAX = 256
     private const val COUNT_MAX = 1_000_000
-    private val KINDS = setOf("task_update", "proposals", "organization", RemAlertRules.WORKFLOW, RemAlertRules.DECISION)
+    // `organization` is how a desktop from before Organizations was removed named a self-work ticket's alert.
+    private val KINDS = setOf("task_update", "proposals", "self_work", "organization", RemAlertRules.WORKFLOW, RemAlertRules.DECISION)
     /** A decision ID as the desktop writes it, such as `D-12`. */
     private val DECISION_ID = Regex("D-[0-9]{1,9}")
 
@@ -60,7 +61,7 @@ object RemNoticeText {
             // A question without a decision ID it could open is shown as an ordinary Needs you line.
             val decision = it.optJSONObject("decision")?.takeIf { kind == RemAlertRules.DECISION }
             val decisionId = decision?.optString("id")?.takeIf { id -> DECISION_ID.matches(id) }.orEmpty()
-            val kept = if (kind == RemAlertRules.DECISION && decisionId.isEmpty()) "task_update" else kind
+            val kept = if (kind == RemAlertRules.DECISION && decisionId.isEmpty()) "task_update" else if (kind == "organization") "self_work" else kind
             val reason = when (kept) {
                 "proposals" -> RemAlertRules.PROPOSALS
                 RemAlertRules.WORKFLOW -> RemAlertRules.WORKFLOW
@@ -93,7 +94,7 @@ object RemNoticeText {
             notice.reason == RemAlertRules.NEEDS_YOU -> "A task needs you"
             notice.reason == RemAlertRules.FINISHED -> "A task finished"
             notice.kind == "task_update" && notice.needsUser -> "A task needs you"
-            notice.kind == "task_update" || notice.kind == "organization" -> "Task update"
+            notice.kind == "task_update" || notice.kind == "self_work" -> "Task update"
             else -> "New message"
         }
         return if (showText) plain(notice.body).ifBlank { generic } else generic

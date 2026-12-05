@@ -52,10 +52,18 @@ def emit_json(payload: Any) -> None:
     sys.stdout.write("\n")
 
 
-def fail(message: str, output_format: str, code: int = 1) -> typer.Exit:
-    """Print an error (a JSON ``ok: false`` document, or text on stderr) for ``raise``."""
+def fail(
+    message: str, output_format: str, code: int = 1, *, error_code: str | None = None
+) -> typer.Exit:
+    """Print an error (a JSON ``ok: false`` document, or text on stderr) for ``raise``.
+
+    ``error_code`` adds a ``code`` field to the JSON document, such as ``user_only``.
+    """
     if output_format == "json":
-        typer.echo(json.dumps({"ok": False, "error": message}, sort_keys=True))
+        payload = {"ok": False, "error": message}
+        if error_code:
+            payload["code"] = error_code
+        typer.echo(json.dumps(payload, sort_keys=True))
     else:
         typer.echo(message, err=True)
     return typer.Exit(code)

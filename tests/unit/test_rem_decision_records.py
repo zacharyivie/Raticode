@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -35,6 +36,8 @@ GIT_ENV = {
 }
 
 
+# Kept local rather than tests.helpers.git: ``git show`` of a record is compared
+# byte for byte with the file and the writer's text, so stdout must not be stripped.
 def git(root: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(root), *args],
@@ -1119,6 +1122,88 @@ def test_a_worker_commit_that_leaves_no_reflog_entry_is_still_the_runs(
     monkeypatch.setattr(home, "_writer_running", lambda project: False)
     home.write_records(str(root))
     assert not [i for i in home.decisions()["items"] if i["question"] == "Sneaky"]
+
+
+def test_a_worktree_git_file_pointed_at_another_repository_still_checks_the_recorded_tip(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The worker can write its worktree's .git file. Pointed at a repository of its own
+    that holds the same files on dev, a check that read the folder saw no change at all.
+    Raticode reads the branch it recorded from the repository it recorded, so the file
+    the work's tip adds is still reported, and the folder fails for the mismatch."""
+    root, record_id = project_with_record(home, tmp_path)
+    tips = {"dev": git(root, "rev-parse", "dev").strip()}
+    worktree = tmp_path / "wt"
+    git(root, "worktree", "add", "-q", "-b", "work", str(worktree), "dev")
+    (worktree / "src" / "flow.toml").write_text("[workflow]\n")
+    git(worktree, "add", "-A")
+    git(worktree, "commit", "-q", "-m", "work")
+    tip = git(worktree, "rev-parse", "HEAD").strip()
+    # Another repository whose dev already holds the folder's files, forbidden one too.
+    other = tmp_path / "other"
+    shutil.copytree(worktree, other, ignore=shutil.ignore_patterns(".git"))
+    git(other, "init", "-q", "-b", "dev")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "-m", "already there")
+    (worktree / ".git").write_text(f"gitdir: {other / '.git'}\n")
+    assert git(worktree, "status", "--porcelain").strip() == ""
+    monkeypatch.setattr(home, "_update", lambda *a, **k: None)
+    run = {
+        "id": "run-4",
+        "task_id": "task-4",
+        "recipe": {"type": "develop", "project_dir": str(root)},
+        "worktree": {"root": str(worktree), "repository": str(root), "branch": "work"},
+        "branch_tips": tips,
+    }
+    checked = home._decision_check(run, [])
+    assert checked is not None and not checked["passed"], checked
+    assert checked["changed"] == ["src/flow.toml"]
+    assert [r["id"] for r in checked["records"]] == [record_id]
+    mismatch, *broken = checked["broken"]
+    assert [(b["id"], b["path"]) for b in broken] == [(record_id, "src/flow.toml")]
+    assert mismatch["path"] == ""
+    assert f"isn't the worktree Raticode recorded in {root / '.git'}" in mismatch["why"]
+    assert f"{other / '.git'} isn't one of" in mismatch["why"]
+    with home.store.read() as db:
+        seen = records.ledger(db, home.store)
+    assert tip in seen["runs"]
+
+
+def test_a_skill_worktree_of_a_project_in_a_subfolder_still_reads_its_own_files(
+    tmp_path: Path,
+):
+    """A worktree skill's folder is the whole worktree, not the project's subfolder in
+    it: its uncommitted and untracked files and its HEAD reflog are still read."""
+    from gofer.ui import rem_project_checks as checks
+
+    top = tmp_path / "repo"
+    (top / "app").mkdir(parents=True)
+    (top / "app" / "main.py").write_text("print('hi')\n")
+    git(top, "init", "-q", "-b", "dev")
+    git(top, "add", "-A")
+    git(top, "commit", "-q", "-m", "start")
+    worktree = tmp_path / "wt"
+    git(top, "worktree", "add", "-q", "-b", "work", str(worktree), "dev")
+    (worktree / "app" / "flow.rattish").write_text("Rattish: 1\n")
+    git(worktree, "add", "-A")
+    git(worktree, "commit", "-q", "-m", "work")
+    tip = git(worktree, "rev-parse", "HEAD").strip()
+    (worktree / "app" / "main.py").write_text("print('changed')\n")
+    (worktree / "app" / "loose.py").write_text("x = 1\n")
+    # The skill's folder (the worktree) and Rem's (the project's subfolder in it).
+    for folder in (worktree, worktree / "app"):
+        work = checks.recorded_work(top, top / "app", "work", folder)
+        assert work.top == str(worktree.resolve()) and work.mismatch is None, work
+        assert work.head is not None and work.index is not None, work
+        found = records.changes(work, "dev")
+        assert found is not None
+        assert found == (
+            [("A", "app/flow.rattish"), ("A", "app/loose.py"), ("M", "app/main.py")],
+            [tip],
+        )
+        assert records.made_here(work, "dev") == {tip}
 
 
 # R8:a proposal that contradicts a decision waits ---------------------------------------

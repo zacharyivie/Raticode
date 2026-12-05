@@ -13,7 +13,7 @@ export const docsSidebar: DefaultTheme.SidebarItem[] = [
   },
   {
     text: 'Working with Rem', collapsed: false,
-    items: [page("Rem's home & tasks", 'rem/home'), page('Global board & self-work', 'rem/board'), page('Chat & threads', 'rem/chat'), page('Providers, models & effort', 'rem/providers'), page('Tools, skills & MCP', 'rem/resources'), page('Attachments & dictation', 'rem/attachments'), page('Usage & allowances', 'rem/usage')],
+    items: [page("Rem's home & tasks", 'rem/home'), page('Several Rems', 'rem/rems'), page('Global board & self-work', 'rem/board'), page('Chat & threads', 'rem/chat'), page('Providers, models & effort', 'rem/providers'), page('Tools, skills & MCP', 'rem/resources'), page('Attachments & dictation', 'rem/attachments'), page('Usage & allowances', 'rem/usage')],
   },
   {
     text: 'Building workflows', collapsed: false,
@@ -39,8 +39,8 @@ export const docsSidebar: DefaultTheme.SidebarItem[] = [
     items: [page('Second Brain', 'knowledge/second-brain'), page('Conversation archive', 'knowledge/archive'), page('Reports, slides & PDF', 'knowledge/reports'), page('Report themes', 'knowledge/themes')],
   },
   {
-    text: 'Teams & devices', collapsed: false,
-    items: [page('Swarms', 'advanced/swarms'), page('Organizations', 'advanced/organizations'), page('Social posts (experimental)', 'advanced/posts'), page('Desktop fleet', 'advanced/fleet'), page('Permissions & local data', 'advanced/security')],
+    text: 'Posts, devices & data', collapsed: false,
+    items: [page('Social posts (experimental)', 'advanced/posts'), page('Desktop fleet', 'advanced/fleet'), page('Permissions & local data', 'advanced/security')],
   },
   {
     text: 'Raticode Mobile', collapsed: false,
@@ -48,6 +48,6 @@ export const docsSidebar: DefaultTheme.SidebarItem[] = [
   },
   {
     text: 'Reference & help', collapsed: false,
-    items: [page('CLI reference', 'reference/cli'), page('CLI command index', 'reference/cli-commands'), page('Rem & tickets from the CLI', 'reference/cli-rem'), page('Workflows, Organizations & more from the CLI', 'reference/cli-headless'), page('Headless backend', 'reference/headless'), page('Settings', 'reference/settings'), page('Keyboard shortcuts', 'reference/shortcuts'), page('Troubleshooting', 'reference/troubleshooting'), page('Support', 'support'), page('Privacy', 'privacy')],
+    items: [page('CLI reference', 'reference/cli'), page('CLI command index', 'reference/cli-commands'), page('Rem & tickets from the CLI', 'reference/cli-rem'), page('Workflows, projects & more from the CLI', 'reference/cli-headless'), page('Headless backend', 'reference/headless'), page('Settings', 'reference/settings'), page('Keyboard shortcuts', 'reference/shortcuts'), page('Troubleshooting', 'reference/troubleshooting'), page('Support', 'support'), page('Privacy', 'privacy')],
   },
 ]

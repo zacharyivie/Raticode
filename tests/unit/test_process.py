@@ -812,3 +812,148 @@ def test_children_are_never_pointed_at_the_secrets_folder(
     process.seal_credential_env()
     assert process.credential_env("CREDENTIALS_DIRECTORY") == folder
     assert process.credential_env("GOFER_UI_API_TOKEN") == "desktop-api-token"
+
+
+SLOW_COUNTER = "import time\nfor i in range(300):\n    print(i, flush=True)\n    time.sleep(0.01)\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closer", ["other_task", "garbage_collector"])
+async def test_stream_subprocess_closes_cleanly_from_another_task(closer: str) -> None:
+    """Closing the stream outside the task that read it reports no error.
+
+    asyncio closes a dropped async generator from a new task, where the task group
+    ``_stream`` used to hold across its ``yield`` raised "Attempted to exit cancel
+    scope in a different task than it was entered in".
+    """
+    import asyncio
+    import gc
+
+    loop = asyncio.get_running_loop()
+    reported: list[str] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(
+        lambda _loop, context: reported.append(
+            f"{context.get('message')}: {context.get('exception')!r}"
+        )
+    )
+    try:
+        stream = stream_subprocess([sys.executable, "-c", SLOW_COUNTER], timeout=30)
+
+        async def read_one() -> process_module.ProcessStreamEvent:
+            return await anext(stream)
+
+        first = await asyncio.create_task(read_one())
+        assert first["type"] == "chunk"
+        if closer == "other_task":
+            await asyncio.create_task(stream.aclose())
+        else:
+            del stream
+            gc.collect()
+        # The reader task, and any close asyncio scheduled, get time to finish.
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+    finally:
+        loop.set_exception_handler(previous)
+    assert reported == []
+
+
+def test_shared_budget_writes_the_note_where_output_crosses_it() -> None:
+    budget = process_module._SharedBudget(80)
+    note = b"\n[subprocess output truncated at 80 bytes]"
+
+    assert budget.take("stdout", b"x" * 30) == b"x" * 30
+    assert budget.exit_fields() == {"output_truncated": False}
+    # The second stream shares what the first used; the note fits inside the budget.
+    emitted = budget.take("stderr", b"y" * 30)
+    assert emitted == b"y" * (80 - len(note) - 30) + note
+    assert budget.take("stdout", b"z") is None
+    assert budget.take_stop_line(b"Process stopped by user\n") is None
+    assert budget.stderr_tail() == ""
+    assert budget.exit_fields() == {"output_truncated": True}
+
+
+def test_shared_budget_counts_the_stop_line_and_passes_all_without_a_limit() -> None:
+    budget = process_module._SharedBudget(80)
+    line = b"Process timed out after 1 seconds\n"
+    assert budget.take_stop_line(line) == line
+    assert budget.take("stdout", b"x" * 60).endswith(b"[subprocess output truncated at 80 bytes]")
+
+    unlimited = process_module._SharedBudget(None)
+    assert unlimited.take("stdout", b"x" * 10_000) == b"x" * 10_000
+    assert unlimited.exit_fields() == {"output_truncated": False}
+
+
+def test_separate_budgets_cut_stdout_before_a_multibyte_character() -> None:
+    budget = process_module._SeparateBudgets(5)
+    # "€" is three bytes; a cut at byte 5 would split it, so stdout stops before it.
+    assert budget.take("stdout", "abcd€".encode()) == b"abcd"
+    assert budget.take("stdout", b"more") == b""
+    # stderr has its own budget, untouched by stdout's. Under 64 KiB it is all tail,
+    # held back until the stream ends.
+    assert budget.take("stderr", b"err") == b""
+    assert budget.stderr_tail() == "err"
+    assert budget.exit_fields() == {
+        "output_truncated": True,
+        "stdout_truncated": True,
+        "stderr_truncated": False,
+        "stdout_tail": "abcd€more",
+    }
+
+
+def test_separate_budgets_stdout_tail_drops_a_character_cut_at_its_start() -> None:
+    budget = process_module._SeparateBudgets(10)
+    budget.take("stdout", b"a" + "€".encode() + b"b" * (process_module.STREAM_TAIL_BYTES - 2))
+
+    fields = budget.exit_fields()
+    # The remembered end starts mid-"€"; its two leftover bytes are dropped, not "�".
+    assert fields.get("stdout_tail") == "b" * (process_module.STREAM_TAIL_BYTES - 2)
+
+
+def test_separate_budgets_keep_the_last_tail_bytes_of_a_long_stderr() -> None:
+    tail = process_module.STREAM_TAIL_BYTES
+    budget = process_module._SeparateBudgets(tail + 10)
+    data = bytes(ord("a") + i % 26 for i in range(3 * tail))
+    emitted = b"".join(budget.take("stderr", data[i : i + 4096]) for i in range(0, len(data), 4096))
+
+    assert emitted == data[:10]
+    assert budget.stderr_tail() == data[-tail:].decode()
+    assert budget.exit_fields() == {
+        "output_truncated": True,
+        "stdout_truncated": False,
+        "stderr_truncated": True,
+    }
+    # Raticode's own stop line is never cut, even after stderr was.
+    assert budget.take_stop_line(b"Process stopped by user\n") == b"Process stopped by user\n"
+
+
+def test_separate_budgets_stderr_tail_drops_a_character_cut_at_its_start() -> None:
+    tail = process_module.STREAM_TAIL_BYTES
+    budget = process_module._SeparateBudgets(tail)
+    # No head: everything is held, and the held end begins inside the "€".
+    budget.take("stderr", "€".encode() + b"e" * (tail - 1))
+
+    assert budget.stderr_tail() == "e" * (tail - 1)
+    assert budget.exit_fields()["stderr_truncated"] is True
+
+
+def test_separate_budgets_stderr_that_fits_start_and_tail_is_not_cut() -> None:
+    tail = process_module.STREAM_TAIL_BYTES
+    budget = process_module._SeparateBudgets(tail + 4)
+    head = budget.take("stderr", b"startmiddle")
+
+    assert head == b"star"
+    assert budget.stderr_tail() == "tmiddle"
+    assert budget.exit_fields() == {
+        "output_truncated": False,
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+    }
+
+
+def test_separate_budgets_without_a_limit_pass_everything() -> None:
+    budget = process_module._SeparateBudgets(None)
+    assert budget.take("stdout", b"x" * 10_000) == b"x" * 10_000
+    assert budget.take("stderr", b"y" * 10_000) == b"y" * 10_000
+    assert budget.stderr_tail() == ""
+    assert budget.exit_fields()["output_truncated"] is False

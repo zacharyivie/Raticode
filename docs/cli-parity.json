@@ -7,17 +7,12 @@
     "pairing": "Pairing and device actions require the Settings UI by design.",
     "provider-sign-in": "Provider sign-in opens an interactive browser login. Sign in on the machine itself with the provider's own CLI.",
     "credentials": "Stores account credentials or secret values. Credentials never go through CLI arguments; set them in the app.",
-    "org-run-control": "Starts, pauses or resumes an organization or its heartbeats, or decides a consent request. Needs the user's separate authorization, so it stays in the Organizations tab.",
-    "consent-gated": "The backend asks for the user's consent in the app before this change (archive, routines, webhooks, ingress, GitHub import, and restoring a revision, which can bring back full access). Kept in the app so consent is reviewed where it is shown.",
-    "runs-agents": "Starts or steers agent work outside a workflow run (swarm start/control/messages, organization wake, launches, checks, retries). Not offered by the CLI; start this work in the app.",
-    "worker-tools": "Used by an organization employee during its own run (claims, artifacts, memory). Not a user action.",
     "thread-list": "Needs the thread list, which lives in the desktop window's storage (threads, their search and the conversation archive). Follow-up: move the thread index into the backend, then add thread list/create/send/delete.",
-    "webhook-ingress": "Called by outside services that fire a webhook, not by a user or script of this computer.",
     "phone-only": "A phone screen's own data (overview cards, drafts, file explorer, media, developer log). Scripts use the filesystem and the commands above.",
     "source-control": "Source control. Use git directly; wrapping it would be a second git.",
     "browser": "Controls Raticode's browser tabs, which need a display.",
     "window-settings": "App settings that the desktop window owns and applies. Most are UI preferences a script doesn't need.",
-    "user-decision": "Your decision on a ticket: approve its plan, accept or send back its review, land its branch, request changes from its patch, or reopen it. Each one lets agents start work or changes your branches. The CLI doesn't offer these yet; decide in the ticket's sheet on the Kanban board or in the Organizations tab.",
+    "user-decision": "Your decision on a ticket: approve its plan, accept or send back its review, land its branch, request changes from its patch, or reopen it. Each one lets agents start work or changes your branches. The CLI doesn't offer these yet; decide in the ticket's sheet on the Kanban board.",
     "protocol-reply": "Sent by the desktop to a phone: a reply, snapshot, progress update or error for one of the phone's requests. Nothing to call.",
     "device-link": "Belongs to the encrypted link between paired devices: syncing, file transfer, cancelling a phone's request and remote jobs sent to another desktop. A script on this computer uses the backend directly instead, for example `Raticode rem tasks create`, whose `--computer` sends a research task to a paired desktop and `rem runs cancel` stops it there.",
     "file-explorer": "The desktop window's file explorer, editor and project search. Scripts read and write project files directly.",
@@ -63,11 +58,11 @@
     "DELETE /api/rem/memories/*": {
       "cli": "rem memories forget"
     },
+    "DELETE /api/rem/rems/*": {
+      "cli": "rem rems remove"
+    },
     "DELETE /api/rem/tasks/*": {
       "cli": "rem tasks delete"
-    },
-    "DELETE /api/swarms/*": {
-      "cli": "swarm delete"
     },
     "DELETE /api/workflow-shortcuts/*": {
       "cli": "rattish shortcuts remove"
@@ -122,9 +117,6 @@
     },
     "GET /api/media-image": {
       "excluded": "window-ui"
-    },
-    "GET /api/organizations#availability": {
-      "cli": "api"
     },
     "GET /api/provider/accounts": {
       "cli": "provider account list"
@@ -221,6 +213,9 @@
         "selfwork export"
       ]
     },
+    "GET /api/rem/landing": {
+      "cli": "rem landing show"
+    },
     "GET /api/rem/memories": {
       "cli": "rem memories list"
     },
@@ -236,6 +231,9 @@
     },
     "GET /api/rem/objectives": {
       "cli": "selfwork objectives"
+    },
+    "GET /api/rem/rems": {
+      "cli": "rem rems list"
     },
     "GET /api/rem/runs/*": {
       "cli": "rem runs show"
@@ -261,18 +259,6 @@
     },
     "GET /api/retention": {
       "cli": "api"
-    },
-    "GET /api/swarms": {
-      "cli": "swarm list"
-    },
-    "GET /api/swarms/*": {
-      "cli": [
-        "swarm show",
-        "swarm export"
-      ]
-    },
-    "GET /api/swarms/*/history": {
-      "cli": "swarm history"
     },
     "GET /api/usage/alerts": {
       "cli": "usage alerts"
@@ -350,6 +336,9 @@
     },
     "PATCH /api/rem/memories/*": {
       "cli": "rem memories edit"
+    },
+    "PATCH /api/rem/rems/*": {
+      "cli": "rem rems edit"
     },
     "PATCH /api/rem/tasks/*": {
       "cli": [
@@ -552,227 +541,6 @@
     "POST /api/generation-jobs/dismiss": {
       "excluded": "window-ui"
     },
-    "POST /api/organization-webhooks/*/*": {
-      "excluded": "webhook-ingress"
-    },
-    "POST /api/organizations#approve": {
-      "excluded": "user-decision"
-    },
-    "POST /api/organizations#archive": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#artifact_add": {
-      "excluded": "worker-tools"
-    },
-    "POST /api/organizations#attempts": {
-      "cli": "api"
-    },
-    "POST /api/organizations#audit_verify": {
-      "cli": "api"
-    },
-    "POST /api/organizations#auto_mode": {
-      "cli": "org auto-mode"
-    },
-    "POST /api/organizations#backup": {
-      "cli": "api"
-    },
-    "POST /api/organizations#check_run": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/organizations#claim_add": {
-      "excluded": "worker-tools"
-    },
-    "POST /api/organizations#comment": {
-      "cli": "org tickets comment"
-    },
-    "POST /api/organizations#configure": {
-      "cli": [
-        "org apply",
-        "org employees hold",
-        "org employees release",
-        "org employees account"
-      ]
-    },
-    "POST /api/organizations#control": {
-      "excluded": "org-run-control"
-    },
-    "POST /api/organizations#create": {
-      "cli": "org apply"
-    },
-    "POST /api/organizations#diagnostics": {
-      "cli": "api"
-    },
-    "POST /api/organizations#events": {
-      "cli": "org events"
-    },
-    "POST /api/organizations#execution_reconcile": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/organizations#execution_resolve": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#export": {
-      "cli": "org export"
-    },
-    "POST /api/organizations#heartbeat_resume": {
-      "excluded": "org-run-control"
-    },
-    "POST /api/organizations#help": {
-      "cli": "api"
-    },
-    "POST /api/organizations#history": {
-      "cli": "org history"
-    },
-    "POST /api/organizations#import": {
-      "cli": "org import"
-    },
-    "POST /api/organizations#import_github": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#import_github_preview": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#import_preview": {
-      "cli": "org import"
-    },
-    "POST /api/organizations#knowledge_import": {
-      "cli": "api"
-    },
-    "POST /api/organizations#knowledge_link": {
-      "cli": "api"
-    },
-    "POST /api/organizations#knowledge_read": {
-      "cli": "org knowledge read"
-    },
-    "POST /api/organizations#knowledge_refresh": {
-      "cli": "api"
-    },
-    "POST /api/organizations#knowledge_save": {
-      "cli": "org knowledge save"
-    },
-    "POST /api/organizations#knowledge_search": {
-      "cli": "org knowledge search"
-    },
-    "POST /api/organizations#land": {
-      "excluded": "user-decision"
-    },
-    "POST /api/organizations#list": {
-      "cli": "org list"
-    },
-    "POST /api/organizations#memory": {
-      "excluded": "worker-tools"
-    },
-    "POST /api/organizations#memory_check": {
-      "excluded": "worker-tools"
-    },
-    "POST /api/organizations#memory_save": {
-      "excluded": "worker-tools"
-    },
-    "POST /api/organizations#outcomes": {
-      "cli": "api"
-    },
-    "POST /api/organizations#plan_delete": {
-      "cli": "api"
-    },
-    "POST /api/organizations#plan_save": {
-      "cli": [
-        "org schedule apply",
-        "org backlog-pulls"
-      ]
-    },
-    "POST /api/organizations#providers": {
-      "cli": "api"
-    },
-    "POST /api/organizations#read": {
-      "cli": [
-        "org show",
-        "org config",
-        "org employees list",
-        "org schedule show",
-        "org projects"
-      ]
-    },
-    "POST /api/organizations#rehearse": {
-      "cli": "api"
-    },
-    "POST /api/organizations#reopen": {
-      "excluded": "user-decision"
-    },
-    "POST /api/organizations#repository": {
-      "cli": "api"
-    },
-    "POST /api/organizations#request_approve_all": {
-      "excluded": "org-run-control"
-    },
-    "POST /api/organizations#request_decide": {
-      "excluded": "org-run-control"
-    },
-    "POST /api/organizations#restore": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#resume_all": {
-      "excluded": "org-run-control"
-    },
-    "POST /api/organizations#review": {
-      "excluded": "user-decision"
-    },
-    "POST /api/organizations#routine_save": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#routine_trigger": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/organizations#routines": {
-      "cli": "api"
-    },
-    "POST /api/organizations#routing_experiment": {
-      "cli": "api"
-    },
-    "POST /api/organizations#run_events": {
-      "cli": "api"
-    },
-    "POST /api/organizations#run_input": {
-      "cli": "api"
-    },
-    "POST /api/organizations#run_there": {
-      "cli": "org tickets run-there"
-    },
-    "POST /api/organizations#secret_reference": {
-      "excluded": "credentials"
-    },
-    "POST /api/organizations#secret_store": {
-      "excluded": "credentials"
-    },
-    "POST /api/organizations#self_work_projects": {
-      "cli": "api"
-    },
-    "POST /api/organizations#task_create": {
-      "cli": "org tickets create"
-    },
-    "POST /api/organizations#task_update": {
-      "cli": "org tickets update"
-    },
-    "POST /api/organizations#tasks": {
-      "cli": "org tickets list"
-    },
-    "POST /api/organizations#ticket_changes": {
-      "cli": "org tickets changes"
-    },
-    "POST /api/organizations#ticket_patch": {
-      "cli": "api"
-    },
-    "POST /api/organizations#wake": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/organizations#webhook_save": {
-      "excluded": "consent-gated"
-    },
-    "POST /api/organizations#workflow_launch": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/organizations#workflow_preview": {
-      "cli": "api"
-    },
     "POST /api/projects/open": {
       "excluded": "folder-approval"
     },
@@ -968,6 +736,9 @@
     "POST /api/rem/messages": {
       "cli": "rem say"
     },
+    "POST /api/rem/messages/*/take-back": {
+      "cli": "rem take-back"
+    },
     "POST /api/rem/messages/*/undo-memory": {
       "cli": "rem memories undo"
     },
@@ -976,6 +747,18 @@
     },
     "POST /api/rem/objectives/ask": {
       "cli": "selfwork objectives"
+    },
+    "POST /api/rem/conversation-threads/*": {
+      "cli": "rem conversation-thread"
+    },
+    "POST /api/rem/read-now": {
+      "cli": "rem read-now"
+    },
+    "POST /api/rem/rems": {
+      "cli": "rem rems add"
+    },
+    "POST /api/rem/reply/cancel": {
+      "cli": "rem cancel-reply"
     },
     "POST /api/rem/reset": {
       "cli": "api"
@@ -1021,6 +804,9 @@
     },
     "POST /api/rem/threads/*/messages": {
       "cli": "rem thread send"
+    },
+    "POST /api/rem/typing": {
+      "excluded": "window-ui"
     },
     "POST /api/report-themes/generate": {
       "excluded": "window-ui"
@@ -1118,57 +904,6 @@
     "POST /api/second-brains#update_brain": {
       "excluded": "folder-approval"
     },
-    "POST /api/swarms": {
-      "cli": "swarm apply"
-    },
-    "POST /api/swarms/*/control#cleanup": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/control#pause": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/control#resume": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/control#stop": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/deliveries#dismiss": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/deliveries#retry": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#complete": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#human_response": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#integrate": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#repair": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#replan": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#resolve_attempt": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/execution#verify": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/messages": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/objectives": {
-      "excluded": "runs-agents"
-    },
-    "POST /api/swarms/*/start": {
-      "excluded": "runs-agents"
-    },
     "POST /api/usage/alerts": {
       "cli": "usage alerts"
     },
@@ -1189,9 +924,6 @@
     },
     "POST /api/workflows": {
       "cli": "rattish create"
-    },
-    "POST /api/workflows/convert-toml": {
-      "cli": "rattish convert"
     },
     "POST /api/workflows/*/approvals/*/approve": {
       "cli": "rattish approve"
@@ -1250,6 +982,9 @@
     "POST /api/workflows/*/tests/run": {
       "cli": "rattish test"
     },
+    "POST /api/workflows/convert-toml": {
+      "cli": "rattish convert"
+    },
     "POST /api/worktree-setup/approve": {
       "excluded": "setup-approval"
     },
@@ -1265,11 +1000,11 @@
         "selfwork start"
       ]
     },
+    "PUT /api/rem/landing": {
+      "cli": "rem landing set"
+    },
     "PUT /api/rem/memory-mode": {
       "cli": "rem memories mode"
-    },
-    "PUT /api/swarms/*": {
-      "cli": "swarm apply"
     }
   },
   "phoneOperations": {
@@ -1289,10 +1024,7 @@
       "cli": "computers placement"
     },
     "computers.run_there": {
-      "cli": [
-        "rem runs run-there",
-        "org tickets run-there"
-      ]
+      "cli": "rem runs run-there"
     },
     "computers.set": {
       "cli": "computers set"
@@ -1337,47 +1069,6 @@
     },
     "media.preview": {
       "excluded": "phone-only"
-    },
-    "organizations.auto_mode": {
-      "cli": "org auto-mode"
-    },
-    "organizations.backlog_pull": {
-      "cli": "org backlog-pulls"
-    },
-    "organizations.control": {
-      "excluded": "org-run-control"
-    },
-    "organizations.knowledge": {
-      "cli": "org knowledge save"
-    },
-    "organizations.list": {
-      "cli": "org list"
-    },
-    "organizations.note": {
-      "cli": "org knowledge read"
-    },
-    "organizations.read": {
-      "cli": "org show"
-    },
-    "organizations.requests": {
-      "excluded": "org-run-control"
-    },
-    "organizations.schedule": {
-      "cli": "org schedule apply"
-    },
-    "organizations.task": {
-      "cli": [
-        "org tickets create",
-        "org tickets update",
-        "org tickets comment"
-      ]
-    },
-    "organizations.worker": {
-      "cli": [
-        "org employees hold",
-        "org employees release",
-        "org employees account"
-      ]
     },
     "overview": {
       "excluded": "phone-only"
@@ -1453,6 +1144,21 @@
     "rem.notices": {
       "cli": "rem notices"
     },
+    "rem.conversation_thread": {
+      "cli": "rem conversation-thread"
+    },
+    "rem.read_now": {
+      "cli": "rem read-now"
+    },
+    "rem.rems": {
+      "cli": "rem rems list"
+    },
+    "rem.rems.change": {
+      "cli": "rem rems edit"
+    },
+    "rem.reply.cancel": {
+      "cli": "rem cancel-reply"
+    },
     "rem.run.acknowledge": {
       "cli": "rem runs acknowledge"
     },
@@ -1476,6 +1182,9 @@
     },
     "rem.search": {
       "cli": "rem search"
+    },
+    "rem.take_back": {
+      "cli": "rem take-back"
     },
     "rem.task": {
       "cli": "rem tasks show"
@@ -1501,14 +1210,17 @@
     "rem.tidy": {
       "excluded": "phone-only"
     },
+    "rem.typing": {
+      "excluded": "phone-only"
+    },
+    "selfwork.objectives": {
+      "cli": "selfwork objectives"
+    },
     "selfwork.read": {
       "cli": "selfwork status"
     },
     "selfwork.report.seen": {
       "cli": "selfwork report"
-    },
-    "selfwork.objectives": {
-      "cli": "selfwork objectives"
     },
     "selfwork.settings": {
       "cli": [
@@ -1539,9 +1251,6 @@
     },
     "source_control.read": {
       "excluded": "source-control"
-    },
-    "swarms.start": {
-      "excluded": "runs-agents"
     },
     "usage.overview": {
       "cli": "usage show"
@@ -1678,27 +1387,6 @@
     "request.status": {
       "excluded": "protocol-reply"
     },
-    "swarm.control#pause": {
-      "excluded": "runs-agents"
-    },
-    "swarm.control#resume": {
-      "excluded": "runs-agents"
-    },
-    "swarm.control#stop": {
-      "excluded": "runs-agents"
-    },
-    "swarm.message": {
-      "excluded": "runs-agents"
-    },
-    "swarm.request": {
-      "cli": [
-        "swarm list",
-        "swarm show"
-      ]
-    },
-    "swarm.snapshot": {
-      "excluded": "protocol-reply"
-    },
     "sync.request": {
       "excluded": "device-link"
     },
@@ -1709,6 +1397,12 @@
       "excluded": "thread-list"
     },
     "thread.create": {
+      "excluded": "thread-list"
+    },
+    "thread.edit": {
+      "excluded": "thread-list"
+    },
+    "thread.fork": {
       "excluded": "thread-list"
     },
     "thread.history.request": {
@@ -1754,6 +1448,9 @@
   "electron": {
     "gofer:api-session": {
       "excluded": "desktop-auth"
+    },
+    "gofer:app-badge": {
+      "excluded": "window-ui"
     },
     "gofer:archive-rem": {
       "excluded": "thread-list"
@@ -2007,6 +1704,9 @@
     "gofer:undo-replace": {
       "excluded": "file-explorer"
     },
+    "gofer:window-theme": {
+      "excluded": "window-ui"
+    },
     "gofer:workflow-run-sheet-action": {
       "excluded": "window-ui"
     },
@@ -2037,32 +1737,7 @@
     "devices list": "backend",
     "doctor": "offline",
     "licenses": "offline",
-    "org apply": "backend",
-    "org auto-mode": "backend",
-    "org backlog-pulls": "backend",
-    "org config": "backend",
-    "org employees account": "backend",
-    "org employees hold": "backend",
-    "org employees list": "backend",
-    "org employees release": "backend",
-    "org events": "backend",
-    "org export": "backend",
-    "org history": "backend",
-    "org import": "backend",
-    "org knowledge read": "backend",
-    "org knowledge save": "backend",
-    "org knowledge search": "backend",
-    "org list": "backend",
-    "org projects": "backend",
-    "org schedule apply": "backend",
-    "org schedule show": "backend",
-    "org show": "backend",
-    "org tickets changes": "backend",
-    "org tickets comment": "backend",
-    "org tickets create": "backend",
-    "org tickets list": "backend",
-    "org tickets run-there": "backend",
-    "org tickets update": "backend",
+    "org": "hidden",
     "projects list": "backend",
     "projects setup": "backend",
     "provider account add": "offline",
@@ -2094,8 +1769,8 @@
     "rattish cache show": "offline",
     "rattish check": "offline",
     "rattish compile": "offline",
-    "rattish create": "offline",
     "rattish convert": "offline",
+    "rattish create": "offline",
     "rattish docs": "offline",
     "rattish events": "backend",
     "rattish export": "backend",
@@ -2148,6 +1823,7 @@
     "rattish triggers update": "offline",
     "rattish triggers webhook-port": "offline",
     "rattish wait": "backend",
+    "rem cancel-reply": "backend",
     "rem context": "backend",
     "rem decisions add": "backend",
     "rem decisions cancel-edit": "backend",
@@ -2165,6 +1841,8 @@
     "rem decisions show": "backend",
     "rem decisions use": "backend",
     "rem follow": "backend",
+    "rem landing set": "backend",
+    "rem landing show": "backend",
     "rem mcp add": "offline",
     "rem mcp clear-cache": "offline",
     "rem mcp list": "offline",
@@ -2178,6 +1856,12 @@
     "rem memories undo": "backend",
     "rem messages": "backend",
     "rem notices": "backend",
+    "rem conversation-thread": "backend",
+    "rem read-now": "backend",
+    "rem rems add": "backend",
+    "rem rems edit": "backend",
+    "rem rems list": "backend",
+    "rem rems remove": "backend",
     "rem resources": "offline",
     "rem restore-db": "offline",
     "rem runs acknowledge": "backend",
@@ -2199,6 +1883,7 @@
     "rem skill new": "offline",
     "rem skill path": "offline",
     "rem skill remove": "offline",
+    "rem take-back": "backend",
     "rem tasks create": "backend",
     "rem tasks delete": "backend",
     "rem tasks edit": "backend",
@@ -2232,12 +1917,6 @@
     "social show": "backend",
     "social templates": "backend",
     "social times": "backend",
-    "swarm apply": "backend",
-    "swarm delete": "backend",
-    "swarm export": "backend",
-    "swarm history": "backend",
-    "swarm list": "backend",
-    "swarm show": "backend",
     "threads follow": "backend",
     "threads steer": "backend",
     "threads steering": "backend",

@@ -6,29 +6,39 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link rel="icon" type="image/png" href="./favicon.png" />
     <title>Raticode</title>
+    <script src="/startup-theme.js"></script>
     <style>
-      body { margin: 0; background: #1f1f1f; color: #eee; }
+      /* Light theme's canvas, ink and line tokens (src/styles/index.css); startup-theme.js
+         adds html.dark for the dark theme before this paints. */
+      body { margin: 0; background: rgb(228 223 213); color: rgb(48 52 59); }
+      html.dark body { background: #1f1f1f; color: #eee; }
       .startup-shell {
         position: fixed; inset: 0; display: grid; place-items: center;
-        background: #1f1f1f; color: #f3f3f5;
+        background: rgb(228 223 213); color: rgb(48 52 59);
         font: 14px/1.6 "Segoe UI", system-ui, sans-serif;
       }
+      html.dark .startup-shell { background: #1f1f1f; color: #f3f3f5; }
       /* React owns only #root. Keep this animation alive across the lazy import,
          then hide it on the first app or error render, without delaying either. */
       #root:not(:empty) + .startup-shell { display: none; }
       .startup-shell__content { text-align: center; padding: 24px; }
       .startup-shell__graph { display: block; width: 224px; max-width: 65vw; height: 112px; margin: 0 auto 22px; overflow: visible; }
-      .startup-shell__track { fill: none; stroke: #454354; stroke-width: 2; }
+      .startup-shell__track { fill: none; stroke: rgb(182 179 170); stroke-width: 2; }
+      html.dark .startup-shell__track { stroke: #454354; }
       .startup-shell__signal {
-        fill: none; stroke: #a5a7ff; stroke-width: 2; stroke-linecap: round;
+        fill: none; stroke: rgb(79 70 229); stroke-width: 2; stroke-linecap: round;
         stroke-dasharray: 18 190; animation: startup-flow 2.8s linear infinite;
       }
-      .startup-shell__node { fill: #292834; stroke: #8b8df4; stroke-width: 2; }
-      .startup-shell__core { fill: #a5a7ff; transform-box: fill-box; transform-origin: center; animation: startup-pulse 2.8s ease-in-out infinite; }
+      html.dark .startup-shell__signal { stroke: #a5a7ff; }
+      .startup-shell__node { fill: rgb(244 240 231); stroke: rgb(79 70 229); stroke-width: 2; }
+      html.dark .startup-shell__node { fill: #292834; stroke: #8b8df4; }
+      .startup-shell__core { fill: rgb(79 70 229); transform-box: fill-box; transform-origin: center; animation: startup-pulse 2.8s ease-in-out infinite; }
+      html.dark .startup-shell__core { fill: #a5a7ff; }
       .startup-shell__core--next { animation-delay: .7s; }
       .startup-shell__core--last { animation-delay: 1.4s; }
       .startup-shell strong { display: block; font-size: 28px; font-weight: 600; letter-spacing: -.8px; }
-      .startup-shell p { margin: 6px 0 0; color: #b8b8c4; }
+      .startup-shell p { margin: 6px 0 0; color: rgb(98 99 95); }
+      html.dark .startup-shell p { color: #b8b8c4; }
       @keyframes startup-flow { from { stroke-dashoffset: 208; } to { stroke-dashoffset: 0; } }
       @keyframes startup-pulse { 0%, 65%, 100% { opacity: .35; transform: scale(.75); } 30% { opacity: 1; transform: scale(1); } }
       @media (prefers-reduced-motion: reduce) {

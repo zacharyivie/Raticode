@@ -24,7 +24,7 @@ from gofer.ui.report_outputs import serve_reports
 from gofer.ui.report_themes import report_theme_rules
 from tests.helpers.brain_library import wait_idle
 from tests.unit.test_rem_home import home, recipe  # noqa: F401 - the home fixture
-from tests.unit.test_swarm_tools import request
+from tests.unit.test_tool_server import request
 
 THEME = {"format": "html", "theme": "blueprint"}
 SERVE_STDIO = second_brain.serve_stdio

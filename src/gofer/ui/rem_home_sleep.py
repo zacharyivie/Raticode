@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from gofer.ui.swarm_tools import TOOL_FAILURE_HINT, SwarmToolServer
+from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 from gofer.utils.instants import stored_instant
 
 if TYPE_CHECKING:
@@ -346,7 +346,7 @@ def sleep_tools(home: RemHome, run: dict[str, Any], role: str) -> Iterator[dict[
             )
         return answer
 
-    server = SwarmToolServer()
+    server = ToolServer()
     url = server.register(
         call,
         [

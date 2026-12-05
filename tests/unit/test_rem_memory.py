@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -234,7 +235,7 @@ def test_forgetting_a_memory_removes_its_words_from_reply_notes(home: RemHome):
     home.forget_memory(identity)
     note = reply(home)["memory"]
     assert note["saved"] == [{"id": identity, "removed": True}]
-    with sqlite3.connect(home.store.path) as db:
+    with closing(sqlite3.connect(home.store.path)) as db:
         rows = [row[0] for row in db.execute("SELECT body FROM messages")]
     assert not any("Columbus" in row for row in rows)
     # Undo can't bring back what the user removed by hand.
@@ -644,7 +645,7 @@ def test_user_sets_an_end_date_keeps_and_forgets_ended_memories(home: RemHome):
     assert saved(home) == {}
 
 
-def test_organization_and_rem_memories_share_one_timezone_check():
+def test_memory_dates_share_one_timezone_check():
     from gofer.utils.instants import aware_instant
 
     assert aware_instant("2099-01-01T00:00:00Z", "Memory expiry").tzinfo is not None

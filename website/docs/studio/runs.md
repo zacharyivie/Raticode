@@ -87,7 +87,7 @@ The **Workflow runs** view lists runs from every registered workflow, newest fir
 | Column | Shows |
 | --- | --- |
 | Workflow | The workflow's name and its project |
-| Started by | **Manual** (the Studio or a terminal), **Trigger** (a schedule, file watch, webhook or polling trigger), **Phone** (Raticode Mobile) or **Rem** (Rem, its workers or organization agents) |
+| Started by | **Manual** (the Studio or a terminal), **Trigger** (a schedule, file watch, webhook or polling trigger), **Phone** (Raticode Mobile) or **Rem** (Rem or its workers) |
 | Status | Passed, failed, running, stopped or interrupted, whether it waits on an approval, and **switched provider** when a model step moved to a [fallback provider](../nodes/agent.md#fallback-providers) (hover for which and why). A failed or interrupted run shows the first line of its error underneath; **Show full error** opens the whole message (new in 0.6.1). A run that failed at a step names it first, such as **Step build failed (exit 3): cannot reach the database**, here, in a workflow's Runs list and on the phone (from 0.6.2) |
 | Started | How long ago it started; hover for the exact time |
 | Duration | How long it ran, or has been running |

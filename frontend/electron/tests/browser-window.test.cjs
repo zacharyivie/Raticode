@@ -170,7 +170,7 @@ test("its place is saved, and a screen that goes away brings it back onto one th
   manager.adopt(child, { frameName: FRAME_NAME });
   child.emit("move");
   await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, "browser-window.json"), "utf8")), { x: 2100, y: 100, width: 1000, height: 800, maximized: false });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, "browser-window.json"), "utf8")), { x: 2100, y: 100, width: 1000, height: 800, maximized: false, fullScreen: false });
   screen.displays = [LEFT];
   screen.emit("display-removed");
   assert.deepEqual(child.getBounds(), { x: 460, y: 120, width: 1000, height: 800 });

@@ -20,7 +20,7 @@ from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import RemConflict
 from tests.unit.test_rem_home import force_run, recipe, wait_run
 from tests.unit.test_rem_home import home as home
-from tests.unit.test_swarm_tools import request
+from tests.unit.test_tool_server import request
 
 
 def call_sleep(kwargs: dict[str, Any], **arguments: Any) -> dict[str, Any]:
@@ -136,7 +136,9 @@ def test_repeated_sleeps_count_wakes_and_budget(home: RemHome, tmp_path: Path):
         # Push the park time back so each sleep counts its full ten minutes.
         record = {**run["sleep"], "parked_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat()}
         force_run(home, run["id"], sleep=record, not_before=datetime.now(UTC).isoformat())
-        until_state(home, lambda r: not sleeping.asleep(r))
+        # The worker sleeps again as soon as it wakes, so a slow poll can miss the moment
+        # it is awake; the wake count only goes up.
+        until_state(home, lambda r: r["sleep"]["wakes"] > expected)
     run = wait_run(home, task["id"], {"succeeded", "blocked"})
     assert run["state"] == "succeeded"
     assert calls == {"worker": 4, "review": 1}

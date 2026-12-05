@@ -23,6 +23,7 @@ const {
   Tray,
   desktopCapturer,
   globalShortcut,
+  nativeTheme,
   screen,
   nativeImage,
   dialog,
@@ -34,11 +35,12 @@ const {
   webContents,
 } = require("electron");
 protocol.registerSchemesAsPrivileged([{ scheme: "raticode-media", privileges: { standard: true, secure: true, stream: true } }]);
-const { createMediaPreviews } = require("./media-preview.cjs");
+const { createMediaPreviews, hasMediaPreview } = require("./media-preview.cjs");
 const mediaPreviews = createMediaPreviews();
 const { autoUpdater } = require("electron-updater");
 const updateSchedule = require("./update-schedule.cjs");
 const { helpMenuTemplate } = require("./help-menu.cjs");
+const { studioContextMenuTemplate } = require("./studio-context-menu.cjs");
 const { raticodeReleaseSigning } = require("../package.json");
 const pty = require("node-pty");
 const { previousBrands: LEGACY_BRANDS } = require("./brand-compat.json");
@@ -99,9 +101,13 @@ const { createFirefoxEngine } = require("./firefox-engine.cjs");
 const { createGeckoWindow } = require("./gecko-window.cjs");
 const { createGeckoControl } = require("./gecko-control.cjs");
 const { createBrowserWindowManager } = require("./browser-window.cjs");
+const { MAIN_WINDOW, createWindowPlaceStore, mainWindowStart } = require("./window-place.cjs");
+const { createWindowThemeStore, windowBackground } = require("./window-theme.cjs");
 const { X11_SWITCH, relaunchNeeded } = require("./gecko-display.cjs");
 const { DESKTOP_SHORTCUT_ID, createGlobalDictation, hasToggleFlag, shortcutSupport, toAccelerator, toggleCommand } = require("./global-dictation.cjs");
 const { MAC_PRIVACY_URL, SCREEN_SHORTCUT_ID, captureSupport, createScreenContext, createScreenShortcut } = require("./screen-context.cjs");
+const { createAppBadge } = require("./app-badge.cjs");
+const { createTray } = require("./background-tray.cjs");
 const { createLinuxShortcuts, desktopFileInstalled } = require("./linux-shortcuts.cjs");
 const { DESKTOP_PREFIX: WORKFLOW_SHORTCUT_PREFIX, createWorkflowShortcuts, runCommand: workflowShortcutCommand, shortcutFromArgv } = require("./workflow-shortcuts.cjs");
 const { createRunSheet } = require("./workflow-run-sheet.cjs");
@@ -112,9 +118,12 @@ const safeFiles = require("./safe-files.cjs");
 const { migrateSource } = require("./rattish-migration.cjs");
 const { installPermissionPolicy, isStudioDocument, studioCsp } = require("./studio-policy.cjs");
 const { createSystemMicrophoneGate, describeSpeechHelper } = require("./voice-diagnostics.cjs");
-const { createIpcSecurity, isSafeExternalUrl } = require("./security.cjs");
+const { createIpcSecurity, isPathInside, isSafeExternalUrl } = require("./security.cjs");
+// The pictures a page preview may draw from its own folder (htmlPreview.js); never SVG.
+const NEARBY_PICTURE_EXTENSIONS = new Set([".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"]);
 const { createTrustedProjectStore } = require("./trusted-projects.cjs");
 const { writeFileAtomicSync } = require("./atomic-file.cjs");
+const { singleInstanceSocketEnv } = require("./single-instance.cjs");
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
 const distIndexPath = path.join(__dirname, "..", "dist", "index.html");
@@ -239,6 +248,10 @@ if (!singleInstanceLock) {
   app.quit();
   process.exit(isProduction ? 0 : 1);
 }
+// The lock's socket accepts a second launch's arguments: links to open, dictation to
+// toggle, workflow shortcuts to press. The backend hides its folder from sandboxed
+// commands along with the session's other sockets.
+const singleInstanceSocket = isSmokeTest ? {} : singleInstanceSocketEnv(app.getPath("userData"));
 
 // Links and web pages other apps hand to Raticode when it is the default browser.
 // They wait here until the window has loaded and asks for them.
@@ -289,6 +302,46 @@ async function defaultBrowserAction(_event, options = {}) {
 
 let lastWindowArgs = null;
 const shownWindows = new WeakSet();
+// The main window's size, place and maximized state, in the data folder. Wayland
+// compositors may place the window themselves; its size still comes back.
+function mainWindowPlace() {
+  return createWindowPlaceStore(path.join(getGoferDataDir(), "main-window.json"), {
+    what: "Raticode window",
+    log: (level, message) => applicationLog?.write(level, "desktop", message),
+  });
+}
+function mainWindowOpening(place = mainWindowPlace()) {
+  return mainWindowStart(place.read(), screen.getAllDisplays(), screen.getPrimaryDisplay());
+}
+// The theme the renderer last showed, beside main-window.json, so the next start
+// paints the window in it before the page loads. One store per data folder.
+let themeStore = null;
+function windowThemeStore() {
+  const file = path.join(getGoferDataDir(), "window-theme.json");
+  if (themeStore?.file !== file) {
+    themeStore = { file, ...createWindowThemeStore(file, { log: (level, message) => applicationLog?.write(level, "desktop", message) }) };
+  }
+  return themeStore;
+}
+function windowBackgroundColor() {
+  return windowBackground(windowThemeStore().read(), nativeTheme);
+}
+// The renderer's resolved theme changed: remember it and repaint the windows' backgrounds.
+function setWindowTheme(theme) {
+  windowThemeStore().save(theme);
+  const color = windowBackgroundColor();
+  for (const window of [mainWindow, browserWindowManager?.window]) {
+    if (window && !window.isDestroyed()) window.setBackgroundColor(color);
+  }
+  return { backgroundColor: color };
+}
+// The first show maximizes only by the saved record's rule, also for a window
+// first made hidden, such as one restored after its page closed it.
+function showFirstTime(window, opening = mainWindowOpening()) {
+  if (opening.maximize) window.maximize();
+  window.show();
+  shownWindows.add(window);
+}
 // The UI's API token never goes on the renderer's command line, where other local
 // accounts can read it from /proc. The renderer asks for it over gofer:api-session.
 function createWindow(apiBaseUrl, { show = true } = {}) {
@@ -297,15 +350,16 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
   try {
     if (!trustedProjectStore().read().legacyRecentProjectsMigrated) legacyProjectMigrationToken = crypto.randomUUID();
   } catch (error) { logTrustedRegistryFailure(error); }
+  const place = mainWindowPlace();
+  const opening = mainWindowOpening(place);
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 960,
-    minWidth: 980,
-    minHeight: 640,
+    ...opening.bounds,
+    minWidth: MAIN_WINDOW.minSize.width,
+    minHeight: MAIN_WINDOW.minSize.height,
     show: false,
     title: "Raticode",
     icon: path.join(__dirname, app.isPackaged ? "../dist/icon.png" : "../public/icon.png"),
-    backgroundColor: "#1f1f1f",
+    backgroundColor: windowBackgroundColor(),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -322,12 +376,10 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
   });
   // Set the launch size before showing the startup shell to avoid a small-window flash.
   // maximize() also shows a hidden window, so a background window waits until opened.
-  if (show) {
-    mainWindow.maximize();
-    mainWindow.show();
-    shownWindows.add(mainWindow);
-  }
+  if (show) showFirstTime(mainWindow, opening);
   const window = mainWindow;
+  // A hidden window (never shown, or closed to the tray) isn't saved, so it keeps its last place.
+  place.track(window);
   const terminalOwnerId = mainWindow.webContents.id;
   const studioOptions = { indexPath: distIndexPath, devServerUrl: VITE_DEV_SERVER_URL, isProduction };
   browsers.install();
@@ -356,6 +408,23 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
 
   // Nothing in the studio may attach a <webview>: web tabs are views Raticode makes itself.
   mainWindow.webContents.on("will-attach-webview", (event) => event.preventDefault());
+
+  // Spelling fixes, Cut, Copy and Paste in text fields, and Copy on selected
+  // text. Views with their own right-click menus cancel it, so this never shows there.
+  mainWindow.webContents.on("context-menu", (_event, params) => {
+    const contents = window.webContents;
+    if (window.isDestroyed() || contents.isDestroyed()) return;
+    const template = studioContextMenuTemplate(params, {
+      replaceMisspelling: (word) => contents.replaceMisspelling(word),
+      addToDictionary: (word) => contents.session.addWordToSpellCheckerDictionary(word),
+      // Like a link the studio opens itself (setWindowOpenHandler below).
+      openLink: (url) => { if (isSafeExternalUrl(url) && !contents.isDestroyed()) contents.send("gofer:browser-open-tab", { url }); },
+      // Electron 44 made clipboard writes asynchronous.
+      copyText: (text) => void Promise.resolve(clipboard.writeText(text))
+        .catch((error) => applicationLog?.write("warn", "desktop", `Copy failed: ${error.message}`)),
+    });
+    if (template.length) Menu.buildFromTemplate(template).popup({ window });
+  });
 
   mainWindow.on("unresponsive", () => applicationLog?.write("warn", "renderer", "The Raticode window stopped responding"));
   mainWindow.on("responsive", () => applicationLog?.write("info", "renderer", "The Raticode window is responding again"));
@@ -423,6 +492,7 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
   }
 
   mainWindow.on("close", (event) => {
+    place.save(window);
     if (isQuitting || isSmokeTest) return;
     event.preventDefault();
     mainWindow.hide();
@@ -500,6 +570,7 @@ function startBackend(port = 0) {
         ...reportPdfService?.env,
         GOFER_DESKTOP_GRANT_SECRET: desktopGrantSecret,
         GOFER_UI_EMIT_READY_TOKEN: "1",
+        ...singleInstanceSocket,
         // Backend log records arrive on stderr as JSON lines for Settings > Developer.
         GOFER_LOG_FORMAT: "desktop",
         GOFER_LOG_LEVEL: process.env.GOFER_LOG_LEVEL || "debug",
@@ -852,6 +923,10 @@ app.whenReady().then(async () => {
           if (active) browsers.emitCommand(active, "find");
           else mainWindow?.webContents.send("gofer:browser-command", { action: "editor-find" });
         } },
+      // The window handles Command+R itself, so a terminal, the code editor and web tabs
+      // keep it (App.jsx). The menu reloads from here, which works even if the page is stuck.
+      { label: "Reload Window", accelerator: "Command+R", registerAccelerator: false,
+        click: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload(); } },
     ] },
     { role: "windowMenu" },
     helpMenuTemplate((item) => {
@@ -901,26 +976,21 @@ app.on("activate", showMainWindow);
 function showMainWindow() {
   if ((!mainWindow || mainWindow.isDestroyed()) && lastWindowArgs && !isQuitting) createWindow(...lastWindowArgs);
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (!shownWindows.has(mainWindow)) {
-    mainWindow.maximize();
-    shownWindows.add(mainWindow);
-  }
+  if (!shownWindows.has(mainWindow)) showFirstTime(mainWindow);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
 }
 
+// What needs you, Pause all triggers and the window, in the system tray. See background-tray.cjs.
 function createBackgroundTray() {
   const iconPath = path.join(__dirname, app.isPackaged ? "../dist/icon.png" : "../public/icon.png");
-  backgroundTray = new Tray(nativeImage.createFromPath(iconPath).resize({ width: 20, height: 20 }));
-  backgroundTray.setToolTip("Raticode · running in background");
-  backgroundTray.setContextMenu(Menu.buildFromTemplate([
-    { label: "Open Raticode", click: showMainWindow },
-    { type: "separator" },
-    { label: "Quit Raticode and stop background work", click: () => app.quit() },
-  ]));
-  backgroundTray.on("click", showMainWindow);
-  backgroundTray.on("double-click", showMainWindow);
+  backgroundTray = createTray({
+    Tray, Menu, image: nativeImage.createFromPath(iconPath).resize({ width: 20, height: 20 }),
+    request: backendRequest, showWindow: showMainWindow, getWindow: () => mainWindow, quit: () => app.quit(),
+    log: (message) => applicationLog?.write("warn", "desktop", message),
+  });
+  app.on("will-quit", () => backgroundTray.dispose());
 }
 
 // `Raticode --toggle-dictation` (bound to a key in the desktop's own shortcut settings
@@ -1081,13 +1151,12 @@ const globalDictation = createGlobalDictation({
     return true;
   },
   overlay: { show: showDictationOverlay, hide: hideDictationOverlay },
-  onListening: (listening) => {
-    if (backgroundTray && !backgroundTray.isDestroyed?.()) {
-      backgroundTray.setToolTip(listening ? "Raticode · listening for Rem" : "Raticode · running in background");
-    }
-  },
+  onListening: (listening) => backgroundTray?.setListening(listening),
 });
 app.on("will-quit", () => globalDictation.dispose());
+
+// What needs you, on the app icon: the count Rem's side pane shows. See app-badge.cjs.
+const appBadge = createAppBadge({ app, nativeImage, getWindow: () => mainWindow });
 
 // Show Rem your screen. Off until Settings > Devices turns it on; a screenshot is taken
 // only for the Rem message box's Screen button or the "Ask Rem about your screen" shortcut,
@@ -1315,6 +1384,11 @@ function setupIpcHandlers() {
     }),
     suspendGlobalDictation: (_event, { suspended } = {}) => globalDictation.suspend(suspended === true),
     retryGlobalDictation: () => globalDictation.retry(),
+    updateAppBadge: (_event, { count, show } = {}) => {
+      // The tray says what needs you whether or not the app icon shows it.
+      backgroundTray?.setNeedsYou(count);
+      return appBadge.update({ count, show });
+    },
     syncWorkflowShortcuts: () => workflowShortcuts.sync(),
     suspendWorkflowShortcuts: (_event, { suspended } = {}) => workflowShortcuts.suspend(suspended === true),
     configureScreenContext: async (_event, options = {}) => {
@@ -1369,6 +1443,7 @@ function setupIpcHandlers() {
       return geckoWindow.handle(action, options);
     },
     browserWindow: (_event, options = {}) => browserWindow().handle(String(options?.action || "")),
+    windowTheme: (_event, options = {}) => setWindowTheme(options?.theme),
     browserPolicy: (event, options) => browsers.setPolicy(event, options?.policy),
     createBrowser: (event, options) => browsers.createBrowser(event, options),
     createFile,
@@ -1549,6 +1624,7 @@ function browserWindow() {
       getMainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
       screen,
       icon: path.join(__dirname, app.isPackaged ? "../dist/icon.png" : "../public/icon.png"),
+      backgroundColor: windowBackgroundColor,
       // Firefox's window must leave before the window it sits in closes.
       beforeClose: async (window) => {
         browsers.returnViews(window);
@@ -2703,9 +2779,13 @@ async function readBinaryPreview(_event, options = {}) {
 
 // Chats keep showing pictures and videos attached long ago, so a file that has since
 // been moved or deleted is an answer, not a failed IPC call that logs a stack trace.
+// So is a picture or video Chromium can't decode, such as a phone's HEIC photo, and any
+// other file a chat asked about, such as a .tap test log typed as a picture: the chat
+// shows its file type and offers to open it in its app.
 function openMediaPreview(event, options = {}) {
   try {
     const targetPath = resolveExactPath(options.targetPath, { grantId: options.grantId, mustExist: true });
+    if (!hasMediaPreview(targetPath)) return { unsupported: true };
     return mediaPreviews.open(targetPath, event.sender.id);
   } catch (error) {
     if (["ENOENT", "ENOTDIR"].includes(error.code || error.cause?.code)) return { missing: true };
@@ -2714,6 +2794,8 @@ function openMediaPreview(event, options = {}) {
 }
 
 // Reads any file for a chat attachment. The limit matches the chat's per-file limit.
+// With `within`, a page preview's folder, it reads only a picture inside that folder:
+// its real path, after links, must stay there for the whole read.
 async function readAttachmentFile(_event, options = {}) {
   if (!options.targetPath || typeof options.targetPath !== "string") {
     throw new Error("A path is required.");
@@ -2722,8 +2804,18 @@ async function readAttachmentFile(_event, options = {}) {
     grantId: options.grantId,
     mustExist: true,
   });
+  let authorize = () => {};
+  if (options.within !== undefined) {
+    if (typeof options.within !== "string" || !options.within) throw new Error("A folder is required.");
+    const folder = resolveExactPath(options.within, { mustExist: true });
+    authorize = candidate => {
+      if (!isPathInside(candidate, folder)) throw new Error("This picture is outside the page's folder.");
+    };
+    authorize(targetPath);
+    if (!NEARBY_PICTURE_EXTENSIONS.has(path.extname(targetPath).toLowerCase())) throw new Error("Only pictures show in a page preview.");
+  }
   const name = path.basename(targetPath);
-  const content = await safeFiles.readFile(targetPath, { maxBytes: 20 * 1024 * 1024 }).catch(error => {
+  const content = await safeFiles.readFile(targetPath, { maxBytes: 20 * 1024 * 1024, authorize }).catch(error => {
     if (error.code === "ERR_FILE_TOO_LARGE") throw new Error(`${name} is larger than 20 MB.`);
     throw error;
   });
@@ -2790,9 +2882,10 @@ async function listDirectory(_event, options = {}) {
       }
     }
     entries = await fs.promises.readdir(directory, { withFileTypes: true });
+    const listing = pathHandle(directory);
 
     return {
-      ...pathHandle(directory),
+      ...listing,
       directory,
       parent: path.dirname(directory) === directory ? null : path.dirname(directory),
       entries: entries
@@ -2801,7 +2894,7 @@ async function listDirectory(_event, options = {}) {
           isDirectory: entry.isDirectory(),
           isFile: entry.isFile(),
           name: entry.name,
-          ...entryPathHandle(path.join(directory, entry.name)),
+          ...listedEntryHandle(entry, path.join(directory, entry.name), listing.grantId),
         }))
         .sort((left, right) => {
           if (left.isDirectory !== right.isDirectory) {
@@ -2939,7 +3032,7 @@ async function forgetRem(_event, { threadIds } = {}) {
 
 async function gitRepoAction(_event, options = {}) {
   const projectRoot = await resolveGitProjectDirectory(options);
-  try { return await gitRepositoryAction(projectRoot, options.action, options.value, { authorizeTarget: (target) => resolveGitProjectDirectory({ projectRoot: target, grantId: getIpcSecurity().grantForPath(target) }), managedFolders: ["rem-worktrees", "organization-worktrees", "workspaces"].map(folder => path.join(getGoferDataDir(), folder)) }); }
+  try { return await gitRepositoryAction(projectRoot, options.action, options.value, { authorizeTarget: (target) => resolveGitProjectDirectory({ projectRoot: target, grantId: getIpcSecurity().grantForPath(target) }), managedFolders: ["rem-worktrees", "workspaces"].map(folder => path.join(getGoferDataDir(), folder)) }); }
   catch (error) {
     const reason = String(error.stderr || error.message).replace(/^Command failed:[^\n]*\n?/, "").trim();
     // Shown to the user, but returned rather than thrown, so the IPC wrapper never logged it.
@@ -3143,18 +3236,30 @@ function resolvePickerDefaultPath(currentPath, grantId = "") {
   return getIpcSecurity().resolvePickerPath(currentPath, { grantId });
 }
 
+// The grant that already covers a path, or none. Reading, listing or saving a path
+// never issues one: the window gets access only to what the user picked (pickers,
+// drops, Open Folder) or agreed to open (the outside-the-project question).
 function pathHandle(targetPath) {
   const security = getIpcSecurity();
-  const existingGrantId = security.grantForPath(targetPath) || security.userGrantForPath(targetPath);
-  if (existingGrantId) {
-    return { grantId: existingGrantId, path: targetPath };
-  }
-  return security.grantUserPath(targetPath);
+  return { grantId: security.grantForPath(targetPath) || security.userGrantForPath(targetPath), path: targetPath };
 }
 
 function entryPathHandle(targetPath) {
   try { return pathHandle(targetPath); }
   catch { return { path: targetPath, grantId: "" }; }
+}
+
+// A listed link keeps the folder's grant only while its real path stays inside what
+// that grant covers. One that leads elsewhere, or nowhere, gets none, so opening it
+// asks about the real path first.
+function listedEntryHandle(entry, entryPath, grantId) {
+  if (!entry.isSymbolicLink()) return { path: entryPath, grantId };
+  let inside = false;
+  if (grantId) {
+    try { getIpcSecurity().resolveGrantedPath(entryPath, { grantId, mustExist: true }); inside = true; }
+    catch { /* Outside the grant, or a broken link. */ }
+  }
+  return { path: entryPath, grantId: inside ? grantId : "", isLink: true };
 }
 
 function trustedProjectStore() {

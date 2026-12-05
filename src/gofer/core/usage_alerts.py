@@ -45,7 +45,8 @@ PHONE_NAME = "Usage alerts"
 
 FIVE_HOUR = "5-hour"
 WEEKLY = "weekly"
-_FIVE_HOUR_LABEL = re.compile(r"\b(?:5|five)[- ]hour\b", re.IGNORECASE)
+# "5-hour", "five hour", and the "5h" some providers name their buckets (Antigravity's "3p-5h").
+_FIVE_HOUR_LABEL = re.compile(r"\b(?:5|five)(?:[- ]hours?|h)\b", re.IGNORECASE)
 _WEEKLY_LABEL = re.compile(r"\b(?:weekly|7[- ]day|seven[- ]day)\b", re.IGNORECASE)
 # Labels that already say only what the window name says.
 _PLAIN_LABELS = {"five-hour allowance", "weekly allowance", "5-hour allowance", "7-day allowance"}
@@ -97,7 +98,7 @@ def save_alert_settings(
         "enabled": current["enabled"] if enabled is None else enabled,
         "thresholds": levels,
     }
-    with usage_db(data_dir) as db:
+    with usage_db(data_dir, write=True) as db:
         db.execute(
             "INSERT OR REPLACE INTO usage_meta VALUES (?, ?)", (SETTINGS_KEY, json.dumps(value))
         )
@@ -123,7 +124,7 @@ def window_kind(window: dict[str, Any]) -> str | None:
     """``5-hour`` or ``weekly`` for the windows alerts cover, None for any other window."""
     identifier = str(window.get("id") or "").rsplit(":", 1)[-1]
     label = str(window.get("label") or "")
-    if identifier == "five_hour" or _FIVE_HOUR_LABEL.search(label):
+    if identifier == "five_hour" or _FIVE_HOUR_LABEL.search(f"{identifier} {label}"):
         return FIVE_HOUR
     if identifier.startswith("seven_day") or _WEEKLY_LABEL.search(label):
         return WEEKLY
@@ -236,47 +237,39 @@ def claim_alerts(
     now = now or datetime.now(UTC)
     levels = sorted(settings["thresholds"])
     alerts: list[dict[str, Any]] = []
-    with usage_db(data_dir) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            for account, window, kind, percent in _readings(accounts, now):
-                key, window_id = _account_key(account), str(window["id"])
-                resets_at = str(window.get("resets_at") or "")
-                crossed = []
-                for level in levels:
-                    row = db.execute(
-                        "SELECT resets_at FROM usage_limit_alerts "
+    with usage_db(data_dir, write=True) as db:
+        for account, window, kind, percent in _readings(accounts, now):
+            key, window_id = _account_key(account), str(window["id"])
+            resets_at = str(window.get("resets_at") or "")
+            crossed = []
+            for level in levels:
+                row = db.execute(
+                    "SELECT resets_at FROM usage_limit_alerts "
+                    "WHERE account=? AND window=? AND threshold=?",
+                    (key, window_id, level),
+                ).fetchone()
+                if row is not None and resets_at == "" and percent < level:
+                    # A window with no reset time re-arms once it reads under the level.
+                    db.execute(
+                        "DELETE FROM usage_limit_alerts "
                         "WHERE account=? AND window=? AND threshold=?",
                         (key, window_id, level),
-                    ).fetchone()
-                    if row is not None and resets_at == "" and percent < level:
-                        # A window with no reset time re-arms once it reads under the level.
-                        db.execute(
-                            "DELETE FROM usage_limit_alerts "
-                            "WHERE account=? AND window=? AND threshold=?",
-                            (key, window_id, level),
-                        )
-                        continue
-                    if percent >= level and _armed(row, percent, level, now):
-                        crossed.append(level)
-                for level in crossed:
-                    db.execute(
-                        "INSERT OR REPLACE INTO usage_limit_alerts VALUES (?, ?, ?, ?, ?, ?)",
-                        (key, window_id, level, resets_at, percent, now.isoformat()),
                     )
-                if crossed:
-                    alerts.append(
-                        _alert(account, window, kind, percent, max(crossed), resets_at, now)
-                    )
-            cutoff = (now - FORGET_AFTER).isoformat()
-            db.execute(
-                "DELETE FROM usage_limit_alerts WHERE resets_at != '' AND resets_at < ?",
-                (cutoff,),
-            )
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
+                    continue
+                if percent >= level and _armed(row, percent, level, now):
+                    crossed.append(level)
+            for level in crossed:
+                db.execute(
+                    "INSERT OR REPLACE INTO usage_limit_alerts VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, window_id, level, resets_at, percent, now.isoformat()),
+                )
+            if crossed:
+                alerts.append(_alert(account, window, kind, percent, max(crossed), resets_at, now))
+        cutoff = (now - FORGET_AFTER).isoformat()
+        db.execute(
+            "DELETE FROM usage_limit_alerts WHERE resets_at != '' AND resets_at < ?",
+            (cutoff,),
+        )
     return alerts
 
 

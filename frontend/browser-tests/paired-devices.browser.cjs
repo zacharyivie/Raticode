@@ -256,15 +256,17 @@ async function main() {
   state.grants[0].allow_thread_create = true;
   await wait("document.body.textContent.includes('Rem ready')");
   await wait("document.body.textContent.includes('1 thread shared. New conversations allowed.')");
-  // A full phone history quota names its cause instead of blaming the credential store.
-  const quota = "The phone's share of desktop thread history is full (64 MB per phone). Threads that don't fit stay off the phone; the others keep syncing. 1 thread isn't on the phone.";
-  await evaluate(`window.dispatchEvent(new CustomEvent('gofer:device-sync-status', { detail: ${JSON.stringify(quota)} })); true`);
-  await wait(`Array.from(document.querySelectorAll('[role=alert]')).some(a => a.textContent === ${JSON.stringify("Thread sync needs attention: " + quota)})`);
-  await evaluate("document.querySelector('[role=alert]').scrollIntoView({ block: 'center' }); true");
+  // A full phone keeps the newest threads. That is a note, not a sync problem.
+  const room = "The phone keeps your newest threads. 3 older threads are on this computer only.";
+  await evaluate(`window.dispatchEvent(new CustomEvent('gofer:device-phone-room', { detail: ${JSON.stringify(room)} })); true`);
+  const roomNote = "document.querySelector('[role=status][aria-label=\"Phone thread history\"]')";
+  await wait(`${roomNote}?.textContent === ${JSON.stringify(room)}`);
+  assert.equal(await evaluate("document.body.textContent.includes('Thread sync needs attention')"), false);
+  await evaluate(`${roomNote}.scrollIntoView({ block: 'center' }); true`);
   await new Promise(resolve => setTimeout(resolve, 300));
-  await screenshot("thread-sync-history-full");
-  await evaluate("window.dispatchEvent(new CustomEvent('gofer:device-sync-status', { detail: '' })); true");
-  await wait("!document.body.textContent.includes('Thread sync needs attention')");
+  await screenshot("thread-sync-phone-keeps-newest");
+  await evaluate("window.dispatchEvent(new CustomEvent('gofer:device-phone-room', { detail: '' })); true");
+  await wait(`!${roomNote}`);
   assert.equal(await evaluate("document.querySelector('input[type=checkbox]').checked"), true);
   assert.equal(await evaluate("document.body.textContent.includes('Project access')"), false);
   assert.equal(await evaluate("document.body.textContent.includes('Device details')"), false);

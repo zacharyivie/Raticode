@@ -8,7 +8,7 @@ import java.lang.reflect.Modifier
 
 /** What the phone may send this session comes only from the overview, through [DesktopFeatures.from]. */
 class DesktopFeaturesTest {
-    private val nothing = DesktopOverview(emptyList(), rem = false, organizations = false, swarms = false, settings = false, usage = false)
+    private val nothing = DesktopOverview(emptyList(), rem = false, settings = false, usage = false)
 
     /** Each field, read with Java reflection so a field added later without a row here fails [everyFieldHasARow]. */
     private val fields = DesktopFeatures::class.java.declaredFields
@@ -30,6 +30,7 @@ class DesktopFeaturesTest {
         "draftDeltas" to (nothing.copy(draftDeltas = true) to setOf("draftDeltas")),
         "threadRead" to (nothing.copy(threadRead = true) to setOf("threadRead")),
         "threadPurge" to (nothing.copy(threadPurge = true) to setOf("threadPurge")),
+        "threadEditFork" to (nothing.copy(threadEditFork = true) to setOf("threadEditFork")),
         "threadAccounts" to (nothing.copy(threadAccounts = true) to setOf("threadAccounts")),
         "accountSignIn" to (nothing.copy(threadAccounts = true, accountSignIn = true) to setOf("threadAccounts", "accountSignIn")),
         "remNotices" to (nothing.copy(remNotices = true) to setOf("remNotices")),
@@ -50,18 +51,14 @@ class DesktopFeaturesTest {
         "computers" to (nothing.copy(computers = true) to setOf("computers")),
         "computerPlacement" to (nothing.copy(computerPlacement = true) to setOf("computerPlacement")),
         "runThere" to (nothing.copy(runThere = true) to setOf("runThere")),
-        "organizationsV2" to (nothing.copy(organizationsV2 = true) to setOf("organizationsV2")),
-        "organizationSchedule" to (nothing.copy(organizationsV2 = true, organizationSchedule = true) to setOf("organizationsV2", "organizationSchedule")),
-        "organizationBacklogPull" to (nothing.copy(organizationsV2 = true, organizationBacklogPull = true) to setOf("organizationsV2", "organizationBacklogPull")),
-        "organizationRequests" to (nothing.copy(organizationsV2 = true, organizationRequests = true) to setOf("organizationsV2", "organizationRequests")),
-        "organizationAutoMode" to (nothing.copy(organizationsV2 = true, organizationAutoMode = true) to setOf("organizationsV2", "organizationAutoMode")),
+        "rems" to (nothing.copy(rems = true) to setOf("rems")),
         "kanban" to (nothing.copy(kanban = true) to setOf("kanban")),
         "kanbanParticipants" to (nothing.copy(kanban = true, kanbanParticipants = true) to setOf("kanban", "kanbanParticipants")),
         "kanbanComments" to (nothing.copy(kanban = true, kanbanComments = true) to setOf("kanban", "kanbanComments")),
     )
 
     @Test fun everyFieldHasARow() {
-        assertEquals(39, fields.size)
+        assertEquals(36, fields.size)
         assertEquals(fields.map { it.name }.toSet(), rows.keys)
     }
 
@@ -70,8 +67,7 @@ class DesktopFeaturesTest {
     }
 
     @Test fun anExtensionWithoutWhatItBuildsOnStaysOff() {
-        val alone = nothing.copy(accountSignIn = true, remNoticesWorkflow = true, organizationSchedule = true, organizationBacklogPull = true,
-            organizationRequests = true, organizationAutoMode = true, kanbanParticipants = true, kanbanComments = true)
+        val alone = nothing.copy(accountSignIn = true, remNoticesWorkflow = true, kanbanParticipants = true, kanbanComments = true)
         assertEquals(emptySet<String>(), on(DesktopFeatures.from(alone)))
     }
 
@@ -87,10 +83,11 @@ class DesktopFeaturesTest {
     }
 
     @Test fun theParsedOverviewFeedsTheSameRules() {
-        val json = JSONObject().put("organizations_v2", true).put("organization_auto_mode", true).put("kanban", true).put("browser", true)
+        // A desktop from before Organizations was removed still reports its switches; the phone ignores them.
+        val json = JSONObject().put("organizations", true).put("organizations_v2", true).put("kanban", true).put("kanban_comments", true).put("browser", true)
         val features = DesktopFeatures.from(DesktopViews.parse("overview", json) as DesktopOverview)
-        assertEquals(setOf("organizationsV2", "organizationAutoMode", "kanban", "browser"), on(features))
-        assertTrue(DesktopFeatures.from(DesktopViews.parse("overview", JSONObject().put("organization_auto_mode", true)) as DesktopOverview) == DesktopFeatures.NONE)
+        assertEquals(setOf("kanban", "kanbanComments", "browser"), on(features))
+        assertTrue(DesktopFeatures.from(DesktopViews.parse("overview", JSONObject().put("kanban_comments", true)) as DesktopOverview) == DesktopFeatures.NONE)
     }
 
     /** [a] with every Boolean that is on in [b] turned on too. */

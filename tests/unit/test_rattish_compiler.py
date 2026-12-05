@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from gofer.rattish import compiler as compiler_module
 from gofer.rattish.compiler import CompileContext, ProviderContract, RattishCompiler
 from gofer.rattish.diagnostics import RattishCompileError, RattishParseError
 from gofer.rattish.parser import parse_rattish_recovering
@@ -605,6 +607,168 @@ Node b:
     assert "RATTISH_UNREACHABLE_REQUIREMENT" in {
         diagnostic.code for diagnostic in caught.value.diagnostics
     }
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "message", "details"),
+    [
+        (
+            """Node a:
+  type: bash-command
+  command: echo a
+  to:
+    - b
+    - b otherwise
+Node b:
+  type: bash-command
+  command: echo b
+  needs: a
+""",
+            "RATTISH_CONTRADICTORY_ROUTE",
+            "Node 'a' has unconditional and otherwise routes to 'b'.",
+            {"source_node": "a", "target": "b"},
+        ),
+        (
+            """Node a:
+  type: bash-command
+  command: echo a
+  to: b
+Node b:
+  type: bash-command
+  command: echo b
+  needs:
+    - a
+    - a
+""",
+            "RATTISH_DUPLICATE_REQUIREMENT",
+            "Node 'b' repeats requirement 'a'.",
+            {"node": "b", "target": "a"},
+        ),
+        (
+            """Node items:
+  type: loop
+  source: {"type": "count", "count": 2}
+  to: work
+Node work:
+  type: bash-command
+  command: echo work
+  needs: items
+Node stray:
+  type: bash-command
+  command: echo stray
+  to: stop
+Node stop:
+  type: break
+  loop: items
+  needs: stray
+""",
+            "RATTISH_UNREACHABLE_BREAK",
+            "Break node 'stop' is not reachable from loop 'items'.",
+            {"node": "stop", "loop": "items"},
+        ),
+    ],
+)
+def test_graph_check_rejects_contradictory_routes_repeated_needs_and_stray_breaks(
+    body: str, code: str, message: str, details: dict[str, str]
+) -> None:
+    compiler = RattishCompiler.from_paths(
+        schema_root=SCHEMA_ROOT,
+        contract_paths=sorted((RATTISH_ROOT / "contracts").glob("*.json")),
+    )
+    source = f"Rattish: 1\nWorkflow:\n  name: Graph check\n{body}"
+
+    with pytest.raises(RattishCompileError) as caught:
+        compiler.compile(source, CompileContext("graph-check", Path("/tmp")))
+
+    assert [
+        (item.code, item.severity, item.phase, item.message, item.details)
+        for item in caught.value.diagnostics
+    ] == [(code, "error", "semantic", message, details)]
+
+
+def test_break_inside_its_loop_passes_the_graph_check() -> None:
+    compiler = RattishCompiler.from_paths(
+        schema_root=SCHEMA_ROOT,
+        contract_paths=sorted((RATTISH_ROOT / "contracts").glob("*.json")),
+    )
+    source = (RATTISH_ROOT / "conformance" / "contracts" / "break" / "valid.rattish").read_text()
+
+    result = compiler.compile(source, CompileContext("break-inside-loop", Path("/tmp")))
+
+    assert result.diagnostics == ()
+
+
+def test_graph_passes_return_sets_without_changing_drafts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: Nested loops
+Node outer:
+  type: loop
+  source: {"type": "count", "count": 2}
+  to: inner
+Node inner:
+  type: loop
+  needs: outer
+  source: {"type": "count", "count": 2}
+  to:
+    - body
+    - stop
+Node body:
+  type: bash-command
+  command: echo body
+  needs: inner
+  to: after
+Node stop:
+  type: break
+  loop: inner
+  needs: inner
+Node after:
+  type: bash-command
+  command: echo after
+  needs: body
+Node side:
+  type: bash-command
+  command: echo side
+  to: after
+"""
+    captured: dict[str, Any] = {}
+    analyze = RattishCompiler._analyze_graph
+
+    def capture(self: RattishCompiler, drafts: Any, *args: Any) -> None:
+        analyze(self, drafts, *args)
+        captured["drafts"] = drafts
+
+    monkeypatch.setattr(RattishCompiler, "_analyze_graph", capture)
+    compiler = RattishCompiler.from_paths(
+        schema_root=SCHEMA_ROOT,
+        contract_paths=sorted((RATTISH_ROOT / "contracts").glob("*.json")),
+    )
+    compiler.compile(source, CompileContext("graph-passes", Path("/tmp")))
+    drafts = captured["drafts"]
+    before = copy.deepcopy(drafts)
+
+    route_graph = compiler_module._route_graph(drafts)
+    incoming = compiler_module._incoming_routes(drafts)
+    contexts = compiler_module._activation_contexts(drafts, route_graph)
+    dominators = compiler_module._route_dominators(drafts, incoming)
+    closure = compiler_module._need_closure(drafts)
+    reachable = compiler_module._reachable_by_routes(route_graph, "inner")
+    runnable = compiler_module._potentially_runnable(drafts, incoming)
+
+    assert drafts == before
+    assert route_graph["inner"] == {"body", "stop"}
+    assert incoming["after"] == {"body", "side"}
+    assert contexts["after"] == {("outer", "inner"), ()}
+    assert contexts["stop"] == {("outer", "inner")}
+    assert dominators["after"] == {"after"}
+    assert dominators["stop"] == {"outer", "inner", "stop"}
+    assert closure["after"] == {"body", "inner", "outer"}
+    assert reachable == {"inner", "body", "stop", "after"}
+    assert runnable == set(drafts)
+    assert drafts["after"].guaranteed_sources == {"body", "inner", "outer"}
+    assert drafts["stop"].activation_contexts == contexts["stop"]
 
 
 def test_workflow_public_outputs_lower_references_and_declared_schemas() -> None:

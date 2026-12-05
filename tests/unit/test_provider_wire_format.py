@@ -11,7 +11,7 @@ like the real CLI on a malformed stream-json line, a missing image or prompt fil
 Paths covered, for each provider that takes them:
 - Rem's tool-free calls: chat replies in blocks, the other decisions and summaries
   (through RemHome._generate, as self-work, stop conditions, task updates and worker
-  answers call it), Organizations' decisions without a system prompt, and images.
+  answers call it), and images.
 - Workflow agent steps (Agent with the runner's subscriptions).
 - Worker, reviewer and desktop thread turns (stream_workflow_chat).
 - Chat compaction, and provider errors shown to people.
@@ -72,6 +72,11 @@ def wire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def calls(log: Path) -> list[dict[str, Any]]:
+    """The turns the fake CLIs ran, without agy's deletions of saved conversations."""
+    return [call for call in all_calls(log) if "forgot" not in call]
+
+
+def all_calls(log: Path) -> list[dict[str, Any]]:
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
@@ -113,10 +118,13 @@ def test_rem_tool_free_calls_reach_each_provider_intact(
     # Any local account can read a command line, and Rem's prompts carry its memories.
     assert not any("WIRE-MARKER" in arg or "WIRE-RULES" in arg for arg in call["args"])
     if provider == "claude_code":
-        # Several blocks go as one stream-json message; one text goes as plain text.
-        assert ("--input-format" in call["args"]) is (shape == "blocks")
+        # Every prompt goes as one stream-json message, its end marked for caching.
+        assert call["args"][call["args"].index("--input-format") + 1] == "stream-json"
         assert call["args"][call["args"].index("--tools") + 1] == ""
-        assert call["stdin"].count("\n") <= 1 or shape != "blocks"
+        assert call["stdin"].count("\n") == 1
+    if provider == "antigravity":
+        # agy keeps every turn; Rem's, which carry its memories, are deleted after.
+        assert [c["forgot"] for c in all_calls(wire) if "forgot" in c] == [["c-1"]]
 
 
 @pytest.mark.parametrize("provider", sorted(CHAT_IMAGE_PROVIDERS))
@@ -157,6 +165,7 @@ def test_rem_decisions_through_rem_home_reach_each_provider(
         steering=ChatSteering(data),
         authorize=lambda c, r: None,
         start=False,
+        quiet_seconds=0,
     )
     try:
         decision = home._generate(
@@ -188,7 +197,12 @@ def test_a_lookup_round_adds_blocks_after_the_first_rounds(wire: Path, tmp_path:
         json.loads(call["stdin"])["message"]["content"] for call in calls(wire) if "stdin" in call
     )
     assert len(after) == len(before) + 1
-    assert after[: len(before) - 1] == before[:-1]
+    # The first round's blocks through its cache mark start the lookup round, and the
+    # envelope's closing follows each round's own blocks.
+    [mark] = [i for i, block in enumerate(before) if "cache_control" in block]
+    assert after[:mark] == before[:mark]
+    assert after[mark] == {k: v for k, v in before[mark].items() if k != "cache_control"}
+    assert "cache_control" in after[mark + 1] and after[-1] == before[-1]
 
 
 # --- Workflow agent steps ----------------------------------------------------------------
@@ -343,10 +357,9 @@ async def test_compaction_keeps_the_answer_not_the_protocol_records(
     assert json.loads(summary)["marker"] is True
     call = only_call(wire)
     if provider == "claude_code":
-        # Read-only: the transcript is in the prompt, and the project stays unchanged.
-        tools = call["args"][call["args"].index("--tools") + 1].split(",")
-        assert not {"Edit", "Write", "Bash"} & set(tools)
-        assert "Edit" not in call["args"] and "Write" not in call["args"]
+        # No tools: the transcript is in the prompt, and nothing else is read or changed.
+        assert call["args"][call["args"].index("--tools") + 1] == ""
+        assert "--allowedTools" not in call["args"]
     if provider == "codex":
         assert "read-only" in call["args"] or any(
             '":workspace_roots"' not in arg and "permissions.raticode.filesystem" in arg

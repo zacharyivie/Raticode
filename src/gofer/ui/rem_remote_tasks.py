@@ -8,12 +8,11 @@ computer, a request ID, the shared thread and the matched project) is saved on t
 before anything is sent.
 
 ``follow`` then sends the whole task once, as a job.submit with the desktop-only
-``rem_task`` extension (gofer.devices.organization_jobs), and reads its status from
+``rem_task`` extension (gofer.devices.job_extensions), and reads its status from
 the device service's journal: the final answer, the report's path there, and what it
 used. Stop sends request.cancel, and the stand-in settles as stopped when that desktop
 reports the task cancelled. After a restart Rem's recovery leaves the stand-in alone and
-``follow`` reconciles from the saved handle like organization fleet runs
-(gofer.ui.organization_execution reconcile): it reads the status and never sends the
+``follow`` reconciles from the saved handle: it reads the status and never sends the
 task again. While that desktop is offline the run waits for it instead of moving,
 because its work is there. When it ends, this computer's usage ledger gets exactly one
 summary row for it, with the real provider and model and the computer's ID, which
@@ -41,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from gofer.core.placement_engine import Placement
-from gofer.devices.organization_jobs import (
+from gofer.devices.job_extensions import (
     REM_TASK_BYTES,
     REM_TASK_CHECK,
     REM_TASK_CHECKS,

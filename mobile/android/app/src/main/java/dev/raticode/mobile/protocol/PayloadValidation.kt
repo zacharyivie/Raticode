@@ -18,14 +18,6 @@ internal object PayloadValidation {
                 p.string("title", 80); if (!p.isNull("project_id")) p.uuid("project_id")
                 ids(p, "resource_ids", 100); p.string("provider", 80); p.string("model", 80); p.integer("revision")
             }
-            "swarm.snapshot" -> {
-                p.fields("revision", "swarms"); p.integer("revision")
-                val list = p.getJSONArray("swarms"); require(list.length() <= 100)
-                repeat(list.length()) { i -> val swarm = list.getJSONObject(i)
-                    swarm.fields("swarm_id", "title", "status", "detail"); swarm.uuid("swarm_id"); swarm.string("title", 160); swarm.string("detail", 1000)
-                    require(swarm.string("status", 30) in setOf("queued", "running", "awaiting_approval", "completed", "failed", "cancelled"))
-                }
-            }
             "approval.required" -> {
                 p.fields("approval_id", "action_digest", "summary", "expires_at", "remote_allowed")
                 p.uuid("approval_id"); digest(p, "action_digest"); p.string("summary", 1000); p.integer("expires_at"); boolean(p, "remote_allowed")

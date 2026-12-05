@@ -8,11 +8,10 @@ import os
 import re
 import shutil
 import stat
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +20,7 @@ from typing import Any, cast
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from jsonschema.exceptions import ValidationError  # type: ignore[import-untyped]
 
+from gofer.core.file_locks import exclusive_file_lock
 from gofer.rattish.contracts import canonical_json_bytes
 from gofer.rattish.migration import migrate_source as _migrate_source
 from gofer.rattish.project_scan import path_is_in_skipped_directory, scan_project_workflows
@@ -638,29 +638,12 @@ def _registry_transaction(registry_root: Path) -> Iterator[dict[str, Any]]:
 @contextmanager
 def _exclusive_file_lock(path: Path) -> Iterator[None]:
     """Hold an exclusive lock on a lock file, waiting for any other holder."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as exc:
-        raise RattishWorkspaceError(f"Could not open the registry lock {path}: {exc}") from exc
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+    with ExitStack() as stack:
         try:
-            yield
-        finally:
-            if sys.platform == "win32":
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    finally:
-        os.close(descriptor)
+            stack.enter_context(exclusive_file_lock(path))
+        except OSError as exc:
+            raise RattishWorkspaceError(f"Could not open the registry lock {path}: {exc}") from exc
+        yield
 
 
 def _write_registry(registry_dir: Path, document: dict[str, Any]) -> None:

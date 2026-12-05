@@ -135,6 +135,68 @@ def test_ticket_ranges_are_written_out_for_the_judge():
     assert stops.ticket_numbers("when the audit is finished") == []
 
 
+def test_only_all_done_conditions_about_named_tickets_are_answered_in_code():
+    for condition in (
+        "REM-205 to REM-212 are done",
+        "REM-5 and REM-6 are done",
+        "rem-3 through 5, and REM-9 are all complete",
+        "you finish REM-205 to REM-212",
+        "REM-7 is marked Done",
+        "REM-7 is closed; REM-8 is resolved.",
+    ):
+        assert stops.all_done_condition(condition), condition
+    for condition in (
+        "REM-5 is done or the release is published",
+        "either REM-5 or REM-6 is done",
+        "REM-5 is done unless REM-6 is blocked",
+        "REM-5 is in review",
+        "REM-5 is not done",
+        "REM-5 isn't done",
+        "REM-5 is started",
+        "REM-5 is done and 3 tasks finished",
+        "REM-5 is done by tomorrow",
+        "REM-5",
+        "the audit tickets are done",
+        "REM-5 is done (mostly)",
+    ):
+        assert not stops.all_done_condition(condition), condition
+
+
+def test_an_open_named_ticket_is_not_met_in_code_and_all_done_is_left_to_the_model():
+    def found(*statuses: str) -> dict[str, Any]:
+        return {
+            "named_tickets": [
+                {"key": f"REM-{n}", "status": s} for n, s in enumerate(statuses, start=5)
+            ]
+        }
+
+    answer = stops.open_named_tickets("REM-5 and REM-6 are done", found("done", "in_progress"))
+    assert answer is not None and answer.met is False
+    assert answer.evidence == "Not met: REM-6 is In progress."
+    answer = stops.open_named_tickets(
+        "REM-5 to REM-10 are done",
+        {
+            "named_tickets": [
+                {"key": "REM-5", "status": "todo"},
+                {"key": "REM-6", "status": "cancelled"},
+                {"key": "REM-7", "status": "not on the board"},
+                {"key": "REM-8", "status": "blocked"},
+                {"key": "REM-9", "status": "backlog"},
+                {"key": "REM-10", "status": "done"},
+            ]
+        },
+    )
+    assert answer is not None and answer.evidence == (
+        "Not met: REM-5 is To do, REM-6 is Cancelled, REM-7 is not on the board"
+        " and 2 more are still open."
+    )
+    # Code never answers "met": with every named ticket done, the model judges.
+    assert stops.open_named_tickets("REM-5 and REM-6 are done", found("done", "done")) is None
+    # Other wording always goes to the model, even with a named ticket open.
+    for condition in ("REM-5 or REM-6 is done", "REM-5 is in review", "either REM-5 is done"):
+        assert stops.open_named_tickets(condition, found("todo", "todo")) is None
+
+
 def test_latest_times_follow_the_window_rules():
     clock = datetime(2026, 10, 30, 12, tzinfo=UTC)
     # 1:30 AM on 1 Nov 2026 happens twice in New York: asked about, never guessed.
@@ -350,9 +412,11 @@ def test_condition_met_stops_self_work_once_with_evidence_before_the_latest_time
     alpha = key(home, "Alpha")
     start_session(home, clock, model, f"{alpha} is done", no_later_than={"at": clock.at(hours=6)})
     # A new condition is checked once straight away: not met, and nothing waits on it.
+    # Alpha is still open, so code answers without asking the model.
     step(home)
     assert stop_view(home)["judgment"]["met"] is False
-    assert len(model.checks) == 1 and model.checks[0]["named_tickets"][0]["key"] == alpha
+    assert stop_view(home)["judgment"]["evidence"] == f"Not met: {alpha} is To do."
+    assert model.checks == []
     clock.to(minutes=16)
     wait_for(lambda: not step(home) and not stop_view(home)["active"], 10)
     view = home.self_work.view()
@@ -367,15 +431,70 @@ def test_condition_met_stops_self_work_once_with_evidence_before_the_latest_time
     (report,) = reports(home)
     assert report["self_work_report"]["ended_by"] == "done_when"
     assert report["self_work_report"]["stop"]["met"] is True
-    assert "its stop condition was met" in report["body"]
-    assert f"Stop condition met: “{alpha} is done”. Evidence: {alpha} are done." in report["body"]
-    # One check for the new condition, one for the finished task: no more.
-    assert len(model.checks) == 2
+    assert "- Ended: Its stop condition was met" in report["body"]
+    assert f"- Stop condition: Met: “{alpha} is done”" in report["body"]
+    # Rem's evidence stays in the stop's own record, not in the report's numbers.
+    assert "Evidence" not in report["body"]
+    # The model was asked once, when Alpha was done, and saw it in the records.
+    assert len(model.checks) == 1 and model.checks[0]["named_tickets"][0] == {
+        "key": alpha,
+        "title": "Alpha",
+        "status": "done",
+    }
     # The latest time passing later stops nothing again and posts no second report.
     clock.to(hours=30)
     step(home)
     step(home)
-    assert len(reports(home)) == 1 and len(model.checks) == 2
+    assert len(reports(home)) == 1 and len(model.checks) == 1
+
+
+def test_named_tickets_still_open_are_never_sent_to_the_model(board):
+    """A session like 22 to 23 Nov's, which asked Opus 163 times while REM-249 and 250 were open.
+
+    Three tasks finish, each followed by a check, plus the check of the new condition. Only
+    the last one, with both named tickets Done, needs the model.
+    """
+    home, _, project = board
+    git_ready(project)
+    clock = Clock(home)
+    model = Model(home, done_judge)
+    add(home, "Gamma", status="todo", priority="high")
+    add(home, "Alpha", status="todo", priority="medium")
+    add(home, "Beta", status="todo", priority="low")
+    alpha, beta = key(home, "Alpha"), key(home, "Beta")
+    start_session(home, clock, model, f"{alpha} and {beta} are done")
+    step(home)
+    clock.to(minutes=16)
+    evidence: list[str] = []
+
+    def stopped() -> bool:
+        step(home)
+        shown = stop_view(home)
+        judgment = shown["judgment"] or (shown["last"] or {}).get("judgment") or {}
+        if judgment.get("evidence") and judgment["evidence"] not in evidence:
+            evidence.append(judgment["evidence"])
+        return not shown["active"]
+
+    wait_for(stopped, 15)
+    last = stop_view(home)["last"]
+    assert last["stopped_by"] == "done_when" and last["judgment"]["met"] is True
+    assert [t["status"] for t in model.checks[0]["named_tickets"]] == ["done", "done"]
+    # Code answered every check while one was open; the model only the final one.
+    assert len(model.checks) == 1
+    assert evidence[0].startswith("Not met: ") and len(evidence) >= 2
+    assert evidence[-1] == f"{alpha}, {beta} are done."
+
+
+def test_a_condition_met_some_other_way_is_always_judged_by_the_model(board):
+    home, _, _ = board
+    clock = Clock(home)
+    model = Model(home)
+    add(home, "Alpha", status="todo", priority="high")
+    alpha = key(home, "Alpha")
+    start_session(home, clock, model, f"{alpha} is done or the release is published")
+    step(home)
+    assert len(model.checks) == 1
+    assert stop_view(home)["judgment"]["evidence"] == "Not yet."
 
 
 def test_condition_not_met_keeps_working_and_checks_once_per_finished_task(board):
@@ -436,7 +555,7 @@ def test_a_failed_or_unsupported_judgment_never_stops_self_work(board):
         raise ValueError("provider down")
 
     model = Model(home, outage)
-    start_session(home, clock, model, "REM-1 is done")
+    start_session(home, clock, model, "the release is published")
     step(home)
     assert calls and stop_view(home)["judge_failed"] is True
     assert home.self_work.view()["settings"]["enabled"] is True
@@ -477,8 +596,9 @@ def test_the_latest_time_stops_self_work_when_the_condition_never_comes(board):
     assert view["stop"]["last"]["stopped_by"] == "no_later_than"
     (report,) = reports(home)
     assert report["self_work_report"]["ended_by"] == "no_later_than"
-    assert "it reached the latest stop time you set" in report["body"]
-    assert "Stop condition not met yet: “REM-99 is done”" in report["body"]
+    assert "- Ended: It reached the latest stop time you set" in report["body"]
+    assert "- Stop condition: Not met: “REM-99 is done”" in report["body"]
+    assert "- Latest stop time: " in report["body"]
     step(home)
     assert len(reports(home)) == 1
 
@@ -507,7 +627,9 @@ def test_the_stop_and_its_latest_time_survive_a_restart(board):
     home, _, _ = board
     clock = Clock(home)
     model = Model(home)
-    start_session(home, clock, model, "REM-7 is done", no_later_than={"at": clock.at(minutes=40)})
+    start_session(
+        home, clock, model, "the release is published", no_later_than={"at": clock.at(minutes=40)}
+    )
     # A check that was running when Raticode quit doesn't block the next one.
     with home.store.connect() as db:
         stored = stops.read(db)
@@ -560,7 +682,8 @@ def test_settings_edit_and_clear_the_stop(board):
     assert view["stop"]["condition"] == "" and view["stop"]["no_later_than"]
     view = home.self_work.change_stop({"no_later_than": None})
     assert view["stop"]["active"] is False
-    assert model.checks  # the check ran on the first condition
+    # REM-1 isn't on the board, so code answered the first condition without the model.
+    assert model.checks == []
 
 
 def test_turning_self_work_off_keeps_the_stop_as_the_last_one(board):

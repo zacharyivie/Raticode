@@ -27,7 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -81,8 +81,9 @@ SLICE_IO_WEIGHT = 50
 SLICE_MEMORY_HIGH = "75%"
 SLICE_MEMORY_MAX = "85%"
 SLICE_SWAP_MAX = "40%"
-# Each queued test, build or browser run gets a scope of its own. Raticode stops
-# it when its memory plus swap passes this share of RAM, so a runaway command
+# Each queued test, build or browser run gets a scope of its own, or, where systemd
+# can't be asked for one (inside a sandbox), is measured by its process tree. Raticode
+# stops it when its memory plus swap passes this share of RAM, so a runaway command
 # fails alone with a clear message while the agent that started it keeps going.
 # Raticode stops it itself rather than leaving it to the kernel: a kernel kill
 # makes the desktop show a "system is low on memory" warning that isn't true.
@@ -376,6 +377,24 @@ def _mac_vm_stat() -> str | None:
 
 def _windows_memory_status() -> tuple[int, int] | None:
     """Windows memory load (0-100% in use) and available bytes, from GlobalMemoryStatusEx."""
+    status = _windows_global_memory()
+    return (status[0], status[1]) if status is not None else None
+
+
+def _windows_commit_share() -> float | None:
+    """How much of Windows' commit limit (memory plus page file) is promised, from 0 to 1.
+
+    Windows has no swap partition to fill; near its commit limit it can't hand out
+    memory at all. So this stands in for how full swap is.
+    """
+    status = _windows_global_memory()
+    if status is None or status[2] <= 0:
+        return None
+    return max(0.0, min(1.0, 1 - status[3] / status[2]))
+
+
+def _windows_global_memory() -> tuple[int, int, int, int] | None:
+    """Memory load, available bytes, commit limit and commit still available, in bytes."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -397,7 +416,12 @@ def _windows_memory_status() -> tuple[int, int] | None:
         status.dwLength = ctypes.sizeof(MemoryStatusEx)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
             return None
-        return int(status.dwMemoryLoad), int(status.ullAvailPhys)
+        return (
+            int(status.dwMemoryLoad),
+            int(status.ullAvailPhys),
+            int(status.ullTotalPageFile),
+            int(status.ullAvailPageFile),
+        )
     except Exception:  # noqa: BLE001 - any failure means no reading
         return None
 
@@ -876,13 +900,72 @@ def turn_environment(
     return env
 
 
-def path_with_wrappers_first(env: dict[str, str], current_path: str) -> str:
-    """Keep the wrapper directory ahead of folders added for a provider binary."""
-    bin_dir = env.get(BIN_ENV)
-    entries = [entry for entry in current_path.split(os.pathsep) if entry]
-    if not bin_dir:
+def slice_environment() -> dict[str, str]:
+    """What puts a process Raticode starts outside a Rem turn into its slice.
+
+    Workflow agent and command steps, Rem's one-shot provider calls, chat compaction,
+    project checks and the read-web-page browser start this way. Without it they ran in
+    the backend's own cgroup, such as the terminal tab the app started from, where no
+    memory or swap limit applies and leftovers are never reclaimed, as sandboxed Claude
+    Code turns did before 31af88d9. ``scoped_command`` reads the setting. Empty without
+    the slice, and inside a sandbox, where systemd can't be reached.
+    """
+    if os.environ.get(SANDBOX_ENV) or not systemd_slice_ready():
+        return {}
+    return {SLICE_ENV: SLICE}
+
+
+# What ``systemd-run --user`` needs to find the user bus. Without both it fails with
+# "$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined" before starting anything.
+BUS_ENV = ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+
+
+def scoped_launch(
+    command: list[str], env: dict[str, str], *, env_program: str = "/usr/bin/env"
+) -> tuple[list[str], dict[str, str]]:
+    """``command`` in Raticode's slice for a child that runs with only ``env``.
+
+    Returns the argv and the environment to start it with. For a child kept to a short
+    list of variables, such as a workflow MCP-tool server: ``systemd-run`` gets the
+    backend's bus variables as well, and ``env -u`` drops them again before the command
+    starts, so it sees ``env`` and nothing more. Only names go on the command line, never
+    values. Without the slice, or with no bus variable to give, nothing changes.
+    """
+    added = {
+        name: os.environ[name] for name in BUS_ENV if not env.get(name) and os.environ.get(name)
+    }
+    launch_env = {**env, **added}
+    if not any(launch_env.get(name) for name in BUS_ENV):
+        return command, env
+    scoped = scoped_command(command, {**launch_env, **slice_environment()})
+    if scoped == command:
+        return command, env
+    if not added:
+        return scoped, launch_env
+    unset = [part for name in added for part in ("-u", name)]
+    return [*scope_prefix(), env_program, *unset, *command], launch_env
+
+
+def path_with_wrappers_first(env: Mapping[str, str], current_path: str) -> str:
+    """Keep the wrapper directories ahead of folders added for a provider binary.
+
+    Command slots' wrappers come first, then a worktree turn's git wrapper
+    (``git_quarantine``), which a provider's folder holding its own git would hide.
+    Any other turn's git wrapper, such as that of the turn this one runs inside, leaves
+    the path, so this turn's git has exactly one wrapper in front of it.
+    """
+    from gofer.utils.git_quarantine import WRAPPER_ENV, is_wrapper_folder
+
+    wrapper = env.get(WRAPPER_ENV)
+    first = list(dict.fromkeys(folder for folder in (env.get(BIN_ENV), wrapper) if folder))
+    if not first:
         return current_path
-    return os.pathsep.join([bin_dir, *(entry for entry in entries if entry != bin_dir)])
+    entries = [
+        entry
+        for entry in current_path.split(os.pathsep)
+        if entry and entry not in first and not (wrapper and is_wrapper_folder(entry))
+    ]
+    return os.pathsep.join([*first, *entries])
 
 
 def scoped_command(command: list[str], env: dict[str, str] | None) -> list[str]:
@@ -891,10 +974,14 @@ def scoped_command(command: list[str], env: dict[str, str] | None) -> list[str]:
     A command that can't reach the user's systemd bus, such as one started inside a
     sandboxed turn, runs unchanged: ``systemd-run`` would fail before it started. It
     still runs inside the provider's own scope in the slice, so the slice's limits apply.
+
+    Only this process's own sandbox counts. The sandbox setting in ``env`` is for the
+    child, and the backend starting a sandboxed turn can still give it a scope; without
+    one, the turn and the files it writes in RAM-backed /tmp escape the slice's limits.
     """
     if not command or not env or env.get(SLICE_ENV) != SLICE or command[0] == "systemd-run":
         return command
-    if env.get(SANDBOX_ENV) or not _user_bus_reachable(user_bus_socket(env)):
+    if os.environ.get(SANDBOX_ENV) or not _user_bus_reachable(user_bus_socket(env)):
         return command
     return [*scope_prefix(), *command]
 
@@ -915,9 +1002,30 @@ def user_bus_socket(env: dict[str, str]) -> str:
     return f"{runtime}/bus"
 
 
+def inside_own_process_namespace(proc_root: Path = Path("/proc")) -> bool:
+    """True inside a sandbox or container this account started.
+
+    There process 1 is the sandbox's own starter, so /proc shows only part of the
+    computer. Outside one, process 1 is the system's and belongs to root.
+    """
+    uid = os.getuid()
+    try:
+        return uid != 0 and (proc_root / "1").stat().st_uid == uid
+    except OSError:
+        return True
+
+
 @functools.cache
 def _user_bus_reachable(path: str) -> bool:
-    """Whether this process can connect to the user bus; checked once per socket."""
+    """Whether this process can ask systemd on the user bus for a scope; checked once.
+
+    Inside a process namespace of its own, such as the one Raticode's credential mask
+    starts unsandboxed provider CLIs in, the socket still connects, but systemd-run
+    then fails with "Failed to connect to user scope bus via local transport: No data
+    available" before the command starts.
+    """
+    if sys.platform.startswith("linux") and inside_own_process_namespace():
+        return False
     family = getattr(socket, "AF_UNIX", None)
     if family is None:
         return False
@@ -1072,6 +1180,31 @@ def swap_blocked() -> str | None:
     used = swap_used_share()
     if used is not None and used >= SWAP_USED_LIMIT:
         return f"swap is {used:.0%} full"
+    return memory_strain()
+
+
+def memory_strain(*, critical: bool = False) -> str | None:
+    """Why macOS or Windows is short of memory where Linux would read swap, if it is.
+
+    /proc/meminfo, and so ``swap_used_share``, exists only on Linux. macOS grows swap
+    files as it needs them, so how full they are says little; its own memory pressure
+    level does: new work waits at its warning level, and at its critical level the
+    computer counts as close to running out. Windows waits while ``SWAP_USED_LIMIT``
+    of its commit limit is promised and is close to running out at
+    ``CRITICAL_SWAP_USED``.
+    """
+    if sys.platform == "darwin":
+        level = _mac_memory_pressure()
+        if level is not None and level >= MAC_PRESSURE_LEVELS[4]:
+            return "macOS reports critical memory pressure"
+        if not critical and level is not None and level >= MAC_PRESSURE_LEVELS[2]:
+            return "macOS reports memory pressure"
+        return None
+    if sys.platform == "win32":
+        share = _windows_commit_share()
+        limit = CRITICAL_SWAP_USED if critical else SWAP_USED_LIMIT
+        if share is not None and share >= limit:
+            return f"{share:.0%} of the memory and page file Windows can promise is in use"
     return None
 
 
@@ -1256,17 +1389,16 @@ def run(kind: str, argv: list[str]) -> int:
                 os.nice(5)
         # A sandboxed command can't ask systemd for a scope of its own, and nothing can
         # while the user bus is out of reach (systemd-run would fail before the command
-        # starts). It still runs inside the provider's scope in the slice, which has its
-        # own limits.
-        limit = (
-            command_memory_limit()
-            if env.get(SLICE_ENV) == SLICE
+        # starts). It then runs inside the provider's scope in the slice, and Raticode
+        # measures the command's own processes instead, so the same limit holds.
+        limit = command_memory_limit() if env.get(SLICE_ENV) == SLICE else None
+        scoped = (
+            limit is not None
             and not env.get(SANDBOX_ENV)
             and _user_bus_reachable(user_bus_socket(env))
-            else None
         )
         try:
-            return _run_child(argv, env, limit=limit, notify=notify)
+            return _run_child(argv, env, limit=limit, scoped=scoped, notify=notify)
         finally:
             if lease is not None:
                 lease.release()
@@ -1320,6 +1452,74 @@ def cgroup_usage(cgroup: Path) -> int | None:
         except (OSError, ValueError):
             return None
     return total
+
+
+def process_tree(pid: int, proc_root: Path = Path("/proc")) -> list[int]:
+    """``pid`` and every process below it that /proc shows, parents first."""
+    children: dict[int, list[int]] = {}
+    try:
+        entries = [entry.name for entry in os.scandir(proc_root) if entry.name.isdigit()]
+    except OSError:
+        return []
+    for name in entries:
+        try:
+            text = (proc_root / name / "stat").read_text(encoding="utf-8", errors="replace")
+            parent = int(text.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(parent, []).append(int(name))
+    if str(pid) not in entries:
+        return []
+    found = [pid]
+    seen = {pid}
+    for current in found:
+        for child in children.get(current, ()):
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+    return found
+
+
+def _process_memory(pid: int, proc_root: Path) -> int | None:
+    """One process's share of memory plus swap, in bytes.
+
+    Proportional sizes (Pss, SwapPss) split pages that forked workers or browser
+    processes share, so a tree of them isn't counted several times over.
+    """
+    fields = {"Pss": 0, "SwapPss": 0}
+    try:
+        text = (proc_root / str(pid) / "smaps_rollup").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        fields = {"VmRSS": 0, "VmSwap": 0}
+        try:
+            text = (proc_root / str(pid) / "status").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return None
+    found = False
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        if name in fields:
+            with contextlib.suppress(ValueError, IndexError):
+                fields[name] = int(rest.split()[0]) * 1024
+                found = True
+    return sum(fields.values()) if found else None
+
+
+def process_tree_usage(pid: int, proc_root: Path = Path("/proc")) -> int | None:
+    """Memory plus swap of ``pid`` and its descendants, or None once it is gone."""
+    sizes = [_process_memory(each, proc_root) for each in process_tree(pid, proc_root)]
+    known = [size for size in sizes if size is not None]
+    return sum(known) if known else None
+
+
+def signal_process_tree(pid: int, signum: int, proc_root: Path = Path("/proc")) -> int:
+    """Send ``signum`` to ``pid`` and its descendants; return how many got it."""
+    sent = 0
+    for each in process_tree(pid, proc_root):
+        with contextlib.suppress(OSError):
+            os.kill(each, signum)
+            sent += 1
+    return sent
 
 
 def signal_cgroup(cgroup: Path, signum: int) -> int:
@@ -1395,11 +1595,19 @@ def _run_child(
     env: dict[str, str],
     *,
     limit: int | None = None,
+    scoped: bool = True,
     notify: Callable[[str], None] | None = None,
     watch_seconds: float = COMMAND_WATCH_SECONDS,
+    proc_root: Path = Path("/proc"),
 ) -> int:
-    unit = f"raticode-cmd-{os.getpid()}-{time.monotonic_ns()}.scope" if limit else ""
-    command = command_scope(argv, unit.removesuffix(".scope"), limit) if limit else argv
+    """Run ``argv``; past ``limit`` bytes of memory plus swap, stop it.
+
+    With ``scoped`` the command gets a systemd scope of its own, which is measured and
+    stopped as one. Without, its process tree is measured through ``proc_root``.
+    """
+    use_scope = bool(limit) and scoped
+    unit = f"raticode-cmd-{os.getpid()}-{time.monotonic_ns()}.scope" if use_scope else ""
+    command = command_scope(argv, unit.removesuffix(".scope"), limit or 0) if use_scope else argv
     try:
         child = subprocess.Popen(command, env=env)
     except OSError as exc:
@@ -1416,16 +1624,24 @@ def _run_child(
         done = threading.Event()
         state: dict[str, Path | None] = {"cgroup": None}
 
-        def usage() -> int | None:
+        def scope_usage() -> int | None:
             if state["cgroup"] is None:
                 state["cgroup"] = _scope_cgroup(child.pid, unit)
             cgroup = state["cgroup"]
             return cgroup_usage(cgroup) if cgroup is not None else None
 
-        def stop(signum: int) -> int:
+        def scope_stop(signum: int) -> int:
             cgroup = state["cgroup"]
             return signal_cgroup(cgroup, signum) if cgroup is not None else 0
 
+        def tree_usage() -> int | None:
+            return process_tree_usage(child.pid, proc_root)
+
+        def tree_stop(signum: int) -> int:
+            return signal_process_tree(child.pid, signum, proc_root)
+
+        usage = scope_usage if use_scope else tree_usage
+        stop = scope_stop if use_scope else tree_stop
         watch = CommandWatch(
             usage,
             stop,
@@ -1475,12 +1691,18 @@ def slice_cgroup(proc_self: Path = Path("/proc/self/cgroup")) -> Path | None:
     return None
 
 
-def _orphaned(pid: int, proc_root: Path) -> bool:
-    """Whether a process's parent is the service manager, so whatever started it has exited."""
+def _parent(pid: int, proc_root: Path) -> int | None:
     try:
         stat = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
-        parent = int(stat.rsplit(")", 1)[1].split()[1])
+        return int(stat.rsplit(")", 1)[1].split()[1])
     except (OSError, ValueError, IndexError):
+        return None
+
+
+def _orphaned(pid: int, proc_root: Path) -> bool:
+    """Whether a process's parent is the service manager, so whatever started it has exited."""
+    parent = _parent(pid, proc_root)
+    if parent is None:
         return False
     if parent <= 1:
         return True
@@ -1493,9 +1715,10 @@ def _orphaned(pid: int, proc_root: Path) -> bool:
 def slice_scopes(cgroup: Path, proc_root: Path = Path("/proc")) -> list[ScopeUsage]:
     """Every scope in the slice, with its memory plus swap.
 
-    A scope is left over when all its processes belong to the service manager:
-    the provider or command that started them has exited, and what remains are
-    daemons such as Gradle, Kotlin, adb or a browser an agent left running.
+    A scope is left over when the provider or command that started it has exited and
+    what remains are daemons such as Gradle, Kotlin, adb or a browser an agent left
+    running: every process whose parent is outside the scope belongs to the service
+    manager. Their own children, such as a browser's tabs, don't count.
     """
     scopes = []
     try:
@@ -1512,7 +1735,9 @@ def slice_scopes(cgroup: Path, proc_root: Path = Path("/proc")) -> list[ScopeUsa
         used = cgroup_usage(entry)
         if not pids or used is None:
             continue
-        leftover = all(_orphaned(pid, proc_root) for pid in pids)
+        inside = set(pids)
+        tops = [pid for pid in pids if _parent(pid, proc_root) not in inside]
+        leftover = bool(tops) and all(_orphaned(pid, proc_root) for pid in tops)
         scopes.append(ScopeUsage(entry.name, used, leftover))
     return scopes
 
@@ -1531,7 +1756,7 @@ def memory_critical(
         return f"only {_gb(available)} of memory is free"
     if swap is not None and swap >= CRITICAL_SWAP_USED:
         return f"swap is {swap:.0%} full"
-    return None
+    return memory_strain(critical=True)
 
 
 def _stop_unit(name: str) -> bool:

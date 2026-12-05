@@ -3007,7 +3007,7 @@ function WorkflowNode({
           <h3 className="truncate text-sm font-semibold leading-5">{node.label}</h3>
           {autoStart ? (
             <span
-              className="flex shrink-0 items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 text-[9px] font-semibold uppercase leading-3 text-emerald-800"
+              className="flex shrink-0 items-center gap-0.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 text-[10px] font-semibold uppercase leading-3 text-emerald-800"
               title="Runs when the workflow starts because it has no needs"
             >
               <Play size={8} aria-hidden="true" />
@@ -3026,7 +3026,7 @@ function WorkflowNode({
         <span className={`relative grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white ${style.accent}`}>
           <Icon size={16} />
           {extension ? (
-            <span className="absolute -bottom-1 -right-1 rounded bg-white px-1 text-[8px] font-bold leading-3 text-slate-700 shadow-sm">
+            <span className="absolute -bottom-1 -right-1 rounded bg-white px-1 text-[10px] font-bold leading-3 text-slate-700 shadow-sm">
               {extension.slice(0, 4)}
             </span>
           ) : null}
@@ -3034,7 +3034,7 @@ function WorkflowNode({
         <span className={`rounded-md border px-2 py-1 text-[11px] font-medium ${style.chip}`}>
           {node.rattish?.type || node.type}
         </span>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex min-w-0 items-center gap-2">
           {hasError || hasWarning ? (
             <AlertCircle
               className={hasError ? "text-red-600" : "text-amber-600"}
@@ -3203,7 +3203,7 @@ export function NodeRenameDialog({ initialLabel, onCancel, onRename }) {
             Cancel
           </button>
           <button
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
             disabled={!label.trim()}
             title="Confirm node rename"
             type="submit"
@@ -3256,7 +3256,7 @@ function NodeStatusBadge({ status }) {
   if (["running", "started", "retried"].includes(status)) {
     return (
       <span
-        className="flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-blue-700 dark:border-sky-700/70 dark:bg-sky-950/70 dark:text-sky-200"
+        className="flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-blue-700 dark:border-sky-700/70 dark:bg-sky-950/70 dark:text-sky-200"
         title={status}
       >
         <Loader2 size={10} className="animate-spin text-blue-600 dark:text-sky-300" />
@@ -3268,7 +3268,7 @@ function NodeStatusBadge({ status }) {
   if (status === "queued") {
     return (
       <span
-        className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-blue-700 dark:border-sky-700/70 dark:bg-sky-950/70 dark:text-sky-200"
+        className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-blue-700 dark:border-sky-700/70 dark:bg-sky-950/70 dark:text-sky-200"
         title="queued"
       >
         queued
@@ -3289,7 +3289,7 @@ function NodeStatusBadge({ status }) {
 
   const label = status === "allowed_failure" ? "allowed failure" : status;
   return (
-    <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase ${className}`} title={label}>
+    <span className={`rounded border px-1.5 py-0.5 text-center text-[10px] font-semibold uppercase leading-3 ${className}`} title={label}>
       {label}
     </span>
   );

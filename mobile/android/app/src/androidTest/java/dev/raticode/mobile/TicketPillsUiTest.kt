@@ -41,9 +41,9 @@ class TicketPillsUiTest {
     }
 
     private val now = OffsetDateTime.now()
-    private val fix = RemTicket("t5", "REM-5", "Fix the sync conflict on reconnect", "in_progress", "rem", "")
-    private val idea = RemTicket("t12", "REM-12", "Voice shortcuts", "backlog", "rem", "", proposed = true)
-    private fun ref(ticket: RemTicket, role: String) = RemTicketRef(ticket.ticketId, ticket.key, ticket.title, "rem", "", role)
+    private val fix = RemTicket("t5", "REM-5", "Fix the sync conflict on reconnect", "in_progress")
+    private val idea = RemTicket("t12", "REM-12", "Voice shortcuts", "backlog", proposed = true)
+    private fun ref(ticket: RemTicket, role: String) = RemTicketRef(ticket.ticketId, ticket.key, ticket.title, role)
     private fun card(id: String, title: String, kind: String, tickets: List<RemTicketRef>) =
         RemMessage("queued-$id", "rem", "Started $title while you were away.", now.minusMinutes(1).toString(),
             RemWork("task-$id", "run-$id", "thread-$id", title, tickets = tickets, selfWork = kind), "", selfWork = RemSelfWork(kind, "pass-1"))
@@ -54,10 +54,10 @@ class TicketPillsUiTest {
             now.minusMinutes(2).toString(), null, ""),
         card("a", "Fix the sync conflict on reconnect", "ticket", listOf(ref(fix, "worked"))),
         card("b", "Research new features for project", "research",
-            listOf(ref(idea, "created"), RemTicketRef("t13", "REM-13", "Offline mode", "rem", "", "created"))),
+            listOf(ref(idea, "created"), RemTicketRef("t13", "REM-13", "Offline mode", "created"))),
     ), emptyList(), tickets = mapOf("REM-5" to fix, "REM-12" to idea))
 
-    @Test fun ticketPillsOpenTheirTicketAndSelfWorkCardsAreGrouped() {
+    @Test fun ticketPillsOpenTheirTicketAndSelfWorkCardsAreEachTheirOwnMessage() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
         InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
@@ -78,9 +78,8 @@ class TicketPillsUiTest {
         pill.assertExists().assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
         // Other key-shaped text and code stay as written.
         compose.onNodeWithText("REM-404 isn't a ticket", substring = true).assertExists()
-        // Self-work's two cards are one message under one line, each listing its tickets.
-        compose.onNodeWithTag("remSelfWorkBatch").assertExists()
-        compose.onNodeWithText("Started 2 things while you were away: 1 ticket and 1 research run.").assertExists()
+        // Self-work's two cards are each their own message, each listing its tickets.
+        compose.onAllNodesWithText("Started 2 things while you were away", substring = true).assertCountEquals(0)
         compose.onAllNodesWithContentDescription("Ticket REM-5: Fix the sync conflict on reconnect (In progress). Worked on by this task", useUnmergedTree = true)
             .assertCountEquals(1)
         compose.onNodeWithContentDescription("Ticket REM-12: Voice shortcuts (Backlog, waiting for your approval). Created by this task", useUnmergedTree = true)
@@ -113,8 +112,8 @@ class TicketPillsUiTest {
      * with its title was wider than the column and drew over the next one. Checked at normal and large font sizes.
      */
     @Test fun ticketKeysInATableStayInTheirColumnOnANarrowPhone() {
-        val read = RemTicket("t137", "REM-137", "Read web page can render JavaScript pages", "done", "rem", "")
-        val usage = RemTicket("t139", "REM-139", "Usage history stays fast as the ledger grows", "done", "rem", "")
+        val read = RemTicket("t137", "REM-137", "Read web page can render JavaScript pages", "done")
+        val usage = RemTicket("t139", "REM-139", "Usage history stays fast as the ledger grows", "done")
         val tickets = mapOf(read.key to read, usage.key to usage)
         val markdown = listOf(
             "Landed REM-137 and REM-139.",

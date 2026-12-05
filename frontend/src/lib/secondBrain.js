@@ -34,6 +34,8 @@ export const EMPTY_FILTERS = Object.freeze({
 
 const FIELD_ALIASES = { type: "types", tag: "tags", author: "authors", domain: "domains", project: "projects", folder: "folder", in: "collection", state: "reading", origin: "origins", brain: "brains", modified: "date", added: "date", published: "date", captured: "date", generated: "date" };
 export const QUERY_FIELDS = Object.keys(FIELD_ALIASES);
+// Own keys only, so constructor: or toString: is never a field.
+const fieldKey = name => Object.hasOwn(FIELD_ALIASES, name.toLowerCase()) ? FIELD_ALIASES[name.toLowerCase()] : undefined;
 const label = (pairs, id) => pairs.find(([value]) => value === id)?.[1] || id;
 export const typeLabel = id => label(DOCUMENT_TYPES, id);
 export const dateFieldLabel = id => label(DATE_FIELDS, id);
@@ -106,8 +108,31 @@ export function parseDateBound(value, end = false) {
   return end ? `${year}-12-31` : `${year}-01-01`;
 }
 
+// One added, dropped, changed or swapped letter turns typed into field.
+function oneEditApart(typed, field) {
+  if (typed === field) return true;
+  if (Math.abs(typed.length - field.length) > 1) return false;
+  if (typed.length === field.length) {
+    const diffs = [...typed].flatMap((letter, index) => letter === field[index] ? [] : [index]);
+    return diffs.length === 1 || (diffs.length === 2 && diffs[1] === diffs[0] + 1 && typed[diffs[0]] === field[diffs[1]] && typed[diffs[1]] === field[diffs[0]]);
+  }
+  const [short, long] = typed.length < field.length ? [typed, field] : [field, typed];
+  return [...long].some((_, index) => long.slice(0, index) + long.slice(index + 1) === short);
+}
+
+// Whether name:value looks like a search field with a typo, such as tpye: or tags:. Any
+// other unknown name: is plain text: a web address or file:// path, a Windows drive, a
+// log's Error: or gofer:open-media-preview. A value starting with a slash is a path or
+// address. The two-letter in: matches only exactly, so is:, id: and inn: stay words.
+function misspeltField(name, value = "") {
+  if (/^[/\\]/.test(value)) return false;
+  const typed = name.toLowerCase();
+  return typed.length >= 3 && QUERY_FIELDS.some(field => field.length >= 3 && oneEditApart(typed, field));
+}
+
 // Text syntax: words, "phrases", -exclusions, OR, and field:value clauses.
 // Invalid clauses are reported with their position and are never silently dropped.
+// An unknown name: is part of a plain word unless it looks like a misspelt field.
 // parse_query in src/gofer/ui/brain_queries.py mirrors this for Rem's search; both run
 // tests/fixtures/brain-query-syntax.json.
 export function parseQuery(text = "") {
@@ -116,13 +141,15 @@ export function parseQuery(text = "") {
   const pattern = /(-?)(?:([a-z]+):)?(?:"([^"]*)("?)|(\S+))/gi;
   let match;
   while ((match = pattern.exec(source))) {
-    const [raw, negated, field, quoted, closed, bare] = match;
+    let [raw, negated, field, quoted, closed, bare] = match;
     const start = match.index, end = start + raw.length;
-    const value = quoted !== undefined ? quoted : bare;
+    let value = quoted !== undefined ? quoted : bare;
     if (quoted !== undefined && !closed) { result.errors.push({ start, end, text: raw, message: "Close the quotation mark to search for this phrase." }); continue; }
+    // Not a field: the whole token is a word, such as file:///a/main.js:14:60.
+    if (field && !fieldKey(field) && !misspeltField(field, value || "")) [field, quoted, value] = [undefined, undefined, raw.slice(negated.length)];
     if (!field && !negated && bare === "OR") { result.any = true; continue; }
     if (field) {
-      const key = FIELD_ALIASES[field.toLowerCase()];
+      const key = fieldKey(field);
       if (!key) { result.errors.push({ start, end, text: raw, message: `“${field}:” is not a search field. Use one of ${QUERY_FIELDS.map(name => `${name}:`).join(", ")}` }); continue; }
       if (negated) { result.errors.push({ start, end, text: raw, message: `“-${field}:” can't exclude a field. Remove the minus sign.` }); continue; }
       if (!value) { result.errors.push({ start, end, text: raw, message: `Add a value after “${field}:”.` }); continue; }
@@ -380,14 +407,6 @@ export function describeQuery({ text = "", filters = EMPTY_FILTERS, mode = "exac
   if (filters.includeGenerated === false) parts.push("excluding generated reports and summaries");
   if (filters.leftOut) parts.push("left out of search");
   return parts.length ? `Documents in ${scope} where ${parts.join(", and ")}.` : `All documents in ${scope}.`;
-}
-
-export function formatBytes(bytes) {
-  if (!Number.isFinite(bytes)) return "Unknown size";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes, unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
 // How the library dates things: "Nov 3" ("Nov 3, 2025" in another year), "Unknown" for no

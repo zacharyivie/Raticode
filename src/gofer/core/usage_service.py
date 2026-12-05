@@ -338,7 +338,7 @@ async def refresh_usage(
             # A retry time belongs only to the attempt that produced it.
             row = {k: v for k, v in row.items() if k not in {"retry_at", "rate_limited"}}
             row = {**row, **retry, **identity}
-            with usage_db(data_dir) as db:
+            with usage_db(data_dir, write=True) as db:
                 db.execute(
                     "INSERT OR REPLACE INTO usage_snapshots VALUES (?, ?, ?)",
                     (identity["id"], json.dumps(row), now_iso()),

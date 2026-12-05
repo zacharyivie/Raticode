@@ -24,7 +24,7 @@ from gofer.core.usage_service import stored_windows, window_used_percent
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
 from gofer.ui.rem_home import RemHome
-from gofer.ui.rem_kanban import KanbanRefused, organization_ticket_usage
+from gofer.ui.rem_kanban import KanbanRefused
 from tests.unit.test_rem_kanban import (
     BASE,
     Fake,
@@ -38,7 +38,6 @@ from tests.unit.test_rem_kanban import (
     wait_for,
 )
 from tests.unit.test_rem_kanban import board as board
-from tests.unit.test_rem_kanban import org as org
 
 # The ledger ------------------------------------------------------------------------
 
@@ -85,9 +84,7 @@ def test_an_older_ledger_gains_the_run_and_thread_columns(tmp_path: Path):
     assert rows == {"old": None, "new": "r"}
 
 
-def test_scope_comes_from_the_organization_run_or_rem_task():
-    org = {"organizationRun": {"parentRunId": "turn-7"}, "chatThreadId": "organization:x"}
-    assert usage_scope(org) == {"run_id": "turn-7", "thread_id": "organization:x"}
+def test_scope_comes_from_the_rem_task():
     rem = {"remManagedTask": {"runId": "run-3"}, "chatThreadId": "thread-3"}
     assert usage_scope(rem, "thread-3-review") == {"run_id": "run-3", "thread_id": "thread-3"}
     assert usage_scope(None, "chat-9") == {"run_id": None, "thread_id": "chat-9"}
@@ -149,56 +146,6 @@ def test_run_totals_say_which_calls_were_not_reported(tmp_path: Path):
     assert usage_label(empty_usage()) == "No model calls yet"
     unknown = {**empty_usage(), "calls": 2, "unknown_calls": 2}
     assert usage_label(unknown).startswith("Tokens unknown")
-
-
-def test_organization_tickets_add_up_their_runs(tmp_path: Path):
-    record_invocation(
-        invocation_id="employee",
-        provider="claude_code",
-        metadata={"input_tokens": 400, "output_tokens": 100},
-        data_dir=tmp_path,
-        run_id="turn-1",
-    )
-    record_invocation(
-        invocation_id="swarm-agent",
-        provider="codex",
-        metadata={"total_tokens": 250},
-        data_dir=tmp_path,
-        run_id="turn-1",
-    )
-    org = {
-        "runtime": {
-            "attempts": {
-                "turn-1": {"id": "turn-1", "taskId": "t1", "finishedAt": "x", "usage": {}},
-                # Ran elsewhere: no ledger rows, so the run's own report counts once.
-                "turn-2": {
-                    "id": "turn-2",
-                    "taskId": "t1",
-                    "finishedAt": "x",
-                    "usage": {"total_tokens": 50},
-                },
-                "turn-3": {"id": "turn-3", "taskId": "t2", "finishedAt": "x", "usage": {}},
-                # Still running and nothing recorded yet.
-                "turn-4": {"id": "turn-4", "taskId": "t3", "usage": {}},
-            }
-        }
-    }
-    totals = organization_ticket_usage(org, tmp_path)
-    assert totals["t1"]["total_tokens"] == 800 and totals["t1"]["calls"] == 3
-    assert totals["t2"]["total_tokens"] is None and totals["t2"]["unknown_calls"] == 1
-    assert "t3" not in totals
-
-
-def test_board_shows_usage_on_organization_tickets(board, org):
-    home, _, _ = board
-    manager, identity = org
-    manager.call(
-        "",
-        "user",
-        {"action": "task_create", "organizationId": identity, "params": {"title": "Org work"}},
-    )
-    shown = next(t for t in home.kanban.board()["tickets"] if t["title"] == "Org work")
-    assert shown["scope"] == "organization" and shown["usage"] == empty_usage()
 
 
 def test_stored_windows_skip_past_resets_and_report_the_fullest(tmp_path: Path):
@@ -289,6 +236,7 @@ def metered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         authorize=lambda c, r: None,
         generate=lambda p, c, e: {"reply": "Noted.", "tasks": [], "memories": []},
         start=False,
+        quiet_seconds=0,
     )
     fake.home = home
     home.configure(

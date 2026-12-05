@@ -112,4 +112,27 @@ class HistoryGraphTest {
     }
 
     private fun JSONArray.strings() = (0 until length()).map { getString(it) }
+
+    /**
+     * The body of src/gofer/devices/protocol/v2/fixtures/desktop.result.source-control-history.json; a desktop test keeps
+     * them equal. A worker's branch whose newest commit is still in its turn's own objects folder comes as unavailable.
+     */
+    @Test fun historyNamesTheBranchesItCantShowYet() {
+        val graph = SourceControl.parseHistory(JSONObject(javaClass.getResource("/desktop/source-control-history.json")!!.readText()))
+        assertEquals(listOf(UnavailableRef("refs/heads/task-branch", "task-branch", "local")), graph.unavailable)
+        assertEquals(listOf("Show history while a worker is busy", "First commit"), graph.commits.map { it.subject })
+        assertEquals("1 branch isn't shown yet: task-branch. Its newest commit is still with a worker.", SourceControl.unavailableNote(graph.unavailable))
+        // The desktop's gitHistoryGraph.test.mjs cases, word for word.
+        fun refs(vararg pairs: Pair<String, String>) = pairs.map { (name, type) -> UnavailableRef("refs/x/$name", name, type) }
+        assertEquals("", SourceControl.unavailableNote(emptyList()))
+        assertEquals("2 branches aren't shown yet: a, origin/b. Their newest commits are still with a worker.",
+            SourceControl.unavailableNote(refs("a" to "local", "origin/b" to "remote")))
+        assertEquals("1 tag isn't shown yet: v2. Its commit is still with a worker.", SourceControl.unavailableNote(refs("v2" to "tag")))
+        assertEquals("2 branches and tags aren't shown yet: a, v2. Their commits are still with a worker.",
+            SourceControl.unavailableNote(refs("a" to "local", "v2" to "tag")))
+        assertEquals("5 branches aren't shown yet: a, b, c and 2 more. Their newest commits are still with a worker.",
+            SourceControl.unavailableNote(listOf("a", "b", "c", "d", "e").map { UnavailableRef("refs/heads/$it", it, "local") }))
+        // An older desktop sends no unavailable list.
+        assertTrue(SourceControl.parseHistory(JSONObject().put("commits", JSONArray())).unavailable.isEmpty())
+    }
 }

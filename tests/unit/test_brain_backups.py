@@ -36,6 +36,7 @@ from tests.helpers.brain_library import library as library  # noqa: F401 - fixtu
 from tests.helpers.brain_library import wait_task
 
 
+# Waits for the library's tasks.
 def settle(library: BrainLibrary) -> None:
     for task in library.snapshot()["tasks"]:
         wait_task(library, task)
@@ -696,7 +697,7 @@ def test_kept_backup_health_names_both_counts():
     issue = backup_health(brain)
     assert issue is not None and issue["kind"] == "backup"
     assert "2 files, 0 documents, 900 bytes" in issue["detail"]
-    assert "1,240 files, 900 documents, 3.0 MB" in issue["detail"]
+    assert "1,240 files, 900 documents, 3 MB" in issue["detail"]
     assert (
         backup_health({"id": "b", "backupStatus": {"lastAttempt": {"state": "verified"}}}) is None
     )

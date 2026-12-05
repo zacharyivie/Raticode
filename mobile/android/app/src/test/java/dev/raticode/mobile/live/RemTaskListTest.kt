@@ -71,7 +71,7 @@ class RemTaskListTest {
                 .put("last_run", JSONObject().put("run_id", "r1").put("state", "succeeded").put("created_at", "2026-10-31T09:00:00+00:00")
                     .put("finished_at", "2026-10-31T10:00:00+00:00").put("thread_id", "w1"))))
         val home = DesktopViews.parse("rem.home", json) as RemHome
-        assertEquals(RemWork("t1", "r1", "w1", "Rename branch"), home.messages.single().work)
+        assertEquals(RemWork("t1", "r1", "w1", "Rename branch", state = "succeeded"), home.messages.single().work)
         val removed = JSONObject().put("messages", JSONArray().put(JSONObject().put("id", "m2").put("role", "rem")
             .put("work", JSONObject().put("task_id", "t0").put("thread_id", "w0").put("task_available", false).put("thread_available", false))))
         assertEquals(RemWork("t0", "", "w0", "", taskAvailable = false, threadAvailable = false),

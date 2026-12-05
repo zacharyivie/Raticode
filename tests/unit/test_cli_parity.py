@@ -230,8 +230,8 @@ class GoferUiRequestHandler:
                 if parsed.path == "/api/chat/steer":
                     pass
             {extra}
-            if parsed.path == "/api/swarms" or parsed.path.startswith("/api/swarms/"):
-                self._dispatch_swarm_request(method)
+            if parsed.path == "/api/second-brains":
+                self._dispatch_second_brain_request(method)
                 return
         finally:
             pass
@@ -239,9 +239,6 @@ class GoferUiRequestHandler:
     def _dispatch_rem_resources_request(self, method):
         pass
 
-    def _dispatch_swarm_request(self, method):
-        if method == "GET" and not swarm_id:
-            pass
 """
 
 
@@ -266,7 +263,6 @@ def test_reader_finds_a_newly_added_route() -> None:
         "GET /api/workflows/*/logs",
         "POST /api/chat/steer",
         "POST /api/chat/stop",
-        "GET /api/swarms",
         "GET /api/rattish/triggers",
         "POST /api/worktree-setup/approve",
     } <= before
@@ -312,11 +308,16 @@ PILOT_ROUTES = {
 # answered before they moved into the route table (dev a7ad6c12's parity reader).
 REM_ROUTES = {
     "DELETE /api/rem/memories/*",
+    "DELETE /api/rem/rems/*",
+    "GET /api/rem/rems",
+    "PATCH /api/rem/rems/*",
+    "POST /api/rem/rems",
     "DELETE /api/rem/tasks/*",
     "GET /api/rem/calls",
     "GET /api/rem/context",
     "GET /api/rem/conversation",
     "GET /api/rem/decisions",
+    "GET /api/rem/landing",
     "GET /api/rem/events",
     "GET /api/rem/history",
     "GET /api/rem/kanban",
@@ -345,9 +346,14 @@ REM_ROUTES = {
     "POST /api/rem/kanban/window",
     "POST /api/rem/memories",
     "POST /api/rem/messages",
+    "POST /api/rem/messages/*/take-back",
     "POST /api/rem/messages/*/undo-memory",
     "POST /api/rem/objectives",
     "POST /api/rem/objectives/ask",
+    "POST /api/rem/conversation-threads/*",
+    "POST /api/rem/read-now",
+    "POST /api/rem/reply/cancel",
+    "POST /api/rem/typing",
     "POST /api/rem/reset",
     "POST /api/rem/runs/*/acknowledge",
     "POST /api/rem/runs/acknowledge",
@@ -363,6 +369,7 @@ REM_ROUTES = {
     "POST /api/rem/tasks/*/workflow",
     "POST /api/rem/threads/*/messages",
     "PUT /api/rem/kanban/settings",
+    "PUT /api/rem/landing",
     "PUT /api/rem/memory-mode",
 }
 
@@ -437,9 +444,9 @@ CHAT_ROUTES = {
 }
 
 
-# Rattish runs, cache and starters, MCP tools and organization webhooks, moved out of
-# _dispatch_request. Two keys are narrower than the if-chain's: mcp-tools answered every
-# method ("* /api/rem-resources/mcp-tools") and a webhook any path under its prefix.
+# Rattish runs, cache and starters and MCP tools, moved out of _dispatch_request. One key
+# is narrower than the if-chain's: mcp-tools answered every method
+# ("* /api/rem-resources/mcp-tools").
 INLINE_ROUTES = {
     "DELETE /api/rattish/cache",
     "GET /api/rattish/cache",
@@ -448,7 +455,6 @@ INLINE_ROUTES = {
     "GET /api/rattish/runs/*/failure",
     "GET /api/rattish/starters",
     "GET /api/rem-resources/mcp-tools",
-    "POST /api/organization-webhooks/*/*",
     "POST /api/rattish/runs/*/discard",
     "POST /api/rattish/runs/*/land",
     "POST /api/rattish/runs/*/rerun",
@@ -512,10 +518,10 @@ FINAL_ROUTES = {
     "POST /api/usage/refresh",
 }
 
-# Paths _dispatch_request still hands to a dispatcher of their own: body-action APIs,
-# social posts and swarms. Exact paths, then prefixes that cover their subpaths too.
-DISPATCHED_PATHS = {"/api/second-brains", "/api/rem-resources", "/api/organizations"}
-DISPATCHED_PREFIXES = ("/api/social", "/api/swarms")
+# Paths _dispatch_request still hands to a dispatcher of their own: body-action APIs
+# and social posts. Exact paths, then prefixes that cover their subpaths too.
+DISPATCHED_PATHS = {"/api/second-brains", "/api/rem-resources"}
+DISPATCHED_PREFIXES = ("/api/social",)
 
 
 def _dispatched(key: str) -> bool:
@@ -526,10 +532,10 @@ def _dispatched(key: str) -> bool:
 
 
 def test_route_table_declares_every_moved_route() -> None:
-    assert len(REM_ROUTES) == 53
+    assert len(REM_ROUTES) == 64
     assert len(WORKFLOW_ROUTES) == 33
     assert len(CHAT_ROUTES) == 26
-    assert len(INLINE_ROUTES) == 11
+    assert len(INLINE_ROUTES) == 10
     assert len(FINAL_ROUTES) == 51
     assert table_routes() == (
         PILOT_ROUTES | REM_ROUTES | WORKFLOW_ROUTES | CHAT_ROUTES | INLINE_ROUTES | FINAL_ROUTES
@@ -635,7 +641,6 @@ def test_device_settings_actions_are_each_checked() -> None:
     for action in ("wake_computer", "workspace_exchange", "host_template", "authorize_thread"):
         assert f"POST /api/devices#{action}" in routes
     assert "POST /api/devices" not in routes
-    assert "POST /api/swarms/*/control#pause" in routes
 
 
 def test_reader_finds_new_phone_messages_and_actions() -> None:
@@ -643,7 +648,7 @@ def test_reader_finds_new_phone_messages_and_actions() -> None:
 
     schema = json.loads(PROTOCOL.read_text())
     before = phone_messages(schema)
-    assert {"thread.create", "job.submit", "swarm.control#pause", "approval.resolve#deny"} <= before
+    assert {"thread.create", "job.submit", "approval.resolve#deny"} <= before
     assert not {key for key in before if key.startswith("desktop.")}
     changed = copy.deepcopy(schema)
     changed["properties"]["type"]["enum"].append("thread.export")
@@ -682,10 +687,6 @@ def test_reader_finds_new_desktop_window_requests(tmp_path: Path) -> None:
 
 def test_relabelled_entries_say_what_they_are(manifest) -> None:
     routes = manifest["routes"]
-    for action in ("approve", "review", "reopen"):
-        assert routes[f"POST /api/organizations#{action}"] == {"excluded": "user-decision"}
-    assert routes["POST /api/organizations#memory"] == {"excluded": "worker-tools"}
-    assert routes["POST /api/organizations#restore"] == {"excluded": "consent-gated"}
     assert routes["POST /api/workflows/*/rename"] == {"cli": "workflow rename"}
     assert routes["POST /api/workflows/*/duplicate"] == {"cli": "workflow duplicate"}
     assert routes["DELETE /api/workflows/*"] == {"cli": "workflow rm"}
@@ -694,10 +695,3 @@ def test_relabelled_entries_say_what_they_are(manifest) -> None:
 def test_reader_refuses_a_path_condition_it_cannot_read() -> None:
     with pytest.raises(UnreadableRoute):
         _routes('if re.match(r"/api/x/\\d+", parsed.path):\n                pass')
-
-
-def test_org_hold_guard_matches_the_backend() -> None:
-    from gofer.cli.commands.org import _UNSANDBOXED
-    from gofer.ui.organization_store import DANGEROUS_PERMISSION_MODES
-
-    assert _UNSANDBOXED == set(DANGEROUS_PERMISSION_MODES)

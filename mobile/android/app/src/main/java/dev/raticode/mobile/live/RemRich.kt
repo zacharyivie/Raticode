@@ -122,14 +122,139 @@ object RemRich {
     }
 
     /**
-     * A `rem.message` request's params. Screen text and the reply link go only to a desktop that says it takes them;
-     * an older desktop would drop the link without a word, so the phone doesn't offer Reply there.
+     * Your message put back in the message box with Edit after you cancelled Rem's reply to it, or, when [unread], with
+     * Edit or Take back before Rem read it. While [replacing], sending names it in `replaces` and the edit takes its place;
+     * × sends a new message instead. [files] are its attachments still in the box: the desktop sends its own stored copies
+     * of them (`attachments_from`), since the phone gave its copies up.
      */
-    fun messageParams(text: String, home: RemHome?, screen: Pair<String, String>? = null, replyTo: String? = null): JSONObject {
+    data class Edit(val id: String, val files: List<RemFile> = emptyList(), val replacing: Boolean = true, val unread: Boolean = false) {
+        /** What is left after the user stops editing or removes a file; null once nothing is left to send with it. */
+        fun without(file: RemFile? = null, stopEditing: Boolean = false): Edit? =
+            copy(files = files - setOfNotNull(file), replacing = replacing && !stopEditing).takeIf { it.replacing || it.files.isNotEmpty() }
+
+        /** Kept with a message that waits for its uploads, so Edit and Try again bring the kept files back too. */
+        fun json(): JSONObject = JSONObject().put("id", id).put("replacing", replacing).put("unread", unread).put("files", org.json.JSONArray(files.map {
+            JSONObject().put("file_id", it.id).put("name", it.name).put("size", it.size)
+        }))
+
+        companion object {
+            fun of(json: JSONObject?): Edit? = json?.let { e ->
+                val files = e.optJSONArray("files")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) } }.orEmpty()
+                    .map { RemFile(it.optString("file_id"), it.optString("name"), it.optLong("size")) }
+                Edit(e.optString("id"), files, e.optBoolean("replacing"), e.optBoolean("unread")).takeIf { it.id.isNotBlank() }
+            }
+        }
+    }
+
+    /**
+     * A `rem.message` request's params. Screen text and the reply link go only to a desktop that says it takes them;
+     * an older desktop would drop the link without a word, so the phone doesn't offer Reply there. An [edit] goes only to
+     * a desktop that takes it ([editTaken]), with its kept files' IDs in `attachment_ids`; [withFiles] adds new uploads.
+     */
+    fun messageParams(text: String, home: RemHome?, screen: Pair<String, String>? = null, replyTo: String? = null, edit: Edit? = null): JSONObject {
         val params = JSONObject().put("body", text.trim())
         if (screen != null && home?.screenContext == true) params.put("screen", JSONObject().put("app", screen.first).put("text", screen.second))
         if (!replyTo.isNullOrBlank() && replyTo.length <= 128 && home?.replies == true) params.put("refers_to", replyTo)
+        if (edit != null && edit.id.isNotBlank() && edit.id.length <= 128 && editTaken(edit, home)) {
+            if (edit.replacing) params.put("replaces", edit.id)
+            if (edit.files.isNotEmpty()) params.put("attachments_from", edit.id).put("attachment_ids", org.json.JSONArray(edit.files.map { it.id }.distinct()))
+        }
         return params
+    }
+
+    /** Whether [home]'s desktop takes [edit]: [RemHome.editUnread] for a message Rem hadn't read, else [RemHome.editCancelled]. */
+    fun editTaken(edit: Edit?, home: RemHome?): Boolean =
+        edit != null && if (edit.unread) home?.editUnread == true else home?.editCancelled == true
+
+    /** What the message box says while it edits your message after Cancel, as on the desktop. */
+    const val EDITING_CANCELLED = "Editing your message. Sending replaces it and Rem answers the new one."
+    /** What it says while it edits a message Rem hasn't read, as on the desktop. */
+    const val EDITING_UNREAD = "Editing a message Rem hasn't read. Sending replaces it."
+    /** Once Rem has read the message being edited or taken back: the desktop's refusal (rem_home.ALREADY_READ). */
+    const val ALREADY_READ = "Rem has already read this message. Cancel the reply to change it."
+
+    /** The notice above the message box while it edits a message, and whether Send can replace it now. */
+    data class EditNotice(val text: String, val canSend: Boolean)
+
+    /**
+     * The notice for [edit] in the message box, or null when sending would go as a new message. An edit after Cancel holds
+     * while that message is still the one to edit ([editableCancelledRequest]). An edit of a message Rem hadn't read holds
+     * while it is still unread; once Rem has read it the box says so and Send waits for × or Cancel, as on the desktop.
+     */
+    fun editNotice(edit: Edit?, home: RemHome?): EditNotice? {
+        if (edit == null || !edit.replacing || home == null) return null
+        if (edit.id == editableCancelledRequest(home.messages, home)) return EditNotice(EDITING_CANCELLED, true)
+        if (!edit.unread || !home.editUnread) return null
+        val unread = home.messages.any { it.id == edit.id && waiting(it) }
+        return if (unread) EditNotice(EDITING_UNREAD, true) else EditNotice(ALREADY_READ, false)
+    }
+
+    /**
+     * Whether Edit and Take back show under [message]: yours, not read by Rem yet, and from a desktop that takes them.
+     * The desktop marks which waiting messages you wrote ([RemMessage.canEdit]); its own messages for you aren't yours to
+     * change. The desktop has the same rule (editableUnread in frontend/src/lib/remRich.js).
+     */
+    fun unreadActions(message: RemMessage, home: RemHome?): Boolean = home?.editUnread == true && message.canEdit && waiting(message)
+
+    /** Edit under an unread [message]: the edit that takes its place, with its files kept on the desktop. */
+    fun editUnread(message: RemMessage) = Edit(message.id, message.attachments, unread = true)
+
+    /** What Take back sends for [message], or null when it isn't offered ([unreadActions]). */
+    fun takeBackRequest(message: RemMessage, home: RemHome?): Pair<String, JSONObject>? =
+        if (unreadActions(message, home) && message.id.length <= 128) RemHome.TAKE_BACK to JSONObject().put("message_id", message.id) else null
+
+    /** After Take back, [message]'s files go back in the message box as the desktop's kept copies; null without files. */
+    fun takenBackFiles(message: RemMessage): Edit? =
+        Edit(message.id, message.attachments, replacing = false, unread = true).takeIf { it.files.isNotEmpty() }
+
+    /** [params] with this phone's uploaded [ids] after any kept files already in `attachment_ids`. */
+    fun withFiles(params: JSONObject, ids: List<String>): JSONObject {
+        val kept = params.optJSONArray("attachment_ids")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
+        return params.put("attachment_ids", org.json.JSONArray((kept + ids).distinct()))
+    }
+
+    /** Run states in which a run is still working, as the desktop's RUN_STATES marks active. */
+    val ACTIVE_RUN = setOf("queued", "executing", "verifying", "repairing", "cancelling")
+
+    /**
+     * Where "Go to result" under a task's start card leads: start message ID → the newest update the desktop posted when
+     * that run finished (kind task_update, the same run, later in the chat). The start is the run's first card that isn't
+     * an update, as the desktop picks it; an update that replies to another of the run's cards (refers_to) counts for that
+     * card too. A run with no update yet has no entry, and neither does an update that says the run is still going.
+     * The desktop has the same rule (taskResultMessageIds in frontend/src/lib/remHome.js).
+     */
+    fun taskResults(messages: List<RemMessage>): Map<String, String> {
+        val starts = mutableMapOf<String, String>()
+        val cards = mutableMapOf<String, String>()
+        val results = linkedMapOf<String, String>()
+        for (message in messages) {
+            val work = message.work ?: continue
+            val run = work.runId
+            if (run.isBlank()) continue
+            if (message.kind != "task_update") {
+                starts.putIfAbsent(run, message.id)
+                cards[message.id] = run
+                continue
+            }
+            if (work.state in ACTIVE_RUN) continue
+            val start = starts[run]
+            if (start != null) results[start] = message.id
+            if (message.refersTo.isNotBlank() && message.refersTo != start && cards[message.refersTo] == run) results[message.refersTo] = message.id
+        }
+        return results
+    }
+
+    /**
+     * The user's newest message whose reply they cancelled, or "". Its Edit puts it back in the message box, and the edit
+     * takes its place when sent. A message sent after it, or one still sending or waiting, means it isn't the last
+     * unanswered one any more, and nothing shows while Rem replies or with a desktop that can't take the edit. The desktop
+     * has the same rule (editableCancelledRequest in frontend/src/lib/remRich.js) and checks it again before replacing.
+     */
+    fun editableCancelledRequest(messages: List<RemMessage>, home: RemHome?): String {
+        if (home?.editCancelled != true || home.turnState == "replying") return ""
+        val last = messages.lastOrNull { it.role == "user" } ?: return ""
+        if (last.state == "failed" || waiting(last)) return ""
+        return last.id.takeIf { id -> messages.any { it.id == "reply-$id" && it.cancelled } }.orEmpty()
     }
 
     /** Copy puts the reply and its details on the clipboard as Markdown. */
@@ -142,17 +267,6 @@ object RemRich {
         .replace(Regex("""(\*\*|__)(\S[^\n]*?\S|\S)\1"""), "$2")
         .replace(Regex("""(^|[^\w*])\*(\S[^*\n]*?\S|\S)\*(?![\w*])"""), "$1$2")
         .replace(Regex("(?m)^ {0,3}#{1,6}[ \t]+"), "")
-
-    enum class Presence { OFFLINE, THINKING, WORKING, ATTENTION, IDLE }
-
-    /** Rem's presence in the header: a state for the face and the words beside it. */
-    fun presence(connected: Boolean, home: RemHome?, status: String): Pair<Presence, String> = when {
-        !connected -> Presence.OFFLINE to "Not connected"
-        home?.turnState == "replying" -> Presence.THINKING to (home.turnLabel.takeIf { it.isNotBlank() }?.let { "$it…" } ?: "Thinking…")
-        Regex("needs? you").containsMatchIn(status) -> Presence.ATTENTION to status
-        home?.tasks?.any { it.activeRun?.active == true } == true -> Presence.WORKING to status
-        else -> Presence.IDLE to status
-    }
 
     /** An action chip under a finished task's update; [artifact] is set for Open report. */
     data class Action(val id: String, val label: String, val taskId: String = "", val runId: String = "", val artifact: RemArtifact? = null)
@@ -221,12 +335,73 @@ object RemRich {
     fun latestRemMessageId(messages: List<RemMessage>): String? = messages.lastOrNull { it.role != "user" }?.id
 
     /**
-     * A message sent while Rem was still replying. The desktop holds it and Rem answers it next, so it shows as
-     * waiting instead of the phone refusing it with "try again". An older desktop refused such messages instead.
+     * A message Rem hasn't read yet. The desktop holds new messages unread until you pause, then Rem reads them all
+     * together; an older desktop held only messages sent while Rem was still replying. It is sent, so it shows a single
+     * check, and once Rem has read it ([RemMessage.read]) a double check, as on the desktop.
      */
     const val WAITING = "waiting"
-    const val WAITING_NOTE = "Sends when Rem finishes replying"
+    const val WAITING_NOTE = "Sent, not read yet"
+    const val READ_NOTE = "Read by Rem"
     fun waiting(message: RemMessage): Boolean = message.role == "user" && message.state == WAITING
+
+    /**
+     * The line under the chat while Rem replies or waits, such as "Waiting for you to finish typing…". With [secondsLeft]
+     * (see [readSecondsLeft]) it counts down as on the desktop: "Waiting for more messages · reading in 7 s".
+     */
+    fun progressLine(home: RemHome, secondsLeft: Int? = null): String {
+        val label = home.turnLabel.ifBlank { if (home.turnState == RemHome.WAITING) "Waiting for more messages" else "" }
+        if (label.isBlank()) return "Rem is replying…"
+        val countdown = if (home.turnState == RemHome.WAITING) readCountdownText(secondsLeft) else ""
+        return if (countdown.isEmpty()) "$label…" else "$label · $countdown"
+    }
+
+    /** What the waiting line says after its label: "reading in 7 s", then "reading now"; empty with no countdown. */
+    fun readCountdownText(secondsLeft: Int?): String = when {
+        secondsLeft == null -> ""
+        secondsLeft > 0 -> "reading in $secondsLeft s"
+        else -> "reading now"
+    }
+
+    /**
+     * The whole seconds left before Rem reads, [elapsedMs] after the phone got [home], or null with no countdown: Rem
+     * isn't waiting, you are typing, or the desktop is too old to say. It counts from the desktop's [RemHome.readIn], so
+     * a phone clock that is off doesn't matter.
+     */
+    fun readSecondsLeft(home: RemHome, elapsedMs: Long): Int? {
+        if (home.turnState != RemHome.WAITING || home.readDueAt.isBlank()) return null
+        return secondsLeft(home.readIn, elapsedMs)
+    }
+
+    /** The whole seconds left, rounded up, of [readIn] seconds once [elapsedMs] have passed; never below 0. */
+    fun secondsLeft(readIn: Int, elapsedMs: Long): Int =
+        ((readIn * 1000L - elapsedMs.coerceAtLeast(0) + 999) / 1000).toInt().coerceAtLeast(0)
+
+    /** What Read now sends, or null when it isn't offered: Rem isn't waiting, or the desktop can't take it. */
+    fun readNowRequest(home: RemHome?): Pair<String, JSONObject>? =
+        if (home != null && home.readNow && home.turnState == RemHome.WAITING) RemHome.READ_NOW to JSONObject() else null
+
+    /** The most unread messages Rem reads in one go, as on the desktop (rem_unread.MAX_BATCH). */
+    const val MAX_READ_TOGETHER = 20
+
+    /**
+     * The chat as Read now shows it the moment it is tapped, before the desktop answers ([LiveClient.readRemNow]): Rem
+     * reading, with no countdown and no Read now, and the messages it reads marked read. Rem reads your own unread
+     * messages together, up to [MAX_READ_TOGETHER], or one Raticode sent for you alone. [home] as it is once Rem isn't
+     * waiting any more.
+     */
+    fun readingNow(home: RemHome): RemHome {
+        if (home.turnState != RemHome.WAITING) return home
+        val batch = mutableSetOf<String>()
+        for (message in home.messages.filter(::waiting)) {
+            // canEdit marks a message you wrote; one Raticode sent for you is read alone.
+            if (!message.canEdit) { if (batch.isEmpty()) batch += message.id; break }
+            if (batch.size >= MAX_READ_TOGETHER) break
+            batch += message.id
+        }
+        return home.copy(turnState = "replying", turnLabel = if (batch.size > 1) "Reading your messages" else "Reading your message",
+            readDueAt = "", readIn = 0, cancelReply = "",
+            messages = home.messages.map { if (it.id in batch) it.copy(state = "", read = true, canEdit = false) else it })
+    }
 
     /** The phone's copy of Rem's reply as it is written, and the attempt (model call) it came from. */
     data class Draft(val text: String = "", val attempt: Long? = null)

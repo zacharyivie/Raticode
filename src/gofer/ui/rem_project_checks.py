@@ -37,6 +37,7 @@ check receipts and the review.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -54,8 +55,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from gofer.core import command_slots
+from gofer.core import command_slots, credential_mask
 from gofer.ui import worktree_setup
+from gofer.utils.git_worktrees import parse_worktree_list
 from gofer.utils.process import (
     build_subprocess_env,
     git_push_blocked_environment,
@@ -171,7 +173,7 @@ def _environment(scratch: Path) -> dict[str, str]:
     env = build_subprocess_env()
     env.update(git_push_blocked_environment(env))
     # The sandbox hides the sockets these name; dropping them keeps tools from trying.
-    for name in ("DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "WAYLAND_DISPLAY"):
+    for name in credential_mask.SESSION_SOCKET_ENV:
         env.pop(name, None)
     temp = scratch / "tmp"
     caches = scratch / "cache"
@@ -276,6 +278,9 @@ def _run_in(
         argv = sandboxed_command(
             command, root, data_dir=data_dir, scratch=scratch, platform=platform
         )
+        # A project's full test run can take gigabytes: it runs in Raticode's
+        # memory-limited slice, as the worker turns do, not in the backend's cgroup.
+        argv = command_slots.scoped_command(argv, {**env, **command_slots.slice_environment()})
         with contextlib.suppress(OSError, ValueError):
             lease = command_slots.acquire(
                 command_slots.slots_root(data_dir),
@@ -341,6 +346,11 @@ BOX_WORKTREE = "worktree"
 BOX_SCRATCH = "scratch"
 BOX_NOTE = "repository.json"
 FRESH_WORKTREE = "fresh_worktree"
+# The note on a check whose fresh worktree skipped a setup file nobody has approved.
+UNAPPROVED_SETUP = (
+    "Project setup didn't run: this project's worktree setup isn't approved yet, so "
+    "the check ran without its links and copies."
+)
 TASK_WORKTREE = "task_worktree"
 # In a git project, no fresh worktree of the commit that lands could be made, so the
 # command never ran and the check fails.
@@ -455,13 +465,130 @@ def recorded_head(
         return ""
 
 
-def folder_commit(folder: str | Path, commit: str = "HEAD") -> Commit:
-    """``commit`` as the folder's own repository reads it. For the proving test, whose
-    base and tip are commits ``rem_proving_test.run`` already read from the folder."""
-    common = _git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    prefix = _git(folder, "rev-parse", "--show-prefix")
-    found = _git(folder, "rev-parse", "--verify", f"{commit}^{{commit}}")
-    return Commit(git_dir=common, commit=found, prefix=prefix)
+@dataclass(frozen=True)
+class Work:
+    """A task's work as Raticode reads it: from the repository it recorded, never from
+    the folder's ``.git`` file, which the worker can point at another repository.
+
+    Every git call goes to ``git_dir`` with ``--git-dir`` (``work_git``). Only the
+    folder's uncommitted and untracked files come from its working tree, read with the
+    checkout's own ``index`` from the repository's side.
+    """
+
+    folder: str
+    """The task's folder, where the worker left its files."""
+    top: str
+    """The checkout holding ``folder``: its working tree."""
+    git_dir: str
+    """The repository's shared git folder."""
+    commit: str
+    """The recorded tip of the work's branch; for work in place, the project's commit."""
+    prefix: str
+    """The project's folder inside the repository: "" or "sub/folder/"."""
+    branch: str | None
+    """The work's branch as recorded; for work in place, the one the project has checked
+    out. None when detached."""
+    head: str | None
+    """The checkout's HEAD as ``git_dir`` names it (``HEAD`` for the main checkout,
+    ``worktrees/<id>/HEAD`` for a linked one); None when the repository doesn't list it."""
+    index: str | None
+    """The checkout's index file, from the repository's side; None like ``head``."""
+    mismatch: str | None
+    """Why the folder's ``.git`` isn't one of the repository's listed worktrees, or None."""
+
+
+def recorded_work(
+    repository: str | Path,
+    project: str | Path | None = None,
+    branch: str | None = None,
+    folder: str | Path | None = None,
+) -> Work:
+    """``recorded_commit``'s commit and repository, and ``folder`` (default
+    ``repository``) checked against them.
+
+    The checkout's HEAD and index are found from the repository's side
+    (``agent_sandbox._worktree_admin_dir``), whose ``gitdir`` files name each listed
+    worktree: the worktree is ``folder`` less the project's subfolder (Rem's worktree)
+    or ``folder`` itself (a worktree skill's), whichever the repository lists.
+    ``mismatch`` says why the folder's ``.git``, as git reads it, isn't that checkout's
+    (``claude_sandbox._unlisted_checkout``, and the same shared folder).
+    Raises NoFreshWorktree like ``recorded_commit``.
+    """
+    from gofer.rattish.agent_sandbox import _worktree_admin_dir
+    from gofer.ui.claude_sandbox import _unlisted_checkout
+
+    target = recorded_commit(repository, project, branch)
+    common = Path(target.git_dir).resolve()
+    where = Path(folder or repository).resolve()
+    # Rem's worktree folder is the project's subfolder in its worktree; a worktree
+    # skill's folder is the worktree itself. The repository's own list says which.
+    stripped = where
+    for _ in Path(target.prefix).parts:
+        stripped = stripped.parent
+    top, admin = stripped, None
+    for candidate in dict.fromkeys((stripped, where)):
+        dot_git = candidate / ".git"
+        if dot_git.is_dir() and not dot_git.is_symlink() and dot_git.resolve() == common:
+            found: Path | None = common
+        else:
+            found = _worktree_admin_dir(common, candidate)
+        if found is not None:
+            top, admin = candidate, found
+            break
+    mismatch: str | None = "git can't read the folder's .git"
+    try:
+        lines = _git(
+            where,
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ).splitlines()
+    except NoFreshWorktree as exc:
+        lines, mismatch = [], f"{mismatch} ({exc})"
+    if len(lines) == 3 and all(lines):
+        read_top, read_dir, read_common = (Path(line).resolve() for line in lines)
+        mismatch = _unlisted_checkout(where, read_top, read_dir, read_common)
+        if mismatch is None and read_common != common:
+            mismatch = f"{read_top / '.git'} names the repository {read_common}, not {common}"
+    head = None if admin is None else "HEAD" if admin == common else f"worktrees/{admin.name}/HEAD"
+    if branch is None and head is not None:
+        # Work in place: the branch the project has checked out, as the repository says.
+        with contextlib.suppress(NoFreshWorktree):
+            branch = _git(str(common), "symbolic-ref", "--short", "-q", head, git_dir=True) or None
+    return Work(
+        folder=str(where),
+        top=str(top),
+        git_dir=str(common),
+        commit=target.commit,
+        prefix=target.prefix,
+        branch=branch,
+        head=head,
+        index=None if admin is None else str(admin / "index"),
+        mismatch=mismatch,
+    )
+
+
+def mismatch_reason(work: Work) -> str:
+    """What a check of work whose folder ``recorded_work`` found unlisted says."""
+    return (
+        f"the task's folder {work.folder} isn't the worktree Raticode recorded in "
+        f"{work.git_dir} ({work.mismatch}). Raticode reads the work from that repository, "
+        "so put back the folder's .git file as git worktree add wrote it"
+    )
+
+
+def work_git(work: Work, *args: str, timeout: int = 30) -> str:
+    """``_git`` on the work's repository's git folder (``--git-dir``)."""
+    return _git(work.git_dir, *args, timeout=timeout, git_dir=True)
+
+
+def folder_commit(work: Work, commit: str) -> Commit:
+    """``commit`` as the work's recorded repository reads it. For the proving test, whose
+    base and tip ``rem_proving_test.run`` already read from that repository."""
+    found = work_git(work, "rev-parse", "--verify", f"{commit}^{{commit}}")
+    return Commit(git_dir=work.git_dir, commit=found, prefix=work.prefix)
 
 
 def _make_fresh(
@@ -534,6 +661,12 @@ def _make_fresh(
             "outside the sandbox on work nobody has reviewed yet",
             in_place=True,
         )
+    if setup is not None and setup.get("status") == "needs_approval":
+        # Nothing the repository names ran, so the check runs without the links and
+        # copies, and the result says so. Once the user approves the file, it applies.
+        # The package folders found from the project's lockfiles were still linked.
+        derived = str(setup.get("derived") or "")
+        return checkout, commit, UNAPPROVED_SETUP + (f" {derived}" if derived else "")
     if setup is not None and setup.get("status") != "passed":
         raise NoFreshWorktree(
             "the project's worktree setup didn't finish: "
@@ -562,8 +695,9 @@ def _remove_box(box: Path) -> None:
         # The folder went first (a crash, a removal git refused): drop its record, and
         # prune only when the repository still lists it.
         with contextlib.suppress(NoFreshWorktree):
-            listed = _git(git_dir, "worktree", "list", "--porcelain").splitlines()
-            if {f"worktree {tree}", f"worktree {os.path.realpath(tree)}"} & set(listed):
+            out = _git(git_dir, "worktree", "list", "--porcelain", "-z")
+            listed = {record.path for record in parse_worktree_list(out)}
+            if {tree, os.path.realpath(tree)} & listed:
                 _git(git_dir, "worktree", "prune")
     if box.exists():
         log.warning("Couldn't fully remove the project check folder %s", box)
@@ -776,6 +910,40 @@ def settle(first: dict[str, Any], again: dict[str, Any]) -> dict[str, Any]:
     if again.get("passed"):
         return {**again, "flaky": True, **kept}
     return {**again, "confirmed": True, **kept}
+
+
+# What rem_home says when it blocks a run whose check still fails after two repairs.
+GAVE_UP = "The project's check still fails after two repairs. "
+# Parts of a check's output that differ between runs of the same failure: the scratch
+# folder each run gets, timings, commit and object ids, temporary folder names.
+_RUN_NOISE = (
+    re.compile(r"\S*/" + re.escape(SCRATCH) + r"/check-[0-9a-f]+\S*"),
+    re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|seconds)\b"),
+    re.compile(r"\b[0-9a-f]{7,40}\b"),
+    re.compile(r"\b(?:pytest-|tmp)[\w.-]*"),
+)
+
+
+def failure_signature(result: dict[str, Any] | None) -> str:
+    """A short fingerprint of what a failed check said, or "" for a pass or no check.
+
+    Two failures with the same fingerprint printed the same output once the run-to-run
+    noise is gone, whatever commit they ran on. The same failure after different work
+    says the work isn't what fails it: a missing package, an unapproved worktree setup,
+    or a failure already on the landing branch.
+    """
+    if not isinstance(result, dict) or result.get("passed") or not result.get("command"):
+        return ""
+    text = str(result.get("output") or "")
+    for folder in (result.get("ran_folder"), result.get("first_ran_folder"), result.get("folder")):
+        if folder:
+            text = text.replace(str(folder), "<folder>")
+    for pattern in _RUN_NOISE:
+        text = pattern.sub("#", text)
+    text = " ".join(text.split())
+    parts = [str(result.get("command")), str(result.get("exit_code")), str(result.get("ran_in"))]
+    digest = hashlib.sha256("\0".join([*parts, text]).encode("utf-8", "replace"))
+    return digest.hexdigest()[:16]
 
 
 def flaky_touches(

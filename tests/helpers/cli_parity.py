@@ -2,15 +2,14 @@
 
 * Backend HTTP routes. Routes declared in the backend's route table
   (``gofer.ui.server.ROUTES``) are read as data. The dispatchers ``_dispatch_request``
-  still hands a path to (social posts, swarms and the body-action APIs) are read from
-  their code: each ``if`` in ``_dispatch_request`` that tests the request path, or a
-  swarm's ID and action, becomes one route key such as ``GET /api/swarms/*/history``.
+  still hands a path to (social posts and the body-action APIs) are read from their
+  code: each ``if`` in ``_dispatch_request`` that tests the request path becomes one
+  route key such as ``* /api/social/*``.
   A key found in both the table and an if-chain raises ``UnreadableRoute``. A path
   check nested in another route's body narrows that route and becomes its own key.
   Action APIs, where
-  a field of the request body picks what happens (Organizations, Second Brain, the
-  skill library, devices, ticket changes, swarm control), get one key per action:
-  ``POST /api/organizations#read``.
+  a field of the request body picks what happens (Second Brain, the skill library,
+  devices, ticket changes), get one key per action: ``POST /api/second-brains#search``.
 * Phone operations (``desktop.read``/``desktop.action`` ops) and every other phone
   protocol message type, from ``desktop_control`` and ``event.schema.json``.
 * Desktop-only features: the ``gofer:*`` requests the Electron window's renderer
@@ -36,7 +35,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "src/gofer/ui/server.py"
 BRAIN_LIBRARY = ROOT / "src/gofer/ui/brain_library.py"
 KANBAN = ROOT / "src/gofer/ui/rem_kanban.py"
-SWARMS = ROOT / "src/gofer/ui/swarms.py"
 PROTOCOL = ROOT / "src/gofer/devices/protocol/v2/event.schema.json"
 ELECTRON = ROOT / "frontend/electron"
 MANIFEST = ROOT / "docs/cli-parity.json"
@@ -46,8 +44,6 @@ PATH_EXPRESSIONS = {"parsed.path", "path", "urlparse(self.path).path"}
 DELEGATED = {
     "_dispatch_second_brain_request",
     "_dispatch_rem_resources_request",
-    "_dispatch_organization_request",
-    "_dispatch_swarm_request",
 }
 
 
@@ -263,39 +259,6 @@ def _top_level_routes(tree: ast.Module) -> set[str]:
     return _path_routes(ast.Module(body=tries[0].body, type_ignores=[]), "*")
 
 
-def _swarm_routes(tree: ast.Module) -> set[str]:
-    routes = set()
-    function = _function(tree, "_dispatch_swarm_request", "GoferUiRequestHandler")
-    for node in _ifs(function):
-        terms = _conjuncts(node.test)
-        if not any(
-            _src(t) in {"swarm_id", "not swarm_id"}
-            or "action ==" in _src(t)
-            or _src(t) == "not action"
-            for t in terms
-        ):
-            continue
-        method, has_id, action = "*", False, ""
-        for term in terms:
-            text = _src(term)
-            if text.startswith("method == "):
-                method = _constants(term.comparators[0])[0]  # type: ignore[attr-defined]
-            elif text == "swarm_id":
-                has_id = True
-            elif text.startswith("action == "):
-                action = _constants(term.comparators[0])[0]  # type: ignore[attr-defined]
-                has_id = True
-            elif text == "not action":
-                has_id = has_id or not any(_src(t) == "not swarm_id" for t in terms)
-            elif text == "not swarm_id":
-                pass
-            else:
-                raise UnreadableRoute(f"Unknown swarm route condition: {text}")
-        route = "/api/swarms" + ("/*" if has_id else "") + (f"/{action}" if action else "")
-        routes.add(f"{method} {route}")
-    return routes
-
-
 ACTION_NAMES = {"action", "body.get('action')", "payload.get('action')"}
 
 
@@ -318,18 +281,12 @@ def _compared_actions(function: ast.FunctionDef, names: set[str] | None = None) 
 
 
 def _action_routes(server: ast.Module) -> set[str]:
-    from gofer.ui.organization_tools import ACTION_HELP
-    from gofer.ui.organizations import ORGANIZATION_ACTIONS
-
     library = ast.parse(BRAIN_LIBRARY.read_text())
     routes = {"GET /api/rem-resources"}
     resources = _function(server, "_dispatch_rem_resources_request", "GoferUiRequestHandler")
     routes |= {f"POST /api/rem-resources#{a}" for a in _compared_actions(resources)}
     brains = _compared_actions(_function(library, "request", "BrainLibrary"))
     routes |= {f"POST /api/second-brains#{action}" for action in brains}
-    org_actions = set(ACTION_HELP) | set(ORGANIZATION_ACTIONS)
-    routes |= {f"POST /api/organizations#{action}" for action in org_actions}
-    routes.add("GET /api/organizations#availability")
     return routes
 
 
@@ -351,9 +308,6 @@ def _device_actions() -> set[str]:
 BODY_ACTIONS: dict[str, Callable[[], set[str]] | tuple[Path, str, str]] = {
     "POST /api/devices": _device_actions,
     "POST /api/rem/kanban/ticket": (KANBAN, "RemKanban", "act"),
-    "POST /api/swarms/*/control": (SWARMS, "SwarmManager", "control"),
-    "POST /api/swarms/*/execution": (SWARMS, "SwarmManager", "execution"),
-    "POST /api/swarms/*/deliveries": (SWARMS, "SwarmManager", "resolve_delivery"),
 }
 
 
@@ -396,7 +350,7 @@ def backend_routes(server_source: str | None = None, table: RouteTable | None = 
     tests of this reader.
     """
     tree = ast.parse(server_source if server_source is not None else SERVER.read_text())
-    legacy = _top_level_routes(tree) | _swarm_routes(tree) | _action_routes(tree)
+    legacy = _top_level_routes(tree) | _action_routes(tree)
     declared = table_routes(table)
     if both := sorted(declared & legacy):
         raise UnreadableRoute(f"Routes both in the route table and an if-chain: {both}")

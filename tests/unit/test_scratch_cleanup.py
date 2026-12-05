@@ -269,3 +269,203 @@ def test_no_scratch_folders_is_a_quiet_no_op(tmp_path: Path) -> None:
     result = clean_stale_scratch(tmp_path / "missing")
     assert (result.removed, result.kept, result.freed_bytes) == (0, 0, 0)
     assert not (tmp_path / "missing").exists()
+
+
+def _old(*paths: Path, age: float = 3 * DAY) -> None:
+    stamp = time.time() - age
+    for path in paths:
+        os.utime(path, (stamp, stamp), follow_symlinks=False)
+
+
+needs_permissions = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores folder permissions"
+)
+
+
+def test_a_recent_cache_beside_old_evidence_stays(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    clock = time.time()
+    ended = datetime.fromtimestamp(clock - 10 * DAY, UTC).isoformat()
+    _rem_run(data, "run-a", "succeeded", finished_at=ended)
+    folder = _folder(data / "rem-work" / "turn-scratch" / "run-a-execute", age=60 * 60)
+    _evidence(folder, age=10 * DAY)
+    _old(folder / "cache", age=60 * 60)
+
+    result = clean_stale_scratch(data, now=clock)
+
+    assert (folder / "cache" / "blob").exists()
+    assert (folder / EVIDENCE_FOLDER / "shot.png").exists()
+    assert result.removed == 0 and result.kept == 1 and result.freed_bytes == 0
+
+
+def test_a_bad_finish_time_counts_from_the_evidence(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    clock = time.time()
+    turns = data / "rem-work" / "turn-scratch"
+    for days in (29, 31):
+        _rem_run(data, f"run-{days}", "succeeded", finished_at="last Tuesday")
+        _evidence(_folder(turns / f"run-{days}-execute", age=2 * DAY), age=days * DAY)
+
+    result = clean_stale_scratch(data, now=clock)
+
+    assert (turns / "run-29-execute" / EVIDENCE_FOLDER / "shot.png").exists()
+    assert not (turns / "run-31-execute").exists()
+    assert result.removed == 1 and result.kept == 1
+
+
+def test_an_active_run_whose_body_is_not_json_keeps_its_folder(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    RemHomeStore(data)
+    with sqlite3.connect(data / "rem-home.sqlite3") as db:
+        db.execute(
+            "INSERT INTO runs VALUES(?,?,?,?,?)",
+            ("run-a", "task", "occurrence-run-a", "executing", "{not json"),
+        )
+    folder = _folder(data / "rem-work" / "turn-scratch" / "run-a-execute", age=3 * DAY)
+
+    result = clean_stale_scratch(data)
+
+    assert folder.exists()
+    assert result.removed == 0 and result.kept == 1
+
+
+def test_a_workflow_run_record_that_is_a_list_keeps_its_folder(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    run_id = "20261101T000000000000Z-hhhh"
+    records = data / "radish" / "runs" / "flow"
+    records.mkdir(parents=True)
+    (records / f"{run_id}.json").write_text(json.dumps([{"run_id": run_id}]))
+    folder = _folder(data / "run-scratch" / run_id, age=3 * DAY)
+
+    result = clean_stale_scratch(data)
+
+    assert folder.exists()
+    assert result.removed == 0 and result.kept == 1
+
+
+def test_unlisted_workflows_keep_run_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tmp_path / "data"
+
+    def broken(*, registry_dir: Path | None = None) -> tuple[object, ...]:
+        raise OSError("registry unreadable")
+
+    monkeypatch.setattr("gofer.rattish.workspaces.list_registered_workflows", broken)
+    folder = _folder(data / "run-scratch" / "20261101T000000000000Z-iiii", age=3 * DAY)
+
+    with caplog.at_level(logging.WARNING, logger=scratch_cleanup.log.name):
+        result = clean_stale_scratch(data)
+
+    assert folder.exists()
+    assert result.removed == 0 and result.kept == 1
+    assert "Couldn't list workflow run records" in caplog.text
+
+
+def test_without_a_rem_store_an_old_turn_folder_goes(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    folder = _folder(data / "rem-work" / "turn-scratch" / "run-a-execute", age=3 * DAY)
+    assert not (data / "rem-home.sqlite3").exists()
+
+    result = clean_stale_scratch(data)
+
+    assert not folder.exists()
+    assert result.removed == 1 and result.kept == 0
+    assert not (data / "rem-home.sqlite3").exists()
+
+
+@needs_permissions
+def test_a_part_that_cannot_be_removed_keeps_the_folder(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tmp_path / "data"
+    folder = _folder(data / "run-scratch" / "no-record", age=3 * DAY)
+    locked = folder / "locked"
+    locked.mkdir()
+    (locked / "held").write_text("x")
+    _old(locked / "held", locked, folder)
+    locked.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING, logger=scratch_cleanup.log.name):
+            result = clean_stale_scratch(data)
+        assert folder.exists() and locked.exists()
+        # What could go went: the cache beside the locked part.
+        assert not (folder / "cache").exists()
+    finally:
+        locked.chmod(0o700)
+    assert (locked / "held").read_text() == "x"
+    assert result.removed == 0 and result.kept == 0
+    assert result.freed_bytes >= 4096
+    assert f"Couldn't fully remove the scratch folder {folder}" in caplog.text
+
+
+def test_cleanup_failures_do_not_stop_startup_or_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(scratch_cleanup, "clean_stale_scratch", fail)
+    with caplog.at_level(logging.WARNING, logger=scratch_cleanup.log.name):
+        thread = scratch_cleanup.start_scratch_cleanup(tmp_path / "data")
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert "Couldn't clean up leftover sandbox scratch folders" in caplog.text
+    monkeypatch.undo()
+
+    caplog.clear()
+    monkeypatch.setattr("gofer.utils.git_quarantine.recover_abandoned", fail)
+    data = tmp_path / "data"
+    folder = _folder(data / "run-scratch" / "no-record", age=3 * DAY)
+    with caplog.at_level(logging.WARNING, logger=scratch_cleanup.log.name):
+        result = clean_stale_scratch(data)
+    assert not folder.exists() and result.removed == 1
+    assert "Couldn't copy back git objects left by stopped turns" in caplog.text
+
+
+def test_organization_leftovers_and_project_check_folders(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    # A folder the removed Organizations feature left behind.
+    old_org = _folder(data / "organization-scratch" / "turn-1-a", age=3 * DAY)
+    # A project check's folder belongs to its own sweep.
+    check = _folder(data / "run-scratch" / "check-abc", age=3 * DAY)
+    # A recent evidence folder keeps its turn folder, but an old loose file beside it goes.
+    evidence = scratch_cleanup.evidence_folder(data, "run-a")
+    assert evidence == data / "rem-work" / "turn-scratch" / "run-a-execute" / EVIDENCE_FOLDER
+    _rem_run(data, "run-a", "paused")
+    turn = evidence.parent
+    turn.mkdir(parents=True)
+    (turn / "notes.txt").write_text("old")
+    _evidence(turn, age=2 * DAY)
+    _old(turn / "notes.txt")
+
+    result = clean_stale_scratch(data)
+
+    assert not old_org.exists() and check.exists()
+    assert not (turn / "notes.txt").exists() and (evidence / "shot.png").exists()
+    assert result.removed == 1 and result.kept == 1
+
+
+@needs_permissions
+def test_unreadable_scratch_roots_and_evidence(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    root = data / "run-scratch"
+    folder = _folder(root / "no-record", age=3 * DAY)
+    root.chmod(0)
+    try:
+        result = clean_stale_scratch(data)
+    finally:
+        root.chmod(0o700)
+    assert folder.exists() and (result.removed, result.kept) == (0, 0)
+
+    # Evidence that can't be listed counts as none at turn end: the turn's cache goes,
+    # and only what the turn can't delete stays.
+    turn = _folder(data / "rem-work" / "turn-scratch" / "run-b-execute", age=60)
+    _evidence(turn, age=60)
+    (turn / EVIDENCE_FOLDER).chmod(0)
+    try:
+        clear_turn_scratch(turn)
+    finally:
+        (turn / EVIDENCE_FOLDER).chmod(0o700)
+    assert not (turn / "cache").exists()
+    assert [p.name for p in turn.iterdir()] == [EVIDENCE_FOLDER]

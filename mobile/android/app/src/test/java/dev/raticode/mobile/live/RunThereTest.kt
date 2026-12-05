@@ -44,17 +44,13 @@ class RunThereTest {
     }
 
     @Test
-    fun ticketWithoutAnOwnerTargetSaysWhatToGrantAndOffersNoPick() {
-        val grant = "To run it there, grant Worker 0 a fleet execution target on Desktop B for Raticode"
+    fun aSuggestionTheOtherDesktopCantTakeSaysWhatToGrantAndOffersNoPick() {
+        val grant = "To run it there, grant Raticode on Desktop B"
         val noTarget = RunThere.parse(JSONObject(offer.toString()).put("pick", false).put("grant", grant)
             .put("text", "Desktop B has room. $grant"))!!
         assertFalse(noTarget.pick)
         assertEquals("Desktop B has room. $grant", noTarget.text)
-        assertNull(RunThere.forTicket("org-1", "t-1", noTarget, supported = true))
-        val pick = RunThere.forTicket("org-1", "t-1", RunThere.parse(offer), supported = true)!!
-        assertEquals("org-1", pick.getString("organization_id"))
-        assertEquals("t-1", pick.getString("task_id"))
-        assertFalse(pick.has("run_id"))
+        assertNull(RunThere.forRun("r1", noTarget, supported = true))
     }
 
     @Test

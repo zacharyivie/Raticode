@@ -241,14 +241,37 @@ def test_an_account_without_a_weekly_window_reads_its_credits(tmp_path: Path):
 # Self-work ------------------------------------------------------------------------------
 
 
-def store_reading(data: Path, percent: float, minutes: float) -> None:
+def store_reading(
+    data: Path, percent: float, minutes: float, provider: str = "claude_code"
+) -> None:
+    """A weekly reading of a provider's default sign-in, the way its turns report it."""
     observed = (BASE + timedelta(minutes=minutes)).isoformat()
-    window = {"id": "seven_day", "unit": "percent", "used": percent, "resets_at": RESET}
+    window = (
+        {"id": "seven_day", "unit": "percent", "used": percent, "resets_at": RESET}
+        if provider == "claude_code"
+        else {
+            "id": "secondary",
+            "label": "Weekly",
+            "unit": "percent",
+            "used": percent,
+            "resets_at": RESET,
+        }
+    )
     with usage_db(data) as db:
         db.execute(
             "INSERT OR REPLACE INTO usage_rate_limits VALUES (?, ?, ?, ?, ?)",
-            ("claude_code", "", "", observed, json.dumps([window])),
+            (provider, "", "", observed, json.dumps([window])),
         )
+
+
+def use_provider(home: Any, provider: str, **more: Any) -> None:
+    """Set the default Rem's task provider, keeping the rest of its settings."""
+    with home.store.read() as db:
+        config = home.store.setting(db, "config")
+    kept = ("model", "command_slots", "projects", "provider_accounts")
+    home.configure(
+        {key: config[key] for key in kept if key in config} | {"provider": provider} | more
+    )
 
 
 @pytest.fixture
@@ -259,6 +282,7 @@ def capped(metered, monkeypatch: pytest.MonkeyPatch):
 
 def test_self_work_stops_starting_work_at_its_daily_cap(capped):
     home, fake, data = capped
+    use_provider(home, "claude_code")
     fake.hold.clear()
     add(home, "First")
     add(home, "Second")
@@ -303,6 +327,7 @@ def test_self_work_stops_starting_work_at_its_daily_cap(capped):
 
 def test_without_a_usage_reading_self_work_starts_nothing_and_says_so(capped):
     home, _, data = capped
+    use_provider(home, "claude_code")
     add(home, "Waiting")
     set_options(home, daily_allowance_percent=11)
     at(home, 15)
@@ -362,4 +387,4 @@ def test_the_period_report_says_the_cap_stopped_new_work(capped):
     # A period that started nothing because of the cap still gets its report.
     assert not windows.empty(report)
     text = windows.report_text(report, datetime.now(UTC), "window")
-    assert "- Stopped starting new work: daily cap." in text
+    assert "- New work held: 1 time" in text and "daily cap." not in text

@@ -8,7 +8,7 @@
   "payload": {
     "op": "computers.place",
     "params": {
-      "consumer": "org:00000000-0000-4000-8000-0000000000a1",
+      "consumer": "rem",
       "strategy": "manual",
       "computers": [
         "00000000-0000-4000-8000-000000000005"

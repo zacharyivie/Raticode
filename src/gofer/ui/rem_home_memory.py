@@ -85,7 +85,7 @@ def parse_until(value: Any) -> str:
     """A memory's end as it is stored: an ISO instant with its timezone, still ahead.
 
     A plain date (``YYYY-MM-DD``) means the end of that day in the user's timezone;
-    a date and time must name its timezone, the same check organization memories use.
+    a date and time must name its timezone.
     Raises ValueError for anything else, or for an end that has already passed.
     """
     text = str(value or "").strip()

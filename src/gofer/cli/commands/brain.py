@@ -118,8 +118,9 @@ def search_brain(
     Plain words rank by relevance. Quoted phrases must appear and -word leaves documents
     out. type:, tag:, author:, domain:, project:, folder:, in:, state:, origin: and brain:
     narrow the hits, and modified:, added:, published:, captured: and generated: take a
-    date or a range. A query with only fields lists matching documents, newest first. An
-    unknown field, a bad date or an unclosed quote is an error that names the fix.
+    date or a range. Any other word: is plain text, such as a web address or file:// path.
+    A query with only fields lists matching documents, newest first. A misspelt field
+    such as tpye:, a bad date or an unclosed quote is an error that names the fix.
     """
     current = session("brain search", output, endpoint, token_file, data_dir)
 

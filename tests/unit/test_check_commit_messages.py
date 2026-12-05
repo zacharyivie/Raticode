@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from tests.helpers.git import git
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,18 +26,8 @@ def checker() -> Iterator[Any]:
     monkeypatch.undo()
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-
-
 def _commit(repo: Path, message: str) -> None:
-    _git(repo, "commit", "--allow-empty", "-q", "-m", message)
+    git(repo, "commit", "--allow-empty", "-q", "-m", message)
 
 
 @pytest.mark.parametrize(
@@ -73,9 +64,9 @@ def test_only_commits_after_the_base_are_read(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q", "-b", "dev")
+    git(repo, "init", "-q", "-b", "dev")
     _commit(repo, "feat: Old work\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
-    _git(repo, "checkout", "-q", "-b", "topic")
+    git(repo, "checkout", "-q", "-b", "topic")
     _commit(repo, "fix: Clean message\n\n - A change")
     monkeypatch.setattr(checker, "ROOT", repo)
     assert checker.main(["--base", "dev"]) == 0
@@ -93,7 +84,7 @@ def test_an_unknown_base_is_reported(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q", "-b", "dev")
+    git(repo, "init", "-q", "-b", "dev")
     _commit(repo, "feat: First")
     monkeypatch.setattr(checker, "ROOT", repo)
     assert checker.main(["--base", "no-such-branch"]) == 2

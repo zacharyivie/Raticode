@@ -14,6 +14,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createBidiSignIns } = require("./bidi-sign-ins.cjs");
+const { exitBeforeReady, streamDrained } = require("./browser-exit.cjs");
 const { prefLine, removeAutomationContainers } = require("./firefox-profile.cjs");
 
 const LAUNCH_TIMEOUT_MS = 45000;
@@ -420,9 +421,10 @@ function createFirefoxEngine({
         clearTimeout(timer);
         reject(new Error(`Could not start Firefox: ${error.message}`));
       });
-      processHandle.once("exit", (code) => {
+      processHandle.once("exit", async (code, signal) => {
         clearTimeout(timer);
-        reject(new Error(`Firefox exited before it was ready (${code ?? "signal"}). ${tail(stderr)}`.trim()));
+        await streamDrained(processHandle.stderr);
+        reject(new Error(exitBeforeReady("Firefox", code, signal, stderr)));
       });
       processHandle.stderr.on("data", (chunk) => {
         stderr = (stderr + chunk).slice(-8000);
@@ -690,11 +692,6 @@ function sanitizeUserPrefs(input = {}) {
     prefs[name] = value;
   }
   return { prefs, rejected };
-}
-
-function tail(text) {
-  const lines = String(text || "").trim().split("\n").filter(Boolean);
-  return lines.slice(-3).join(" ").slice(0, 500);
 }
 
 module.exports = {

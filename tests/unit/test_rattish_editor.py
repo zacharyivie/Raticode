@@ -186,3 +186,118 @@ def test_metadata_save_validates_schema_and_revision(tmp_path: Path) -> None:
             saved["metadataRevision"],
             data_dir=data_dir,
         )
+
+
+def saved_editor(tmp_path: Path, source: str) -> tuple[RattishEditorService, Path, str]:
+    """An editor whose workflow file holds source, with that source's revision."""
+    service, data_dir, _ = registered_editor(tmp_path)
+    opened = service.open_document("editor-test", data_dir=data_dir)
+    saved = service.save_document(
+        "editor-test", source, opened["sourceRevision"], data_dir=data_dir
+    )
+    return service, data_dir, saved["sourceRevision"]
+
+
+def test_duplicate_node_appends_a_renamed_copy_at_byte_offsets(tmp_path: Path) -> None:
+    # Non-ASCII text before the end makes byte offsets differ from character offsets.
+    source = valid_source().replace("echo ready", 'echo "café ☕"')
+    service, data_dir, revision = saved_editor(tmp_path, source)
+
+    result = service.mutate_document(
+        "editor-test",
+        [{"kind": "duplicate_node", "node": "prepare", "name": "prepare-copy"}],
+        revision,
+        data_dir=data_dir,
+    )
+
+    copy = 'Node prepare-copy:\n  type: bash-command\n  command: echo "café ☕"\n  to: finish\n'
+    end = len(source.encode("utf-8"))
+    assert end == len(source) + 3
+    assert result["source"] == source + "\n" + copy
+    assert result["sourceEdits"] == [{"startOffset": end, "endOffset": end, "text": "\n" + copy}]
+    assert result["compilation"]["state"] == "valid"
+
+
+def test_duplicate_node_without_a_final_line_ending_adds_a_blank_line(
+    tmp_path: Path,
+) -> None:
+    source = valid_source().rstrip("\n")
+    service, data_dir, revision = saved_editor(tmp_path, source)
+
+    result = service.mutate_document(
+        "editor-test",
+        [{"kind": "duplicate_node", "node": "Prepare", "name": "Prepare-Again"}],
+        revision,
+        data_dir=data_dir,
+    )
+
+    copy = "Node Prepare-Again:\n  type: bash-command\n  command: echo ready\n  to: finish\n"
+    end = len(source.encode("utf-8"))
+    assert result["source"] == source + "\n\n" + copy
+    assert result["sourceEdits"] == [{"startOffset": end, "endOffset": end, "text": "\n\n" + copy}]
+
+
+@pytest.mark.parametrize("taken", ["finish", "PREPARE"])
+def test_duplicate_node_refuses_a_taken_name(tmp_path: Path, taken: str) -> None:
+    service, data_dir, revision = saved_editor(tmp_path, valid_source())
+
+    with pytest.raises(RattishEditorError, match=f"Node '{taken}' already exists"):
+        service.mutate_document(
+            "editor-test",
+            [{"kind": "duplicate_node", "node": "prepare", "name": taken}],
+            revision,
+            data_dir=data_dir,
+        )
+
+    assert service.open_document("editor-test", data_dir=data_dir)["source"] == valid_source()
+
+
+def test_duplicate_node_refuses_a_non_ascii_name(tmp_path: Path) -> None:
+    service, data_dir, revision = saved_editor(tmp_path, valid_source())
+
+    with pytest.raises(RattishEditorError, match="Node name must be a Rattish identifier"):
+        service.mutate_document(
+            "editor-test",
+            [{"kind": "duplicate_node", "node": "prepare", "name": "préparer"}],
+            revision,
+            data_dir=data_dir,
+        )
+
+    assert service.open_document("editor-test", data_dir=data_dir)["source"] == valid_source()
+
+
+def test_remove_field_deletes_the_whole_line(tmp_path: Path) -> None:
+    source = valid_source().replace(
+        "  command: echo done\n", '  command: echo "fini ✓"\n  shell: bash\n'
+    )
+    service, data_dir, revision = saved_editor(tmp_path, source)
+
+    result = service.mutate_document(
+        "editor-test",
+        [{"kind": "remove_field", "target": {"node": "Finish"}, "field": "SHELL"}],
+        revision,
+        data_dir=data_dir,
+    )
+
+    line = "  shell: bash\n"
+    start = source.encode("utf-8").index(line.encode("utf-8"))
+    assert result["source"] == source.replace(line, "")
+    assert result["sourceEdits"] == [
+        {"startOffset": start, "endOffset": start + len(line), "text": ""}
+    ]
+
+
+def test_remove_field_on_a_missing_field_changes_nothing(tmp_path: Path) -> None:
+    service, data_dir, revision = saved_editor(tmp_path, valid_source())
+
+    for target in ({"node": "finish"}, "workflow"):
+        result = service.mutate_document(
+            "editor-test",
+            [{"kind": "remove_field", "target": target, "field": "shell"}],
+            revision,
+            data_dir=data_dir,
+        )
+
+        assert result["source"] == valid_source()
+        assert result["sourceRevision"] == revision
+        assert result["sourceEdits"] == []

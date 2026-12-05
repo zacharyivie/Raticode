@@ -8,7 +8,6 @@ import logging
 import re
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,7 +18,6 @@ from gofer.ui.api import WorkflowCreateError, WorkflowUpdateError
 from gofer.ui.chat import ChatChangeError
 from gofer.ui.chat_media import ChatMediaError
 from gofer.ui.chat_steering import ChatSteeringConflict
-from gofer.ui.organization_store import OrganizationConflict
 from gofer.ui.rem_kanban import KanbanRefused
 from gofer.ui.routes import ANSWERED, Mount, Route, RouteRequest, RouteTable
 from gofer.ui.server import ROUTES, GoferUiRequestHandler
@@ -747,11 +745,11 @@ def test_deleting_a_chat_thread_reads_its_id_from_the_path(tmp_path: Path) -> No
     assert not attachments.exists()
 
 
-# Rattish runs, cache and starters, MCP tools and organization webhooks ----------------
+# Rattish runs, cache and starters, MCP tools ------------------------------------------
 
 INLINE_PATH_CHECK = re.compile(
     r'parsed\.path( == |\.startswith\()"/api/(rattish/(runs|cache|starters)'
-    r"|rem-resources/mcp-tools|organization-webhooks)"
+    r"|rem-resources/mcp-tools)"
 )
 
 
@@ -768,7 +766,6 @@ def test_dispatch_request_has_no_inline_rattish_mcp_or_webhook_routes() -> None:
         ("DELETE", "/api/rattish/cache", "_rattish_cache_clear"),
         ("GET", "/api/rattish/starters", "_rattish_starters"),
         ("GET", "/api/rem-resources/mcp-tools", "_mcp_server_tools"),
-        ("POST", "/api/organization-webhooks/o1/w1", "_organization_webhook"),
     ):
         assert _workflow_handler(path, method) == handler, path
 
@@ -811,68 +808,6 @@ def test_mcp_tools_keeps_its_method_and_error_answers(
         ), method
     assert _request(tmp_path, "OPTIONS", path).status == 204
     assert len(calls) == 3
-
-
-def _organizations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> None:
-    server = _fake_server(tmp_path)
-    setattr(server, "organizations", SimpleNamespace(enabled=enabled))
-    monkeypatch.setattr("tests.unit.test_ui_server._fake_server", lambda *a, **kw: server)
-
-
-def test_organization_webhooks_keep_their_answers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import gofer.ui.organization_webhooks as webhooks
-
-    received: list[tuple[str, str, bytes]] = []
-
-    def receive(_manager: Any, oid: str, rid: str, _headers: Any, raw: bytes) -> Any:
-        received.append((oid, rid, raw))
-        if rid == "forged":
-            raise ValueError("Webhook signature is invalid")
-        if rid == "reused":
-            raise OrganizationConflict("Webhook delivery ID reused with another body")
-        return {"accepted": True}
-
-    monkeypatch.setattr(webhooks, "receive", receive)
-
-    def post(path: str, body: bytes = b'{"event": "push"}') -> tuple[int, Any]:
-        # The webhook needs no UI token: its receiver checks a signature instead.
-        answer = _request(tmp_path, "POST", path, body=body, authenticated=False)
-        return answer.status, json.loads(answer.body)
-
-    _organizations(tmp_path, monkeypatch, enabled=False)
-    off = (403, {"error": "Experimental organizations is disabled"})
-    assert post("/api/organization-webhooks/org/routine") == off
-    assert post("/api/organization-webhooks/org/routine", b"{not json") == off
-    assert received == []
-
-    _organizations(tmp_path, monkeypatch, enabled=True)
-    assert post("/api/organization-webhooks/org/routine") == (202, {"accepted": True})
-    assert received == [("org", "routine", b'{"event": "push"}')]
-    assert post("/api/organization-webhooks/org/forged") == (
-        403,
-        {"error": "Webhook signature is invalid"},
-    )
-    # Every ValueError from receive is a refusal, a conflict included, not the central 400.
-    assert post("/api/organization-webhooks/org/reused") == (
-        403,
-        {"error": "Webhook delivery ID reused with another body"},
-    )
-    assert post("/api/organization-webhooks/org/routine", b"{not json")[0] == 400
-    bad = (400, {"error": "Invalid organization webhook URL"})
-    for path in (
-        "/api/organization-webhooks/org",
-        "/api/organization-webhooks/org/",
-        "/api/organization-webhooks//routine",
-        "/api/organization-webhooks/org/routine/extra",
-    ):
-        assert post(path) == bad, path
-    assert len(received) == 3
-    unauthenticated = _request(
-        tmp_path, "GET", "/api/organization-webhooks/org/routine", authenticated=False
-    )
-    assert unauthenticated.status == 401
 
 
 def test_rattish_run_routes_keep_their_answers(
@@ -970,11 +905,10 @@ def test_options_gets_the_preflight_answer_on_every_path(tmp_path: Path) -> None
     for path in (
         "/api/health",
         "/api/no-such-thing",
-        "/api/organizations",
+        "/api/computers",
         "/api/second-brains",
         "/api/rem-resources",
         "/api/social/posts",
-        "/api/swarms/s1",
     ):
         answer = _request(tmp_path, "OPTIONS", path)
         assert answer.status == 204, path

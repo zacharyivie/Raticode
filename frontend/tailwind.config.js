@@ -10,6 +10,8 @@ export default {
         muted: "rgb(var(--color-muted) / <alpha-value>)",
         line: "rgb(var(--color-line) / <alpha-value>)",
         brand: "rgb(var(--color-brand) / <alpha-value>)",
+        "brand-solid": "rgb(var(--color-brand-solid) / <alpha-value>)",
+        "on-brand": "rgb(var(--color-on-brand) / <alpha-value>)",
         signal: "rgb(var(--color-signal) / <alpha-value>)",
         surface: "rgb(var(--color-surface) / <alpha-value>)",
         "surface-muted": "rgb(var(--color-surface-muted) / <alpha-value>)",

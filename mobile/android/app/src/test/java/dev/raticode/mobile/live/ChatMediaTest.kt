@@ -16,6 +16,38 @@ class ChatMediaTest {
             assertNull(name, ChatMedia.kind(name))
     }
 
+    @Test fun theGalleryStepsThroughEveryPictureAndWraps() {
+        assertEquals(1, ChatMedia.step(0, 4, 1))
+        assertEquals(0, ChatMedia.step(3, 4, 1))
+        assertEquals(3, ChatMedia.step(0, 4, -1))
+        assertEquals(2, ChatMedia.step(3, 4, -1))
+        assertEquals(0, ChatMedia.step(0, 1, 1))
+        assertEquals(0, ChatMedia.step(0, 0, 1))
+        assertEquals("2 of 4", ChatMedia.position(1, 4))
+        // A single picture shows no count, as it shows no arrows.
+        assertEquals("", ChatMedia.position(0, 1))
+    }
+
+    @Test fun aMessagesFilesGroupIntoPicturesRowsAndGone() {
+        val states = mapOf("a.png" to "available", "b.png" to "offered", "c.png" to null, "run.log" to null, "demo.mp4" to "receiving",
+            "old.mp4" to "expired", "d.png" to "receiving")
+        val groups = ChatMedia.group(states.keys.toList(), { it }) { states[it] }
+        assertEquals(listOf("a.png", "b.png", "d.png"), groups.pictures)
+        // A file that isn't a picture or video keeps its row, which says itself when it's gone.
+        assertEquals(listOf("run.log", "demo.mp4"), groups.rows)
+        assertEquals(listOf("c.png", "old.mp4"), groups.gone)
+    }
+
+    @Test fun attachedAndLinkedFilesGroupLikeTheDesktop() {
+        val names = listOf("proving.tap", "shot-1.png", "check.log", "demo.mp4", "shot-2.png", "gone.png", "report.html")
+        val groups = ChatMedia.groupAttachments(names, { it }) { it == "proving.tap" || it == "gone.png" }
+        // Pictures and videos share the grid, in the order they came; other files are rows; gone files go last together.
+        assertEquals(listOf("shot-1.png", "demo.mp4", "shot-2.png"), groups.pictures)
+        assertEquals(listOf("check.log", "report.html"), groups.rows)
+        assertEquals(listOf("proving.tap", "gone.png"), groups.gone)
+        assertEquals(MediaGroups(emptyList<String>(), emptyList(), emptyList()), ChatMedia.groupAttachments(emptyList<String>(), { it }) { false })
+    }
+
     @Test fun durationsReadLikeAPlayer() {
         assertEquals("0:00", ChatMedia.duration(0))
         assertEquals("0:03", ChatMedia.duration(2_600))

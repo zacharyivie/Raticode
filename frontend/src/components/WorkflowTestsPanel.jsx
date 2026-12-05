@@ -32,7 +32,7 @@ import { SourceDiff } from "./SourceDiff.jsx";
 const BUTTON =
   "inline-flex h-7 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50";
 const PRIMARY =
-  "inline-flex h-7 items-center gap-1 rounded-md bg-brand px-2.5 text-[11px] font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50";
+  "inline-flex h-7 items-center gap-1 rounded-md bg-brand-solid px-2.5 text-[11px] font-semibold text-on-brand transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50";
 const INPUT =
   "h-7 w-full rounded-md border border-line bg-white px-2 text-[12px] text-ink outline-none focus:border-indigo-500";
 const TEXTAREA =

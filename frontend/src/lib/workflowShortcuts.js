@@ -6,7 +6,7 @@
 import { useSyncExternalStore } from "react";
 
 import { apiJson } from "./api.js";
-import { formatKeybinding, normalizedBinding, settingBinding } from "./settings.js";
+import { formatKeybinding, settingBinding } from "./settings.js";
 
 export const WORKFLOW_SHORTCUTS_CHANGED = "gofer:workflow-shortcuts-changed";
 // A changed workflow's notice was clicked: Settings > Devices opens that shortcut's review.
@@ -17,7 +17,9 @@ const RESERVED_SHORTCUT_COMMANDS = [
   ["voice.askAboutScreen", "Ask Rem about your screen"],
 ];
 
-const FUNCTION_KEY = /^F([1-9]|1[0-9]|2[0-4])$/;
+// Meta is the system key: Command on a Mac, Windows or Super elsewhere. Mod is Command on a Mac, Ctrl elsewhere.
+const MODIFIERS = new Set(["Mod", "Ctrl", "Alt", "Shift", "Meta"]);
+const FUNCTION_KEY =/^F([1-9]|1[0-9]|2[0-4])$/;
 const KEY = /^(Key[A-Z]|Digit[0-9]|Numpad[0-9]|F([1-9]|1[0-9]|2[0-4])|Space|Enter|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash)$/;
 
 function bridge() {
@@ -27,18 +29,52 @@ function bridge() {
 // Approve this version names the files it couldn't show when it refuses (error.unseen).
 const request = (path, options = {}) => apiJson(path, { ...options, failure: status => `Workflow shortcuts returned ${status}` });
 
-/** Why a recorded binding can't be a shortcut in every app, or "". Same rules as the app's. */
-export function bindingProblem(binding) {
+/**
+ * Why a recorded binding can't be a shortcut in every app: { kind, message }, or null.
+ * The kinds and rules are the backend's clean_binding; tests/fixtures/workflow-shortcut-bindings.json
+ * holds the cases both sides run.
+ */
+export function bindingRefusal(binding) {
   const value = String(binding ?? "").trim();
-  if (!value) return "Press a key combination.";
-  if (/\s/.test(value)) return "Use one key combination, not a sequence.";
+  const refuse = (kind, message) => ({ kind, message });
+  if (!value) return refuse("empty", "Press a key combination.");
+  if (/\s/.test(value)) return refuse("sequence", "Use one key combination, not a sequence.");
   const parts = value.split("+").filter(Boolean);
   const key = parts.pop();
-  if (!KEY.test(key)) return "This key can't be used for a shortcut in every app.";
+  if (!key) return refuse("empty", "Press a key combination.");
+  const unknown = parts.find((part) => !MODIFIERS.has(part));
+  if (unknown) return refuse("unknown_modifier", `${unknown.slice(0, 20)} can't be used in a shortcut. Use Ctrl, Alt, Shift or the system key.`);
+  if (!KEY.test(key)) return refuse("key", "This key can't be used for a shortcut in every app.");
   if (!parts.some((part) => part !== "Shift") && !FUNCTION_KEY.test(key)) {
-    return "Add Ctrl, Alt or another modifier, so the shortcut doesn't take a key you type with in other apps.";
+    return refuse("needs_modifier", "Add Ctrl, Alt or another modifier, so the shortcut doesn't take a key you type with in other apps.");
   }
-  return "";
+  return null;
+}
+
+/** Why a recorded binding can't be a shortcut in every app, or "". */
+export function bindingProblem(binding) {
+  return bindingRefusal(binding)?.message ?? "";
+}
+
+/**
+ * The keys a binding presses on this computer, the backend's binding_identity. Unlike
+ * normalizedBinding (in-app keybindings), Backspace stays Backspace: a system-wide key
+ * is registered as the key itself, so Ctrl+Backspace and Ctrl+Delete are two shortcuts.
+ */
+function shortcutKeys(binding, platform = globalThis.navigator?.platform ?? "") {
+  const mac = /Mac|iPhone|iPad/i.test(platform);
+  return String(binding ?? "").trim().split(/\s+/).filter(Boolean).map((segment) => {
+    const parts = segment.split("+").filter(Boolean);
+    const key = parts.pop();
+    const modifiers = [...new Set(parts.map((part) => (part === "Mod" ? (mac ? "Meta" : "Ctrl") : part)))].sort();
+    return [...modifiers, key].join("+");
+  }).join(" ");
+}
+
+/** Whether two bindings press the same keys on this platform. */
+export function sameShortcutKey(left, right, platform) {
+  const wanted = shortcutKeys(left, platform);
+  return Boolean(wanted) && wanted === shortcutKeys(right, platform);
 }
 
 /**
@@ -47,12 +83,11 @@ export function bindingProblem(binding) {
  */
 export function shortcutClash(binding, { settings, shortcuts = [], own = "" } = {}, platform) {
   if (!binding) return null;
-  const wanted = normalizedBinding(binding, platform);
   for (const [commandId, label] of RESERVED_SHORTCUT_COMMANDS) {
     const taken = settingBinding(settings, commandId);
-    if (taken && normalizedBinding(taken, platform) === wanted) return { kind: "dictation", label };
+    if (taken && sameShortcutKey(binding, taken, platform)) return { kind: "dictation", label };
   }
-  const other = shortcuts.find((item) => item.id !== own && normalizedBinding(item.binding, platform) === wanted);
+  const other = shortcuts.find((item) => item.id !== own && sameShortcutKey(binding, item.binding, platform));
   return other ? { kind: "workflow", label: other.workflowName || other.workflowId } : null;
 }
 

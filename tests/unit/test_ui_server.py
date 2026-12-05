@@ -141,192 +141,19 @@ def _fake_handler(server: GoferUiServer) -> GoferUiRequestHandler:
     return handler
 
 
-def test_swarm_routes_require_authentication(tmp_path: Path) -> None:
-    result = _request(tmp_path, "GET", "/api/swarms", authenticated=False)
-    assert result.status == 401
-
-
-def test_swarm_start_rejects_ungranted_project(tmp_path: Path) -> None:
-    project = tmp_path.parent / f"{tmp_path.name}-swarm-project"
-    project.mkdir()
-    result = _request(
-        tmp_path,
-        "POST",
-        "/api/swarms/team/start",
-        body={"projectRoot": str(project), "task": "Implement a feature"},
-    )
-    assert result.status == 403
-    assert "approved" in result.text()
-
-
-@pytest.mark.parametrize("project", ["", "relative/project", 42])
-def test_swarm_routes_reject_invalid_project(tmp_path: Path, project: object) -> None:
-    result = _request(tmp_path, "POST", "/api/swarms", body={"projectRoot": project})
-    assert result.status == 400
-
-
-@pytest.mark.parametrize("action", ["messages", "deliveries"])
-def test_swarm_routes_forward_project_scoped_mutations(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    action: str,
-) -> None:
-    calls: list[tuple[str, str, dict[str, Any]]] = []
-
-    def message(project: str, swarm_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        calls.append((project, swarm_id, payload))
-        return {"id": swarm_id, "run": {"messages": [payload]}}
-
-    original = _fake_server
-
-    def fake_with_swarms(*args: Any, **kwargs: Any) -> GoferUiServer:
-        server = original(*args, **kwargs)
-        server.swarms = cast(Any, SimpleNamespace(message=message, resolve_delivery=message))
-        return server
-
-    monkeypatch.setattr(
-        __import__(__name__, fromlist=["_fake_server"]), "_fake_server", fake_with_swarms
-    )
-    payload = {"projectRoot": str(tmp_path), "text": "Prioritize tests", "recipient": "worker"}
-    result = _request(tmp_path, "POST", f"/api/swarms/team/{action}", body=payload)
-    assert result.status == 200
-    assert calls == [(str(tmp_path.resolve()), "team", payload)]
-    assert cast(dict[str, Any], result.json())["swarm"]["id"] == "team"
-
-
-def test_swarm_resume_requires_project_access(tmp_path: Path) -> None:
-    project = tmp_path.parent / f"{tmp_path.name}-resume-project"
-    project.mkdir()
-    result = _request(
-        tmp_path,
-        "POST",
-        "/api/swarms/team/control",
-        body={"projectRoot": str(project), "action": "resume"},
-    )
-    assert result.status == 403
-
-
-def test_swarm_api_round_trip_and_weighted_progress(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from gofer.ui.swarms import SwarmManager
-
-    manager = SwarmManager(tmp_path, start_runtime=False)
-    original = _fake_server
-
-    def fake_with_swarms(*args: Any, **kwargs: Any) -> GoferUiServer:
-        server = original(*args, **kwargs)
-        server.swarms = manager
-        return server
-
-    monkeypatch.setattr(
-        __import__(__name__, fromlist=["_fake_server"]), "_fake_server", fake_with_swarms
-    )
-    try:
-        created = _request(
-            tmp_path,
-            "POST",
-            "/api/swarms",
-            body={
-                "projectRoot": str(tmp_path),
-                "name": "Release team",
-                "agents": [
-                    {
-                        "id": "lead",
-                        "name": "Lead",
-                        "role": "Coordinate and review",
-                        "isOrchestrator": True,
-                    }
-                ],
-            },
-        )
-        assert created.status == 200
-        swarm = cast(dict[str, Any], created.json())["swarm"]
-        assert swarm["agents"][0]["allowSteering"] is False
-        endpoint = f"/api/swarms/{swarm['id']}"
-        started = _request(
-            tmp_path,
-            "POST",
-            f"{endpoint}/start",
-            body={
-                "projectRoot": str(tmp_path),
-                "task": "Ship the feature",
-            },
-        )
-        assert started.status == 200
-        saved = _request(
-            tmp_path,
-            "POST",
-            f"{endpoint}/objectives",
-            body={
-                "projectRoot": str(tmp_path),
-                "revision": 0,
-                "reason": "Estimate implementation effort",
-                "objectives": [
-                    {
-                        "id": "feature",
-                        "title": "Ship feature",
-                        "milestones": [
-                            {
-                                "id": "design",
-                                "title": "Design",
-                                "weight": 1,
-                                "status": "accepted",
-                                "evidence": "Design approved",
-                                "waiverReason": "User reviewed the design",
-                            },
-                            {
-                                "id": "build",
-                                "title": "Build",
-                                "weight": 3,
-                                "status": "accepted",
-                                "evidence": "Implementation reviewed",
-                                "waiverReason": "User reviewed implementation",
-                            },
-                            {"id": "verify", "title": "Verify", "weight": 1, "status": "planned"},
-                        ],
-                    }
-                ],
-            },
-        )
-        assert saved.status == 200
-        progress = cast(dict[str, Any], saved.json())["swarm"]["run"]["progress"]
-        assert progress["percent"] == 80
-        assert progress["acceptedWeight"] == 4
-        assert progress["totalWeight"] == 5
-        loaded = _request(tmp_path, "GET", f"{endpoint}?projectRoot={tmp_path}")
-        assert loaded.status == 200
-        assert cast(dict[str, Any], loaded.json())["swarm"]["run"]["revision"] == 1
-        listed = _request(tmp_path, "GET", f"/api/swarms?projectRoot={tmp_path}")
-        assert len(cast(dict[str, Any], listed.json())["swarms"]) == 1
-        live = manager.get(tmp_path, swarm["id"], include_history=False)
-        live["history"] = [{"id": str(i), "task": f"Task {i}"} for i in range(25)]
-        manager._save(live)
-        for history_flag in ("0", "false"):
-            result = _request(
-                tmp_path, "GET", f"{endpoint}?projectRoot={tmp_path}&history={history_flag}"
-            )
-            current = cast(dict[str, Any], result.json())["swarm"]
-            assert "history" not in current
-            unchanged = _request(
-                tmp_path,
-                "GET",
-                f"{endpoint}?projectRoot={tmp_path}&since={quote(current['updatedAt'])}",
-            )
-            assert cast(dict[str, Any], unchanged.json())["swarm"] is None
-        page = _request(tmp_path, "GET", f"{endpoint}/history?projectRoot={tmp_path}&offset=20")
-        assert [run["id"] for run in cast(dict[str, Any], page.json())["history"]] == [
-            "4",
-            "3",
-            "2",
-            "1",
-            "0",
-        ]
-        archived = _request(tmp_path, "GET", f"{endpoint}/history?projectRoot={tmp_path}&runId=24")
-        assert cast(dict[str, Any], archived.json())["run"] == live["history"][24]
-    finally:
-        manager.close()
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/swarms"),
+        ("POST", "/api/swarms"),
+        ("GET", "/api/swarms/team"),
+        ("POST", "/api/swarms/team/start"),
+    ],
+)
+def test_the_removed_swarm_api_is_not_found(tmp_path: Path, method: str, path: str) -> None:
+    # Swarms were removed. Their routes are gone, and saved swarm data is left alone.
+    result = _request(tmp_path, method, f"{path}?projectRoot={quote(str(tmp_path))}", body={})
+    assert result.status == 404
 
 
 def _sockets_available() -> bool:
@@ -890,7 +717,8 @@ def test_ui_server_doctor_endpoint_returns_health_payload(monkeypatch, tmp_path)
     assert payload == {"ok": True, "dataDir": str(tmp_path), "workflow": None}
 
 
-def test_ui_server_log_endpoint_forwards_range_query(monkeypatch, tmp_path) -> None:
+def test_ui_server_log_endpoint_passes_only_details(monkeypatch, tmp_path) -> None:
+    # The log is the whole run document, so old paging queries are ignored.
     captured: dict[str, object] = {}
 
     def fake_workflow_run_log_payload(*args, **kwargs):
@@ -936,12 +764,7 @@ def test_ui_server_log_endpoint_forwards_range_query(monkeypatch, tmp_path) -> N
     assert status["code"] == 200
     assert payload == {"log": {"workflowId": "wf", "runId": "run.log", "logText": "3456"}}
     assert captured["args"] == ("wf", "run.log", tmp_path)
-    assert captured["kwargs"] == {
-        "offset": 3,
-        "limit": 4,
-        "tail_bytes": 8,
-        "include_details": False,
-    }
+    assert captured["kwargs"] == {"include_details": False}
 
 
 def test_provider_settings_discovery_routes(monkeypatch, tmp_path) -> None:
@@ -997,11 +820,6 @@ def test_ui_server_get_routes_forward_to_api_payloads(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(server_module, "workflow_run_events_payload", fake_events)
     monkeypatch.setattr(
         server_module,
-        "provider_payload",
-        lambda: {"providers": [{"id": "codex"}]},
-    )
-    monkeypatch.setattr(
-        server_module,
         "provider_capabilities_payload",
         lambda *, refresh=False: {"providers": [{"id": "codex", "refresh": refresh}]},
     )
@@ -1019,7 +837,7 @@ def test_ui_server_get_routes_forward_to_api_payloads(monkeypatch, tmp_path) -> 
 
     assert workflows.status == 200
     assert workflows.json() == {"workflows": []}
-    assert providers.json() == {"providers": [{"id": "codex"}]}
+    assert providers.json() == {"providers": [{"id": "codex", "refresh": False}]}
     assert capabilities.json() == {"providers": [{"id": "codex", "refresh": True}]}
     assert latest.json() == {"log": {"id": "latest.log"}}
     assert logs.json() == {"runs": [], "total": 0}
@@ -2070,138 +1888,6 @@ def test_commit_message_inspection_endpoint_checks_project_access(
 
 
 @pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
-@pytest.mark.parametrize("fail", [False, True])
-def test_rem_swarm_grant_is_private_and_revoked_after_chat(
-    monkeypatch, tmp_path: Path, endpoint: str, fail: bool
-) -> None:
-    import urllib.error
-    import urllib.request
-
-    from gofer.ui.rem_swarms import SWARM_HELP
-    from gofer.ui.swarms import SwarmManager
-
-    manager = SwarmManager(tmp_path / "data", start_runtime=False)
-    original = _fake_server
-    urls: list[str] = []
-
-    def fake_with_swarms(*args: Any, **kwargs: Any) -> GoferUiServer:
-        server = original(*args, **kwargs)
-        server.swarms = manager
-        return server
-
-    def rpc(url: str, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": method,
-                    "params": params or {},
-                }
-            ).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return dict(json.load(response))
-
-    def inspect(kwargs: dict[str, Any]) -> None:
-        url = kwargs["trusted_swarm_url"]
-        urls.append(url)
-        resources = kwargs["workflow"]["remResources"]
-        assert resources["shell"] is False
-        assert resources["mcpServers"] == [{"name": "swarm", "type": "http", "url": url}]
-        assert rpc(url, "initialize")["result"]["instructions"] == ""
-        assert SWARM_HELP not in json.dumps(rpc(url, "tools/list"))
-        help_result = rpc(
-            url, "tools/call", {"name": "swarm_action", "arguments": {"action": "help"}}
-        )
-        help_data = json.loads(help_result["result"]["content"][0]["text"])
-        assert help_data["projectRoot"] == str(tmp_path)
-        assert help_data["readOnly"] is True
-        assert help_data["instructions"] == SWARM_HELP
-        assert str(tmp_path / "mobile") in help_data["workspacePaths"]
-        assert "private-mobile-grant" not in json.dumps(help_data)
-        from gofer.ui.chat import build_chat_prompt
-
-        prompt = build_chat_prompt("codex", "cli-default", [], kwargs["workflow"])
-        assert "private-mobile-grant" not in prompt
-        denied = rpc(url, "tools/call", {"name": "swarm_action", "arguments": {"action": "create"}})
-        assert denied["result"]["isError"] is True
-        if fail:
-            raise server_module.ChatProviderError("Provider failed")
-
-    async def chat(**kwargs: Any) -> dict[str, Any]:
-        inspect(kwargs)
-        return {"message": "Ready"}
-
-    async def stream(**kwargs: Any):
-        inspect(kwargs)
-        yield {"type": "done"}
-
-    monkeypatch.setattr(
-        __import__(__name__, fromlist=["_fake_server"]), "_fake_server", fake_with_swarms
-    )
-    monkeypatch.setattr(server_module, "run_workflow_chat", chat)
-    monkeypatch.setattr(server_module, "stream_workflow_chat", stream)
-    try:
-        result = _request(
-            tmp_path,
-            "POST",
-            endpoint,
-            body={
-                "permissionMode": "read-only",
-                "workflow": {
-                    "projectRoot": str(tmp_path),
-                    "remSwarmAccess": {
-                        "enabled": True,
-                        "workspaceGrants": {str(tmp_path / "mobile"): "private-mobile-grant"},
-                    },
-                    "remResources": {
-                        "shell": False,
-                        "mcpServers": [
-                            {"name": "swarm", "type": "http", "url": "http://untrusted.invalid"}
-                        ],
-                    },
-                },
-            },
-        )
-        assert result.status == (400 if fail and endpoint == "/api/chat" else 200)
-        assert len(urls) == 1
-        with pytest.raises(urllib.error.HTTPError) as error:
-            rpc(urls[0], "tools/list")
-        assert error.value.code == 401
-    finally:
-        manager.close()
-
-
-@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
-def test_rem_swarm_access_requires_project_grant(
-    monkeypatch, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, endpoint: str
-) -> None:
-    outside = tmp_path_factory.mktemp("outside")
-    monkeypatch.setattr(
-        server_module, "run_workflow_chat", lambda **kwargs: pytest.fail("Must not start")
-    )
-    monkeypatch.setattr(
-        server_module, "stream_workflow_chat", lambda **kwargs: pytest.fail("Must not start")
-    )
-    result = _request(
-        tmp_path,
-        "POST",
-        endpoint,
-        body={
-            "workflow": {
-                "projectRoot": str(outside),
-                "remSwarmAccess": {"enabled": True},
-            }
-        },
-    )
-    assert result.status == 400
-    assert "outside the approved" in result.text()
-
-
-@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
 def test_both_chat_routes_check_rem_thread_projects(monkeypatch, tmp_path, endpoint) -> None:
     monkeypatch.setattr(
         server_module, "run_workflow_chat", lambda **kwargs: pytest.fail("Must not start")
@@ -2219,20 +1905,10 @@ def test_both_chat_routes_check_rem_thread_projects(monkeypatch, tmp_path, endpo
     assert "Rem projects must be existing absolute directories" in result.text()
 
 
-@pytest.mark.parametrize(
-    "workflow",
-    [
-        {"projectRoot": "/untrusted", "remSwarmAccess": {"enabled": False}},
-        {"projectRoot": "", "remSwarmAccess": {"enabled": True}},
-        {},
-    ],
-)
+@pytest.mark.parametrize("workflow", [{"projectRoot": "/untrusted"}, {"projectRoot": ""}, {}])
 @pytest.mark.parametrize("endpoint", ["/api/chat", "/api/chat/stream"])
-def test_disabled_or_projectless_rem_chat_has_no_swarm_grant(
-    monkeypatch, tmp_path, workflow, endpoint
-):
+def test_rem_chat_passes_the_window_workflow_through(monkeypatch, tmp_path, workflow, endpoint):
     async def chat(**kwargs: Any) -> dict[str, Any]:
-        assert kwargs["trusted_swarm_url"] is None
         assert kwargs["workflow"] == workflow
         return {}
 
@@ -2520,22 +2196,22 @@ def test_discovery_cancellation_sends_no_error_response(
     assert handler._answer_route(method, urlparse(handler.path))
 
 
-def test_swarm_external_workspace_requires_its_own_current_grant(tmp_path: Path) -> None:
+def test_external_workspace_requires_its_own_current_grant(tmp_path: Path) -> None:
     from gofer.ui.api import WorkflowBundleError
 
     server = _fake_server(tmp_path)
     external = tmp_path.parent / (tmp_path.name + "-mobile")
     external.mkdir()
     with pytest.raises(WorkflowBundleError, match="approved"):
-        server._authorize_swarm_workspace(external, None)
+        server._authorize_workspace(external, None)
     default_grant = server.path_grants.register(tmp_path)
     with pytest.raises(WorkflowBundleError, match="approved"):
-        server._authorize_swarm_workspace(external, default_grant)
+        server._authorize_workspace(external, default_grant)
     grant = server.path_grants.register(external)
-    server._authorize_swarm_workspace(external, grant)
+    server._authorize_workspace(external, grant)
     server.path_grants._grants.clear()
     with pytest.raises(WorkflowBundleError, match="approved"):
-        server._authorize_swarm_workspace(external, grant)
+        server._authorize_workspace(external, grant)
 
 
 def test_rem_threads_reject_ungranted_project_before_starting(tmp_path: Path, monkeypatch) -> None:

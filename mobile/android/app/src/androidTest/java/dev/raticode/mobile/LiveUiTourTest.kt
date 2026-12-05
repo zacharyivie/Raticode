@@ -17,7 +17,7 @@ import java.io.File
 /**
  * A screenshot tour of the screens the desktop-parity audit compares, against
  * `live-device-fixture.py --workspace --remote --desktop --ui-tour`: Rem's tasks in every state, a running task, a long
- * worker thread with a report and a review, a task that needs you, and a swarm. No provider or task runs.
+ * worker thread with a report and a review, and a task that needs you. No provider or task runs.
  * Screenshots go to /data/local/tmp/raticode-tour-*.png. With `tourExpectParity=true` it also checks the desktop-style
  * grouping, status and folding; without it, it only walks the screens, so the same tour can photograph an older build.
  */
@@ -42,7 +42,7 @@ class LiveUiTourTest {
         }
     }
 
-    @Test fun tourOfTasksThreadsAndSwarms() {
+    @Test fun tourOfTasksAndThreads() {
         val path = args.getString("tourInvitationFile")
         assumeTrue("Requires disposable fixture with --workspace --remote --desktop --ui-tour", path != null)
         val parity = args.getString("tourExpectParity") == "true"
@@ -65,7 +65,7 @@ class LiveUiTourTest {
 
             // Rem's status at the top opens the task list: which tasks work, wait, need you, stopped or finished.
             screenshot("rem-header")
-            compose.onNodeWithTag("remStatusHeader").performClick()
+            compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("Audit the phone UI against the desktop").assertIsDisplayed()
             if (parity) {
                 compose.onNodeWithText("WORKING ON").assertIsDisplayed()
@@ -120,15 +120,6 @@ class LiveUiTourTest {
             waitFor("blocked task", client) { client.desktopViews["rem.task:tour-branch"] is RemTask }
             screenshot("task-blocked")
             compose.onNodeWithContentDescription("Back").performClick()
-
-            // A swarm with a long board post.
-            compose.onNodeWithContentDescription("Swarms").performClick()
-            waitFor("swarms", client) { client.swarms.isNotEmpty() }
-            compose.onNodeWithText("Fixture swarm").performClick()
-            waitFor("swarm board", client) { client.swarms.firstOrNull()?.messages?.size == 2 }
-            compose.waitForIdle()
-            if (parity) compose.onNodeWithTag("swarmStatus").assertIsDisplayed()
-            screenshot("swarm")
         } finally {
             compose.runOnUiThread { owners.clear() }
             DeviceStore(app).reset()

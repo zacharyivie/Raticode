@@ -341,10 +341,12 @@ def _read_private_file(path: Path, *, limit: int, what: str, secret: bool = True
 
     A ``secret`` file must also be unreadable by group and others, unless root owns
     it (a secret mounted into a container). Symlinks are followed, and the file they
-    point to is what gets checked.
+    point to is what gets checked. The file is opened without blocking and checked
+    before any read, so a FIFO or a folder is refused instead of hanging or crashing.
     """
     try:
-        fd = os.open(path, os.O_RDONLY)
+        # O_NONBLOCK: opening a FIFO for reading would otherwise wait for a writer.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         raise
     except OSError as exc:
@@ -353,14 +355,23 @@ def _read_private_file(path: Path, *, limit: int, what: str, secret: bool = True
             code="token_unreadable",
             exit_code=ExitCode.AUTH,
         ) from exc
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise CliError(
+            f"Could not read the {what} {path}: {exc.strerror or exc}",
+            code="token_unreadable",
+            exit_code=ExitCode.AUTH,
+        ) from exc
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        raise CliError(
+            f"The {what} {path} is not a regular file.",
+            code="token_unreadable",
+            exit_code=ExitCode.AUTH,
+        )
     with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise CliError(
-                f"The {what} {path} is not a regular file.",
-                code="token_unreadable",
-                exit_code=ExitCode.AUTH,
-            )
         if sys.platform != "win32":
             if info.st_uid not in {os.getuid(), 0}:
                 raise CliError(
@@ -385,7 +396,14 @@ def _read_private_file(path: Path, *, limit: int, what: str, secret: bool = True
         raise CliError(
             f"The {what} {path} is too large.", code="token_unreadable", exit_code=ExitCode.AUTH
         )
-    return content.decode("utf-8", errors="strict").strip()
+    try:
+        return content.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise CliError(
+            f"The {what} {path} isn't UTF-8 text.",
+            code="token_unreadable",
+            exit_code=ExitCode.AUTH,
+        ) from exc
 
 
 def read_secret_file(path: Path | str, *, what: str = "token file") -> str:
@@ -641,7 +659,7 @@ def api_path(path: str) -> str:
 def revision_field(path: str) -> str:
     """The body field an endpoint reads its expected revision from.
 
-    Rem's Kanban and self-work settings use ``expected_revision``; organizations
+    Rem's Kanban and self-work settings use ``expected_revision``; action-style bodies
     (inside ``params``) and Rattish documents use ``expectedRevision``.
     """
     route = api_path(path).split("?", 1)[0]
@@ -1081,8 +1099,8 @@ class ApiClient:
         ``request_id`` is added to a JSON object body as ``request_id`` (the field the
         endpoints in :func:`dedupes_request_id` deduplicate on), to a body-less DELETE as a
         query parameter, and to the ``X-Request-Id`` header. ``expected_revision`` is
-        added under :func:`revision_field` (inside ``params`` for action-style bodies
-        such as the organizations API) and as ``If-Match``.
+        added under :func:`revision_field` (inside ``params`` for action-style bodies)
+        and as ``If-Match``.
         """
         verb, target, encoded = self._prepare(
             method, path, body, query, request_id, expected_revision

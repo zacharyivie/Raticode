@@ -16,6 +16,7 @@ math problems/
 # Raticode Workflows
 .worktrees/
 .raticode/*
+!.raticode/worktree-setup.json
 !.raticode/daily-bug-fixes/
 .raticode/daily-bug-fixes/*
 !.raticode/daily-bug-fixes/workflow.rattish

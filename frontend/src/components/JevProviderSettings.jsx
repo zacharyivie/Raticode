@@ -51,7 +51,7 @@ export default function JevProviderSettings({ labelledBy = "", onStatusChange } 
   const models = status?.models ?? [];
   return <section aria-labelledby={labelledBy || "classification-models-heading"} className={labelledBy ? "space-y-2" : "space-y-2 border-t border-line pt-3"}>
     {labelledBy ? null : <h3 id="classification-models-heading" className="text-xs font-semibold">Classification models</h3>}
-    <p className="text-xs text-muted">{"Used by jev workflow nodes to answer yes/no and multiple-choice questions. These aren't coding providers, so Rem's model picker, Organizations and agent nodes don't list them."}</p>
+    <p className="text-xs text-muted">{"Used by jev workflow nodes to answer yes/no and multiple-choice questions. These aren't coding providers, so Rem's model picker and agent nodes don't list them."}</p>
     <div className="flex items-center justify-between gap-3 pt-1">
       <h4 className="text-xs font-semibold">Jev (TypeSafe)</h4>
       {configured ? <select aria-label="Jev status" className="rounded border border-line bg-white px-2 py-1 text-xs" disabled={Boolean(busy)}

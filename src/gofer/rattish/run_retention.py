@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -26,14 +25,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from gofer.core.file_locks import exclusive_file_lock
 from gofer.rattish.run_values import delete_run_files
 from gofer.utils.atomic_output import replace_file
 from gofer.utils.logging import get_logger
-
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
 
 logger = get_logger(__name__)
 
@@ -129,22 +124,8 @@ def saved_retention_settings(data_dir: Path, workflow_id: str) -> dict[str, int]
 @contextmanager
 def _retention_settings_lock(data_dir: Path) -> Iterator[None]:
     """Hold settings/retention.lock against every thread and process for one save."""
-    path = retention_settings_path(data_dir).with_name(RETENTION_LOCK_FILE)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        if sys.platform == "win32":
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if sys.platform == "win32":
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    finally:
-        os.close(descriptor)
+    with exclusive_file_lock(retention_settings_path(data_dir).with_name(RETENTION_LOCK_FILE)):
+        yield
 
 
 def save_retention_settings(data_dir: Path, workflow_id: str | None, settings: Any) -> None:

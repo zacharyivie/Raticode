@@ -417,8 +417,8 @@ def _cron_weekday_set(field: str, *, monday_zero: bool = False) -> set[str] | No
     """The days a cron weekday field picks, or None for every day.
 
     Crontab counts from Sunday = 0 (7 is Sunday too). ``monday_zero`` reads the field
-    the way APScheduler does, from Monday = 0, which is how Rem tasks and organization
-    routines ran their cron text before they stored day names.
+    the way APScheduler does, from Monday = 0, which is how Rem tasks
+    ran their cron text before they stored day names.
     """
     field = field.strip().lower()
     if field in {"*", "?"}:
@@ -463,7 +463,7 @@ def _normalize_cron_weekdays(field: str) -> str:
 def cron_with_day_names(expression: str, *, monday_zero: bool = False) -> str:
     """``expression`` with its weekday field written as day names, such as ``0 9 * * mon-fri``.
 
-    Rem tasks and organization routines store their cron text this way, so it means the
+    Rem tasks store their cron text this way, so it means the
     same days to crontab, to APScheduler and to anyone reading it. Numbers are read the
     crontab way (Sunday = 0); ``monday_zero`` reads them from Monday = 0 instead, for text
     saved before names were stored. Text that already uses names comes back the same.
@@ -493,7 +493,7 @@ def cron_with_day_names(expression: str, *, monday_zero: bool = False) -> str:
 
 
 def saved_cron_day_names(expression: str) -> str:
-    """Cron text a Rem task or organization routine saved with numbered weekdays, in names.
+    """Cron text a Rem task saved with numbered weekdays, in names.
 
     Both used to hand their cron text to APScheduler, which counts weekdays from
     Monday = 0 and puts Sunday last. Saves now always store names that read the crontab
@@ -521,7 +521,7 @@ def saved_cron_day_names(expression: str) -> str:
 def parse_cron(expression: str, timezone: str, *, saved: bool = False) -> CronTrigger:
     """Parse a standard five-field crontab expression in an IANA time zone.
 
-    ``saved`` reads a Rem task's or organization routine's schedule as it was stored. It
+    ``saved`` reads a Rem task's schedule as it was stored. It
     skips the checks new schedules get, so one saved before they existed (a day of the
     month together with a weekday, which APScheduler reads as both at once) keeps running.
     """
@@ -2170,7 +2170,11 @@ def daily_allowance(
 
 
 _sandbox_lock = threading.Lock()
-_sandbox_cache: dict[tuple[str, str], tuple[tuple[Any, ...], list[dict[str, str]]]] = {}
+# Per workflow: its stamp, the steps that run unsandboxed, and the nodes that start Rem
+# task workers, whose answer is read from Rem's settings on each call.
+_sandbox_cache: dict[
+    tuple[str, str], tuple[tuple[Any, ...], list[dict[str, str]], list[dict[str, Any]]]
+] = {}
 
 
 def _file_stamp(path: Path) -> tuple[int, int] | None:
@@ -2196,13 +2200,15 @@ def _workflow_stamp(source: Path, data_dir: Path) -> tuple[Any, ...] | None:
 
 
 def unsandboxed_steps(source_path: str | Path, data_dir: Path) -> list[dict[str, str]]:
-    """The agent steps and MCP servers a triggered run of this workflow would run unsandboxed.
+    """The agent steps, MCP servers and Rem task workers a triggered run would run unsandboxed.
 
-    Each item names the node, the provider (or MCP server) and why. The Triggers section
-    polls this, so the answer is kept until the source, the provider profiles or Rem's
-    MCP server list change.
+    Each item names the node, the provider (or MCP server) and why. A rem-task node, or a
+    rem-prompt node that may start work, is listed when Rem's task worker on its provider
+    has no sandbox. The Triggers section polls this, so the steps' answer is kept until
+    the source, the provider profiles or Rem's MCP server list change; Rem's provider is
+    read again each time.
     """
-    from gofer.rattish.agent_sandbox import workflow_unsandboxed
+    from gofer.rattish.agent_sandbox import rem_unsandboxed, rem_worker_nodes, workflow_unsandboxed
 
     source = Path(source_path).expanduser().resolve()
     stamp = _workflow_stamp(source, data_dir)
@@ -2211,15 +2217,15 @@ def unsandboxed_steps(source_path: str | Path, data_dir: Path) -> list[dict[str,
     key = (str(source), str(data_dir))
     with _sandbox_lock:
         cached = _sandbox_cache.get(key)
-        if cached is not None and cached[0] == stamp:
-            return [dict(item) for item in cached[1]]
-    try:
-        _, _, _, ir = _compile_for_trigger(source, data_dir)
-    except TriggerError:
-        return []
-    found = workflow_unsandboxed(ir, data_dir)
-    with _sandbox_lock:
-        _sandbox_cache[key] = (stamp, found)
+    if cached is None or cached[0] != stamp:
+        try:
+            _, _, _, ir = _compile_for_trigger(source, data_dir)
+        except TriggerError:
+            return []
+        cached = (stamp, workflow_unsandboxed(ir, data_dir), rem_worker_nodes(ir))
+        with _sandbox_lock:
+            _sandbox_cache[key] = cached
+    found = [*cached[1], *(rem_unsandboxed(cached[2], data_dir) if cached[2] else [])]
     return [dict(item) for item in found]
 
 

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 const workspaceTabs = ['Files', 'Editor', 'Terminal', 'Git', 'Browser']
-const swarm = Array.from({ length: 18 }, (_, index) => index)
 </script>
 
 <template>
@@ -75,15 +74,6 @@ const swarm = Array.from({ length: 18 }, (_, index) => index)
           <p>Files, editor, terminal, Git history, worktrees and a built-in browser sit next to your agent.</p>
           <div class="tabs" aria-hidden="true">
             <span v-for="(tab, index) in workspaceTabs" :key="tab" :class="{ 'is-on': index === 2 }">{{ tab }}</span>
-          </div>
-        </article>
-
-        <article class="tile tile-swarm rc-reveal" style="--rc-delay: 140ms">
-          <span class="kicker">Swarms · Experimental</span>
-          <h3>A team of agents</h3>
-          <p>Split a job into tasks, give each agent its own workspace, then review what came back.</p>
-          <div class="swarm" aria-hidden="true">
-            <i v-for="cell in swarm" :key="cell" :style="{ animationDelay: `${(cell * 173) % 1800}ms` }" />
           </div>
         </article>
 
@@ -387,9 +377,8 @@ const swarm = Array.from({ length: 18 }, (_, index) => index)
 }
 
 .tile-schedule,
-.tile-workspace,
-.tile-swarm {
-  grid-column: span 2;
+.tile-workspace {
+  grid-column: span 3;
 }
 
 .cron {
@@ -437,28 +426,6 @@ const swarm = Array.from({ length: 18 }, (_, index) => index)
   background: rgba(143, 130, 255, 0.26);
   color: var(--rc-ivory);
   box-shadow: inset 0 -2px 0 var(--rc-indigo-bright);
-}
-
-.swarm {
-  display: grid;
-  grid-template-columns: repeat(9, 1fr);
-  gap: 6px;
-  margin-top: auto;
-  padding-top: 20px;
-}
-
-.swarm i {
-  aspect-ratio: 1;
-  border-radius: 4px;
-  background: rgba(143, 130, 255, 0.2);
-  animation: work 1.8s ease-in-out infinite;
-}
-
-@keyframes work {
-  50% {
-    background: rgba(79, 240, 255, 0.7);
-    box-shadow: 0 0 10px rgba(79, 240, 255, 0.6);
-  }
 }
 
 .tile-brain {
@@ -543,7 +510,6 @@ const swarm = Array.from({ length: 18 }, (_, index) => index)
   .tile-loop,
   .tile-schedule,
   .tile-workspace,
-  .tile-swarm,
   .tile-brain,
   .tile-cli {
     grid-column: span 1;
@@ -574,8 +540,7 @@ const swarm = Array.from({ length: 18 }, (_, index) => index)
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .model-roll span,
-  .swarm i {
+  .model-roll span {
     animation: none;
   }
 }

@@ -44,8 +44,8 @@ internal object NavBarPrefs {
 }
 
 internal fun destinationIcon(page: String): ImageVector = when (page) {
-    "Rem" -> ThreadIcons.Rem; "Threads" -> ThreadIcons.Threads; "Organizations" -> ThreadIcons.Organizations
-    "Swarms" -> ThreadIcons.Swarms; "SourceControl" -> ThreadIcons.SourceControl; "Explorer" -> ThreadIcons.Folder; "Workflows" -> ThreadIcons.Workflows
+    "Rem" -> ThreadIcons.Rem; "Threads" -> ThreadIcons.Threads
+    "SourceControl" -> ThreadIcons.SourceControl; "Explorer" -> ThreadIcons.Folder; "Workflows" -> ThreadIcons.Workflows
     "Approvals" -> ThreadIcons.Approvals; "Usage" -> ThreadIcons.Usage; "Voice" -> ThreadIcons.Mic
     "Settings" -> ThreadIcons.Settings; "Developer" -> ThreadIcons.Log; "Browser" -> ThreadIcons.Browser; "Kanban" -> ThreadIcons.Kanban
     "Posts" -> ThreadIcons.Megaphone; else -> ThreadIcons.More

@@ -22,11 +22,15 @@ class FileKindsTest {
         assertEquals("FILE", FileKinds.label(".env"))
     }
 
-    @Test fun tappingPreviewsPicturesVideosAndTextAndOpensTheRest() {
+    @Test fun tappingPreviewsPicturesVideosPagesAndTextAndOpensTheRest() {
         assertEquals(PreviewMode.IMAGE, FileKinds.previewMode("cat.jpg"))
         assertEquals(PreviewMode.VIDEO, FileKinds.previewMode("demo.mp4"))
         for (name in listOf("notes.md", "rows.csv", "config.yaml", "main.kt", "log.txt"))
             assertEquals(name, PreviewMode.TEXT, FileKinds.previewMode(name))
+        // HTML files draw as pages, not as their source; other markup stays text.
+        for (name in listOf("report.html", "Summary.HTM", "/home/me/reports/memory.html"))
+            assertEquals(name, PreviewMode.PAGE, FileKinds.previewMode(name))
+        assertEquals(PreviewMode.TEXT, FileKinds.previewMode("feed.xml"))
         // Formats the phone can't draw itself open in another app.
         for (name in listOf("report.pdf", "rows.xlsx", "song.mp3", "archive.zip", "icon.svg", "Makefile"))
             assertEquals(name, PreviewMode.OTHER, FileKinds.previewMode(name))

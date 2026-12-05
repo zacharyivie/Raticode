@@ -2,7 +2,8 @@
 
 Rem's sandboxed turns keep temp files and caches in ``rem-work/turn-scratch``
 (named ``<run id>-<role>``) and Codex reviews in ``rem-work/review-scratch``
-(named by turn ID). Sandboxed Rattish agent steps use ``run-scratch/<run id>``.
+(named by turn ID), and sandboxed Rattish agent steps use ``run-scratch/<run id>``.
+The removed Organizations feature's ``organization-scratch`` folders go too.
 Each owner removes its folder when it finishes, but a process that is killed
 can't. When the backend or the trigger scheduler starts, a folder is removed
 only when nothing shows its turn or run is still going and nothing in it has
@@ -28,12 +29,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from gofer.utils.logging import get_logger
+from gofer.utils.size_text import size_text
 
 log = get_logger(__name__)
 
 STALE_SECONDS = 24 * 60 * 60
 TURN_SCRATCH = ("rem-work", "turn-scratch")
 REVIEW_SCRATCH = ("rem-work", "review-scratch")
+# Left by the removed Organizations feature; nothing writes there any more.
+ORGANIZATION_SCRATCH = "organization-scratch"
 REM_STORE_FILE = "rem-home.sqlite3"
 # A worker turn's evidence files, inside its turn scratch folder.
 EVIDENCE_FOLDER = "evidence"
@@ -61,9 +65,20 @@ class _RemActivity:
 def clean_stale_scratch(
     data_dir: Path, *, now: float | None = None, max_age: float = STALE_SECONDS
 ) -> CleanupResult:
-    """Remove scratch folders of turns and runs that aren't going and are a day old."""
+    """Remove scratch folders of turns and runs that aren't going and are a day old.
+
+    First the new git objects a stopped backend's turns left in their scratch folders
+    are checked and copied into their repositories (``git_quarantine``), so a branch
+    those turns committed to keeps its commits.
+    """
+    from gofer.utils.git_quarantine import recover_abandoned
+
     clock = time.time() if now is None else now
     result = CleanupResult()
+    try:
+        recover_abandoned(data_dir)
+    except Exception:  # noqa: BLE001 - the records stay for the next sweep
+        log.warning("Couldn't copy back git objects left by stopped turns", exc_info=True)
     rem_folders = [
         (folder, owner)
         for parts, owner in ((TURN_SCRATCH, "turn"), (REVIEW_SCRATCH, "review"))
@@ -85,6 +100,9 @@ def clean_stale_scratch(
             else:
                 # A run that is going keeps all of its folder; a deleted one's goes.
                 _settle(folder, run in rem.runs, clock, max_age, result)
+    for folder in _folders(data_dir / ORGANIZATION_SCRATCH):
+        # Organizations was removed, so every folder here is a leftover.
+        _settle(folder, False, clock, max_age, result)
     run_records: Callable[[str], bool | None] | None = None
     for folder in _folders(data_dir / "run-scratch"):
         if folder.name.startswith(PROJECT_CHECK_PREFIX):
@@ -99,7 +117,7 @@ def clean_stale_scratch(
         log.info(
             "Removed %d leftover sandbox scratch folder(s), freeing %s",
             result.removed,
-            _size_text(result.freed_bytes),
+            size_text(result.freed_bytes),
         )
     return result
 
@@ -350,12 +368,3 @@ def _workflow_run_activity(data_dir: Path) -> Callable[[str], bool | None]:
         return False
 
     return active
-
-
-def _size_text(size: int) -> str:
-    value = float(size)
-    for unit in ("bytes", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{int(value)} bytes" if unit == "bytes" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{size} bytes"

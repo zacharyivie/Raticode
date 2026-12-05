@@ -9,7 +9,6 @@ discovery, sign-in status and usage refresh are replaced with fakes.
 from __future__ import annotations
 
 import json
-import sys
 import threading
 import time
 import urllib.error
@@ -74,7 +73,6 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend
     from gofer.ui import server as ui
 
     monkeypatch.setattr(ui, "ensure_local_gofer_cli", lambda data_dir: None)
-    monkeypatch.setenv("RATICODE_EXPERIMENTAL_ORGANIZATIONS", "1")
     data = tmp_path / "data"
     data.mkdir()
     server = ui.create_server(port=0, data_dir=data, api_token=TOKEN)
@@ -133,7 +131,7 @@ def test_wrong_token_exits_5(backend, monkeypatch, tmp_path) -> None:
     wrong.write_text("not-the-token")
     wrong.chmod(0o600)
     monkeypatch.setenv("RATICODE_TOKEN_FILE", str(wrong))
-    code, payload, _ = run("org", "list")
+    code, payload, _ = run("projects", "list")
     assert code == 5
     assert payload["error"]["http"] == 401
 
@@ -492,266 +490,22 @@ def test_triggers_export_and_apply_are_idempotent(backend) -> None:
     assert ok("rattish", "triggers", "export", workflow_id)["triggers"] == []
 
 
-# Organizations -------------------------------------------------------------------
+# Removed commands ----------------------------------------------------------------
 
 
-def _org_file(backend: Backend, document: dict[str, Any], name: str = "org.json") -> Path:
-    path = backend.tmp / name
-    path.write_text(json.dumps(document))
-    return path
+def test_the_removed_org_command_says_organizations_was_removed() -> None:
+    result = CliRunner().invoke(app, ["org", "list", "--format", "json"])
+    assert result.exit_code == 1
+    assert "Organizations was removed" in result.output
+    # Hidden: the help lists no org command.
+    listed = CliRunner().invoke(app, ["--help"]).output
+    assert not [line for line in listed.splitlines() if line.strip("│ ").startswith("org ")]
 
 
-def test_org_config_apply_employees_schedule_and_conflicts(backend) -> None:
-    created = ok(
-        "org",
-        "apply",
-        "-f",
-        str(
-            _org_file(
-                backend,
-                {
-                    "config": {
-                        "name": "Studio",
-                        "employees": [
-                            {"id": "lead", "name": "Avery", "role": "Coordinate"},
-                            {
-                                "id": "risky",
-                                "name": "Rory",
-                                "role": "Build",
-                                "permissionMode": "danger-full-access",
-                                "paused": True,
-                            },
-                        ],
-                    }
-                },
-            )
-        ),
-    )
-    org_id = created["id"]
-    listed = ok("org", "list")
-    assert [o["id"] for o in listed] == [org_id] and listed[0]["state"] == "paused"
-    assert ok("org", "show", org_id)["config"]["name"] == "Studio"
-
-    saved = backend.tmp / "saved.json"
-    document = ok("org", "config", org_id, "-f", str(saved))
-    edited = {**document, "config": {**document["config"], "mission": "Ship it"}}
-    stale = _org_file(backend, edited, "edited.json")
-    ok("org", "apply", "-f", str(stale), "--reason", "Mission")
-    assert ok("org", "show", org_id)["config"]["mission"] == "Ship it"
-    code, payload, _ = run("org", "apply", "-f", str(stale))
-    assert code == 4 and payload["error"]["code"] == "conflict"
-    assert ok("org", "history", org_id)[0]["actor"] == "user"
-
-    assert ok("org", "employees", "hold", org_id, "lead")["changed"] is True
-    held = {e["id"]: e.get("paused") for e in ok("org", "employees", "list", org_id)}
-    assert held == {"lead": True, "risky": True}
-    assert ok("org", "employees", "release", org_id, "lead")["paused"] is False
-    code, payload, _ = run("org", "employees", "release", org_id, "risky")
-    assert code == 5 and "desktop" in payload["error"]["message"]
-    assert run("org", "employees", "hold", org_id, "ghost")[0] == 3
-
-    schedule = ok("org", "schedule", "show", org_id)
-    schedule["blocks"] = [
-        {"id": "morning", "label": "Morning", "start": "09:00", "end": "12:00", "focus": "Bugs"}
-    ]
-    schedule["timezone"] = "Europe/Paris"
-    ok("org", "schedule", "apply", org_id, "-f", str(_org_file(backend, schedule, "s.json")))
-    updated = ok("org", "schedule", "show", org_id)
-    assert [b["id"] for b in updated["blocks"]] == ["morning"]
-    assert updated["timezone"] == "Europe/Paris"
-    code, _, _ = run("org", "schedule", "apply", org_id, "-f", str(backend.tmp / "s.json"))
-    assert code == 4
-    # Backlog pulls: on unless turned off; setting the current value changes nothing.
-    assert ok("org", "backlog-pulls", org_id) == {"organizationId": org_id, "pullBacklog": True}
-    before = ok("org", "show", org_id)["revision"]
-    assert ok("org", "backlog-pulls", org_id, "--on")["pullBacklog"] is True
-    assert ok("org", "show", org_id)["revision"] == before
-    assert ok("org", "backlog-pulls", org_id, "--off")["pullBacklog"] is False
-    assert ok("org", "show", org_id)["config"]["pullBacklog"] is False
-    assert ok("org", "history", org_id)[0]["reason"] == (
-        "Workers leave Backlog tickets for you to move"
-    )
-    # Configuration never starts an organization.
-    assert ok("org", "list")[0]["state"] == "paused"
-
-
-def test_org_employees_account_chooses_one_of_the_providers_accounts(backend, monkeypatch) -> None:
-    import gofer.core.provider_capabilities as capabilities
-    from gofer.core import provider_accounts as accounts
-
-    monkeypatch.setattr(
-        capabilities, "provider_capabilities_payload", lambda refresh=False: {"providers": []}
-    )
-    work = accounts.create_account("work", provider="codex", data_dir=backend.data)
-    accounts.create_account("personal", provider="claude_code", data_dir=backend.data)
-    document = {"config": {"name": "Studio", "employees": [{"id": "lead", "name": "Avery"}]}}
-    org_id = ok("org", "apply", "-f", str(_org_file(backend, document)))["id"]
-
-    chosen = ok("org", "employees", "account", org_id, "lead", "work")
-    assert chosen == {
-        "id": "lead",
-        "account": work.account_id,
-        "accountName": "work",
-        "changed": True,
-    }
-    assert ok("org", "show", org_id)["config"]["employees"][0]["account"] == work.account_id
-    # The ID works too, and choosing the same account changes nothing.
-    assert ok("org", "employees", "account", org_id, "lead", work.account_id)["changed"] is False
-    # Another provider's account isn't offered.
-    code, payload, _ = run("org", "employees", "account", org_id, "lead", "personal")
-    assert code == 3 and "work" in payload["error"]["message"]
-    back = ok("org", "employees", "account", org_id, "lead", "default")
-    assert back["account"] is None and back["changed"] is True
-    assert ok("org", "show", org_id)["config"]["employees"][0].get("account") is None
-    assert ok("org", "history", org_id)[0]["reason"] == (
-        "Avery uses the default sign-in, set from the CLI"
-    )
-
-
-def test_org_tickets_projects_knowledge_and_packages(backend) -> None:
-    org_id = ok("org", "apply", "-f", str(_org_file(backend, {"config": {"name": "Tickets"}})))[
-        "id"
-    ]
-    ticket = ok(
-        "org", "tickets", "create", org_id, "--title", "Fix flaky test", "--request-id", "t-1"
-    )
-    again = ok(
-        "org", "tickets", "create", org_id, "--title", "Fix flaky test", "--request-id", "t-1"
-    )
-    assert again["id"] == ticket["id"]
-    tasks = ok("org", "tickets", "list", org_id)["items"]
-    assert [t["id"] for t in tasks] == [ticket["id"]] and tasks[0]["status"] == "backlog"
-    ok(
-        "org",
-        "tickets",
-        "update",
-        org_id,
-        ticket["id"],
-        "--expected-revision",
-        str(ticket["revision"]),
-        "--set",
-        "priority=high",
-    )
-    code, _, _ = run(
-        "org",
-        "tickets",
-        "update",
-        org_id,
-        ticket["id"],
-        "--expected-revision",
-        str(ticket["revision"]),
-        "--set",
-        "priority=low",
-    )
-    assert code == 4
-    ok("org", "tickets", "comment", org_id, ticket["id"], "--body", "Seen in CI")
-    for args in (
-        ("org", "list"),
-        ("org", "show", org_id),
-        ("org", "tickets", "list", org_id),
-        ("org", "employees", "list", org_id),
-        ("org", "schedule", "show", org_id),
-        ("org", "projects", org_id),
-        ("org", "history", org_id),
-        ("org", "events", org_id),
-    ):
-        code, stdout, stderr = run(*args, "--output", "text", json_output=False)
-        assert code == 0 and stdout and not stderr, (args, stdout, stderr)
-    assert (
-        "Fix flaky test"
-        in run("org", "tickets", "list", org_id, "--output", "text", json_output=False)[1]
-    )
-    assert ok("org", "projects", org_id) == {"projectRoots": [], "projects": []}
-
-    entry = _org_file(
-        backend, {"kind": "decision", "title": "Use SQLite", "summary": "Local first"}, "k.json"
-    )
-    saved = ok("org", "knowledge", "save", org_id, "-f", str(entry))
-    entries = ok("org", "knowledge", "search", org_id, "SQLite")["items"]
-    assert saved["id"] in [e["id"] for e in entries]
-    assert ok("org", "knowledge", "read", org_id, saved["id"])["title"] == "Use SQLite"
-
-    package = backend.tmp / "org.zip"
-    assert ok("org", "export", org_id, "-f", str(package))["files"]
-    # The package names the organization's projects and instructions: owner-only, like
-    # the other exports (nightly audit, 24 November: it was written at the umask's 0644).
-    if sys.platform != "win32":
-        assert package.stat().st_mode & 0o777 == 0o600
-    assert ok("org", "import", str(package), "--preview")
-    imported = ok("org", "import", str(package))
-    assert imported["id"] != org_id
-    assert len(ok("org", "list")) == 2
-
-
-def test_org_commands_offer_no_run_control_or_consent_decisions() -> None:
+def test_the_removed_swarm_commands_are_gone() -> None:
     from tests.helpers.cli_parity import cli_commands
 
-    org_commands = [name for name in cli_commands() if name.startswith("org ")]
-    for word in ("start", "pause", "resume", "control", "decide", "approve", "consent", "wake"):
-        assert not [name for name in org_commands if word in name], word
-
-
-def test_org_commands_report_a_disabled_preview(backend, monkeypatch) -> None:
-    monkeypatch.setattr(backend.server.organizations, "enabled", False)
-    code, payload, _ = run("org", "list")
-    assert code == 5
-    assert "disabled" in payload["error"]["message"]
-
-
-# Swarms --------------------------------------------------------------------------
-
-SWARM = {
-    "config": {
-        "name": "Reviewers",
-        "agents": [
-            {
-                "id": "lead",
-                "name": "Lead",
-                "role": "Coordinate",
-                "provider": "codex",
-                "isOrchestrator": True,
-            },
-            {"id": "worker", "name": "Worker", "role": "Review", "provider": "codex"},
-        ],
-    }
-}
-
-
-def test_swarm_apply_show_export_history_and_delete(backend) -> None:
-    project = backend.data / "projects" / "swarm"
-    project.mkdir(parents=True)
-    spec = backend.tmp / "swarm.json"
-    spec.write_text(json.dumps(SWARM))
-    created = ok("swarm", "apply", "--project", str(project), "-f", str(spec))
-    swarm_id = created["id"]
-    assert [s["id"] for s in ok("swarm", "list", "--project", str(project))] == [swarm_id]
-    assert ok("swarm", "show", swarm_id, "--project", str(project))["name"] == "Reviewers"
-    exported = ok("swarm", "export", swarm_id, "--project", str(project))
-    assert exported["swarmId"] == swarm_id and exported["config"]["name"] == "Reviewers"
-    exported["config"]["charter"] = "Review every change"
-    spec.write_text(json.dumps(exported))
-    ok("swarm", "apply", "--project", str(project), "-f", str(spec))
-    shown = ok("swarm", "show", swarm_id, "--project", str(project))
-    assert shown["charter"] == "Review every change"
-    assert shown.get("run") in (None, {})
-    assert ok("swarm", "history", swarm_id, "--project", str(project))["history"] == []
-    assert run("swarm", "delete", swarm_id, "--project", str(project))[0] == 2
-    ok("swarm", "delete", swarm_id, "--project", str(project), "--yes")
-    assert ok("swarm", "list", "--project", str(project)) == []
-
-
-def test_swarm_commands_never_start_work() -> None:
-    from tests.helpers.cli_parity import cli_commands
-
-    swarm_commands = {name for name in cli_commands() if name.startswith("swarm ")}
-    assert swarm_commands == {
-        "swarm list",
-        "swarm show",
-        "swarm history",
-        "swarm export",
-        "swarm apply",
-        "swarm delete",
-    }
+    assert not [name for name in cli_commands() if name.split()[0] == "swarm"]
 
 
 # Second Brain --------------------------------------------------------------------
@@ -958,7 +712,7 @@ def test_computers_list_and_set_this_computers_worker_limit(backend) -> None:
     [this] = ok("computers", "list")["computers"]
     assert this["this_computer"] is True and this["state"] == "online"
     assert this["max_threads_setting"] == 0 and this["max_threads"] >= 1
-    assert set(this["running_by_kind"]) == {"rem", "phone", "organizations", "swarms"}
+    assert set(this["running_by_kind"]) == {"rem", "phone"}
     assert this["running_work"] == []
     changed = ok("computers", "set", "3")["computers"][0]
     assert changed["max_threads"] == 3 and changed["max_threads_setting"] == 3
@@ -982,11 +736,11 @@ def test_computers_list_text_shows_each_computers_running_workers_by_kind() -> N
     lines = text[text.index("Running workers") :].splitlines()
     assert lines == [
         "Running workers",
-        "  Studio desktop: 1 Rem task, 1 organization worker",
+        "  Studio desktop: 1 Rem task, 1 phone turn",
         "    - Rem task: Fix the login page",
-        "    - organization worker: Acme · Ada",
+        "    - phone turn: phone turn",
         # A paired desktop shares counts only; an offline one shows nothing.
-        "  Workstation: 2 organization workers, 1 Rem task",
+        "  Workstation: 2 Rem tasks, 1 phone turn",
     ]
     # An older desktop without counts shows only its total, in the table.
     body["computers"][1]["running_by_kind"] = None
@@ -1082,9 +836,7 @@ def test_devices_and_threads(backend) -> None:
     [
         ("rattish", "approve", "wf", "run", "node"),
         ("rattish", "reject", "wf", "run", "node"),
-        ("org", "employees", "release", "org-1", "lead"),
         ("provider", "set", "codex", "defaultModel=m-1"),
-        ("swarm", "delete", "s-1", "--project", "/tmp", "--yes"),
     ],
 )
 def test_user_only_decisions_are_refused_inside_agent_turns(backend, monkeypatch, args) -> None:
@@ -1096,16 +848,3 @@ def test_user_only_decisions_are_refused_inside_agent_turns(backend, monkeypatch
     code, payload, _ = run(*args)
     assert code == 5
     assert payload["error"]["code"] == "user_only"
-
-
-def test_org_and_swarm_config_files_are_refused_inside_agent_turns(backend, monkeypatch) -> None:
-    monkeypatch.setenv("RATICODE_COMMAND_ACTIVITY", "1")
-    org = _org_file(backend, {"config": {"name": "Agent made"}})
-    assert run("org", "apply", "-f", str(org))[0] == 5
-    project = backend.data / "projects" / "agent"
-    project.mkdir(parents=True)
-    swarm = backend.tmp / "swarm.json"
-    swarm.write_text(json.dumps(SWARM))
-    assert run("swarm", "apply", "--project", str(project), "-f", str(swarm))[0] == 5
-    monkeypatch.delenv("RATICODE_COMMAND_ACTIVITY")
-    assert run("org", "list")[1]["data"] == []

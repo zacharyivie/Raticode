@@ -1,5 +1,7 @@
 """Permission flags shared by provider adapters and Rem."""
 
+from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS, ADDITIONAL_CLI_PROVIDERS
+
 CODEX_PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 CLAUDE_PERMISSION_MODES = (
     "default",
@@ -24,11 +26,11 @@ def provider_permission_args(provider: str, mode: str | None) -> list[str]:
         if mode not in CLAUDE_PERMISSION_MODES:
             raise ValueError(f"Unknown Claude Code permission mode '{mode}'")
         return ["--permission-mode", mode]
-    if provider in {"antigravity", "grok"}:
+    if provider in ACP_PERMISSION_MODE_PROVIDERS:
         if mode in (None, "default", "cli-managed"):
             return []
         raise ValueError(f"{provider} does not support permission mode '{mode}'")
-    if provider in {"cursor", "copilot", "opencode"}:
+    if provider in ADDITIONAL_CLI_PROVIDERS:
         if mode in (None, "default"):
             return []
         raise ValueError(f"{provider} does not support permission mode '{mode}'")

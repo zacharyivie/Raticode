@@ -7,7 +7,8 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -436,6 +437,17 @@ def metadata_revision(metadata: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+@dataclass(frozen=True)
+class _MutationContext:
+    """What a mutation may need beyond the source: subflow files and Rem tasks to offer."""
+
+    subflow_paths: tuple[str, ...] = ()
+    rem_tasks: tuple[str, ...] = ()
+
+
+_Mutated = tuple[str, list[dict[str, Any]]]
+
+
 def _apply_source_mutation(
     source: str,
     ast: Mapping[str, Any],
@@ -443,237 +455,291 @@ def _apply_source_mutation(
     *,
     subflow_paths: tuple[str, ...] = (),
     rem_tasks: tuple[str, ...] = (),
-) -> tuple[str, list[dict[str, Any]]]:
+) -> _Mutated:
+    """Apply one editor mutation, returning the new source and the byte edits it made."""
     kind = str(mutation.get("kind", ""))
-    if kind in {"set_field", "remove_field"}:
-        declaration = _mutation_declaration(ast, mutation.get("target"))
-        field = _mutation_identifier(mutation.get("field"), "field")
-        entries = declaration["entries"]
-        existing = next(
-            (
-                entry
-                for entry in entries
-                if entry["kind"] == "field" and entry["name"]["canonical"] == field.lower()
-            ),
-            None,
-        )
-        if kind == "remove_field":
-            if existing is None:
-                return source, []
-            edit = _line_removal_edit(source, existing["span"])
-            return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
-        rendered = _render_mutation_value(mutation)
-        if existing is not None:
-            edit = _span_edit(existing["value"]["span"], rendered)
-        else:
-            insert_at = declaration["span"]["end"]["offset"]
-            # At the start of a line the new field needs its own line ending, or the
-            # declaration that follows would continue on the same line.
-            at_line_start = source[:insert_at].endswith(("\n", "\r"))
-            text = f"  {field}: {rendered}\n" if at_line_start else f"\n  {field}: {rendered}"
-            edit = (insert_at, insert_at, text)
-        return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
+    mutate = _SOURCE_MUTATIONS.get(kind)
+    if mutate is None:
+        raise RattishEditorError(f"Unsupported Rattish source mutation {kind!r}.")
+    return mutate(source, ast, mutation, _MutationContext(subflow_paths, rem_tasks))
 
-    if kind == "set_needs":
-        declaration = _mutation_node(ast, mutation.get("node"))
-        node_ids = [
-            _mutation_identifier(value, "needs node")
-            for value in _mutation_string_list(mutation.get("nodes"), "nodes")
-        ]
-        existing = next(
-            (entry for entry in declaration["entries"] if entry["kind"] == "needs"), None
-        )
-        if not node_ids:
-            if existing is None:
-                return source, []
-            edit = _line_removal_edit(source, existing["span"])
-        else:
-            if existing is None:
-                offset = declaration["span"]["end"]["offset"]
-                replacement = _render_identifier_list("needs", node_ids)
-                edit = (offset, offset, f"\n{replacement}")
-            else:
-                indent = _entry_indent(existing)
-                rendered = _render_identifier_list("needs", node_ids, indent=indent)
-                edit = _span_edit(existing["span"], rendered[len(indent) :] + "\n")
-        return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
 
-    if kind == "set_routes":
-        declaration = _mutation_node(ast, mutation.get("node"))
-        routes = mutation.get("routes")
-        if not isinstance(routes, list):
-            raise RattishEditorError("set_routes requires a routes list.")
-        existing = next(
-            (entry for entry in declaration["entries"] if entry["kind"] == "routes"), None
-        )
-        if not routes:
-            if existing is None:
-                return source, []
-            edit = _line_removal_edit(source, existing["span"])
-        else:
-            if existing is None:
-                offset = declaration["span"]["end"]["offset"]
-                replacement = _render_routes(routes)
-                edit = (offset, offset, f"\n{replacement}")
-            else:
-                indent = _entry_indent(existing)
-                rendered = _render_routes(routes, indent=indent)
-                edit = _span_edit(existing["span"], rendered[len(indent) :] + "\n")
-        return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
+def _applied(source: str, edits: list[tuple[int, int, str]]) -> _Mutated:
+    return _apply_byte_edits(source, edits), [_edit_payload(edit) for edit in edits]
 
-    if kind == "add_node":
-        node_id = _mutation_identifier(mutation.get("node"), "node")
-        node_type = _mutation_identifier(mutation.get("node_type"), "node type")
-        if any(node["name"]["canonical"] == node_id.lower() for node in ast["nodes"]):
-            raise RattishEditorError(f"Node {node_id!r} already exists.")
-        fields = mutation.get("fields", {})
-        if not isinstance(fields, Mapping):
-            raise RattishEditorError("add_node fields must be an object.")
-        authored = {
-            _mutation_identifier(field, "field"): value
-            for field, value in fields.items()
-            if value not in ("", None)
-        }
-        starters = _starter_fields(ast, node_id, node_type, set(authored), subflow_paths, rem_tasks)
-        lines = [f"Node {node_id}:", f"  type: {node_type}"]
-        for field_name, value in {**starters, **authored}.items():
-            lines.append(_render_field("  ", field_name, _render_starter_value(value)))
-        prefix = "\n" if source.endswith(("\n", "\r")) else "\n\n"
-        replacement = prefix + "\n".join(lines) + "\n"
-        offset = len(source.encode("utf-8"))
-        edit = (offset, offset, replacement)
-        return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
 
-    if kind == "duplicate_node":
-        declaration = _mutation_node(ast, mutation.get("node"))
-        next_name = _mutation_identifier(mutation.get("name"), "node name")
-        if any(node["name"]["canonical"] == next_name.lower() for node in ast["nodes"]):
-            raise RattishEditorError(f"Node {next_name!r} already exists.")
-        encoded = source.encode("utf-8")
-        start = declaration["span"]["start"]["offset"]
-        end = declaration["span"]["end"]["offset"]
-        block = encoded[start:end]
-        name_start = declaration["name"]["span"]["start"]["offset"] - start
-        name_end = declaration["name"]["span"]["end"]["offset"] - start
-        duplicated = (block[:name_start] + next_name.encode("utf-8") + block[name_end:]).decode(
-            "utf-8"
-        )
-        prefix = "\n" if source.endswith(("\n", "\r")) else "\n\n"
-        offset = len(encoded)
-        edit = (offset, offset, prefix + duplicated)
-        return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
+def _refuse_taken_name(
+    ast: Mapping[str, Any], name: str, *, renaming: Mapping[str, Any] | None = None
+) -> None:
+    """Refuse a node name another node already uses; renaming may keep its own name."""
+    canonical = name.lower()
+    if any(
+        node is not renaming and node["name"]["canonical"] == canonical for node in ast["nodes"]
+    ):
+        raise RattishEditorError(f"Node {name!r} already exists.")
 
-    if kind == "paste_nodes":
-        return _paste_nodes(source, ast, mutation.get("source"))
 
-    if kind == "delete_node":
-        declaration = _mutation_node(ast, mutation.get("node"))
-        deleted_id = declaration["name"]["canonical"]
-        edits = [_declaration_removal_edit(source, declaration["span"])]
-        for node in ast["nodes"]:
-            if node is declaration:
-                continue
-            needs = next((entry for entry in node["entries"] if entry["kind"] == "needs"), None)
-            if needs and any(item["canonical"] == deleted_id for item in needs["nodes"]):
-                remaining = [
-                    item["source"] for item in needs["nodes"] if item["canonical"] != deleted_id
-                ]
-                edits.append(
-                    _span_edit(
-                        needs["span"],
-                        _render_identifier_list("needs", remaining, indent="") + "\n",
-                    )
-                    if remaining
-                    else _line_removal_edit(source, needs["span"])
+def _append_edit(source: str, text: str) -> tuple[int, int, str]:
+    """Add text at the end of the source, after a blank line."""
+    prefix = "\n" if source.endswith(("\n", "\r")) else "\n\n"
+    offset = len(source.encode("utf-8"))
+    return offset, offset, prefix + text
+
+
+def _field_entry(declaration: Mapping[str, Any], field: str) -> Mapping[str, Any] | None:
+    canonical = field.lower()
+    return next(
+        (
+            entry
+            for entry in declaration["entries"]
+            if entry["kind"] == "field" and entry["name"]["canonical"] == canonical
+        ),
+        None,
+    )
+
+
+def _mutate_set_field(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_declaration(ast, mutation.get("target"))
+    field = _mutation_identifier(mutation.get("field"), "field")
+    existing = _field_entry(declaration, field)
+    rendered = _render_mutation_value(mutation)
+    if existing is not None:
+        return _applied(source, [_span_edit(existing["value"]["span"], rendered)])
+    insert_at = declaration["span"]["end"]["offset"]
+    # At the start of a line the new field needs its own line ending, or the
+    # declaration that follows would continue on the same line.
+    at_line_start = source[:insert_at].endswith(("\n", "\r"))
+    text = f"  {field}: {rendered}\n" if at_line_start else f"\n  {field}: {rendered}"
+    return _applied(source, [(insert_at, insert_at, text)])
+
+
+def _mutate_remove_field(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_declaration(ast, mutation.get("target"))
+    field = _mutation_identifier(mutation.get("field"), "field")
+    existing = _field_entry(declaration, field)
+    if existing is None:
+        return source, []
+    return _applied(source, [_line_removal_edit(source, existing["span"])])
+
+
+def _set_list_entry(
+    source: str,
+    declaration: Mapping[str, Any],
+    entry_kind: str,
+    render: Callable[[str], str] | None,
+) -> _Mutated:
+    """Replace, add or (with no render) remove a node's needs or routes entry.
+
+    render takes the indent and returns the whole entry at that indent.
+    """
+    existing = next(
+        (entry for entry in declaration["entries"] if entry["kind"] == entry_kind), None
+    )
+    if render is None:
+        if existing is None:
+            return source, []
+        return _applied(source, [_line_removal_edit(source, existing["span"])])
+    if existing is None:
+        offset = declaration["span"]["end"]["offset"]
+        return _applied(source, [(offset, offset, "\n" + render("  "))])
+    indent = _entry_indent(existing)
+    return _applied(source, [_span_edit(existing["span"], render(indent)[len(indent) :] + "\n")])
+
+
+def _mutate_set_needs(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_node(ast, mutation.get("node"))
+    node_ids = [
+        _mutation_identifier(value, "needs node")
+        for value in _mutation_string_list(mutation.get("nodes"), "nodes")
+    ]
+    render = (
+        (lambda indent: _render_identifier_list("needs", node_ids, indent=indent))
+        if node_ids
+        else None
+    )
+    return _set_list_entry(source, declaration, "needs", render)
+
+
+def _mutate_set_routes(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_node(ast, mutation.get("node"))
+    routes = mutation.get("routes")
+    if not isinstance(routes, list):
+        raise RattishEditorError("set_routes requires a routes list.")
+    render = (lambda indent: _render_routes(routes, indent=indent)) if routes else None
+    return _set_list_entry(source, declaration, "routes", render)
+
+
+def _mutate_add_node(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    node_id = _mutation_identifier(mutation.get("node"), "node")
+    node_type = _mutation_identifier(mutation.get("node_type"), "node type")
+    _refuse_taken_name(ast, node_id)
+    fields = mutation.get("fields", {})
+    if not isinstance(fields, Mapping):
+        raise RattishEditorError("add_node fields must be an object.")
+    authored = {
+        _mutation_identifier(field, "field"): value
+        for field, value in fields.items()
+        if value not in ("", None)
+    }
+    starters = _starter_fields(
+        ast, node_id, node_type, set(authored), context.subflow_paths, context.rem_tasks
+    )
+    lines = [f"Node {node_id}:", f"  type: {node_type}"]
+    for field_name, value in {**starters, **authored}.items():
+        lines.append(_render_field("  ", field_name, _render_starter_value(value)))
+    return _applied(source, [_append_edit(source, "\n".join(lines) + "\n")])
+
+
+def _mutate_duplicate_node(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_node(ast, mutation.get("node"))
+    next_name = _mutation_identifier(mutation.get("name"), "node name")
+    _refuse_taken_name(ast, next_name)
+    start = declaration["span"]["start"]["offset"]
+    block = source.encode("utf-8")[start : declaration["span"]["end"]["offset"]]
+    name_start = declaration["name"]["span"]["start"]["offset"] - start
+    name_end = declaration["name"]["span"]["end"]["offset"] - start
+    duplicated = block[:name_start] + next_name.encode("utf-8") + block[name_end:]
+    return _applied(source, [_append_edit(source, duplicated.decode("utf-8"))])
+
+
+def _mutate_paste_nodes(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    return _paste_nodes(source, ast, mutation.get("source"))
+
+
+def _mutate_delete_node(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_node(ast, mutation.get("node"))
+    deleted_id = declaration["name"]["canonical"]
+    edits = [_declaration_removal_edit(source, declaration["span"])]
+    for node in ast["nodes"]:
+        if node is declaration:
+            continue
+        needs = next((entry for entry in node["entries"] if entry["kind"] == "needs"), None)
+        if needs and any(item["canonical"] == deleted_id for item in needs["nodes"]):
+            remaining = [
+                item["source"] for item in needs["nodes"] if item["canonical"] != deleted_id
+            ]
+            edits.append(
+                _span_edit(
+                    needs["span"],
+                    _render_identifier_list("needs", remaining, indent="") + "\n",
                 )
-            routes = next((entry for entry in node["entries"] if entry["kind"] == "routes"), None)
-            if routes and any(
-                route["target"]["canonical"] == deleted_id for route in routes["routes"]
-            ):
-                matching = [
-                    route
-                    for route in routes["routes"]
-                    if route["target"]["canonical"] == deleted_id
-                ]
-                if len(matching) == len(routes["routes"]):
-                    edits.append(_line_removal_edit(source, routes["span"]))
-                else:
-                    edits.extend(_line_removal_edit(source, route["span"]) for route in matching)
-        return _apply_byte_edits(source, edits), [_edit_payload(edit) for edit in edits]
-
-    if kind == "rename_node":
-        declaration = _mutation_node(ast, mutation.get("node"))
-        next_name = _mutation_identifier(mutation.get("name"), "node name")
-        canonical = next_name.lower()
-        if any(
-            node is not declaration and node["name"]["canonical"] == canonical
-            for node in ast["nodes"]
-        ):
-            raise RattishEditorError(f"Node {next_name!r} already exists.")
-        previous = declaration["name"]["canonical"]
-        edits = [_span_edit(declaration["name"]["span"], next_name)]
-        for node in ast["nodes"]:
-            for entry in node["entries"]:
-                if entry["kind"] == "needs":
-                    edits.extend(
-                        _span_edit(item["span"], next_name)
-                        for item in entry["nodes"]
-                        if item["canonical"] == previous
-                    )
-                elif entry["kind"] == "routes":
-                    edits.extend(
-                        _span_edit(route["target"]["span"], next_name)
-                        for route in entry["routes"]
-                        if route["target"]["canonical"] == previous
-                    )
-                edits.extend(_reference_rename_edits(entry, previous, next_name))
-        return _apply_byte_edits(source, edits), [_edit_payload(edit) for edit in edits]
-
-    if kind == "change_node_type":
-        declaration = _mutation_node(ast, mutation.get("node"))
-        next_type = _mutation_identifier(mutation.get("node_type"), "node type")
-        type_field = next(
-            (
-                entry
-                for entry in declaration["entries"]
-                if entry["kind"] == "field" and entry["name"]["canonical"] == "type"
-            ),
-            None,
-        )
-        if type_field is None:
-            raise RattishEditorError("The selected node has no type field.")
-        previous_type = _field_identifier(type_field)
-        contract = _compiler(rattish_asset_root()).contracts.get(previous_type or "")
-        removable = {
-            name.replace("_", "-")
-            for name in (
-                contract.document["configuration_schema"].get("properties", {})
-                if contract is not None
-                else {}
+                if remaining
+                else _line_removal_edit(source, needs["span"])
             )
-        }
-        kept = {
-            entry["name"]["canonical"]
-            for entry in declaration["entries"]
-            if entry["kind"] == "field" and entry["name"]["canonical"] not in removable
-        }
-        starters = _starter_fields(
-            ast, declaration["name"]["canonical"], next_type, kept, subflow_paths, rem_tasks
-        )
-        indent = " " * (int(type_field["span"]["start"]["column"]) - 1)
-        added = "".join(
-            "\n" + _render_field(indent, field, _render_starter_value(value))
-            for field, value in starters.items()
-        )
-        edits = [_span_edit(type_field["value"]["span"], next_type + added)]
-        edits.extend(
-            _line_removal_edit(source, entry["span"])
-            for entry in declaration["entries"]
-            if entry["kind"] == "field" and entry["name"]["canonical"] in removable
-        )
-        return _apply_byte_edits(source, edits), [_edit_payload(edit) for edit in edits]
+        routes = next((entry for entry in node["entries"] if entry["kind"] == "routes"), None)
+        if routes and any(route["target"]["canonical"] == deleted_id for route in routes["routes"]):
+            matching = [
+                route for route in routes["routes"] if route["target"]["canonical"] == deleted_id
+            ]
+            if len(matching) == len(routes["routes"]):
+                edits.append(_line_removal_edit(source, routes["span"]))
+            else:
+                edits.extend(_line_removal_edit(source, route["span"]) for route in matching)
+    return _applied(source, edits)
 
-    raise RattishEditorError(f"Unsupported Rattish source mutation {kind!r}.")
+
+def _mutate_rename_node(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_node(ast, mutation.get("node"))
+    next_name = _mutation_identifier(mutation.get("name"), "node name")
+    _refuse_taken_name(ast, next_name, renaming=declaration)
+    previous = declaration["name"]["canonical"]
+    edits = [_span_edit(declaration["name"]["span"], next_name)]
+    for node in ast["nodes"]:
+        for entry in node["entries"]:
+            if entry["kind"] == "needs":
+                edits.extend(
+                    _span_edit(item["span"], next_name)
+                    for item in entry["nodes"]
+                    if item["canonical"] == previous
+                )
+            elif entry["kind"] == "routes":
+                edits.extend(
+                    _span_edit(route["target"]["span"], next_name)
+                    for route in entry["routes"]
+                    if route["target"]["canonical"] == previous
+                )
+            edits.extend(_reference_rename_edits(entry, previous, next_name))
+    return _applied(source, edits)
+
+
+def _mutate_change_node_type(
+    source: str, ast: Mapping[str, Any], mutation: Mapping[str, Any], context: _MutationContext
+) -> _Mutated:
+    declaration = _mutation_node(ast, mutation.get("node"))
+    next_type = _mutation_identifier(mutation.get("node_type"), "node type")
+    type_field = _field_entry(declaration, "type")
+    if type_field is None:
+        raise RattishEditorError("The selected node has no type field.")
+    previous_type = _field_identifier(type_field)
+    contract = _compiler(rattish_asset_root()).contracts.get(previous_type or "")
+    removable = {
+        name.replace("_", "-")
+        for name in (
+            contract.document["configuration_schema"].get("properties", {})
+            if contract is not None
+            else {}
+        )
+    }
+    kept = {
+        entry["name"]["canonical"]
+        for entry in declaration["entries"]
+        if entry["kind"] == "field" and entry["name"]["canonical"] not in removable
+    }
+    starters = _starter_fields(
+        ast,
+        declaration["name"]["canonical"],
+        next_type,
+        kept,
+        context.subflow_paths,
+        context.rem_tasks,
+    )
+    indent = " " * (int(type_field["span"]["start"]["column"]) - 1)
+    added = "".join(
+        "\n" + _render_field(indent, field, _render_starter_value(value))
+        for field, value in starters.items()
+    )
+    edits = [_span_edit(type_field["value"]["span"], next_type + added)]
+    edits.extend(
+        _line_removal_edit(source, entry["span"])
+        for entry in declaration["entries"]
+        if entry["kind"] == "field" and entry["name"]["canonical"] in removable
+    )
+    return _applied(source, edits)
+
+
+_SOURCE_MUTATIONS: dict[
+    str,
+    Callable[[str, Mapping[str, Any], Mapping[str, Any], _MutationContext], _Mutated],
+] = {
+    "set_field": _mutate_set_field,
+    "remove_field": _mutate_remove_field,
+    "set_needs": _mutate_set_needs,
+    "set_routes": _mutate_set_routes,
+    "add_node": _mutate_add_node,
+    "duplicate_node": _mutate_duplicate_node,
+    "paste_nodes": _mutate_paste_nodes,
+    "delete_node": _mutate_delete_node,
+    "rename_node": _mutate_rename_node,
+    "change_node_type": _mutate_change_node_type,
+}
 
 
 # Wraps pasted text so the strict parser reads it as the nodes of a workflow.
@@ -779,10 +845,7 @@ def _paste_nodes(
                 rename_references(entry)
 
     declarations = _apply_byte_edits(wrapped, edits)[len(_PASTE_HEADER) :]
-    prefix = "\n" if source.endswith(("\n", "\r")) else "\n\n"
-    offset = len(source.encode("utf-8"))
-    edit = (offset, offset, prefix + declarations)
-    return _apply_byte_edits(source, [edit]), [_edit_payload(edit)]
+    return _applied(source, [_append_edit(source, declarations)])
 
 
 _DEFAULT_PROVIDER = "codex"

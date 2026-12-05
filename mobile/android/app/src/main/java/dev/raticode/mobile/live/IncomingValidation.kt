@@ -160,28 +160,6 @@ internal object IncomingValidation {
                 val resources = payload.getJSONArray("resource_ids"); require(resources.length() <= 32)
                 repeat(resources.length()) { val id = resources.get(it); require(id is String && java.util.UUID.fromString(id).toString() == id) }
             }
-            "swarm.snapshot" -> {
-                payload.fields(*(listOf("revision", "swarms") + listOf("remote_allowed").filter { payload.has(it) }).toTypedArray())
-                payload.integer("revision")
-                if (payload.has("remote_allowed")) require(payload.get("remote_allowed") is Boolean)
-                val swarms = payload.getJSONArray("swarms"); require(swarms.length() <= 100)
-                repeat(swarms.length()) { i ->
-                    val swarm = swarms.getJSONObject(i)
-                    swarm.fields(*(listOf("swarm_id", "title", "status", "detail") + listOf("project_name", "progress", "agents", "messages").filter { swarm.has(it) }).toTypedArray())
-                    swarm.uuid("swarm_id"); swarm.string("title", 160); swarm.string("detail", 1000)
-                    require(swarm.string("status", 20) in setOf("queued", "running", "awaiting_approval", "completed", "failed", "cancelled", "paused", "idle"))
-                    if (swarm.has("project_name")) swarm.string("project_name", 160)
-                    if (swarm.has("progress")) require(swarm.integer("progress") in 0..100)
-                    if (swarm.has("agents")) {
-                        val agents = swarm.getJSONArray("agents"); require(agents.length() <= 16)
-                        repeat(agents.length()) { n -> agents.getJSONObject(n).apply { fields("name", "state"); string("name", 80); string("state", 40) } }
-                    }
-                    if (swarm.has("messages")) {
-                        val messages = swarm.getJSONArray("messages"); require(messages.length() <= 20)
-                        repeat(messages.length()) { n -> messages.getJSONObject(n).apply { fields("sender", "body", "created_at"); string("sender", 80); string("body", 1000); string("created_at", 80) } }
-                    }
-                }
-            }
             "approval.snapshot" -> {
                 require(event.isNull("thread_id")); event.uuid("request_id")
                 payload.fields("remote_allowed", "approvals"); require(payload.get("remote_allowed") is Boolean)
@@ -191,7 +169,8 @@ internal object IncomingValidation {
                     a.fields(*(listOf("approval_id", "action_digest", "source", "title", "summary", "requested_at", "instruction_required") +
                         listOf("options", "reply").filter { a.has(it) }).toTypedArray())
                     a.uuid("approval_id"); require(a.string("action_digest", 64).matches(Regex("[0-9a-f]{64}")))
-                    require(a.string("source", 10) in setOf("workflow", "swarm"))
+                    // Only "workflow" today; the phone shows only those, and an older desktop's other kinds don't hide them.
+                    a.string("source", 10)
                     a.string("title", 160); a.string("summary", 1000); a.string("requested_at", 80)
                     require(a.get("instruction_required") is Boolean)
                     if (a.has("options")) {

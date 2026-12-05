@@ -1,9 +1,13 @@
 require("./test-tmp.cjs");
 // The browser's right-click menu lives in browser-context-menu.cjs, the
-// local preview's request guard in browser-preview-guard.cjs and downloads in
-// browser-downloads.cjs. These tests run the menu and downloads directly, and
-// keep browser-sessions.cjs from growing back past the size it had once all
-// three moved out. browser-preview-guard.test.cjs tests the guard.
+// local preview's request guard in browser-preview-guard.cjs, downloads in
+// browser-downloads.cjs, Rem's tabs and shared tabs in browser-agent-tabs.cjs,
+// Firefox and Chrome tabs in browser-stream-tabs.cjs and a Raticode (chromium)
+// tab's page events, links, pop-ups, zoom and history in browser-guest.cjs.
+// These tests run the menu, downloads and the stream tabs' view actions
+// directly, and keep browser-sessions.cjs from growing back past the size it
+// had once all six moved out. browser-preview-guard.test.cjs tests the guard, and
+// browser-sessions.test.cjs runs Rem's tabs through createBrowserSessions.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -15,15 +19,21 @@ const { createBrowserContextMenu } = require("../browser-context-menu.cjs");
 const { createPreviewGuard } = require("../browser-preview-guard.cjs");
 const { createBrowserSessions } = require("../browser-sessions.cjs");
 const { createBrowserDownloads } = require("../browser-downloads.cjs");
+const { createBrowserAgentTabs } = require("../browser-agent-tabs.cjs");
+const { createBrowserStreamTabs } = require("../browser-stream-tabs.cjs");
+const { createBrowserGuest } = require("../browser-guest.cjs");
 const { tempFolder } = require("./temp-folder.cjs");
 
 const SESSIONS_FILE = path.join(__dirname, "..", "browser-sessions.cjs");
 const MENU_FILE = path.join(__dirname, "..", "browser-context-menu.cjs");
 const GUARD_FILE = path.join(__dirname, "..", "browser-preview-guard.cjs");
 const DOWNLOADS_FILE = path.join(__dirname, "..", "browser-downloads.cjs");
-// Measured right after downloads moved out.
-const SESSIONS_MAX_LINES = 2632;
-const CLOSURE_MAX_LINES = 2446;
+const AGENT_TABS_FILE = path.join(__dirname, "..", "browser-agent-tabs.cjs");
+const STREAM_TABS_FILE = path.join(__dirname, "..", "browser-stream-tabs.cjs");
+const GUEST_FILE = path.join(__dirname, "..", "browser-guest.cjs");
+// Measured right after a tab's page events, links, zoom and history moved out.
+const SESSIONS_MAX_LINES = 1695;
+const CLOSURE_MAX_LINES = 1554;
 const MOVED = [
   "copyText", "print", "showMessage", "chooseSavePath", "showContextMenu", "saveImageAs", "saveLinkAs",
   "startSaveAs", "takePendingSaveAs", "savePage", "saveAsPdf", "toggleBookmark", "withTimeout",
@@ -44,6 +54,37 @@ const DOWNLOADS_MOVED = [
 // What createBrowserDownloads hands back to createBrowserSessions.
 const DOWNLOADS_RETURNED = [
   "downloadAction", "downloadApps", "firefoxDownloadBegan", "firefoxDownloadEnded", "forgetPrivateDownloads", "handleDownload", "removeStrayQuarantine",
+];
+const AGENT_TABS_MOVED = [
+  "agentStreamEngine", "openAgentTab", "agentTabs", "allAgentTabs", "closeAgentTab", "recordAgentActivity", "confirmAgent",
+  "detachAgent", "shareWithRem", "stopSharing", "shareGeckoTab", "geckoSharedTabs", "notifyGeckoShared", "geckoSharedAction",
+  "pageContext",
+];
+// What createBrowserAgentTabs hands back to createBrowserSessions.
+const AGENT_TABS_RETURNED = [
+  "agentTabs", "allAgentTabs", "closeAgentTab", "confirmAgent", "detachAgent", "geckoSharedAction", "geckoSharedTabs",
+  "notifyGeckoShared", "openAgentTab", "pageContext", "recordAgentActivity", "shareGeckoTab", "shareWithRem", "stopSharing",
+];
+const STREAM_TABS_MOVED = [
+  "streamEngine", "tabStreamEngine", "isStreamed", "engineLabel", "engineStatus", "createStreamContents", "configureStream",
+  "firefoxViewAction", "answerFirefoxDialog", "chooseFirefoxFiles", "streamStopped", "firefoxStopped", "streamSignInWindow",
+  "firefoxSignInWindow", "signInAddress", "reviveStreamTabs", "reviveFirefoxTabs",
+];
+// What createBrowserStreamTabs hands back to createBrowserSessions.
+const STREAM_TABS_RETURNED = [
+  "createStreamContents", "engineLabel", "engineStatus", "firefoxSignInWindow", "firefoxStopped", "firefoxViewAction", "isStreamed",
+  "reviveFirefoxTabs", "reviveStreamTabs", "signInAddress", "streamEngine", "streamSignInWindow", "streamStopped", "tabStreamEngine",
+];
+const GUEST_MOVED = [
+  "hardenGuest", "configure", "runShortcut", "reload", "toggleDevTools", "isAllowedNavigation", "userActivated",
+  "handOffPreviewNavigation", "openIfClickedLink", "clickedLinkMatches", "moveToMatchingProfile", "openPageLink", "openWindow",
+  "hardenChildWindow", "openBlockedPopup", "applySiteZoom", "changePageZoom", "ownerZoom", "syncZoom", "recordHistory",
+  "historyEntries",
+];
+// What createBrowserGuest hands back to createBrowserSessions.
+const GUEST_RETURNED = [
+  "changePageZoom", "configure", "hardenGuest", "historyEntries", "openBlockedPopup", "openPageLink", "ownerZoom", "reload",
+  "syncZoom", "toggleDevTools",
 ];
 const SESSION_MEMBERS = [
   "agentTabs", "allAgentTabs", "browserAction", "browserLibrary", "closeAgentTab", "closeAll", "closeForOwner",
@@ -82,12 +123,12 @@ function bindingNames(pattern) {
   return [];
 }
 
-test("browser-sessions.cjs stays at most 2,632 lines", () => {
+test("browser-sessions.cjs stays at most 1,695 lines", () => {
   const lines = lineCount(sessionsSource);
   assert.ok(lines <= SESSIONS_MAX_LINES, `browser-sessions.cjs is ${lines} lines, over ${SESSIONS_MAX_LINES}`);
 });
 
-test("createBrowserSessions() stays at most 2,446 lines", () => {
+test("createBrowserSessions() stays at most 1,554 lines", () => {
   const closure = sessionsProgram.body.find((node) => node.type === "FunctionDeclaration" && node.id.name === "createBrowserSessions");
   assert.ok(closure, "browser-sessions.cjs has no function createBrowserSessions");
   const lines = closure.loc.end.line - closure.loc.start.line + 1;
@@ -319,10 +360,233 @@ test("code that moved into browser-downloads.cjs isn't declared in browser-sessi
   assert.doesNotMatch(source.replace(/getPolicy\(\)/g, ""), /(?<![\w-])policy\.(?!cjs)/, "the downloads module reads the policy only through getPolicy()");
 });
 
-test("the factory is called after the menu it takes takePendingSaveAs from", () => {
+test("the factory is called after the menu and Rem's tabs it takes takePendingSaveAs and recordAgentActivity from", () => {
   const closure = sessionsProgram.body.find((node) => node.type === "FunctionDeclaration" && node.id.name === "createBrowserSessions");
   const callLine = (callee) => closure.body.body.find((node) => node.type === "VariableDeclaration" && node.declarations[0].init?.callee?.name === callee)?.loc.start.line;
   assert.ok(callLine("createBrowserContextMenu") < callLine("createBrowserDownloads"), "createBrowserDownloads must run after createBrowserContextMenu");
+  assert.ok(callLine("createBrowserAgentTabs") < callLine("createBrowserDownloads"), "createBrowserDownloads must run after createBrowserAgentTabs");
+});
+
+test("code that moved into browser-agent-tabs.cjs isn't declared in browser-sessions.cjs again", () => {
+  const declared = [];
+  const destructured = [];
+  walk(sessionsProgram, (node) => {
+    if ((node.type === "FunctionDeclaration" || node.type === "FunctionExpression") && node.id && AGENT_TABS_MOVED.includes(node.id.name)) declared.push(`function ${node.id.name}`);
+    if (node.type !== "VariableDeclarator") return;
+    const moved = bindingNames(node.id).filter((name) => AGENT_TABS_MOVED.includes(name) || name === "PAGE_CONTEXT_WORLD_ID");
+    if (!moved.length) return;
+    const fromFactory = node.id.type === "ObjectPattern" && node.init?.type === "CallExpression" && node.init.callee.name === "createBrowserAgentTabs";
+    if (fromFactory) destructured.push(...moved);
+    else declared.push(...moved.map((name) => `variable ${name}`));
+  });
+  assert.deepEqual(declared, [], `browser-sessions.cjs declares ${declared.join(", ")} again`);
+  assert.deepEqual(destructured.sort(), AGENT_TABS_RETURNED, "browser-sessions.cjs takes exactly the 14 functions it calls from createBrowserAgentTabs");
+  for (const name of ["agentStreamEngine", "PAGE_CONTEXT_WORLD_ID", "PAGE_AGENT"]) {
+    assert.doesNotMatch(sessionsSource, new RegExp(`\\b${name}\\b`), `browser-sessions.cjs uses ${name}, which only the agent tabs module has`);
+  }
+  assert.equal(sessionsSource.split("createBrowserAgentTabs(").length - 1, 1, "browser-sessions.cjs should call createBrowserAgentTabs exactly once");
+  const source = fs.readFileSync(AGENT_TABS_FILE, "utf8");
+  for (const name of AGENT_TABS_MOVED) assert.match(source, new RegExp(`^\\s*(?:async )?function ${name}\\(`, "m"), `browser-agent-tabs.cjs doesn't declare ${name}`);
+  // Rem's tabs keep their state on the session objects browser-sessions.cjs owns.
+  assert.doesNotMatch(source, /new (?:Weak)?(?:Map|Set)\b/, "the agent tabs module must not keep a Map or Set");
+  assert.doesNotMatch(source, /^let /m, "the agent tabs module must not have a top-level let");
+  assert.doesNotMatch(source, /(?<![\w-])policy\b(?!\.cjs)/, "the agent tabs module must not hold the policy, which setPolicy replaces");
+});
+
+test("the agent tabs factory hands back the 14 functions browser-sessions.cjs calls", () => {
+  const tabs = createBrowserAgentTabs({ sessions: new Map(), prompts: new Map(), streamEngines: {} });
+  assert.deepEqual(Object.keys(tabs).sort(), AGENT_TABS_RETURNED);
+  for (const name of AGENT_TABS_RETURNED) assert.equal(typeof tabs[name], "function", `${name} is not a function`);
+});
+
+test("code that moved into browser-stream-tabs.cjs isn't declared in browser-sessions.cjs again", () => {
+  const declared = [];
+  const destructured = [];
+  walk(sessionsProgram, (node) => {
+    if ((node.type === "FunctionDeclaration" || node.type === "FunctionExpression") && node.id && STREAM_TABS_MOVED.includes(node.id.name)) declared.push(`function ${node.id.name}`);
+    if (node.type !== "VariableDeclarator") return;
+    const moved = bindingNames(node.id).filter((name) => STREAM_TABS_MOVED.includes(name) || ["FirefoxContents", "ChromiumContents"].includes(name));
+    if (!moved.length) return;
+    const fromFactory = node.id.type === "ObjectPattern" && node.init?.type === "CallExpression" && node.init.callee.name === "createBrowserStreamTabs";
+    if (fromFactory) destructured.push(...moved);
+    else declared.push(...moved.map((name) => `variable ${name}`));
+  });
+  assert.deepEqual(declared, [], `browser-sessions.cjs declares ${declared.join(", ")} again`);
+  assert.deepEqual(destructured.sort(), STREAM_TABS_RETURNED, "browser-sessions.cjs takes exactly the 14 functions it calls from createBrowserStreamTabs");
+  for (const name of ["configureStream", "answerFirefoxDialog", "chooseFirefoxFiles", "FirefoxContents", "ChromiumContents", "addressWithoutQuery"]) {
+    assert.doesNotMatch(sessionsSource, new RegExp(`\\b${name}\\b`), `browser-sessions.cjs uses ${name}, which only the stream tabs module has`);
+  }
+  assert.equal(sessionsSource.split("createBrowserStreamTabs(").length - 1, 1, "browser-sessions.cjs should call createBrowserStreamTabs exactly once");
+  const source = fs.readFileSync(STREAM_TABS_FILE, "utf8");
+  for (const name of STREAM_TABS_MOVED) assert.match(source, new RegExp(`^\\s*(?:async )?function ${name}\\(`, "m"), `browser-stream-tabs.cjs doesn't declare ${name}`);
+  // Streamed tabs keep their state on the session objects browser-sessions.cjs owns.
+  assert.doesNotMatch(source, /new (?:Weak)?(?:Map|Set)\b/, "the stream tabs module must not keep a Map or Set");
+  assert.doesNotMatch(source, /^let /m, "the stream tabs module must not have a top-level let");
+  assert.doesNotMatch(source.replace(/getPolicy\(\)/g, ""), /(?<![\w-])policy\b(?!\.cjs)/, "the stream tabs module reads the policy only through getPolicy()");
+  // Firefox downloads stay in browser-downloads.cjs.
+  assert.doesNotMatch(source, /function firefoxDownload(?:Began|Ended)\(/, "Firefox downloads belong to browser-downloads.cjs");
+});
+
+test("code that moved into browser-guest.cjs isn't declared in browser-sessions.cjs again", () => {
+  const declared = [];
+  const destructured = [];
+  walk(sessionsProgram, (node) => {
+    if ((node.type === "FunctionDeclaration" || node.type === "FunctionExpression") && node.id && GUEST_MOVED.includes(node.id.name)) declared.push(`function ${node.id.name}`);
+    if (node.type !== "VariableDeclarator") return;
+    const moved = bindingNames(node.id).filter((name) => GUEST_MOVED.includes(name));
+    if (!moved.length) return;
+    const fromFactory = node.id.type === "ObjectPattern" && node.init?.type === "CallExpression" && node.init.callee.name === "createBrowserGuest";
+    if (fromFactory) destructured.push(...moved);
+    else declared.push(...moved.map((name) => `variable ${name}`));
+  });
+  assert.deepEqual(declared, [], `browser-sessions.cjs declares ${declared.join(", ")} again`);
+  assert.deepEqual(destructured.sort(), GUEST_RETURNED, "browser-sessions.cjs takes exactly the 10 functions it calls from createBrowserGuest");
+  for (const name of [
+    "runShortcut", "isAllowedNavigation", "userActivated", "handOffPreviewNavigation", "openIfClickedLink", "clickedLinkMatches",
+    "moveToMatchingProfile", "openWindow", "hardenChildWindow", "applySiteZoom", "recordHistory", "contextElement",
+    "LINK_CLICK_WORLD_ID", "LINK_CLICK_MS", "LINK_CLICK_RECORDER", "LINK_CLICK_TAKE", "USER_INPUT_TYPES", "OFFLINE_WEBRTC_POLICY",
+    "watchMedia", "browserSessionShortcutAction", "browserContentZoomFactor", "popupDecision",
+  ]) {
+    assert.doesNotMatch(sessionsSource, new RegExp(`\\b${name}\\b`), `browser-sessions.cjs uses ${name}, which only the guest module has`);
+  }
+  assert.equal(sessionsSource.split("createBrowserGuest(").length - 1, 1, "browser-sessions.cjs should call createBrowserGuest exactly once");
+  const source = fs.readFileSync(GUEST_FILE, "utf8");
+  for (const name of GUEST_MOVED) assert.match(source, new RegExp(`^\\s*(?:async )?function ${name}\\(`, "m"), `browser-guest.cjs doesn't declare ${name}`);
+  // Tabs and their pop-up windows stay in the sessions and childWindows maps browser-sessions.cjs owns.
+  assert.doesNotMatch(source, /new (?:Weak)?Map\b/, "the guest module must not keep a Map");
+  assert.equal(source.split(/new (?:Weak)?Set\b/).length - 1, 1, "the guest module's only Set is the fixed list of user input types");
+  assert.doesNotMatch(source, /^let /m, "the guest module must not have a top-level let");
+  assert.doesNotMatch(source.replace(/getPolicy\(\)/g, ""), /(?<![\w-])policy\b(?!\.cjs)/, "the guest module reads the policy only through getPolicy()");
+});
+
+test("the guest factory hands back the 10 functions browser-sessions.cjs calls", () => {
+  const guest = createBrowserGuest({ sessions: new Map(), childWindows: new Map(), prompts: new Map() });
+  assert.deepEqual(Object.keys(guest).sort(), GUEST_RETURNED);
+  for (const name of GUEST_RETURNED) assert.equal(typeof guest[name], "function", `${name} is not a function`);
+});
+
+test("the guest factory runs after the stream tabs, menu and preview guard it takes functions from", () => {
+  const closure = sessionsProgram.body.find((node) => node.type === "FunctionDeclaration" && node.id.name === "createBrowserSessions");
+  const callLine = (callee) => closure.body.body.find((node) => node.type === "VariableDeclaration" && node.declarations[0].init?.callee?.name === callee)?.loc.start.line;
+  const guestLine = callLine("createBrowserGuest");
+  assert.ok(guestLine, "createBrowserSessions has no createBrowserGuest call");
+  for (const callee of ["createBrowserStreamTabs", "createBrowserContextMenu", "createPreviewGuard"]) {
+    assert.ok(callLine(callee) < guestLine, `createBrowserGuest must run after ${callee}`);
+  }
+});
+
+test("the stream tabs factory runs before the factories and Firefox settings that take its functions", () => {
+  const closure = sessionsProgram.body.find((node) => node.type === "FunctionDeclaration" && node.id.name === "createBrowserSessions");
+  const callLine = (callee) => closure.body.body.find((node) => node.type === "VariableDeclaration" && node.declarations[0].init?.callee?.name === callee)?.loc.start.line;
+  const firefoxManagerLine = closure.body.body.find((node) => node.type === "VariableDeclaration" && node.declarations[0].id.name === "firefoxManager")?.loc.start.line;
+  const streamLine = callLine("createBrowserStreamTabs");
+  assert.ok(streamLine, "createBrowserSessions has no createBrowserStreamTabs call");
+  for (const callee of ["createBrowserContextMenu", "createBrowserAgentTabs", "createBrowserDownloads"]) {
+    assert.ok(streamLine < callLine(callee), `createBrowserStreamTabs must run before ${callee}`);
+  }
+  assert.ok(streamLine < firefoxManagerLine, "createBrowserStreamTabs must run before the Firefox settings, which take reviveFirefoxTabs");
+});
+
+function streamTabsHarness({ policy = { engine: "firefox", remSignInSites: [] } } = {}) {
+  const closed = [];
+  const sessions = new Map();
+  const tabs = createBrowserStreamTabs({
+    getPolicy: () => policy,
+    sessions,
+    streamEngines: { firefox: { status: () => ({ available: true }) }, chrome: { browser: { name: "Chrome" }, status: () => ({ available: true }) } },
+    closeAgentTab: (session) => { closed.push(session.id); sessions.delete(session.id); },
+  });
+  const streamed = () => {
+    const calls = [];
+    return {
+      engine: "firefox",
+      calls,
+      setView: (view, visible) => calls.push(["setView", view, visible]),
+      handleInput: (events) => calls.push(["handleInput", events]),
+      ackFrame: (seq) => calls.push(["ackFrame", seq]),
+    };
+  };
+  const tab = (id, extra = {}) => {
+    const session = { id, kind: "user", agent: null, ...extra };
+    sessions.set(id, session);
+    return session;
+  };
+  return { tabs, sessions, closed, streamed, tab };
+}
+
+test("the stream tabs factory hands back the 14 functions browser-sessions.cjs calls", () => {
+  const { tabs } = streamTabsHarness();
+  assert.deepEqual(Object.keys(tabs).sort(), STREAM_TABS_RETURNED);
+  for (const name of STREAM_TABS_RETURNED) assert.equal(typeof tabs[name], "function", `${name} is not a function`);
+});
+
+test("firefoxViewAction sizes, feeds and acknowledges a streamed tab, and refuses one that doesn't stream", () => {
+  const { tabs, tab, streamed } = streamTabsHarness();
+  const session = tab("tab-1");
+  const contents = streamed();
+  assert.deepEqual(tabs.firefoxViewAction(session, contents, { action: "firefox-view", width: 800, height: 600, scale: 2, visible: true, extra: "ignored" }), { ok: true });
+  assert.deepEqual(tabs.firefoxViewAction(session, contents, { action: "firefox-view", width: 400, height: 300, scale: 1 }), { ok: true });
+  assert.deepEqual(tabs.firefoxViewAction(session, contents, { action: "firefox-input", events: [{ t: "down", x: 1, y: 2 }] }), { ok: true });
+  assert.deepEqual(tabs.firefoxViewAction(session, contents, { action: "frame-ack", seq: 7 }), { ok: true });
+  assert.deepEqual(contents.calls, [
+    ["setView", { width: 800, height: 600, scale: 2 }, true],
+    // Only visible: true shows the view.
+    ["setView", { width: 400, height: 300, scale: 1 }, false],
+    ["handleInput", [{ t: "down", x: 1, y: 2 }]],
+    ["ackFrame", 7],
+  ]);
+  assert.throws(() => tabs.firefoxViewAction(session, contents, { action: "navigate" }), /Unknown browser action: navigate/);
+  // Raticode (chromium) tabs and engines this version doesn't stream from have no streamed view.
+  for (const engine of ["raticode", "gecko", "netscape", undefined]) {
+    const other = { ...streamed(), engine };
+    assert.throws(() => tabs.firefoxViewAction(session, other, { action: "firefox-view", width: 1, height: 1 }), /This tab does not stream/);
+    assert.deepEqual(other.calls, []);
+  }
+});
+
+test("firefoxViewAction closes Rem's own tab whose view stays away for three seconds, and only that tab", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { tabs, tab, streamed, closed, sessions } = streamTabsHarness();
+  const rem = tab("rem-1", { kind: "rem", agent: { id: "agent", shared: false } });
+  const shared = tab("shared-1", { agent: { id: "agent", shared: true } });
+  const user = tab("user-1");
+  const remContents = streamed();
+  for (const [session, contents] of [[rem, remContents], [shared, streamed()], [user, streamed()]]) {
+    assert.deepEqual(tabs.firefoxViewAction(session, contents, { action: "view-detached" }), { ok: true });
+  }
+  assert.deepEqual(remContents.calls, [["setView", null, false]]);
+  // A remount within the grace period keeps the tab.
+  t.mock.timers.tick(2999);
+  tabs.firefoxViewAction(rem, remContents, { action: "firefox-view", width: 10, height: 10, scale: 1, visible: true });
+  t.mock.timers.tick(10000);
+  assert.deepEqual(closed, []);
+  // A second detach starts the grace period over.
+  tabs.firefoxViewAction(rem, remContents, { action: "view-detached" });
+  t.mock.timers.tick(1500);
+  tabs.firefoxViewAction(rem, remContents, { action: "view-detached" });
+  t.mock.timers.tick(2999);
+  assert.deepEqual(closed, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(closed, ["rem-1"]);
+  // A tab that already closed some other way isn't closed again.
+  const gone = tab("rem-2", { kind: "rem", agent: { id: "agent", shared: false } });
+  tabs.firefoxViewAction(gone, streamed(), { action: "view-detached" });
+  sessions.delete("rem-2");
+  t.mock.timers.tick(3000);
+  assert.deepEqual(closed, ["rem-1"]);
+});
+
+test("the stream tabs read the browser choice through getPolicy() when asked", () => {
+  let policy = { engine: "firefox", remSignInSites: [] };
+  const tabs = createBrowserStreamTabs({ getPolicy: () => policy, sessions: new Map(), streamEngines: { firefox: {}, chrome: { browser: { name: "Chrome" } } } });
+  assert.equal(tabs.streamEngine(), "firefox");
+  policy = { engine: "chrome", remSignInSites: [] };
+  assert.equal(tabs.streamEngine(), "chrome");
+  assert.equal(tabs.tabStreamEngine(""), "chrome");
+  policy = { engine: "raticode", remSignInSites: [] };
+  assert.equal(tabs.streamEngine(), "");
+  assert.equal(tabs.engineLabel("chrome"), "Chrome");
+  assert.equal(tabs.engineLabel("gecko"), "Raticode (gecko)");
 });
 
 test("one Rem-download rule and one quarantine step serve both engines", () => {

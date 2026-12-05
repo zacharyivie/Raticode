@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 from gofer.ui import rem_objectives as objectives_store
 from gofer.ui import rem_self_work_answers as answers
-from gofer.ui.rem_home_provider import MalformedDecision, ProviderFailure
+from gofer.ui.rem_home_provider import MalformedDecision, ProviderFailure, follow_up
 from gofer.ui.rem_home_store import encode
 from gofer.ui.rem_kanban import read_tickets
 from gofer.utils.process import run_repository_git
@@ -306,10 +306,15 @@ class ObjectiveIdeas:
             roots = self.self_work.project_names(db, assigned=True)
             root = objectives_store.resolve_project(str(project or ""), roots)
             if not root:
-                raise AskRefused("invalid", "Choose one of Rem's projects to ask about.")
+                raise AskRefused(
+                    "invalid",
+                    f"Choose one of {self.self_work.display_name()}'s projects to ask about.",
+                )
             listed = objectives_store.read(db, self.store)
             config = self.store.setting(db, "config")
         name = dict(roots).get(root) or Path(root).name or root
+        # Ask names the Rem whose objectives these are: Rem, or an added Rem such as Hamtaro.
+        who = self.self_work.display_name()
         room = objectives_store.MAX_ITEMS - len(
             objectives_store.open_items(objectives_store.in_scope(listed, root))
         )
@@ -321,17 +326,17 @@ class ObjectiveIdeas:
             )
         with self._lock:
             if self.asking(root):
-                raise AskRefused("conflict", f"Rem is already writing objectives for {name}.")
+                raise AskRefused("conflict", f"{who} is already writing objectives for {name}.")
             state = {
                 "state": "asking",
-                "message": f"Rem is reading {name} to write objectives…",
+                "message": f"{who} is reading {name} to write objectives…",
                 "added": 0,
                 "at": self.clock().isoformat(),
             }
             self._asks[root] = state
             thread = threading.Thread(
-                target=self._run,
-                args=(root, name, config, min(MOST, room)),
+                target=self.self_work.as_own(self._run),
+                args=(root, name, config, min(MOST, room), who),
                 name="rem-ask-objectives",
                 daemon=True,
             )
@@ -354,7 +359,9 @@ class ObjectiveIdeas:
                 "at": self.clock().isoformat(),
             }
 
-    def _run(self, root: str, name: str, config: dict[str, Any], room: int) -> None:
+    def _run(
+        self, root: str, name: str, config: dict[str, Any], room: int, who: str = "Rem"
+    ) -> None:
         try:
             added = self._write(root, name, config, room)
         except Exception as exc:  # anything the model or the store raises is the user's to see
@@ -365,7 +372,7 @@ class ObjectiveIdeas:
             self._finish(
                 root,
                 "failed",
-                f"Rem found no new objectives for {name} that differ from the open ones. "
+                f"{who} found no new objectives for {name} that differ from the open ones. "
                 "Try again later, or add your own.",
             )
             return
@@ -399,9 +406,11 @@ class ObjectiveIdeas:
         entries = first
         if errors and not self._stop.is_set():
             repaired = home._generate(
-                prompt
-                + "\nYour previous answer couldn't be used as it was. Return the JSON object "
-                "again, as the rules say. Problems:\n" + encode(errors),
+                follow_up(
+                    prompt,
+                    "\nYour previous answer couldn't be used as it was. Return the JSON object "
+                    "again, as the rules say. Problems:\n" + encode(errors),
+                ),
                 config,
                 self._stop,
                 system=RULES,

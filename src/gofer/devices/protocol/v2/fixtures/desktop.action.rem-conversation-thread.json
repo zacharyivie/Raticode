@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000420",
+  "id": "10000000-0000-4000-8000-000000000420",
+  "sequence": 420,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.conversation_thread",
+    "params": {
+      "root_id": "rem-msg-1",
+      "pinned": true
+    }
+  }
+}

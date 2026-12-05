@@ -10,7 +10,6 @@ const KEEPS_OWN = new Map([
   ["components/RattishInspector.jsx", "node inspector tabs use handleInspectorTabKeyDown"],
   ["components/CodeFileExplorer.jsx", "the vertical sidebar view rail skips locked plugins"],
   ["components/CodeWorkspace.jsx", "editor tabs are draggable, scroll into view and carry close buttons"],
-  ["components/OrganizationHome.jsx", "section tabs focus by id after the section changes"],
   ["components/SourceControlPanel.jsx", "source control tabs move by id"],
   ["components/RemMemoryPanel.jsx", "native radio inputs, which the browser moves between"],
   ["components/SecondBrainDialogs.jsx", "native radio inputs, which the browser moves between"],

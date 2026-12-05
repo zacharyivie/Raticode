@@ -75,6 +75,34 @@ object ChatMedia {
             .also { if (it !== frame) frame.recycle() }
     }
 
+    /** The picture [delta] steps from [index] among [count], wrapping at both ends, as the viewer's arrows and swipes go. */
+    fun step(index: Int, count: Int, delta: Int): Int = if (count <= 0) 0 else Math.floorMod(index + delta, count)
+
+    /** "2 of 4" in the viewer's bar; empty for a single picture, which shows no arrows either. */
+    fun position(index: Int, count: Int): String = if (count > 1) "${index + 1} of $count" else ""
+
+    /** Whether a file Rem sent, in download [state] on this phone, can still be fetched or shown. */
+    fun available(state: String?): Boolean = state in setOf("offered", "receiving", "available")
+
+    /**
+     * A message's files grouped as the chat shows them, each group in the order they came: pictures (a grid of equal
+     * tiles when there are several), then videos and other files as rows, then pictures and videos that are gone,
+     * listed together. Other files keep their row, which says itself when they are gone.
+     */
+    fun <T> group(files: List<T>, name: (T) -> String, state: (T) -> String?): MediaGroups<T> {
+        val (present, gone) = files.partition { available(state(it)) || kind(name(it)) == null }
+        return MediaGroups(present.filter { kind(name(it)) == MediaKind.IMAGE }, present.filter { kind(name(it)) != MediaKind.IMAGE }, gone)
+    }
+
+    /**
+     * Files attached to a message or linked from it, grouped as the desktop shows them, each group in the order they
+     * came: pictures and videos (a grid of equal tiles), then other files as rows, then the files that are [gone].
+     */
+    fun <T> groupAttachments(files: List<T>, name: (T) -> String, gone: (T) -> Boolean): MediaGroups<T> {
+        val (lost, present) = files.partition(gone)
+        return MediaGroups(present.filter { kind(name(it)) != null }, present.filter { kind(name(it)) == null }, lost)
+    }
+
     /** 1:05 or 1:02:03, as the player and the preview badge show it. */
     fun duration(ms: Long): String {
         val total = (ms.coerceAtLeast(0) + 500) / 1000
@@ -82,6 +110,9 @@ object ChatMedia {
         return if (h > 0) "$h:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}" else "$m:${s.toString().padStart(2, '0')}"
     }
 }
+
+/** A message's files in the groups [ChatMedia.group] makes. */
+data class MediaGroups<T>(val pictures: List<T>, val rows: List<T>, val gone: List<T>)
 
 /** Plays or reads verified bytes from memory, so a video never needs a plaintext copy on disk. */
 class BytesSource(private val data: ByteArray) : MediaDataSource() {

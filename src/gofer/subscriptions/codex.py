@@ -49,8 +49,15 @@ class CodexSubscription(Subscription):
             cmd += ["--add-dir", str(path)]
         cmd.append(prompt)
         # Workflow steps' commands can't read or write Raticode's credential folders,
-        # nor the secrets and sign-in folders unattended Claude Code steps can't see.
-        return credential_guard(cmd, extra_denied=step_denied_paths())
+        # nor the secrets and sign-in folders unattended Claude Code steps can't see,
+        # nor the session sockets' folders (the session bus, keyring, SSH and GPG agents
+        # and display), nor any private Second Brain (agent_sandbox.prepare_step sets
+        # hidden_folders).
+        hidden = provider_settings.hidden_folders if provider_settings else []
+        read_only = provider_settings.read_only_folders if provider_settings else []
+        return credential_guard(
+            cmd, extra_denied=[*step_denied_paths(), *hidden], read_only_paths=read_only
+        )
 
     def is_available(self) -> bool:
         return resolve_provider_executable("codex") is not None

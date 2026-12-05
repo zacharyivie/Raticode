@@ -104,7 +104,8 @@ class RemNoticesTest {
             {"id": "round-3", "kind": "proposals", "body": "", "created_at": "2026-11-09T10:00:00+00:00", "title": "", "needs_user": false},
             {"id": "odd", "kind": "reply", "reason": "surprise", "body": "x", "created_at": "", "title": "", "needs_user": false}]}"""))
         assertEquals("r42:o9", read.mark)
-        assertEquals(listOf("task_update", "organization", "proposals", "reply"), read.notices.map { it.kind })
+        // An older desktop's "organization" alert is a self-work ticket's.
+        assertEquals(listOf("task_update", "self_work", "proposals", "reply"), read.notices.map { it.kind })
         // A batch always counts under proposals; a reason this app doesn't know counts as none.
         assertEquals(listOf("needs_you", "finished", "proposals", ""), read.notices.map { it.reason })
         // An opaque position can't be shortened, so one that is too long is dropped, and null is no mark.

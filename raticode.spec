@@ -28,6 +28,7 @@ if find_spec("sherpa_onnx") is None:
     raise RuntimeError("sherpa-onnx is required for offline dictation in release builds")
 datas += [
     ("src/gofer/devices/protocol", "gofer/devices/protocol"),
+    ("src/gofer/ui/rem_names.csv", "gofer/ui"),
     ("rattish/contracts", "gofer/rattish/assets/contracts"),
     ("rattish/providers", "gofer/rattish/assets/providers"),
     ("rattish/schemas", "gofer/rattish/assets/schemas"),

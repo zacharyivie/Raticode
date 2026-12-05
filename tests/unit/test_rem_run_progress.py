@@ -179,6 +179,7 @@ def test_a_backend_that_lost_rem_takes_it_back_when_the_other_one_goes_away(
         steering=home.steering,
         authorize=lambda c, r: None,
         start=False,
+        quiet_seconds=0,
     )
     with home.store.connect() as db:
         db.execute("UPDATE lease SET expires=0")

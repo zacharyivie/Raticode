@@ -18,9 +18,8 @@ from urllib.parse import urlencode
 import typer
 
 from gofer.cli import client_options as opts
-from gofer.cli.client import Output
+from gofer.cli.client import Output, in_agent_session
 from gofer.cli.commands import _resources as res
-from gofer.cli.commands._backend import agent_session
 from gofer.cli.commands._resources import Backend, finish, session
 
 app = typer.Typer(
@@ -93,7 +92,7 @@ def propose(
         res.invalid(current, "The post file must hold one JSON object.")
     if source is not None and not _SOURCE.fullmatch(source):
         res.invalid(current, "--source is up to 80 letters, digits, '.', '@', ':' or '-'.")
-    if agent_session():
+    if in_agent_session():
         body["proposer"] = "rem"
     else:
         body["proposer"] = f"workflow:{source}" if source else "cli"

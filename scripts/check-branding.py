@@ -66,9 +66,13 @@ def main() -> int:
         "|".join(re.escape(brand).replace("\\-", "[ _-]?") for brand in brands),
         re.IGNORECASE,
     )
-    paths = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT
-    ).decode().split("\0")
+    paths = (
+        subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT
+        )
+        .decode()
+        .split("\0")
+    )
     failures: list[str] = []
     exceptions: list[str] = []
     docs: list[str] = []
@@ -108,20 +112,30 @@ def main() -> int:
         for problem in aur_packages["check"](ROOT / "packaging/aur" / name, None):
             failures.append(f"AUR package: {problem}")
     if "--docs-only" in sys.argv[1:]:
-        print(json.dumps({
-            "ok": not docs,
-            "documentation_files_checked": docs_checked,
-            "failures": docs,
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "ok": not docs,
+                    "documentation_files_checked": docs_checked,
+                    "failures": docs,
+                },
+                indent=2,
+            )
+        )
         return int(bool(docs))
     failures.extend(docs)
-    print(json.dumps({
-        "ok": not failures,
-        "text_files_checked": checked,
-        "documentation_files_checked": docs_checked,
-        "compatibility_references": exceptions,
-        "failures": failures,
-    }, indent=2))
+    print(
+        json.dumps(
+            {
+                "ok": not failures,
+                "text_files_checked": checked,
+                "documentation_files_checked": docs_checked,
+                "compatibility_references": exceptions,
+                "failures": failures,
+            },
+            indent=2,
+        )
+    )
     return int(bool(failures))
 
 

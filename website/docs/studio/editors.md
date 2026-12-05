@@ -16,6 +16,7 @@ Open **File explorer** in the project sidebar and select a file.
 - With **Replace** open and text in **Replace with**, each result shows the matched text struck through next to what replaces it, with `$1` and `$&` filled in for a regular expression. After **Replace all**, select **Undo** next to the "Replaced" message to put the files back. Undo skips and names any file that changed after the replace. It covers only the latest replace, is lost when Raticode restarts, and isn't offered for a replace larger than about 20 MB.
 - Save with your platform's usual Save shortcut. Until you save, other tools see the version on disk, not your edits.
 - Markdown files open in Preview or Edit mode, and HTML files in Browse or Edit mode. Switch to source to change the document.
+- A symlink in the explorer opens the file it really leads to. If that file is outside the open project, Raticode asks first and names the real file, as it does for terminal links. Showing the link in the explorer gives Raticode no access to that file's folder; only **Open file** does. New in 0.7.0.
 
 | Setting | Where |
 | --- | --- |

@@ -27,6 +27,7 @@ from gofer.core.provider_capabilities import (
     NO_IMAGE_ATTACHMENTS,
     resolve_provider_executable,
 )
+from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS
 from gofer.core.provider_profiles import ResolvedProviderSettings, resolve_provider_settings
 from gofer.subscriptions.antigravity import AntigravitySubscription
 from gofer.subscriptions.base import Subscription
@@ -39,6 +40,9 @@ from gofer.utils.images import sniff_image_type
 from gofer.utils.terminal_text import one_line
 
 REPLY_KEY = re.compile(r'"reply"\s*:\s*"')
+# How the decision object starts: an object opening on a key or closing empty, or a list
+# opening on an object. Prose such as "[Report](…)" or "{x} is" starts some other way.
+DECISION_START = re.compile(r'\{\s*["}]|\[\s*\{')
 
 # Image formats that every image-capable chat model reads, and the file suffix each is
 # saved with. The type comes from the image's first bytes (sniff_image_type), never from
@@ -83,9 +87,10 @@ class PromptBlocks(str):
 
     The text is the blocks joined with nothing between them, so a provider that takes
     one string gets exactly these bytes. Claude Code gets each block as its own text
-    block. The API looks for an earlier cache write only where a block ends, so a
-    lookup or repair round, which adds blocks after the same ones, reads the earlier
-    prompt from cache instead of writing it again. Adding text adds a block.
+    block, the last one marked for caching (claude_user_message). The API reads an
+    earlier cache write only where one ended, so a lookup or repair round, which adds
+    blocks after the same ones, reads the earlier prompt from cache instead of writing
+    it again. Adding text adds a block; follow_up does the same for a plain prompt.
 
     images_at is how many blocks come before the images: by default all of the first
     call's, so images don't move the prompt's start and stay put as rounds add blocks.
@@ -103,6 +108,21 @@ class PromptBlocks(str):
 
     def __add__(self, more: str) -> PromptBlocks:
         return PromptBlocks((*self.blocks, str(more)), self.images_at)
+
+
+def as_blocks(prompt: str) -> PromptBlocks:
+    """prompt as PromptBlocks; a plain prompt is one block with its images in front."""
+    return prompt if isinstance(prompt, PromptBlocks) else PromptBlocks((prompt,), 0)
+
+
+def follow_up(prompt: str, more: str) -> PromptBlocks:
+    """The prompt for a round that asks again after [prompt]: the same blocks, then more.
+
+    A repair or reformat round resends the earlier prompt with a note after it. As a
+    new block, the earlier prompt is the cached part Claude Code reads back; added to a
+    plain string, the note would make one longer block and nothing would be read.
+    """
+    return as_blocks(prompt) + more
 
 
 def _private_folder(data_dir: Path, parts: tuple[str, ...]) -> Path:
@@ -296,41 +316,53 @@ def one_shot_env(provider: str) -> dict[str, str]:
     return dict(ONE_SHOT_CACHE_ENV.get(provider, {}))
 
 
-def blocks_within(prompt: str, blocks: PromptBlocks | None) -> str:
-    """prompt cut where blocks' text ends, as PromptBlocks, or prompt as it is.
+def blocks_within(prompt: str, blocks: PromptBlocks) -> tuple[PromptBlocks, str]:
+    """prompt cut where blocks' text ends, as PromptBlocks, and the text after it.
 
-    The agent hands Claude Code the prompt inside its envelope (prompt_envelope), where
-    the blocks' text is a JSON string. JSON escapes one character at a time, so the
+    Rem's own calls hand Claude Code the prompt as built, which is the blocks' text
+    itself. Other callers' prompts arrive inside the agent's envelope (prompt_envelope),
+    where the blocks' text is a JSON string. JSON escapes one character at a time, so the
     escaped blocks joined are the escaped text, and the envelope can be cut at the same
-    places. The pieces joined are exactly prompt. A prompt that doesn't hold the
-    blocks' text, raw or escaped, comes back unchanged and goes as one text block.
+    places. The envelope's opening goes with the first block and its closing comes back
+    on its own: a later round adds blocks before that closing, so the earlier blocks
+    have to end where they did. The pieces and the closing joined are exactly prompt.
+    A prompt that doesn't hold the blocks' text, raw or escaped, is one block.
     """
-    if blocks is None or len(blocks.blocks) < 2:
-        return prompt
     if prompt == blocks:
-        return blocks
+        return blocks, ""
     for pieces in (
         list(blocks.blocks),
         [json.dumps(block, ensure_ascii=False)[1:-1] for block in blocks.blocks],
     ):
-        start = prompt.rfind("".join(pieces))
+        joined = "".join(pieces)
+        start = prompt.rfind(joined) if joined else -1
         if start < 0:
             continue
-        end = start + len("".join(pieces))
         cut = [*pieces]
         cut[0] = prompt[:start] + cut[0]
-        cut[-1] = cut[-1] + prompt[end:]
-        return PromptBlocks(cut, blocks.images_at)
-    return prompt
+        return PromptBlocks(cut, blocks.images_at), prompt[start + len(joined) :]
+    return PromptBlocks((prompt,), 0), ""
 
 
-def claude_user_message(prompt: str, images: Sequence[ChatImage]) -> bytes:
+# Claude Code marks only the last block of its request for caching, and since 2.1.3xx
+# that block is its own environment note, which it sends after the user's message
+# (checked with 2.1.319). A write there ends past the prompt, so a round that adds a
+# block after the prompt never matches it. Rem marks the prompt's own end too. The API
+# takes four marks: Claude Code uses two in the system prompt and one on its note.
+PROMPT_END_CACHE = {"type": "ephemeral"}
+
+
+def claude_user_message(
+    prompt: str, images: Sequence[ChatImage], closing: str = "", *, mark_end: bool = True
+) -> bytes:
     """One stream-json user message with the prompt's text blocks and the images.
 
     Claude Code's --input-format stream-json reads this from stdin and gives the
     model the images as image content, the way a pasted screenshot arrives. A plain
     prompt follows its images; PromptBlocks puts them after its first blocks
-    (images_at) and sends each block as its own text block.
+    (images_at) and sends each block as its own text block. The prompt's last text is
+    marked for caching (PROMPT_END_CACHE) unless mark_end is off.
+    closing, the end of the agent's envelope, goes last, after that mark.
     """
     blocks = prompt.blocks if isinstance(prompt, PromptBlocks) else (prompt,)
     at = prompt.images_at if isinstance(prompt, PromptBlocks) else 0
@@ -348,31 +380,49 @@ def claude_user_message(prompt: str, images: Sequence[ChatImage]) -> bytes:
             }
         )
     texts = [{"type": "text", "text": block} for block in blocks]
-    content = [*texts[:at], *pictures, *texts[at:]]
+    content = [*texts[:at], *pictures, *texts[at:]] or [{"type": "text", "text": ""}]
+    # The mark goes on the last text that isn't blank: Claude Code rebuilds image
+    # blocks without it and drops blank text, and the API refuses it on empty text.
+    marked = [b for b in content if b["type"] == "text" and b["text"].strip()]
+    if mark_end and marked:
+        marked[-1]["cache_control"] = dict(PROMPT_END_CACHE)
+    if closing:
+        content.append({"type": "text", "text": closing})
     message = {"type": "user", "message": {"role": "user", "content": content}}
     return (json.dumps(message) + "\n").encode("utf-8")
 
 
 class _RemClaude(ClaudeCodeSubscription):
-    """Claude Code that can report answer text as it is written and receive images.
+    """Claude Code that reports answer text as it is written and receives images.
 
-    With images, or a prompt of several blocks, it reads stdin as stream-json. The
-    option and what goes on stdin are both decided here, from the same flag: with
-    --input-format stream-json, every line on stdin must be a JSON message, and plain
-    text fails with "Error parsing streaming input line".
+    It reads stdin as stream-json, so the prompt goes as text blocks with its end
+    marked for caching (claude_user_message). The option and what goes on stdin are
+    both decided here: with --input-format stream-json, every line on stdin must be a
+    JSON message, and plain text fails with "Error parsing streaming input line".
+    mark_end off sends the same blocks without Rem's cache mark.
     """
 
     def __init__(
         self,
-        on_text: Callable[[str], None] | None = None,
-        images: Sequence[ChatImage] = (),
-        blocks: PromptBlocks | None = None,
+        on_text: Callable[[str], None] | None,
+        images: Sequence[ChatImage],
+        blocks: PromptBlocks,
+        *,
+        mark_end: bool = True,
     ) -> None:
         super().__init__()
         self._on_text = on_text
         self._images = tuple(images)
         self._blocks = blocks
-        self.stream_input = bool(self._images) or (blocks is not None and len(blocks.blocks) > 1)
+        self._mark_end = mark_end
+
+    @property
+    def marks_end(self) -> bool:
+        return self._mark_end
+
+    def unmarked(self) -> _RemClaude:
+        """The same call without Rem's cache mark."""
+        return _RemClaude(self._on_text, self._images, self._blocks, mark_end=False)
 
     def _build_command(
         self,
@@ -383,16 +433,15 @@ class _RemClaude(ClaudeCodeSubscription):
         provider_settings: ResolvedProviderSettings | None = None,
     ) -> list[str]:
         command = super()._build_command(prompt, tools, mcp_servers, extra_paths, provider_settings)
-        if self.stream_input and "--input-format" not in command:
+        if "--input-format" not in command:
             command[1:1] = ["--input-format", "stream-json"]
         return command
 
     def _stdin_bytes(self, prompt: str) -> bytes:
-        if not self.stream_input:
-            return super()._stdin_bytes(prompt)
-        # The agent hands over the prompt wrapped in its envelope; the blocks are
-        # found inside it, and anything else goes as one text block.
-        return claude_user_message(blocks_within(prompt, self._blocks), self._images)
+        # Rem's own calls hand over the prompt as built. Wrapped in the agent's envelope,
+        # the blocks are found inside it, and the envelope's closing goes after them.
+        blocks, closing = blocks_within(prompt, self._blocks)
+        return claude_user_message(blocks, self._images, closing, mark_end=self._mark_end)
 
     def _parse_provider_output(self, stdout: str, stderr: str) -> tuple[str, dict[str, object]]:
         if self._on_text is None:
@@ -422,6 +471,7 @@ def generate_decision(
     images: Sequence[ChatImage] = (),
     *,
     system_prompt: str = "",
+    envelope: bool = True,
 ) -> dict[str, Any]:
     """Ask the chat model for a decision. on_reply sees the reply text as it grows.
 
@@ -430,7 +480,14 @@ def generate_decision(
     """
     return parse_decision(
         generate_text(
-            prompt, config, cancel, data_dir, on_reply, system_prompt=system_prompt, images=images
+            prompt,
+            config,
+            cancel,
+            data_dir,
+            on_reply,
+            system_prompt=system_prompt,
+            images=images,
+            envelope=envelope,
         )
     )
 
@@ -445,15 +502,19 @@ def generate_text(
     system_prompt: str = "",
     timeout: float = 180,
     images: Sequence[ChatImage] = (),
+    envelope: bool = True,
 ) -> str:
     """Run one tool-free, sessionless turn in an empty folder and return its text.
 
     Claude Code takes system_prompt in place of its own instructions, which keeps
     short calls short and lets a provider reuse rules that never change between
     calls. It reads them from a private rules file (rules_file). Other providers
-    read them at the top of the prompt. A PromptBlocks prompt reaches Claude Code
-    as separate text blocks; other providers read its text. images are shown to
-    the model; callers check chat_image_refusal first.
+    read them at the top of the prompt. Claude Code gets the prompt as text blocks,
+    one per PromptBlocks block, with its end marked for caching, so a later round that
+    adds blocks reads this one back; other providers read its text. images are shown to
+    the model; callers check chat_image_refusal first. envelope off sends the prompt as
+    built, without the agent's envelope (Agent.run): Rem's own calls, whose prompt is
+    already a JSON object, so its quotes aren't escaped a second time.
     """
     name = config.get("provider", "codex")
     if name not in CLI_PROVIDERS:
@@ -536,8 +597,6 @@ def generate_text(
                 # A private file keeps the rules out of argv, where other local accounts
                 # could read them and long text could hit the limit.
                 extra += ["--system-prompt-file", str(rules_file(data_dir, system_prompt))]
-            blocks = prompt if isinstance(prompt, PromptBlocks) else None
-            split = blocks is not None and len(blocks.blocks) > 1
             grow: Callable[[str], None] | None = None
             if on_reply is not None:
                 written: list[str] = []
@@ -551,12 +610,7 @@ def generate_text(
                         on_reply(draft)
 
                 extra.append("--include-partial-messages")
-            subscription = (
-                _RemClaude(grow, images, blocks)
-                if grow is not None or images or split
-                else ClaudeCodeSubscription()
-            )
-            subscription.prompt_via_stdin = True
+            subscription = _RemClaude(grow, images, as_blocks(prompt))
         elif name == "antigravity":
             subscription = AntigravitySubscription(tool_free=True)
         elif name == "grok":
@@ -578,25 +632,38 @@ def generate_text(
                 "approval_mode": "dontAsk"
                 if name == "claude_code"
                 else "cli-managed"
-                if name in {"antigravity", "grok"}
+                if name in ACP_PERMISSION_MODE_PROVIDERS
                 else None,
             }
         )
-        result = asyncio.run(
-            Agent(
-                AgentConfig(
-                    agent_id="Rem", subscription=name, working_dir=root, env=one_shot_env(name)
-                ),
-                subscription,
-            ).run(
-                prompt_override=prompt,
-                provider_settings=settings,
-                cancel_event=cancel,
-                timeout=timeout,
-                # Partial-message events repeat the text many times over.
-                max_output_bytes=4_000_000 if on_reply is not None else 100000,
+        while True:
+            result = asyncio.run(
+                Agent(
+                    AgentConfig(
+                        agent_id="Rem", subscription=name, working_dir=root, env=one_shot_env(name)
+                    ),
+                    subscription,
+                ).run(
+                    prompt_override=prompt,
+                    provider_settings=settings,
+                    cancel_event=cancel,
+                    timeout=timeout,
+                    envelope=envelope,
+                    # Partial-message events repeat the text many times over.
+                    max_output_bytes=4_000_000 if on_reply is not None else 100000,
+                )
             )
-        )
+            # Should a later Claude Code use more cache marks of its own, the API
+            # refuses a fifth: the call goes again without Rem's, uncached but answered.
+            if (
+                result.success
+                or not isinstance(subscription, _RemClaude)
+                or not subscription.marks_end
+                or "cache_control" not in f"{result.message or ''}{result.output or ''}"
+                or cancel.is_set()
+            ):
+                break
+            subscription = subscription.unmarked()
     if cancel.is_set():
         raise InterruptedError("Rem stopped")
     if not result.success:
@@ -615,8 +682,8 @@ class ProviderFailure(ValueError):
         from gofer.core.provider_usage import PROVIDER_LABELS
 
         self.provider = provider
-        # Set when Rem tried the call again and it failed the same way.
-        self.retried = False
+        # How many times Rem tried the call again before giving up (rem_home.failure_reason).
+        self.retried = 0
         self.detail = one_line(detail)[:2000] or "it ended without saying why"
         label = PROVIDER_LABELS.get(provider, provider)
         super().__init__(f"{label} stopped with this error: {self.detail}")
@@ -684,13 +751,15 @@ def plain_reply(text: str) -> str:
     """What a reply that never became the JSON object said to the user, or "".
 
     A model can answer in prose even when asked again. The prose is its answer, so the
-    chat shows it rather than an error. A JSON object cut off part way shows its reply
-    field so far; one without a reply field, or an empty reply, gives "".
+    chat shows it rather than an error. Only text that starts like the decision object is
+    read as JSON: one cut off part way shows its reply field so far, and one without a
+    reply field, or an empty reply, gives "". Prose that opens with a bracket, such as a
+    Markdown link, or quotes "reply": in a sentence, is shown whole.
     """
     stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip()).strip()
     if not stripped:
         return ""
-    if stripped.startswith(("{", "[")) or REPLY_KEY.search(stripped):
+    if DECISION_START.match(stripped):
         return draft_reply(stripped).strip()
     return stripped
 

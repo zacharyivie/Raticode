@@ -20,10 +20,12 @@ import pytest
 from typer.testing import CliRunner
 
 from gofer.cli import client as client_module
-from gofer.cli.client import AGENT_SESSION_ENVS, write_api_files
+from gofer.cli.client import AGENT_SESSION_ENVS, CliError, ExitCode, write_api_files
 from gofer.cli.main import app
+from gofer.ui import rems
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_kanban import new_ticket, put_ticket
+from tests.unit.test_rem_home_landing import git
 
 runner = CliRunner()
 
@@ -57,8 +59,6 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
 
     for name in CLIENT_ENV:
         monkeypatch.delenv(name, raising=False)
-    # Organizations stays off, as on a new install, whatever this shell has set.
-    monkeypatch.delenv("RATICODE_EXPERIMENTAL_ORGANIZATIONS", raising=False)
     data_dir = tmp_path / "data"
     project = tmp_path / "project"
     project.mkdir()
@@ -76,6 +76,7 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
         authorize=lambda config, recipe: None,
         generate=lambda prompt, config, cancel: {"reply": "Noted.", "tasks": [], "memories": []},
         start=False,
+        quiet_seconds=0,
     )
     server.rem_home = service
     # The closed service keeps its lease until it expires; this one takes over now.
@@ -152,6 +153,80 @@ def test_chat_send_wait_read_and_search(backend):
     assert found["total"] == 1 and found["terms"] == ["Hello"]
     text = cli("rem", "messages", "--tail", "1", "--output", "text")
     assert "Noted." in text.stdout
+
+
+def test_cancel_reply_stops_the_reply_rem_is_thinking_about(backend):
+    service, _, sent = backend
+    asked: list[threading.Event] = []
+
+    def generate(prompt: str, config: dict[str, Any], cancel: threading.Event) -> Any:
+        asked.append(cancel)
+        cancel.wait(30)
+        raise InterruptedError("stopped")
+
+    service.generate = generate
+    cli("rem", "say", "Summarize the repo", "--request-id", "m1")
+    deadline = time.monotonic() + 30
+    while not asked:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    # A different message's ID never stops this reply.
+    other = cli("rem", "cancel-reply", "--message", "m0")
+    assert other["data"] == {"cancelled": False, "request_id": "m0"}
+    assert not asked[0].is_set()
+    cancelled = cli("rem", "cancel-reply", "--message", "m1")
+    assert cancelled["command"] == "rem cancel-reply"
+    assert cancelled["data"] == {"cancelled": True, "request_id": "m1"}
+    assert ("POST", "/rem/reply/cancel") in sent
+    assert asked[0].is_set()
+    messages = cli("rem", "messages", "--tail", "2")["data"]["messages"]
+    assert [m["body"] for m in messages] == [
+        "Summarize the repo",
+        "Cancelled. Tap your request below to send it again.",
+    ]
+    # Nothing left to cancel: a harmless answer that says so.
+    again = cli("rem", "cancel-reply", "--output", "text")
+    assert "isn't reading or thinking about a message" in again.stdout
+
+
+def test_read_now_has_rem_read_the_waiting_messages_at_once(backend):
+    from gofer.ui import rem_unread
+
+    service, _, sent = backend
+    service.quiet_seconds = rem_unread.QUIET_SECONDS
+    cli("rem", "say", "Report how this project works", "--request-id", "m1")
+    cli("rem", "say", "The Raticode project", "--request-id", "m2")
+    assert service.store.conversation()["conversation"]["turn_state"] == "waiting"
+    read = cli("rem", "read-now")
+    assert read["command"] == "rem read-now"
+    assert read["data"] == {"read": ["m1", "m2"]}
+    assert ("POST", "/rem/read-now") in sent
+    assert service.store.conversation()["conversation"]["batch"] == ["m1", "m2"]
+    # Nothing waiting any more: a harmless answer that says so.
+    again = cli("rem", "read-now", "--output", "text")
+    assert "No messages are waiting for Rem to read" in again.stdout
+
+
+def test_take_back_removes_a_message_rem_hasnt_read_and_prints_it(backend):
+    from gofer.ui import rem_unread
+
+    service, _, sent = backend
+    service.quiet_seconds = rem_unread.QUIET_SECONDS
+    cli("rem", "say", "Delete the old branches", "--request-id", "m1")
+    cli("rem", "say", "Check the build", "--request-id", "m2")
+    # An edit keeps the message's place among the unread ones.
+    cli("rem", "say", "Check the tests", "--replaces", "m2", "--request-id", "m3")
+    assert [m["id"] for m in service.store.conversation()["waiting"]] == ["m1", "m3"]
+    taken = cli("rem", "take-back", "m1", "--output", "text")
+    assert "Took back m1. Rem won't read it." in taken.stdout
+    assert "Delete the old branches" in taken.stdout
+    assert ("POST", "/rem/messages/m1/take-back") in sent
+    assert [m["id"] for m in service.store.conversation()["waiting"]] == ["m3"]
+    # Once Rem has read a message it can't be taken back.
+    cli("rem", "read-now")
+    refused = runner.invoke(app, ["rem", "take-back", "m3", "--output", "text"])
+    assert refused.exit_code != 0
+    assert "Rem has already read this message" in refused.stdout + refused.stderr
 
 
 def test_follow_prints_new_messages_as_json_lines(backend):
@@ -421,7 +496,7 @@ def test_memories_take_an_end_date_and_keep_removes_it(backend):
     assert edited["data"]["memories"][0]["until"] == "2099-07-01T09:00:00+02:00"
     kept = cli("rem", "memories", "edit", memory["id"], "--keep")["data"]["memories"][0]
     assert "until" not in kept
-    # A date and time without a timezone is refused, as for organization memories.
+    # A date and time without a timezone is refused.
     refused = cli("rem", "memories", "edit", memory["id"], "--until", "2099-07-01T09:00", code=2)
     assert "needs a timezone" in refused["error"]["message"]
     both = cli("rem", "memories", "edit", memory["id"], "--until", "2099-07-01", "--keep", code=2)
@@ -729,11 +804,6 @@ def test_proposals_need_the_user_and_agents_cannot_decide_or_finish(backend, tmp
     cli("tickets", "approve", key, "--expected-revision", "1")
     approved = cli("tickets", "show", proposal["id"])["data"]["ticket"]
     assert approved["status"] == "todo" and approved["proposed"] is False
-
-
-def test_organization_ticket_needs_organizations(backend):
-    refused = cli("tickets", "create", "--title", "x", "--org", "acme", code=2)
-    assert refused["error"]["code"] == "unavailable"
 
 
 def test_selfwork_objectives_list_newest_first_with_stale_ones_apart(backend):
@@ -1246,3 +1316,129 @@ def test_selfwork_objectives_ask_is_the_ask_rem_button(backend, monkeypatch):
     assert own["asking"][str(project)]["state"] == "added"
     monkeypatch.setenv("RATICODE_AGENT_SESSION", "1")
     assert cli("selfwork", "objectives", "ask", "--project", "project", code=5)
+
+
+def _requests(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any, Any]]:
+    """Each request the CLI sends, with its body and query."""
+    seen: list[tuple[str, str, Any, Any]] = []
+    original = client_module.ApiClient.request
+
+    def recorded(self: Any, method: str, path: str, **kwargs: Any) -> Any:
+        seen.append((method, path, kwargs.get("body"), kwargs.get("query")))
+        return original(self, method, path, **kwargs)
+
+    monkeypatch.setattr(client_module.ApiClient, "request", recorded)
+    return seen
+
+
+def test_landing_set_and_show_take_the_project_folder_where_it_is_typed(backend, monkeypatch):
+    service, project, _ = backend
+    seen = _requests(monkeypatch)
+    monkeypatch.chdir(project)
+    cli("rem", "landing", "set", "--project", ".", "--automatic", "off")
+    assert seen[-1] == (
+        "PUT",
+        "/rem/landing",
+        {"project": str(project.resolve()), "automatic": False},
+        None,
+    )
+    assert service.landing()["projects"][0]["automatic"] is False
+    (project / "sub").mkdir()
+    monkeypatch.chdir(project / "sub")
+    shown = cli("rem", "landing", "show", "--project", "..", "--output", "text").stdout
+    assert seen[-1][3] == {"project": str(project.resolve())}
+    assert shown.splitlines() == [
+        "Automatic landing: on by default",
+        "Default landing branch: none",
+        "project: lands on no branch, automatic landing off",
+    ]
+
+
+def test_landing_show_prints_the_defaults_and_each_open_projects_landing(backend):
+    service, project, _ = backend
+    shown = cli("rem", "landing", "show", "--output", "text").stdout
+    assert shown.splitlines() == [
+        "Automatic landing: on by default",
+        "Default landing branch: none",
+        "project: lands on no branch, automatic landing on (the default)",
+    ]
+    # A default branch the repository lacks is never said to be where work lands.
+    changed = cli("rem", "landing", "set", "--branch", "release", "--automatic", "off")["data"]
+    assert changed["said"] == (
+        "Landing settings changed: Automatic landing for every project by default: on → off; "
+        "Default landing branch: none → release."
+    )
+    shown = cli("rem", "landing", "show", "--output", "text").stdout
+    assert shown.splitlines() == [
+        "Automatic landing: off by default",
+        "Default landing branch: release",
+        "project: release isn't in this repository, so nothing lands here, "
+        "automatic landing off (the default)",
+    ]
+    # The project's own branch is its decision, and must be a branch its repository has.
+    git(project, "init", "-q", "-b", "main")
+    git(project, "commit", "-q", "--allow-empty", "-m", "init")
+    git(project, "branch", "dev")
+    refused = cli("rem", "landing", "set", "--project", str(project), "--branch", "devv", code=2)[
+        "error"
+    ]
+    assert refused["http"] == 400
+    assert "devv isn't a branch in project. Its branches include dev and main." in str(refused)
+    said = cli(
+        "rem", "landing", "set", "--project", str(project), "--branch", "dev", "--output", "text"
+    ).stdout.splitlines()
+    assert said[0] == "Landing settings changed: Landing branch in project: none → dev."
+    assert said[-1] == "project: lands on dev (its decision), automatic landing off (the default)"
+
+
+def test_landing_set_refuses_bad_usage_before_sending_anything(backend, monkeypatch, tmp_path):
+    service, project, _ = backend
+    seen = _requests(monkeypatch)
+    for args, message in (
+        (["--automatic", "maybe"], "--automatic is on or off"),
+        (["--automatic", "default"], "--automatic is on or off"),
+        (["--project", str(project), "--automatic", "maybe"], "or default with --project"),
+        ([], "Give --automatic or --branch"),
+        (["--project", str(project)], "Give --automatic or --branch"),
+    ):
+        refused = runner.invoke(app, ["rem", "landing", "set", *args]).exception
+        assert isinstance(refused, CliError), args
+        assert refused.exit_code == ExitCode.USAGE and message in str(refused), args
+    assert seen == []
+    # A folder that isn't there is the backend's to refuse, and nothing changes.
+    gone = tmp_path / "gone"
+    result = runner.invoke(
+        app, ["rem", "landing", "set", "--project", str(gone), "--branch", "dev"]
+    )
+    assert result.exit_code != 0
+    error = json.loads(result.stdout.splitlines()[-1])["error"]
+    assert error["http"] == 400
+    assert f"There is no project folder at {gone.resolve()}" in error["message"]
+    assert service.landing()["projects"][0]["branch"] == ""
+
+
+def test_rems_from_the_cli_with_their_own_objectives_and_confirmed_auto_approval(backend, tmp_path):
+    service, project, _ = backend
+    service.configure(
+        {"provider": "codex", "projects": [{"root": str(project), "name": "project"}]}
+    )
+    added = cli("rem", "rems", "add", "Pax", "--project", str(project), "--picture", "teal")
+    pax = next(r for r in added["data"]["rems"] if r["name"] == "Pax")
+    # Without a name, the Rem gets an unused rat name from the bundled list.
+    unnamed = cli("rem", "rems", "add")["data"]
+    assert unnamed["added"]["name"] in rems.name_list()
+    assert unnamed["added"]["name"].casefold() not in {"rem", "pax"}
+    assert pax["projects"] == [str(project)] and pax["self_work"]["enabled"] is False
+    # Turning on auto-approval needs the same confirmation as `selfwork set`.
+    cli("rem", "rems", "edit", "Pax", "--approve-own", "on", code=2)
+    edited = cli("rem", "rems", "edit", "Pax", "--approve-own", "on", "--confirm-auto-approve")
+    assert next(r for r in edited["data"]["rems"] if r["name"] == "Pax")["self_work"][
+        "auto_approve_proposals"
+    ]
+    # Each Rem's objectives are its own; --rem picks the Rem.
+    cli("selfwork", "objectives", "add", "--rem", "Pax", "--text", "Fix what Hamtaro files")
+    cli("selfwork", "objectives", "add", "--rem", "pax", "--project", "project", "--text", "Ship")
+    listed = cli("selfwork", "objectives", "--rem", "Pax")["data"]["items"]
+    assert {i["text"] for i in listed} >= {"Fix what Hamtaro files"}
+    assert [i["text"] for i in cli("selfwork", "objectives")["data"]["items"]] == []
+    cli("selfwork", "objectives", "--rem", "Juno", code=2)

@@ -30,7 +30,7 @@ from gofer.cli.client import (
     discover_endpoint,
     write_api_files,
 )
-from gofer.cli.commands.api import USER_ONLY_ORG_ACTIONS, agent_api_refusal
+from gofer.cli.commands.api import agent_api_refusal
 from gofer.cli.main import app
 from gofer.core.approvals import ApprovalRequest, ApprovalStore
 from gofer.ui import headless
@@ -248,12 +248,6 @@ REFUSED_WRITES = [
     ("POST", "/api/rattish/triggers/t1/approve"),
     ("POST", "/api/rattish/triggers/login"),
     ("POST", "/api/rattish/triggers/pause"),
-    ("POST", "/api/swarms"),
-    ("PUT", "/api/swarms/s1"),
-    ("DELETE", "/api/swarms/s1"),
-    ("POST", "/api/swarms/s1/start"),
-    ("POST", "/api/swarms/s1/control"),
-    ("POST", "/api/swarms/s1/messages"),
     ("POST", "/api/usage/refresh"),
     ("POST", "/api/retention"),
     ("POST", "/api/rem-resources"),
@@ -265,8 +259,8 @@ REFUSED_WRITES = [
     ("POST", "/api/workflows/w/approvals/r/n/approve"),
     # A route nobody has classified yet stays closed.
     ("POST", "/api/some-new-route"),
-    ("PATCH", "/api/organizations"),
-    ("POST", "/api/organizations/x"),
+    ("PATCH", "/api/second-brains"),
+    ("POST", "/api/second-brains/x"),
     ("POST", "/api/workflows/a/b/validate"),
     # No route answers these, so nothing is allowed there in advance.
     ("POST", "/api/workflows/w/validate"),
@@ -275,14 +269,12 @@ REFUSED_WRITES = [
 
 ALLOWED = [
     ("GET", "/api/workflows"),
-    ("GET", "/api/swarms"),
     ("GET", "/api/rattish/triggers"),
     ("GET", "/api/rattish/triggers/pause"),
     ("POST", "/api/rem/kanban/timeline"),
     ("POST", "/api/workflows/w/document/analyze"),
     ("POST", "/api/rattish/workflows/import/preview"),
     ("POST", "/api/rattish/triggers/preview"),
-    ("POST", "/api/organizations"),
     ("POST", "/api/second-brains"),
 ]
 
@@ -300,7 +292,6 @@ def test_agent_tokens_can_read_and_make_listed_writes(method: str, path: str) ->
 # Allow-listed writes no route-table entry answers. _dispatch_request hands each whole
 # path to the dispatcher named here, which reads the body's action or the rest of the path.
 DISPATCHED_WRITES = {
-    "/api/organizations": "_dispatch_organization_request",
     "/api/second-brains": "_dispatch_second_brain_request",
     "/api/social/posts": "_dispatch_social_request",
     "/api/social/posts/x/edit": "_dispatch_social_request",
@@ -337,6 +328,137 @@ def test_every_agent_token_write_allowance_reaches_a_handler() -> None:
             parts = path.removeprefix("/api/social/").split("/")
             answer = social_handle(_RecordingSocial(), method, parts, "rem", {})  # type: ignore[arg-type]
             assert answer.get("called"), path
+
+
+# GET paths no route-table entry answers: each prefix's dispatcher, which
+# _dispatch_request hands the whole path (and, for these two, any path under it).
+DISPATCHED_READS = {
+    "/api/second-brains": ("_dispatch_second_brain_request", False),
+    "/api/rem-resources": ("_dispatch_rem_resources_request", False),
+    "/api/social": ("_dispatch_social_request", True),
+}
+
+
+def _sample(template: str) -> str:
+    """A concrete path for a route path: each ``{name}`` becomes ``x``."""
+    return "/".join(
+        "x" if part.startswith("{") and part.endswith("}") else part for part in template.split("/")
+    )
+
+
+def _denied(path: str) -> bool:
+    return any(
+        path == prefix.rstrip("/") or path.startswith(prefix)
+        for prefix in headless._AGENT_DENIED_PREFIXES
+    )
+
+
+def _dispatcher_for(path: str) -> str | None:
+    for prefix, (handler, subpaths) in DISPATCHED_READS.items():
+        if path == prefix or (subpaths and path.startswith(prefix + "/")):
+            return handler
+    return None
+
+
+def test_every_get_route_and_mount_says_whether_agent_tokens_may_read_it() -> None:
+    """A GET route added later must be put on the read list or under a denied prefix."""
+    from gofer.ui.server import ROUTES
+
+    unsorted = []
+    for route in ROUTES.routes:
+        if route.method != "GET":
+            continue
+        readable = route.path in headless._AGENT_READS
+        denied = _denied(_sample(route.path))
+        if readable == denied:
+            unsorted.append(f"GET {route.path}")
+            continue
+        refusal = agent_request_refusal("GET", _sample(route.path), route=route.path)
+        assert (refusal is None) == readable, route.path
+    for mount in ROUTES.mounts:
+        readable = mount.prefix in headless._AGENT_READ_MOUNTS
+        if readable == _denied(mount.prefix):
+            unsorted.append(f"Mount {mount.prefix}")
+            continue
+        refusal = agent_request_refusal("GET", mount.prefix + "/x", mount=mount.prefix)
+        assert (refusal is None) == readable, mount.prefix
+    assert not unsorted, (
+        "Put each of these on headless._AGENT_READS (or _AGENT_READ_MOUNTS) or under "
+        f"_AGENT_DENIED_PREFIXES: {unsorted}"
+    )
+
+
+def test_every_agent_read_and_deny_entry_matches_a_route() -> None:
+    """A stale entry would open, or seem to close, a route added later at that path."""
+    import inspect
+
+    from gofer.social.api import SocialApiError
+    from gofer.social.api import handle as social_handle
+    from gofer.ui.server import ROUTES, GoferUiRequestHandler
+
+    dispatch = inspect.getsource(GoferUiRequestHandler._dispatch_request)
+    get_routes = {route.path for route in ROUTES.routes if route.method == "GET"}
+    stale = []
+    for template in sorted(headless._AGENT_READS - get_routes):
+        path = _sample(template)
+        handler = _dispatcher_for(path)
+        # No route or Mount answers the path, so its dispatcher does.
+        if handler is None or ROUTES.match("GET", path) is not None:
+            stale.append(template)
+            continue
+        assert f"self.{handler}(" in dispatch, handler
+        if path.startswith("/api/social"):
+            parts = [part for part in path.removeprefix("/api/social").split("/") if part]
+            # Only the service's last line answers not_found; a stand-in's errors
+            # past that mean a handler took the path.
+            try:
+                social_handle(_RecordingSocialTree(), "GET", parts, "user", {})  # type: ignore[arg-type]
+            except SocialApiError as exc:
+                assert exc.code != "not_found", template
+            except (KeyError, TypeError):
+                pass
+    mounts = {mount.prefix for mount in ROUTES.mounts}
+    stale += sorted(headless._AGENT_READ_MOUNTS - mounts)
+
+    answered = [route.path for route in ROUTES.routes] + sorted(mounts) + list(DISPATCHED_READS)
+    for prefix in headless._AGENT_DENIED_PREFIXES:
+        if not any(
+            _sample(path) == prefix.rstrip("/") or _sample(path).startswith(prefix)
+            for path in answered
+        ):
+            stale.append(prefix)
+    assert not stale, f"These agent read or deny entries match no route: {stale}"
+
+
+def test_the_owner_token_route_is_gone_from_the_deny_list() -> None:
+    assert "/api/session" not in headless._AGENT_DENIED_PREFIXES
+
+
+def test_reads_are_closed_unless_listed() -> None:
+    # A path no route answers, and a literal route added beside a readable {name} route.
+    assert agent_request_refusal("GET", "/api/brand-new") is not None
+    assert agent_request_refusal("GET", "/api/rem/tasks/x", route="/api/rem/tasks/secret")
+    assert (
+        agent_request_refusal("GET", "/api/rem/tasks/x", route="/api/rem/tasks/{task_id}") is None
+    )
+    assert agent_request_refusal("GET", "/api/rem/x", mount="/api/rem") is None
+    assert agent_request_refusal(
+        "GET", "/api/rem-resources/mcp-tools/x", mount="/api/rem-resources/mcp-tools"
+    )
+    # The CLI's guard has no table and matches the list's patterns, query and all.
+    assert agent_request_refusal("GET", "/api/workflows/w/logs/r?limit=5") is None
+    assert agent_request_refusal("GET", "/api/workflows/w/logs/r/x") is not None
+    assert agent_request_refusal("OPTIONS", "/api/anything") is None
+
+
+class _RecordingSocialTree:
+    """Stands in for the social service and its parts: every attribute and call answers."""
+
+    def __getattr__(self, name: str) -> Any:
+        return _RecordingSocialTree()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return {"called": True}
 
 
 @pytest.mark.parametrize(
@@ -382,29 +504,14 @@ def test_every_known_write_route_is_classified_for_agent_tokens() -> None:
         if path in allowed_paths or path == "/api/workflows/x/document/analyze":
             continue
         # Webhook ingress has its own per-trigger token and never reaches this check.
-        if "/webhooks/" in path or path.startswith("/api/organization-webhooks/"):
+        if "/webhooks/" in path:
             continue
         assert refusal is not None, route
 
 
 # --- M1: `Raticode api` from inside an agent turn --------------------------------------
 
-USER_ONLY_LABELS = {"org-run-control", "consent-gated", "runs-agents", "credentials"}
-
-
-def test_api_guard_covers_every_user_only_org_action_in_the_manifest() -> None:
-    routes = _manifest()["routes"]
-    labelled = {
-        route.partition("#")[2]
-        for route, entry in routes.items()
-        if route.startswith("POST /api/organizations#")
-        and entry.get("excluded") in USER_ONLY_LABELS
-    }
-    assert labelled, "the manifest should still list organization exclusions"
-    assert labelled <= USER_ONLY_ORG_ACTIONS
-    # Rem-level reads and edits stay available to an agent token through `api`.
-    for action in ("list", "read", "tasks", "task_create", "comment", "events"):
-        assert agent_api_refusal("POST", "/organizations", {"action": action}, {}) is None
+USER_ONLY_LABELS = {"credentials"}
 
 
 def test_api_guard_covers_every_excluded_user_only_route() -> None:
@@ -419,15 +526,7 @@ def test_api_guard_covers_every_excluded_user_only_route() -> None:
 @pytest.mark.parametrize(
     ("args", "needle"),
     [
-        (
-            ["POST", "/organizations", "-f", "action=control", "-F", 'params.state="running"'],
-            "Organizations tab",
-        ),
-        (["POST", "/organizations", "-f", "action=request_decide"], "Organizations tab"),
-        (["POST", "/organizations", "-f", "action=workflow_launch"], "Organizations tab"),
-        (["POST", "/api/organizations", "-d", '{"action": "resume_all"}'], "Organizations tab"),
         (["POST", "/second-brains", "-f", "action=mutate"], "Second Brain"),
-        (["POST", "/swarms/s1/start", "-f", "projectRoot=/srv"], "swarms"),
         (["POST", "/workflows/w/run"], "workflows"),
         (["POST", "/workflows/w/approvals/r/n/approve"], "approve"),
         (["POST", "/rem/kanban/ticket", "-f", "action=approve"], "Rem"),
@@ -456,7 +555,6 @@ def test_api_still_sends_agent_safe_requests_inside_agent_turns(
     monkeypatch.setenv("RATICODE_URL", "http://127.0.0.1:9")
     for args in (
         ["GET", "/workflows"],
-        ["POST", "/organizations", "-f", "action=list"],
         ["POST", "/second-brains", "-f", "action=search"],
     ):
         result = runner.invoke(app, ["api", *args, "--data-dir", str(tmp_path)])
@@ -468,7 +566,7 @@ def test_api_is_unchanged_for_the_user(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("RATICODE_TOKEN", OWNER)
     monkeypatch.setenv("RATICODE_URL", "http://127.0.0.1:9")
     result = runner.invoke(
-        app, ["api", "POST", "/organizations", "-f", "action=list", "--data-dir", str(tmp_path)]
+        app, ["api", "POST", "/second-brains", "-f", "action=search", "--data-dir", str(tmp_path)]
     )
     assert result.exit_code == 6, result.output
 

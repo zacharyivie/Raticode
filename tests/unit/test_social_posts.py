@@ -237,6 +237,170 @@ def test_rem_tools_can_only_propose_and_read(service: SocialService) -> None:
     assert service.get(created["id"])["created_by"] == "rem"
 
 
+def test_rem_revises_only_its_own_undecided_post_at_the_current_revision(
+    service: SocialService,
+) -> None:
+    account = discord(service)
+    tools = SocialActions(service)
+    rems = tools.call(
+        "propose_post",
+        {"title": "Hi", "variants": [{"account_id": account["id"], "text": "Hello"}]},
+    )
+
+    def text(value: str) -> list[dict[str, Any]]:
+        return [{"account_id": account["id"], "text": value}]
+
+    def stored_text(post_id: str) -> str:
+        return str(service.get(post_id)["variants"][0]["text"])
+
+    revised = tools.call("revise_post", {"post_id": rems["id"], "variants": text("Hello again")})
+    assert revised["id"] == rems["id"] and revised["created_by"] == "rem"
+    assert revised["state"] == "proposed" and revised["approved"] is False
+    assert revised["variants"][0]["chars"] == len("Hello again")
+    assert stored_text(rems["id"]) == "Hello again"
+    assert service.get(rems["id"])["revision"] == 2
+
+    with pytest.raises(ValueError, match="changed since you opened it"):
+        tools.call("revise_post", {"post_id": rems["id"], "revision": 1, "variants": text("Old")})
+    with pytest.raises(SocialError) as stale:
+        service.edit("rem", rems["id"], {"revision": 1, "variants": text("Old")})
+    assert stale.value.code == "conflict"
+    assert stored_text(rems["id"]) == "Hello again"
+    current = tools.call(
+        "revise_post", {"post_id": rems["id"], "revision": 2, "variants": text("Hello, current")}
+    )
+    assert current["variants"][0]["chars"] == len("Hello, current")
+
+    users = propose(service, account, actor="user", variants=text("Mine"))
+    with pytest.raises(ValueError, match=r"^Only the post's author or you can revise it\.$"):
+        tools.call("revise_post", {"post_id": users["id"], "variants": text("Hijacked")})
+    assert stored_text(users["id"]) == "Mine"
+
+    approve(service, service.get(rems["id"]))
+    with pytest.raises(ValueError, match=r"^This post was already decided\. Propose a new one"):
+        tools.call("revise_post", {"post_id": rems["id"], "variants": text("After approval")})
+    assert stored_text(rems["id"]) == "Hello, current"
+    assert service.get(rems["id"])["approval"] is not None
+
+    for arguments in ({}, {"post_id": ""}, {"post_id": "post-missing", "title": "X"}):
+        with pytest.raises(ValueError, match=r"^No such post\.$"):
+            tools.call("revise_post", arguments)
+
+
+def test_rem_lists_posts_by_state_and_ignores_a_state_that_is_not_text(
+    service: SocialService,
+) -> None:
+    account = discord(service)
+    tools = SocialActions(service)
+    waiting = propose(service, account)
+    scheduled = approve(
+        service,
+        propose(service, account, variants=[{"account_id": account["id"], "text": "Other"}]),
+    )
+    assert scheduled["state"] == "scheduled"
+
+    proposed = tools.call("list_posts", {"state": "proposed"})["posts"]
+    assert [post["id"] for post in proposed] == [waiting["id"]]
+    assert proposed[0]["approved"] is False
+    assert proposed[0]["variants"][0]["account"] == "Test channel"
+    listed = tools.call("list_posts", {"state": "scheduled"})["posts"]
+    assert [post["id"] for post in listed] == [scheduled["id"]]
+    assert listed[0]["approved"] is True
+    assert tools.call("list_posts", {"state": "published"}) == {"posts": []}
+
+    everything = {waiting["id"], scheduled["id"]}
+    for arguments in ({}, {"state": 5}, {"state": ["proposed"]}, {"state": None}):
+        assert {post["id"] for post in tools.call("list_posts", arguments)["posts"]} == everything
+
+
+def test_rem_reads_a_post_with_its_text_links_events_and_notes(service: SocialService) -> None:
+    account = discord(service)
+    tools = SocialActions(service)
+    post = propose(
+        service,
+        account,
+        variants=[
+            {
+                "account_id": account["id"],
+                "text": "Raticode 0.6 is out",
+                "link": "https://raticode.dev/changelog",
+            }
+        ],
+    )
+    service.decide("user", post["id"], "request_changes", "Say what changed.")
+
+    read = tools.call("read_post", {"post_id": post["id"]})
+    assert read["id"] == post["id"] and read["state"] == "changes_requested"
+    [variant] = read["variants"]
+    assert variant["text"] == "Raticode 0.6 is out"
+    assert variant["link"] == "https://raticode.dev/changelog"
+    assert variant["platform"] == "discord" and variant["account"] == "Test channel"
+    assert [(event["actor"], event["kind"]) for event in read["events"]] == [
+        ("rem", "proposed"),
+        ("user", "request_changes"),
+    ]
+    assert all(set(event) == {"at", "actor", "kind"} for event in read["events"])
+    assert [(note["by"], note["text"]) for note in read["notes"]] == [("user", "Say what changed.")]
+
+    revised = tools.call(
+        "revise_post",
+        {
+            "post_id": post["id"],
+            "variants": [{"account_id": account["id"], "text": "Raticode 0.6 adds X"}],
+        },
+    )
+    assert revised["state"] == "proposed"
+    plain = tools.call("read_post", {"post_id": propose(service, account)["id"]})
+    assert plain["notes"] == [] and plain["variants"][0]["link"] == ""
+
+    for arguments in ({}, {"post_id": ""}, {"post_id": "post-missing"}):
+        with pytest.raises(ValueError, match=r"^No such post\.$"):
+            tools.call("read_post", arguments)
+
+
+def test_rem_gets_unknown_social_tool_for_any_other_name(service: SocialService) -> None:
+    post = propose(service, discord(service))
+    tools = SocialActions(service)
+    for name in ("approve_post", "publish_post", "delete_post", "", "READ_POST"):
+        with pytest.raises(ValueError, match=r"^Unknown social tool$"):
+            tools.call(name, {"post_id": post["id"]})
+    assert service.get(post["id"])["approval"] is None
+
+
+def test_a_post_that_partly_went_out_cannot_be_edited(
+    service: SocialService, publisher: Publisher, http: FakeHttp
+) -> None:
+    pasted = approve(
+        service,
+        service.propose(
+            "rem",
+            {
+                "title": "Supporters",
+                "variants": [
+                    {"platform": "buymeacoffee", "text": "Thanks!"},
+                    {"platform": "tiktok", "text": "Demo clip caption"},
+                ],
+            },
+        ),
+    )
+    service.mark_posted("user", pasted["id"], pasted["variants"][0]["id"], "https://example.com/p")
+    assert service.get(pasted["id"])["state"] != "published"
+    with pytest.raises(SocialError, match=r"^Part of this post already went out"):
+        service.edit("user", pasted["id"], {"title": "Too late"})
+    with pytest.raises(ValueError, match=r"^Part of this post already went out"):
+        SocialActions(service, "user").call(
+            "revise_post", {"post_id": pasted["id"], "title": "Too late"}
+        )
+
+    sent = approve(service, propose(service, discord(service)))
+    http.reply(200, {"id": "999", "channel_id": "5", "guild_id": "7"})
+    publisher.tick(START + timedelta(minutes=60))
+    assert service.get(sent["id"])["variants"][0]["state"] == "published"
+    with pytest.raises(SocialError, match=r"^Part of this post already went out"):
+        service.edit("user", sent["id"], {"title": "Too late"})
+    assert service.get(sent["id"])["title"] == "Release"
+
+
 def test_api_refuses_agents_everything_but_proposing(service: SocialService) -> None:
     for method, path in (
         ("POST", "/api/social/posts/post-1/approve"),
@@ -767,6 +931,7 @@ def test_a_crashing_post_keeps_the_messages_of_variants_waiting_for_the_user(
     unknown = "Raticode stopped while sending this, so it may have posted."
     refused = "Discord refused the post: the text is too long."
 
+    # The update that gives each variant its final state.
     def settle(p: dict[str, Any]) -> None:
         p["variants"][0].update(state="outcome_unknown", message=unknown)
         p["variants"][1].update(state="failed", message=refused)

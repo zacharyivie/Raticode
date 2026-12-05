@@ -6,12 +6,8 @@ From the repository root:
 
 ```sh
 uv sync --extra dev
-PYTHONPATH=src .venv/bin/python benchmarks/swarm_performance.py
-PYTHONPATH=src .venv/bin/python benchmarks/swarm_writes.py
 node benchmarks/git_performance.cjs
 ```
-
-The scheduler probe waits for a nominal 1.2 seconds with 0, 20, and 100 inactive teams. Each synthetic archive contains 512 KiB of padding. CPU is Python process CPU, not whole-desktop utilization. The writes probe measures ten state updates, cumulative SQLite WAL growth with automatic checkpointing disabled, and peak allocations traced during the updates. It excludes migration and fixture creation.
 
 `benchmarks/brain_passages.py COPY_OF_A_BRAIN` indexes a copy of a folder of notes in a throwaway data folder and times what the Second Brain view downloads: the library snapshot after a change, and the `passages` it fetches for every document on the first load and for one changed document. Point it at a copy, because opening a brain writes into its folder and the probe edits files to give documents stored versions. `results/brain-passages-2026-11-24.json` has the samples from an 814-document brain, before and after the snapshot stopped carrying passages: a poll after one change went from 20.1 MB (about 136 ms to build, 73 ms to encode, 38 ms to parse) to 3.1 MB plus 13 KB of passages (about 139 ms, 13 ms and 5 ms). The first load now fetches the passages separately, 16.8 MB in about 130 ms plus 64 ms to encode and 31 ms to parse, after the document list is already on screen.
 
@@ -42,6 +38,4 @@ For a before/after comparison, use the same benchmark files and dependencies in 
 
 `bash scripts/build-avatar-assets.sh` regenerates aligned 224 and 336 pixel delivery images using ImageMagick, preserving the original artwork and background filter.
 
-The swarm runtime defaults to eight simultaneous turns across all teams. Set `GOFER_SWARM_MAX_CONCURRENCY` to a positive integer before starting the backend to change it. Each team's existing `maxConcurrency` still applies. Interactive Rem chat is outside this swarm budget.
-
-Existing swarm databases migrate on next startup. The migration retains archives and delivery states; interrupted active runs still recover as paused with uncertain in-flight deliveries. The new persistence representation requires the updated code, so reverting to an older application requires a pre-migration database copy.
+`PYTHONPATH=src .venv/bin/python benchmarks/kanban_ticket_change.py [COPY_OF_A_DATA_FOLDER]` times one board field change (a priority edit) as the desktop's ticket route answers it: with the whole board and self-work view, as every change was answered before, and with `?only=ticket`, the changed ticket alone, as the board's own changes now ask. Each sample times the write and building the answer apart. Point it at a copy of `rem-home.sqlite3` and `usage.sqlite3` (take one with `VACUUM INTO`, which doesn't block the running app), since it edits a ticket; without a folder it builds boards of 100, 1,000 and 3,000 tickets. `results/kanban-ticket-change-2026-12-04.json` has the samples: on a copy of the maintainer's 917-ticket store, building the answer took 145 ms and 447 KB with the whole board and 4.7 ms and 3 KB with one ticket; on generated boards the whole board took 8, 62 and 90 ms and one ticket under 1 ms at every size. The write itself (about 10 to 130 ms on a busy machine, mostly SQLite's commit) is the same either way, and the board no longer waits for it to show a change.

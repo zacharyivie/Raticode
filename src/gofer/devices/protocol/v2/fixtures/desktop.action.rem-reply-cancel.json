@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000298",
+  "id": "10000000-0000-4000-8000-000000000298",
+  "sequence": 298,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.reply.cancel",
+    "params": {
+      "message_id": "rem-msg-mx54cfua-5"
+    }
+  }
+}

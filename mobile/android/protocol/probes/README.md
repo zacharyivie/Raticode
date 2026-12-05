@@ -24,3 +24,11 @@ calls, public relay traffic or workflow execution occurs in these probes.
 way. `undo-move.json` lists when a move offers Undo. `frontend/src/lib/remKanban.test.mjs` checks the
 desktop's `canUndoMove` against every case, and the phone's `KanbanTest.kt` checks
 `Kanban.canUndoMove`, reading the folder as a test resource. Change a rule in both apps and here together.
+
+## Frame cases
+
+`frame-cases/frames.json` holds one valid phone-link carrier frame and the frames both apps must
+refuse, each with the `FrameError` code the desktop raises. Each `frame` is the exact text on the
+wire. `tests/unit/test_device_framing.py` checks the desktop's `Frame.decode` against every case and
+code, and the phone's `OpaqueTlsFramesTest.kt` checks that `OpaqueTlsFrame.parse` refuses every invalid
+case and reads the valid one. Change a frame rule in both apps and here together.

@@ -859,7 +859,7 @@ def show_placement(
     token_file: opts.TokenFile = None,
     data_dir: opts.DataDir = None,
 ) -> None:
-    """Show where Rem and each organization run work: strategy and assigned computers.
+    """Show where Rem runs work: strategy and assigned computers.
 
     overflow fills one computer to its worker limit, then the next. balanced spreads
     work evenly across computers with room. manual uses only the assigned computers.
@@ -870,9 +870,7 @@ def show_placement(
 
 @computers_app.command("place")
 def set_placement(
-    consumer: str = typer.Argument(
-        ..., help="rem, or org:<organization ID> from `computers placement`."
-    ),
+    consumer: str = typer.Argument(..., help="rem, from `computers placement`."),
     strategy: str = typer.Argument(..., help="overflow, balanced or manual."),
     computer: list[str] = typer.Option(
         [],
@@ -882,20 +880,16 @@ def set_placement(
     shared: list[str] = typer.Option(
         [],
         "--shared",
-        help=(
-            "One of the --computer IDs that others may also be assigned. A computer in "
-            "two manual placements must be shared in both. Repeat for several."
-        ),
+        help=("One of the --computer IDs that others may also be assigned. Repeat for several."),
     ),
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
     data_dir: opts.DataDir = None,
 ) -> None:
-    """Choose where Rem or an organization runs work.
+    """Choose where Rem runs work.
 
-    Manual needs at least one --computer. A computer already assigned to someone else
-    can be added only when both mark it --shared.
+    Manual needs at least one --computer.
     """
     current = session("computers place", output, endpoint, token_file, data_dir)
 

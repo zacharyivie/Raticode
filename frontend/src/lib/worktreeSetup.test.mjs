@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { needsReview, setupCandidate, setupTitle, setupTone, stepLabel } from "./worktreeSetup.js";
+import { commandWarning, needsReview, setupCandidate, setupTitle, setupTone, stepLabel } from "./worktreeSetup.js";
 
 const file = { text: '{"setup": "npm ci"}', sha256: "a".repeat(64), effective: { setup: ["npm ci"], link: [], copy: [] } };
 
@@ -27,6 +27,20 @@ test("a run's setup result says what happened and when it needs the user", () =>
   assert.equal(setupTitle(waiting), "Project setup is waiting for your approval");
   assert.equal(setupTitle(earlier), "Ran the earlier approved setup");
   assert.equal(setupTitle(failed), "Project setup failed");
+  const skipped = { status: "commands_not_run", summary: "Project setup didn't run" };
+  assert.equal(setupTone(skipped), "attention");
+  assert.equal(needsReview(skipped), false);
+  assert.equal(setupTitle(skipped), "Project setup's commands didn't run");
   assert.equal(stepLabel({ kind: "link", path: "node_modules" }), "Link node_modules");
   assert.equal(stepLabel({ kind: "command", command: "npm ci" }), "npm ci");
+});
+
+test("the review says what setup commands may change on this computer", () => {
+  const limited = { commandAccess: { limited: true, summary: "Setup commands run as you, with the network on, and can change only the new worktree and a temporary folder." } };
+  assert.match(commandWarning(limited), /^Setup commands run as you, with the network on, and can change only the new worktree/);
+  assert.match(commandWarning(limited), /Approve it only if you trust them\.$/);
+  const full = { commandAccess: { limited: false, summary: "Setup commands run as you with full access on this computer, outside the agent's sandbox: bubblewrap (bwrap) isn't installed." } };
+  assert.match(commandWarning(full), /full access on this computer.*bwrap/);
+  // An older backend that doesn't say: full access, as it was.
+  assert.match(commandWarning({}), /full access on this computer/);
 });

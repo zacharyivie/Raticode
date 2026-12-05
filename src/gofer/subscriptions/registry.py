@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from functools import cache
 
+from gofer.core.provider_groups import ADDITIONAL_CLI_PROVIDERS, CLI_PROVIDERS
 from gofer.subscriptions.acp_providers import AcpSubscription
 from gofer.subscriptions.antigravity import AntigravitySubscription
 from gofer.subscriptions.base import Subscription
@@ -22,7 +23,11 @@ def provider_subscriptions() -> dict[str, Subscription]:
     return {
         "claude_code": ClaudeCodeSubscription(),
         "codex": CodexSubscription(),
-        **{provider: CliSubscription(provider) for provider in ("cursor", "copilot", "opencode")},
+        **{
+            provider: CliSubscription(provider)
+            for provider in CLI_PROVIDERS
+            if provider in ADDITIONAL_CLI_PROVIDERS
+        },
         "antigravity": AntigravitySubscription(),
         "grok": AcpSubscription("grok"),
         "openai_api": OpenAiApiSubscription(),

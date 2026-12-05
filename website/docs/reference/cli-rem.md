@@ -33,7 +33,7 @@ The exit codes that matter most here:
 | --- | --- |
 | 0 | Done |
 | 1 | Failed, or a task run ended without succeeding |
-| 2 | Invalid input, or the app refused the change, such as moving a proposal you haven't approved or a ticket for an organization while Organizations is off |
+| 2 | Invalid input, or the app refused the change, such as moving a proposal you haven't approved |
 | 3 | Not found |
 | 4 | The record changed since `--expected-revision` |
 | 5 | Not allowed: a wrong token, or a decision only you can make (error code `user_only`) |
@@ -59,14 +59,23 @@ Raticode rem messages --tail 20
 Raticode rem messages --after 1532
 Raticode rem search "release notes"
 Raticode rem follow --timeout 30m
+Raticode rem cancel-reply --message rem-msg-123
+Raticode rem read-now
+Raticode rem take-back rem-msg-124
+Raticode rem conversation-thread rem-msg-120 --pin --name "Login bug"
 ```
 
 - `say` sends a message as if typed in the app.
   - `--wait` waits for Rem's reply and prints it. Without it, the command returns once Rem has the message.
   - `-` reads the message from stdin, and `--refers-to ID` replies to an earlier message.
+  - `--replaces ID` sends an edit of a message Rem hasn't read yet, or of your last message after `cancel-reply` stopped Rem's reply to it. The edit takes that message's place: among your unread messages, where it restarts Rem's 10-second wait, or after the cancelled reply, which Rem answers. Editing a message Rem has read and answered is refused; for any other message it's sent as a new one. See [How Rem reads your messages](../rem/home.md#how-rem-reads-your-messages) and [Cancel a reply](../rem/home.md#cancel-a-reply). *New in 0.7.0.*
 - `messages` reads the chat. Each message has a position, `seq`. Pass the answer's `last` as `--after` next time to read only what's new.
 - `search` finds words in the whole saved chat, like the app's search. No model reads the query.
 - `follow` prints each new message as it arrives until it is stopped or `--timeout` passes.
+- `cancel-reply` stops the reply Rem is still reading or thinking about, like **Cancel** in the chat. With `--message ID` (the `request_id` `say` printed) it stops only the reply to that message. Its result says `"cancelled": true` when it stopped one; once Rem acts on its answer, such as starting a task, nothing is cancelled. See [Cancel a reply](../rem/home.md#cancel-a-reply). *New in 0.7.0.*
+- `read-now` has Rem read your unread messages now, like **Read now** in the chat, instead of after its 10-second wait. They are still read together. Its result lists the messages read in `read`; while Rem is replying it reads nothing, since Rem reads them next anyway. See [How Rem reads your messages](../rem/home.md#how-rem-reads-your-messages). *New in 0.7.0.*
+- `conversation-thread ID` pins (`--pin`/`--unpin`), renames (`--name`; an empty name goes back to the first message's words) or marks read (`--read`/`--unread`) one conversation thread, like the **Conversations** pane. `ID` is the thread's first message; `messages` shows each message's `reply_root`. See [Conversation threads](../rem/home.md#conversation-threads). *New in 0.7.0.*
+- `take-back ID` takes back a message Rem hasn't read yet, like **Take back** in the chat: Rem never reads it, and the command prints its text (the result's `taken_back` holds the whole message) so nothing is lost. Once Rem has read the message it is refused with *Rem has already read this message. Cancel the reply to change it.* *New in 0.7.0.*
 
 ## Tasks and runs
 
@@ -123,7 +132,7 @@ Raticode rem context --call chat_reply --output text
 Raticode rem context --run RUN_ID
 ```
 
-Without a thread ID, `rem context` lists [Rem's own model calls](../rem/usage.md#rem-s-own-calls), newest first, with the same sizes for each part. `--call` keeps one kind: `chat_reply`, `worker_answer`, `conversation`, `task_update`, `self_work_plan`, `self_work_fit`, `self_work_stop`, `objective_ideas` (an [Ask Rem](../rem/board.md#ask-rem-for-a-project-s-objectives) press, from 0.6.2) or `organization`. Calls recorded before self-work's three checks were split keep the older `self_work` kind and still show in the list and counts; `--call self_work` lists only those. `--run` keeps the calls about one task run. JSON output has `calls`, each with its `call` kind, `parts`, `attempt` (`first`, `reformat`, `repair` or `read`) and `failed`, and `call_count`. `by_kind` counts every kept call that matches the filters, per kind: `calls`, `reasked` (reformats and repairs: asked again because the answer couldn't be used), `failed`, and `attempts` with a count for each attempt. Each kind's `versions` splits those calls by the [version of the fixed rules](../rem/usage.md#rem-s-own-calls) they were sent with, newest rules first: `version` (`null` for calls with no fixed rules or recorded before versions were kept), `calls`, `re_asked`, `failed`, `first_seen`, `last_seen`, and `current` on the version of the kind's newest call. Each call in `calls` has its `rules_version`. Text output ends with the same counts, one line per rules version under each kind. See [what re-asked and failed mean](../rem/usage.md#rem-s-own-calls).
+Without a thread ID, `rem context` lists [Rem's own model calls](../rem/usage.md#rem-s-own-calls), newest first, with the same sizes for each part. `--call` keeps one kind: `chat_reply`, `worker_answer`, `conversation`, `task_update`, `self_work_plan`, `self_work_fit`, `self_work_stop`, `route` (picking which of [several Rems](../rem/rems.md#who-answers-a-message) answers a message, new in 0.7.0) or `objective_ideas` (an [Ask Rem](../rem/board.md#ask-rem-for-a-project-s-objectives) press, from 0.6.2). Calls recorded before self-work's three checks were split keep the older `self_work` kind and still show in the list and counts; `--call self_work` lists only those. `--run` keeps the calls about one task run. JSON output has `calls`, each with its `call` kind, `parts`, `attempt` (`first`, `reformat`, `repair` or `read`) and `failed`, and `call_count`. `by_kind` counts every kept call that matches the filters, per kind: `calls`, `reasked` (reformats and repairs: asked again because the answer couldn't be used), `failed`, and `attempts` with a count for each attempt. Each kind's `versions` splits those calls by the [version of the fixed rules](../rem/usage.md#rem-s-own-calls) they were sent with, newest rules first: `version` (`null` for calls with no fixed rules or recorded before versions were kept), `calls`, `re_asked`, `failed`, `first_seen`, `last_seen`, and `current` on the version of the kind's newest call. Each call in `calls` has its `rules_version` and `faults`: the fields of its answer that didn't validate, each with `loc` (such as `summary`, `suggestions.2` or `(answer)` for the answer as a whole), `type` (the validation error, such as `missing`) and `fixed` when Raticode fixed it without asking again. Each kind's `faults` counts them: `loc`, `type`, `calls` with that fault and how many of those were `fixed`. Text output ends with the same counts, one line per rules version and one per invalid field under each kind. `faults` is new in 0.7.0. See [what re-asked and failed mean](../rem/usage.md#rem-s-own-calls).
 
 ### Waiting on other tasks
 
@@ -189,6 +198,19 @@ Raticode rem decisions paths --project /path/to/project --applies-to "docs/adr/*
 
 These work as in [Rem's decisions](../rem/home.md#rem-s-decisions). `use` takes Rem's recommended answer and `change` gives your own; work that stopped for the question continues with your answer. `reject` turns a question down, `reopen` asks a decided question again as a new card while the decision stays in force until you answer it, and `forget` deletes the entry. A [decision record](../rem/home.md#retire-a-record) whose file is already in the repository can't be deleted: `forget` is refused for it, and `retire` keeps it turned down, stops workers getting it, and rewrites its file with `status: rejected`, committed on the landing branch. `retire` is refused for a decision with no file; `forget` that one. `add` records a decision yourself under a topic key; with `--record` (and `--project`) it is a [decision record](../rem/home.md#decision-records) written into the project's repository, with `--context`, `--options`, `--consequences`, `--check`, and repeatable `--applies-to`, `--forbids` and `--signal`. `edit` takes the same record parts and `--note`; `replace` writes a new decision that replaces one in force, keeping a record's parts unless you give new ones. `scan` reads the project's files and git history for its check command, landing branch and decision folder (see [How Rem finds the answers](../rem/home.md#how-rem-finds-the-answers)) and files what it finds; `--preview` only shows it. `confirm-edit` and `cancel-edit` press **OK** or **Cancel** on a change you [asked Rem for in chat](../rem/home.md#ask-rem-to-change-a-decision); `list` shows the changes still waiting, each with its ID (`E-2`) and the before and after of each part. Under each waiting question `list` prints who asked it, when, and what waits on it, such as `Asked by REM-249 · 21 Nov · REM-249 waits for this` (in JSON, the item's `asked` block). New in 0.6.0. `confirm-edit` is refused when the decision changed after Rem showed the change. `show` includes Raticode's last run of a decided check command, and for a record it prints next to each Applies to and Never path how many tracked files it matches on the landing branch, such as `docs/releasing.md (1 file)`, `github/workflows/** (matches no files)` or `secrets/** (matches 3 files that exist now)`. `paths` counts paths before you save them: `--id` counts in a decision's project (for `edit` or `replace`) and `--project` in a folder (for `add`). It changes nothing, and a count never stops a save, since a path can be planned. Path counts are new in 0.6.0. Each other change takes `--expected-revision` to refuse it when the list changed since you read it. Agent tokens can read decisions but can't change them.
 
+## Landing
+
+```bash
+Raticode rem landing show
+Raticode rem landing set --automatic off
+Raticode rem landing set --branch main
+Raticode rem landing set --project /path/to/project --automatic on
+Raticode rem landing set --project /path/to/project --automatic default
+Raticode rem landing set --project /path/to/project --branch release
+```
+
+These work as in [Turn landing off, or land somewhere else](../rem/home.md#turn-landing-off-or-land-somewhere-else). `show` prints whether Raticode lands finished work by itself and the default landing branch, then each open project's landing branch and whether its work lands, and where each comes from (`--project` shows one folder). `set` without `--project` changes the defaults for every project: `--automatic on|off` and `--branch` (the branch for projects with no landing branch decision, or `''` for none). With `--project`, `--automatic default` makes the project follow the default again, and `--branch` becomes the project's landing branch decision, recorded as yours. That branch must exist in the project's repository: a name it doesn't have is refused with some of the branches it does have. `--project` is a folder path resolved where you type the command, so `--project .` means the folder you're in. A folder that doesn't exist is refused, except with `--automatic default`, which still clears a setting kept for a project folder you have since moved or deleted. Agent tokens can read these settings but can't change them. *New in 0.7.0.*
+
 ## Alerts
 
 ```bash
@@ -197,7 +219,7 @@ Raticode rem notices --cursor c1.1532.40.12.7
 Raticode rem notices --watch --include needs_you
 ```
 
-`notices` returns what needs you or finished since a cursor: Rem tasks that need your answer or finished, self-work proposals waiting for approval, organization work, and workflow messages, the notices a [notification](../nodes/notification.md) node with `channel: phone` stored for your phone.
+`notices` returns what needs you or finished since a cursor: Rem tasks that need your answer or finished, self-work proposals waiting for approval, and workflow messages, the notices a [notification](../nodes/notification.md) node with `channel: phone` stored for your phone.
 
 - The first read returns no alerts, only the cursor to start from, so a new script doesn't get the whole history. Save the answer's `cursor` and pass it next time.
 - `--include` picks from `needs_you`, `finished`, `proposals` and `workflow`. A `workflow` alert names its `workflow_id` and `run_id`; read that run with `Raticode rattish logs WORKFLOW_ID RUN_ID`. After a run's first 20 notices, its one "And N more from this run" alert has `more_from_run` set to N. `dropped` counts workflow notices deleted before this read reached them (the computer keeps the newest 500); `--watch` prints them as one alert with `"kind": "dropped"`. A question of Rem's that waits for you while no task stops for it ([auto mode](../rem/home.md#auto-mode-decides-for-you)) is one `needs_you` alert with `"kind": "decision"`, its `project_name` and a `decision` object with `id`, `question` and `recommended`.
@@ -211,10 +233,30 @@ Raticode rem settings export --file rem.json
 Raticode rem settings apply --file rem.json
 ```
 
-- The file holds Rem's providers, models, efforts, accounts, projects, resources, browser, swarm access and board setting, in the form `export` writes. `apply` replaces all of them.
+- The file holds Rem's providers, models, efforts, accounts, projects, resources, browser and board setting, in the form `export` writes. `apply` replaces all of them.
 - `self_work_accounts` is [which account self-work uses](../rem/board.md#which-account-self-work-uses) with each provider, such as `{"claude_code": "spare"}`. A provider it leaves out follows Rem's setting. The desktop window doesn't send it, so its once-a-minute resend leaves what you applied in place.
 - While the desktop window is open, it sends its own Rem settings every minute and replaces what you applied. Change them in **Settings > Rem** there instead.
 - The skill and MCP library has its own commands. See [Tools, skills and MCP](../rem/resources.md#add-skills-and-mcp-servers-from-the-cli).
+
+## Rems
+
+*New in 0.7.0.* [Several Rems](../rem/rems.md): list, add, change and remove them.
+
+```bash
+Raticode rem rems list
+Raticode rem rems add Hamtaro --picture amber --for "Security reviews with Codex" \
+  --project ~/Projects/auto-day-trading --max-threads 2
+Raticode rem rems edit Hamtaro --self-work on --approve-own on --confirm-auto-approve \
+  --config '{"provider": "codex", "provider_accounts": {"codex": "spare"}}'
+Raticode rem rems edit rem --max-threads 3
+Raticode rem rems remove Hamtaro
+```
+
+- `add` takes a one-word name; the rest is optional. Without a name, such as `Raticode rem rems add --picture teal`, the Rem gets a random rat name that no Rem uses, as a blank name does in **Add a Rem**. A new Rem starts with self-work off and Rem's models and accounts.
+- `edit` and `remove` take a Rem's name or id; `rem` is the default Rem. Only what you pass changes. `--project` replaces the Rem's whole project list; repeat it for several. The default Rem's name can't change, and it can't be removed.
+- `--config` is only for the Rems you add. It replaces that Rem's own models and accounts: `chat_provider`, `chat_model`, `chat_effort`, `provider`, `model`, `effort` and `provider_accounts`. A key it leaves out follows Rem's settings. `rem rems edit rem --config` is refused and changes nothing (exit 2): Rem's own models and accounts are set in **Settings > Rem** or with [`rem settings`](#rem-s-settings).
+- `--self-work`, `--pull-backlog` and `--approve-own` take `on` or `off`. `--approve-own on` lets the Rem approve the tickets its self-work research finds without asking you, so it also needs `--confirm-auto-approve`, as `selfwork set --auto-approve` does; without it nothing changes (exit 2).
+- JSON output has `rems` (each with `id`, `name`, `picture`, `instructions`, `projects`, `max_threads`, `self_work`, `config` and `running`), `revision`, `projects` (each open project with the names of the Rems it's enabled for), `pictures`, `accounts`, `providers` and `former` (removed Rems' names, kept for their messages).
 
 ## Tickets
 
@@ -223,13 +265,11 @@ Raticode tickets list --status todo --status in_progress
 Raticode tickets list --proposals
 Raticode tickets show REM-12
 Raticode tickets create --title "Fix flaky test" --project ~/code/app --status backlog --request-id t-123
-Raticode tickets create --title "Write the launch post" --org ORG_ID --assignee WORKER_ID
 Raticode tickets edit REM-12 --expected-revision 2 --priority high
 Raticode tickets create --title "Starter workflows" --waits-for REM-3 --waits-for REM-4
 Raticode tickets edit REM-12 --expected-revision 3 --waits-for REM-9
 Raticode tickets edit REM-12 --expected-revision 4 --clear-waits
 Raticode tickets move REM-12 todo --expected-revision 3
-Raticode tickets assign REM-12 --expected-revision 4 --to-org ORG_ID
 Raticode tickets comment REM-12 "Seen on CI twice"
 Raticode tickets comments REM-12
 Raticode tickets approve REM-14 --expected-revision 1
@@ -238,8 +278,8 @@ Raticode tickets projects ~/code/app ~/code/site --expected-revision 2
 ```
 
 - Name a ticket by key, such as `REM-12`, or by ID.
-- An organization's ticket needs `--org ORG_ID` when it isn't on the board's first page.
-- `list` also returns the board's organizations, participants and projects, with the revisions `projects` needs.
+- `list` also returns the board's participants and projects, with the revisions `projects` needs. Each participant is a Rem, named by its id (`rem` for the default Rem).
+- `projects` replaces the open projects a Rem may take tickets from in self-work. `--participant` names the Rem by its id from `list`; without it, the default Rem.
 - `show` prints the ticket's [usage](../rem/board.md#usage-on-each-ticket): its runs' tokens, and how many calls a provider didn't report. Each ticket in `list` has the same `usage` object.
 - Moving a ticket to `in_progress` starts Rem on it now, as on the board. A ticket that contradicts one of the project's decisions is blocked instead, and the command fails with the reason.
 - A ticket that [violates decisions](../rem/board.md#self-work-keeps-to-decisions) is marked `(violates D-4)` in `list`, and `show` prints the reason. In JSON each ticket has `violates_decisions` (the decision IDs, empty when none) and `violation_reason`. New in 0.6.0.
@@ -281,6 +321,7 @@ Raticode selfwork objectives edit --id OBJECTIVE_ID --global --done-when "No fla
 Raticode selfwork set --expected-revision 8 --effort Raticode=70 --effort agent-trading=30
 ```
 
+- Apart from `objectives --rem`, these commands work on the default Rem's self-work. For a [Rem you added](../rem/rems.md), `rem rems edit` turns its self-work, backlog pulling and own approvals on or off and sets its max threads; its other self-work settings are in [its settings pane](../rem/rems.md#each-rem-s-settings).
 - `status` shows whether self-work is on, what it's doing, how many of its tasks are paused, and its settings.
 - `start` [starts self-work now](../rem/board.md#start-self-work-now), like telling Rem "start self-work now": it turns self-work on if it's off and doesn't wait for 15 quiet minutes. New in 0.6.1.
 - `on` and `off` flip only the switch, like telling Rem "turn on self-work"; turned on, self-work waits for 15 quiet minutes. `set` changes several settings at once and needs `--expected-revision`.
@@ -291,6 +332,7 @@ Raticode selfwork set --expected-revision 8 --effort Raticode=70 --effort agent-
 - `--account PROVIDER=ACCOUNT` sets [which account self-work uses](../rem/board.md#which-account-self-work-uses) with that provider (new in 0.6.0): an account name, `auto` to choose by usage, `@default` for the default sign-in, or nothing after `=` for Rem's setting. Repeat it for several providers. `status` lists the choices, `export` writes them as `provider_accounts` and `apply` replaces them all.
 - `objectives` lists the [self-work objectives](../rem/board.md#objectives) with their IDs (new in 0.6.0). `add`, `edit`, `remove`, `check` and `uncheck` change them as you, like the side pane; `--done-when` sets the doneness criteria, and `--expected-revision` refuses the change if the list moved on (exit 4). The list comes newest first with open ones above done ones, then the [stale](../rem/board.md#order-sessions-and-stale-objectives) ones done in earlier sessions under their own heading; the count is done/total for the current session. It shows 30 at a time: `--limit` (up to 500) and `--offset` page through the rest. `move` and `--index` are gone, since the order is fixed. From 0.6.1.
 - `objectives --project NAME` lists one of Rem's projects' [own objectives](../rem/board.md#each-project-s-objectives-and-level-of-effort), which steer only that project's tickets and research, and `add --project NAME` adds one there; NAME is the project's name or folder. Without `--project`, `objectives` lists the global ones and then each project's own. `edit --id ID --project NAME` moves an objective to that project and `edit --id ID --global` moves it back to the global ones, with `--text` and `--done-when` changing it at the same time; it keeps its ID. A move into a list that is full or already has the same open objective is refused and leaves it where it was. New in 0.6.2.
+- `objectives --rem NAME` lists or changes another [Rem's own objectives](../rem/rems.md#add-a-rem) instead of Rem's; NAME is the Rem's name or id, and `--project` then names one of that Rem's projects. Every action, including `ask`, takes it. *New in 0.7.0.*
 - `objectives ask --project NAME` is the [Ask Rem](../rem/board.md#ask-rem-for-a-project-s-objectives) button: Rem reads that project and writes three to five broad, open-ended objectives for it, each a goal self-work can follow for a whole session. It returns at once while Rem writes in the background; `objectives --project NAME` lists them a minute or so later, and its `asking` field says how the ask went. A second ask while one is under way is refused (exit 4), and so is one for a full list (exit 2). New in 0.6.2.
 - `--effort PROJECT=PERCENT` sets a project's [level of effort](../rem/board.md#level-of-effort): its share of self-work's threads. Repeat it for several projects; the ones you leave out share the rest so Rem's projects total 100%. `status` lists each project's level of effort and its threads now against its share. New in 0.6.2.
 - `report` is the running report described in [Self-work](../rem/board.md#self-work). `report --period` prints the [report of the last self-work period](../rem/board.md#the-report-when-self-work-stops).
@@ -317,7 +359,7 @@ The app keeps these decisions for you:
 
 - approving or declining Rem's proposals
 - marking a ticket done by hand
-- choosing which projects Rem and workers may take tickets from
+- choosing which projects each Rem may take tickets from
 - changing Rem's and self-work's settings, including letting self-work approve its own tickets
 
 The backend applies its usual rules to these commands. A proposal still has to be approved before it moves, and declined tickets stay declined.

@@ -17,16 +17,12 @@ from typing import Literal, Protocol
 
 import anyio
 
+from gofer.core.file_locks import exclusive_file_lock
 from gofer.core.http import HttpClient, HttpRequest, UrllibHttpClient
 from gofer.core.http_retry import HttpRetryPolicy
 from gofer.utils.atomic_output import atomic_binary_output
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import run_subprocess
-
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
 
 ApprovalDecisionValue = Literal["approved", "rejected", "timeout"]
 ApprovalReplyMode = Literal["none", "optional", "required"]
@@ -498,23 +494,12 @@ def _request_lock(path: Path) -> Iterator[None]:
     if key in held:
         yield
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path.with_name(f"{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        if sys.platform == "win32":
-            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+    with exclusive_file_lock(path.with_name(f"{path.name}.lock")):
         held.add(key)
         try:
             yield
         finally:
             held.discard(key)
-            if sys.platform == "win32":
-                os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    finally:
-        os.close(descriptor)
 
 
 @dataclass

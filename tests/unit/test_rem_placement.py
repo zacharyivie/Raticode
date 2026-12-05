@@ -23,23 +23,23 @@ P = TypeVar("P", bound=PlacementReader)
 
 
 class FakeComputers:
-    """The registry's view: this computer shared with organization workers, and a desktop.
+    """The registry's view: this computer shared with other workers, and a desktop.
 
-    The organization workers hold real worker claims in ``claims``, which placement
-    counts live, as the server shares one set of claims with every consumer; a test
-    gives them to its placement with ``attach``.
+    The other workers (phone turns) hold real worker claims in ``claims``, which
+    placement counts live, as the server shares one set of claims with every consumer;
+    a test gives them to its placement with ``attach``.
     """
 
     def __init__(
         self,
-        organizations: int = 1,
+        others: int = 1,
         limit: int = 2,
         desktop: str = "online",
         catalog: dict[str, Any] | None = None,
     ) -> None:
         self.claims = WorkerClaims()
         self.held: list[Claim] = []
-        self.organizations = organizations
+        self.others = others
         self.limit = limit
         self.desktop = desktop
         # What Desktop B shared with this computer; None until it answers.
@@ -47,15 +47,15 @@ class FakeComputers:
         self.reads = 0
 
     @property
-    def organizations(self) -> int:
+    def others(self) -> int:
         return len(self.held)
 
-    @organizations.setter
-    def organizations(self, count: int) -> None:
+    @others.setter
+    def others(self, count: int) -> None:
         while len(self.held) > count:
             self.held.pop().release()
         while len(self.held) < count:
-            self.held.append(self.claims.record("pc-1", "organizations"))
+            self.held.append(self.claims.record("pc-1", "phone"))
 
     def attach(self, placement: P) -> P:
         placement.computers = self
@@ -111,14 +111,14 @@ def ready(tmp_path: Path, fake: FakeComputers, clock: Clock) -> RemPlacement:
 
 def test_rem_counts_other_consumers_and_never_runs_on_a_desktop(tmp_path: Path):
     clock = Clock()
-    fake = FakeComputers(organizations=1, limit=2)
+    fake = FakeComputers(others=1, limit=2)
     placement = ready(tmp_path, fake, clock)
     snapshot = placement.snapshot(2)
     assert snapshot is not None
     first = snapshot.place()
     assert (first.computer_id, first.strategy) == ("pc-1", "overflow")
     snapshot.started("pc-1")
-    # The organization worker and Rem's new one fill the limit of 2.
+    # The phone turn and Rem's new one fill the limit of 2.
     second = snapshot.place()
     assert second.wait
     assert second.reason == (
@@ -126,13 +126,13 @@ def test_rem_counts_other_consumers_and_never_runs_on_a_desktop(tmp_path: Path):
         "Waiting for Desktop B to share its projects"
     )
     # Every count is live from the claims: one running Rem worker on top of the
-    # organization's fills it, and it is free again as soon as that worker ends.
+    # phone turn fills it, and it is free again as soon as that worker ends.
     rem = placement.claims.record("pc-1", "rem")
     assert placement.snapshot(2).place().wait
     rem.release()
     assert placement.snapshot(2).place().computer_id == "pc-1"
-    # An organization worker that ended is not counted, though the reading still has it.
-    fake.organizations = 0
+    # A phone turn that ended is not counted, though the reading still has it.
+    fake.others = 0
     assert placement.snapshot(2).room() == 2
 
 
@@ -155,14 +155,13 @@ def test_reads_only_while_a_run_waits_and_never_from_a_stale_reading(tmp_path: P
 
 
 def test_saved_strategy_is_used_and_a_manual_desktop_only_choice_waits(tmp_path: Path):
-    fake = FakeComputers(organizations=0)
+    fake = FakeComputers(others=0)
     placement_settings.save(
         tmp_path,
         "rem",
         "manual",
         ["desk-b"],
         known_computers=fake.read()["computers"],
-        organizations=[],
     )
     placement = ready(tmp_path, fake, Clock())
     answer = placement.snapshot(2).place()
@@ -185,10 +184,8 @@ def test_previous_computer_reads_the_runs_record():
 
 
 def test_saved_order_and_balanced_strategy_reach_the_engine(tmp_path: Path):
-    fake = FakeComputers(organizations=0)
-    placement_settings.save(
-        tmp_path, "rem", "balanced", known_computers=fake.read()["computers"], organizations=[]
-    )
+    fake = FakeComputers(others=0)
+    placement_settings.save(tmp_path, "rem", "balanced", known_computers=fake.read()["computers"])
     placement = ready(tmp_path, fake, Clock())
     snapshot = placement.snapshot(2)
     assert snapshot.consumer.strategy == "balanced"
@@ -383,7 +380,6 @@ def manual_on_desktop(tmp_path: Path, fake: FakeComputers) -> RemPlacement:
         "manual",
         ["desk-b"],
         known_computers=fake.read()["computers"],
-        organizations=[],
     )
     return ready(tmp_path, fake, Clock())
 
@@ -392,7 +388,7 @@ def test_a_placed_start_with_no_matching_project_there_waits_and_never_goes_else
     tmp_path: Path,
 ):
     # Desktop B shares one project, but it is another repository with the same name.
-    fake = FakeComputers(organizations=0, catalog=shared({**RATICODE, "fingerprint": OTHER}))
+    fake = FakeComputers(others=0, catalog=shared({**RATICODE, "fingerprint": OTHER}))
     placement = manual_on_desktop(tmp_path, fake)
     snapshot = placement.snapshot(2)
     assert snapshot is not None
@@ -403,9 +399,7 @@ def test_a_placed_start_with_no_matching_project_there_waits_and_never_goes_else
         "Waiting for a free worker: Desktop B has no open project matching Raticode"
     )
     # Overflow can use this computer, and never Desktop B's other project.
-    placement_settings.save(
-        tmp_path, "rem", "overflow", known_computers=fake.read()["computers"], organizations=[]
-    )
+    placement_settings.save(tmp_path, "rem", "overflow", known_computers=fake.read()["computers"])
     tick = ready(tmp_path, fake, Clock()).snapshot(2)
     assert tick is not None
     tick.fingerprint = fingerprints
@@ -413,7 +407,7 @@ def test_a_placed_start_with_no_matching_project_there_waits_and_never_goes_else
 
 
 def test_a_desktop_that_passes_every_check_still_runs_nothing(tmp_path: Path):
-    fake = FakeComputers(organizations=0, catalog=shared(RATICODE))
+    fake = FakeComputers(others=0, catalog=shared(RATICODE))
     placement = manual_on_desktop(tmp_path, fake)
     snapshot = placement.snapshot(2)
     snapshot.fingerprint = fingerprints
@@ -432,7 +426,7 @@ PINNED = replace(START, pinned=True)
 
 def test_a_research_task_pinned_to_a_desktop_is_placed_only_there(tmp_path: Path):
     # Rem overflows; this computer has room, yet the pin sends the task to Desktop B.
-    fake = FakeComputers(organizations=0, catalog=shared(RATICODE))
+    fake = FakeComputers(others=0, catalog=shared(RATICODE))
     snapshot = ready(tmp_path, fake, Clock()).snapshot(2)
     assert snapshot is not None
     snapshot.fingerprint = fingerprints
@@ -471,7 +465,7 @@ def test_a_stand_in_for_a_task_on_a_desktop_holds_no_thread_for_self_work():
 
 
 def test_a_run_that_started_on_a_desktop_waits_for_it_while_it_is_offline(tmp_path: Path):
-    fake = FakeComputers(organizations=0, desktop="offline", catalog=shared(RATICODE))
+    fake = FakeComputers(others=0, desktop="offline", catalog=shared(RATICODE))
     snapshot = ready(tmp_path, fake, Clock()).snapshot(2)
     assert snapshot is not None
     snapshot.fingerprint = fingerprints

@@ -89,8 +89,13 @@ def test_a_mistyped_task_id_is_retried_with_real_ids_then_only_that_change_is_le
     assert f"task_id {mistyped} is not the id of any task" in repair
     details = json.loads(repair.split("Validation details:\n", 1)[1].split("\n", 1)[0])
     assert details[0]["loc"] == ["controls", 2]
-    assert details[0]["did_you_mean"][0] == {"id": third, "title": "Research 2"}
-    assert "Task IDs you can use in controls" in repair and first in repair
+    # IDs as the prompt shows them: the short handles its task list gives each task.
+    records, _ = json.JSONDecoder().raw_decode(prompts[0], prompts[0].index('{"projects"'))
+    handle = {t["title"]: t["id"] for t in records["tasks"]}
+    assert details[0]["did_you_mean"][0] == {"id": handle["Research 2"], "title": "Research 2"}
+    usable = json.loads(repair.split("never retype it):\n", 1)[1].split("\n", 1)[0])
+    assert {"task_id": handle["Research 0"], "title": "Research 0"} in usable
+    assert first not in repair and third not in repair
     # The retry made the same mistake: that one change is left out, the rest goes ahead.
     body = reply_body(home, "resume")
     assert not body.startswith("I couldn’t finish that request")

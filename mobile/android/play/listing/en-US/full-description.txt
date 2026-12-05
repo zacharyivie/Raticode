@@ -8,7 +8,7 @@ WHAT YOU CAN DO
 • Attach photos, videos, PDFs and files, or share them to Rem from any app.
 • Ask Rem about a file, a commit or a web page you're reading.
 • Browse your projects' files and Source control history on the phone.
-• See the global board, Organizations, workflows and usage from your computer.
+• See the global board, workflows and usage from your computer.
 • Get alerts when a task needs you or finishes, with quiet hours.
 
 VOICE

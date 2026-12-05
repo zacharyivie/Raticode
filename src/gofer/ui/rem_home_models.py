@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -28,6 +29,8 @@ from gofer.ui.rem_decisions import (
     DecisionEdit,
     DecisionRequest,
 )
+from gofer.ui.rem_landing import BRANCH_NAME as LANDING_BRANCH
+from gofer.ui.rem_landing import LandingChange
 from gofer.ui.rem_objectives import ObjectivesRequest
 from gofer.ui.rem_plans import PlanRequest
 from gofer.ui.rem_projects import ProjectOpen
@@ -197,6 +200,18 @@ class Recipe(BaseModel):
     # With a start condition, a reminder whose prompt goes back to Rem as the user's
     # request when the conditions are met, so Rem can plan work from what they found.
     ask_rem: bool = Field(default=False, strict=True)
+    # The branch the user named for this task's finished work ("land this on release").
+    # It wins over the project's landing branch and lands even with landing turned off.
+    land_on: str | None = Field(default=None, min_length=1, max_length=200)
+    # The user asked to leave this task's work on its own branch: Raticode never lands it.
+    keep_on_branch: bool = Field(default=False, strict=True)
+
+    @field_validator("land_on")
+    @classmethod
+    def plain_land_on(cls, value: str | None) -> str | None:
+        if value is not None and not LANDING_BRANCH.match(value.strip()):
+            raise ValueError("land_on names a local branch, such as dev or release")
+        return value.strip() if value is not None else None
 
     @field_validator("after", mode="before")
     @classmethod
@@ -237,6 +252,17 @@ class Recipe(BaseModel):
             raise ValueError("ask_rem needs a reminder that waits for another task")
         if any(not c.description.strip() for c in self.acceptance_criteria):
             raise ValueError("Acceptance criteria must not be blank")
+        if self.land_on and self.keep_on_branch:
+            raise ValueError("A task either lands on land_on or keeps its work on its branch")
+        if (self.land_on or self.keep_on_branch) and (
+            self.type not in {"develop", "maintain"} or not self.project_dir
+        ):
+            # Only a develop or maintain task in a project has work that lands; anywhere
+            # else the choice would be dropped without a word.
+            raise ValueError(
+                "land_on and keep_on_branch are only for develop or maintain tasks with a "
+                "project_dir; leave them out of other tasks"
+            )
         ids = [c.id for c in self.acceptance_criteria]
         if len(set(ids)) != len(ids):
             raise ValueError("Acceptance criterion IDs must be unique")
@@ -334,7 +360,7 @@ def with_app_defaults(config: dict[str, Any]) -> dict[str, Any]:
 def worker_resources(config: dict[str, Any], *, readonly: bool, review: bool) -> dict[str, Any]:
     """The thread tools a Rem task receives: the user's thread defaults.
 
-    Desktop threads start from the same defaults (Settings > Thread tools), so
+    Desktop threads start from the same defaults (Settings > Rem > Rem resources), so
     a writer task gets the identical selection. Read-only work keeps shell and
     the enabled skills, which are instructions it only reads. MCP servers,
     subagents and the browser can change things elsewhere, so they stay off.
@@ -359,7 +385,7 @@ def worker_resources(config: dict[str, Any], *, readonly: bool, review: bool) ->
     return resources
 
 
-def _worktree_skills(resources: dict[str, Any]) -> list[tuple[str, str]]:
+def worktree_skills(resources: dict[str, Any]) -> list[tuple[str, str]]:
     """Name and description of each enabled skill about the project's worktree process."""
     from gofer.core.rem_library import skill_folder, skill_header
 
@@ -376,18 +402,13 @@ def _worktree_skills(resources: dict[str, Any]) -> list[tuple[str, str]]:
     return found
 
 
-def worktree_skills(resources: dict[str, Any]) -> list[tuple[str, str]]:
-    """Name and description of each enabled skill about the project's worktree process."""
-    return _worktree_skills(resources)
-
-
 def worktree_skill(resources: dict[str, Any]) -> str | None:
     """Name of an enabled skill that sets the project's own worktree process.
 
     Such a skill decides where and on which branch changes go, so Rem must not
     put the task in a worktree of its own.
     """
-    skills = _worktree_skills(resources)
+    skills = worktree_skills(resources)
     return skills[0][0] if skills else None
 
 
@@ -481,6 +502,82 @@ def fit_lengths(
             s for s in raw["suggestions"] if not isinstance(s, str) or len(s) <= SUGGESTION_CHARS
         ][:count]
     return raw
+
+
+# needs_user written as text or a number, which the strict field refuses.
+_YES_NO = {"true": True, "false": False}
+# Lists a task update holds whose entries must each be text.
+_TEXT_LISTS = ("suggestions", "files")
+
+
+def mend_task_update(raw: Any, errors: Sequence[Mapping[str, Any]]) -> tuple[Any, set[int]]:
+    """Fix the faults in a task update that need no judgment, so it isn't asked again.
+
+    ``errors`` are the reply's ValidationError errors(); the result is the mended reply
+    and the indexes of the errors it fixed. The rest still need the model. Only the form
+    changes, never what the update says:
+
+    - a top-level key TaskUpdate doesn't have is dropped (the model keeps extra=forbid,
+      so a key such as decision_edits still can't reach anything);
+    - needs_user written as "true" or "false", or as 0 or 1, becomes that boolean;
+    - details or user_question written as null becomes empty text;
+    - suggestions or files written as null becomes an empty list, and one string a list
+      holding it; an entry of either that isn't text is dropped;
+    - a question without the decision_request it needs, or with one that doesn't
+      validate, is dropped with needs_user. A task update never asks the user: the chat
+      posts only its summary, details, suggestions and files, and a run that needs the
+      user's answer doesn't get one (RemHome._outcome_parts).
+    """
+    if not isinstance(raw, dict):
+        return raw, set()
+    raw = dict(raw)
+    fixed: set[int] = set()
+    dropped: dict[str, set[int]] = {}
+    for index, error in enumerate(errors):
+        loc = tuple(error.get("loc") or ())
+        kind = error.get("type")
+        field = loc[0] if loc else None
+        value = raw.get(field) if isinstance(field, str) else None
+        if kind == "extra_forbidden" and len(loc) == 1 and field in raw:
+            del raw[field]
+        elif field == "needs_user" and len(loc) == 1 and kind == "bool_type":
+            if isinstance(value, str) and value.strip().casefold() in _YES_NO:
+                raw[field] = _YES_NO[value.strip().casefold()]
+            elif type(value) is int and value in (0, 1):
+                raw[field] = bool(value)
+            else:
+                continue
+        elif field in ("details", "user_question") and len(loc) == 1 and value is None:
+            raw[field] = ""
+        elif field in _TEXT_LISTS and len(loc) == 1 and kind == "list_type":
+            if value is None:
+                raw[field] = []
+            elif isinstance(value, str):
+                raw[field] = [value] if value.strip() else []
+            else:
+                continue
+        elif (
+            field in _TEXT_LISTS
+            and len(loc) == 2
+            and type(loc[1]) is int
+            and kind == "string_type"
+            and isinstance(value, list)
+        ):
+            dropped.setdefault(str(field), set()).add(loc[1])
+        elif field == "decision_request" or (
+            not loc
+            and kind == "value_error"
+            and raw.get("needs_user") is True
+            and isinstance(raw.get("summary"), str)
+            and raw["summary"].strip()
+        ):
+            raw.update(needs_user=False, user_question="", decision_request=None)
+        else:
+            continue
+        fixed.add(index)
+    for field, indexes in dropped.items():
+        raw[field] = [item for i, item in enumerate(raw[field]) if i not in indexes]
+    return raw, fixed
 
 
 def occurrence_context(run: dict[str, Any]) -> dict[str, Any] | None:
@@ -621,14 +718,11 @@ class MemoryChange(BaseModel):
 
 
 class TicketRequest(BaseModel):
-    """A change Rem makes to the global Kanban board because the user asked for it."""
+    """A change Rem makes to the Kanban board because the user asked for it."""
 
     model_config = ConfigDict(extra="forbid")
     action: Literal["create", "edit", "move", "assign"]
     ticket_id: str | None = Field(default=None, max_length=128)
-    scope: Literal["rem", "organization"] | None = None
-    organization_id: str | None = Field(default=None, max_length=100)
-    to_organization_id: str | None = Field(default=None, max_length=100)
     assignee_id: str | None = Field(default=None, max_length=100)
     expected_revision: int | None = None
     title: str | None = Field(default=None, max_length=500)
@@ -765,29 +859,20 @@ class SelfWorkRequest(BaseModel):
         return self
 
 
-class OrganizationApproval(BaseModel):
-    """Organizations requests the user, in the message Rem is answering, said to approve.
+class SetupApproval(BaseModel):
+    """A project's worktree setup the user, in the message Rem is answering, said to approve.
 
-    ``request_ids`` names them; ``all`` means every request in that organization that was
-    waiting when the user sent the message. ``reason`` is Rem's short note on why the
-    user's message, read with the conversation, is plainly their okay; it is recorded with
-    each approval. Raticode applies them (organization_auto) and writes what happened into
-    the reply.
+    ``project`` and ``sha256`` are copied from the chat's ``worktree_setups`` records: the
+    hash binds the approval to the exact text listed, so a file that changed needs the
+    user's okay again. ``reason`` is Rem's short note on why the user's message is their
+    okay. Raticode applies it (worktree_setup.approve_on_instruction) and writes what
+    happened into the reply.
     """
 
     model_config = ConfigDict(extra="forbid")
-    organization_id: str = Field(min_length=1, max_length=200)
-    request_ids: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
-        default_factory=list, max_length=20
-    )
-    all: bool = False
+    project: str = Field(min_length=1, max_length=1000)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     reason: str = Field(default="", max_length=300)
-
-    @model_validator(mode="after")
-    def names_requests(self) -> OrganizationApproval:
-        if bool(self.request_ids) == self.all:
-            raise ValueError("Name request_ids, or set all to true, not both")
-        return self
 
 
 # One chat reply can start or change this many tasks: every task in a request like
@@ -795,6 +880,19 @@ class OrganizationApproval(BaseModel):
 # (2026-11-27). Rem's admission starts them as workers free up.
 MAX_REPLY_TASKS = 20
 MAX_REPLY_CONTROLS = 50
+# The most messages Rem reads together (rem_unread.MAX_BATCH) and separate answers it gives.
+MAX_READ_TOGETHER = 20
+MAX_ANSWERS = 10
+
+
+class ChatAnswer(BaseModel):
+    """A separate reply to some of the messages Rem read together, with their reply banners."""
+
+    model_config = ConfigDict(extra="forbid")
+    to: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
+        min_length=1, max_length=MAX_READ_TOGETHER
+    )
+    reply: str = Field(min_length=1, max_length=4000)
 
 
 class Decision(BaseModel):
@@ -819,14 +917,14 @@ class Decision(BaseModel):
     # Local folders this request needs open as projects; Raticode opens or creates them
     # before the decision's tasks start (rem_projects).
     open_projects: list[ProjectOpen] = Field(default_factory=list, max_length=3)
-    # Changes to the global Kanban board the user asked for (rem_kanban).
+    # Changes to the Kanban board the user asked for (rem_kanban).
     tickets: list[TicketRequest] = Field(default_factory=list, max_length=10)
     # Turning self-work on or off, or asking whether it is on (rem_self_work).
     self_work: SelfWorkRequest | None = None
     # Setting or changing the self-work objectives because the user said so (rem_objectives).
     objectives: ObjectivesRequest | None = None
-    # Organizations requests the user told Rem to approve in this message.
-    org_approvals: list[OrganizationApproval] = Field(default_factory=list, max_length=5)
+    # Worktree setup files the user told Rem to approve in this message.
+    setup_approvals: list[SetupApproval] = Field(default_factory=list, max_length=5)
     # Questions Rem brings the user, each with one recommended answer (rem_decisions).
     decision_requests: list[DecisionRequest] = Field(default_factory=list, max_length=3)
     # The user's answers, in this message, to requests waiting for them (rem_decisions).
@@ -834,8 +932,14 @@ class Decision(BaseModel):
     # Changes to decisions in force the user asked for in this message. Never applied by
     # Rem: each becomes an OK/Cancel card with the before and after (rem_decisions).
     decision_edits: list[DecisionEdit] = Field(default_factory=list, max_length=3)
+    # Changes to where finished work lands, or whether it lands, the user asked for in this
+    # message (rem_landing). Applied with the user's quoted words, and the reply says how.
+    landing_changes: list[LandingChange] = Field(default_factory=list, max_length=3)
     # Plan with me: questions to grill the user with, only when they asked (rem_plans).
     plan: PlanRequest | None = None
+    # With several messages read together: separate replies to some of them; reply answers
+    # the rest (rem_unread.reply_targets). Only IDs of the messages read count.
+    answers: list[ChatAnswer] = Field(default_factory=list, max_length=MAX_ANSWERS)
 
     @model_validator(mode="after")
     def suggested_criteria(self) -> Decision:

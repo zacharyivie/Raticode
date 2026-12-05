@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000305",
+  "id": "10000000-0000-4000-8000-000000000305",
+  "sequence": 305,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.reply.cancel",
+    "params": {
+      "message_id": "rem-msg-mx54cfua-6",
+      "rem_id": "hamtaro-1a2b"
+    }
+  }
+}

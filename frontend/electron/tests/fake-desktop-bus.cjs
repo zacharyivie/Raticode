@@ -5,6 +5,7 @@
 // portal spec; see linux-shortcuts.cjs).
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { Variant, connect } = require("../dbus-session.cjs");
@@ -17,20 +18,93 @@ function dbusDaemonInstalled() {
   return process.platform === "linux" && spawnSync("dbus-daemon", ["--version"]).status === 0;
 }
 
-/** Starts a private bus. Returns { socketPath, stop }. */
-async function startBus() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-fake-desktop-"));
-  const socketPath = path.join(dir, "bus");
+// A Unix socket's path is at most 107 bytes on Linux. dbus-daemon refuses a longer one,
+// and Node quietly cuts it short, so a probe on a long path can't be trusted.
+const SOCKET_PATH_MAX = 107;
+const BUS_FOLDER = "raticode-fake-desktop-";
+const BUS_SOCKET = "bus";
+
+function busSocketFits(base) {
+  return Buffer.byteLength(path.join(base, `${BUS_FOLDER}XXXXXX`, BUS_SOCKET)) <= SOCKET_PATH_MAX;
+}
+
+function writable(base) {
+  try {
+    fs.accessSync(base, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a private bus's folder goes: the run's temp folder, or /tmp when that path is too
+ * long for a socket (as in Raticode's project check, whose temp folder is deep in its data
+ * folder and whose sandbox gives it a private /tmp). Null when neither will do.
+ */
+function busFolderBase() {
+  return [os.tmpdir(), "/tmp"].find((base) => busSocketFits(base) && writable(base)) ?? null;
+}
+
+let socketCheck = null;
+
+/**
+ * Why this process can't listen on a Unix socket for a private bus, or null when it can.
+ * Raticode's Claude sandbox for unattended turns refuses socket(AF_UNIX) with EPERM, so a
+ * private bus can't start there. Checked once per run by really listening where startBus
+ * would put the bus.
+ */
+function unixSocketRefusal() {
+  socketCheck ??= new Promise((resolve) => {
+    const base = busFolderBase();
+    if (!base) {
+      resolve(`no writable temp folder has a path short enough for a Unix socket (${SOCKET_PATH_MAX} bytes)`);
+      return;
+    }
+    const dir = fs.mkdtempSync(path.join(base, BUS_FOLDER));
+    const server = net.createServer();
+    const done = (reason) => {
+      fs.rmSync(dir, { recursive: true, force: true });
+      resolve(reason);
+    };
+    server.once("error", (error) => done(`this sandbox refuses to listen on a Unix socket (${error.code || error.message})`));
+    server.listen(path.join(dir, BUS_SOCKET), () => server.close(() => done(null)));
+  });
+  return socketCheck;
+}
+
+/** Why a test can't have a private bus here, or null when it can. */
+async function fakeBusSkipReason() {
+  if (!dbusDaemonInstalled()) return "dbus-daemon is not installed";
+  return unixSocketRefusal();
+}
+
+/**
+ * Starts a private bus in a new folder under ``base``. Returns { socketPath, stop }.
+ * Call fakeBusSkipReason first: it says why a bus can't start here.
+ */
+async function startBus({ base = busFolderBase() } = {}) {
+  if (!base) throw new Error(`No writable temp folder has a path short enough for a Unix socket (${SOCKET_PATH_MAX} bytes)`);
+  const dir = fs.mkdtempSync(path.join(base, BUS_FOLDER));
+  const socketPath = path.join(dir, BUS_SOCKET);
   const daemon = spawn("dbus-daemon", [
     `--config-file=${path.join(__dirname, "test-session-bus.conf")}`,
     `--address=unix:path=${socketPath}`,
     "--nofork",
     "--print-address",
   ], { stdio: ["ignore", "pipe", "inherit"] });
-  await new Promise((resolve, reject) => {
-    daemon.stdout.once("data", resolve);
-    daemon.once("exit", (code) => reject(new Error(`dbus-daemon exited with ${code}`)));
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      daemon.stdout.once("data", resolve);
+      daemon.once("error", reject);
+      daemon.once("exit", (code, signal) => reject(new Error(`dbus-daemon exited with ${code ?? signal} before giving its address`)));
+    });
+  } catch (error) {
+    // Nothing will call stop() for a bus that never started, so its folder goes now.
+    daemon.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   return {
     socketPath,
     stop() {
@@ -263,4 +337,4 @@ async function startFakeKde(socketPath, options = {}) {
   };
 }
 
-module.exports = { dbusDaemonInstalled, startBus, startFakeKde, startFakePortal };
+module.exports = { fakeBusSkipReason, startBus, startFakeKde, startFakePortal, unixSocketRefusal };

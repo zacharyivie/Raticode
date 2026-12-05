@@ -1,7 +1,7 @@
 """Source control status on a paired phone, read-only.
 
 The phone sees the Git state of the desktop projects its catalog names (open,
-shared projects), the same scope as workflows and swarms. It names a project by
+shared projects), the same scope as workflows. It names a project by
 its catalog ID and never sends a path. Nothing here changes a repository: no
 fetch, pull, push, commit, stage or branch switch. Only Git's read commands run,
 with file system monitors off and optional locks skipped, as the desktop's own
@@ -24,17 +24,9 @@ from pathlib import Path
 from typing import Any
 
 from gofer.devices.desktop_control import Refused
+from gofer.utils.git_worktrees import parse_worktree_list
 from gofer.utils.process import run_repository_git
 
-READS = frozenset(
-    {
-        "source_control.list",
-        "source_control.read",
-        "source_control.history",
-        "source_control.commit",
-        "source_control.diff",
-    }
-)
 PROJECT_LIMIT = 24
 FILE_LIMIT = 200
 COMMIT_LIMIT = 15
@@ -84,7 +76,7 @@ def _environment() -> dict[str, str]:
     return env
 
 
-def git(root: str, *args: str, codes: tuple[int, ...] = (0,)) -> str:
+def git(root: str, *args: str, codes: tuple[int, ...] = (0,), input: str | None = None) -> str:
     """Run one read-only Git command in ``root`` and return its output."""
     try:
         # Status runs clean filters on changed files; the repository's own filter
@@ -93,6 +85,7 @@ def git(root: str, *args: str, codes: tuple[int, ...] = (0,)) -> str:
             root,
             *args,
             timeout=TIMEOUT,
+            input=None if input is None else input.encode(),
             env=_environment(),
             text=False,
             config=("core.quotepath=false",),
@@ -257,33 +250,17 @@ def _worktrees(root: str, top: str) -> tuple[list[dict[str, Any]], int]:
         out = git(root, "worktree", "list", "--porcelain", "-z")
     except GitError:
         return [], 0
-    trees: list[dict[str, Any]] = []
-    current: dict[str, Any] = {}
-    for field in [*out.split("\0"), ""]:
-        if not field:
-            if current.get("path"):
-                trees.append(current)
-            current = {}
-            continue
-        key, _, value = field.partition(" ")
-        if key == "worktree":
-            current = {"path": value}
-        elif key == "branch":
-            current["branch"] = value.removeprefix("refs/heads/")
-        elif key == "detached":
-            current["detached"] = True
-        elif key in {"locked", "prunable"}:
-            current[key] = True
+    trees = parse_worktree_list(out)
     top_real = os.path.realpath(top)
     shown = []
     for tree in trees[:WORKTREE_LIMIT]:
-        path = tree["path"]
+        path = tree.path
         entry: dict[str, Any] = {
             "name": _text(_worktree_name(path, top), 160),
-            "branch": _text(tree.get("branch"), 200),
-            "detached": bool(tree.get("detached")),
+            "branch": _text(tree.branch, 200),
+            "detached": tree.detached,
             "current": os.path.realpath(path) == top_real,
-            "locked": bool(tree.get("locked")),
+            "locked": tree.locked,
             "missing": not os.path.isdir(path),
             "changes": None,
         }
@@ -318,24 +295,53 @@ def _quiet(root: str, *args: str) -> str:
         return ""
 
 
+def _peeled(root: str, names: list[str]) -> list[str]:
+    """For each object name, the object it peels to, or "" when the repository lacks it.
+
+    One ``cat-file --batch-check`` answers all of them, and never fails on a missing one.
+    """
+    asked = [name if re.fullmatch(r"[0-9a-f]{40,64}", name) else "" for name in names]
+    query = [name for name in asked if name]
+    if not query:
+        return ["" for _ in asked]
+    try:
+        out = git(root, "cat-file", "--batch-check", input="".join(f"{n}^{{}}\n" for n in query))
+    except GitError:
+        return ["" for _ in asked]
+    answers = []
+    for line in out.split("\n")[: len(query)]:
+        found = re.fullmatch(r"([0-9a-f]{40,64}) \S+ \d+", line)
+        answers.append(found.group(1) if found else "")
+    answers += [""] * (len(query) - len(answers))
+    replies = iter(answers)
+    return [next(replies) if name else "" for name in asked]
+
+
 def _refs(root: str) -> list[dict[str, Any]]:
-    """Branches, remote branches and tags, as the desktop's history filter lists them."""
+    """Branches, remote branches and tags, as the desktop's history filter lists them.
+
+    A worker's turn keeps its new commits in an objects folder of its own until it ends,
+    so a branch can point at a commit this repository doesn't have yet. The listing reads
+    no objects, and each ref says whether its commit is ``available``.
+    """
     head_ref = _quiet(root, "symbolic-ref", "-q", "HEAD").strip()
     out = _quiet(
         root,
         "for-each-ref",
-        "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(symref)"
-        "%09%(upstream:short)%09%(upstream:track)",
+        "--format=%(refname)%09%(objectname)%09%(symref)%09%(upstream:short)%09%(upstream:track)",
         "refs/heads",
         "refs/remotes",
         "refs/tags",
     )
-    refs = []
+    listed = []
     for line in _lines(out):
-        parts = (line.split("\t") + [""] * 6)[:6]
-        ident, obj, peeled, symbolic, upstream, track = parts
-        if symbolic:
-            continue
+        parts = (line.split("\t") + [""] * 5)[:5]
+        if not parts[2]:
+            listed.append(parts)
+    listed = listed[:REF_LIMIT]
+    peeled = _peeled(root, [parts[1] for parts in listed])
+    refs = []
+    for (ident, _obj, _symbolic, upstream, track), commit in zip(listed, peeled, strict=True):
         kind = (
             "local"
             if ident.startswith("refs/heads/")
@@ -343,22 +349,24 @@ def _refs(root: str) -> list[dict[str, Any]]:
             if ident.startswith("refs/remotes/")
             else "tag"
         )
-        ahead = re.search(r"ahead (\d+)", track)
-        behind = re.search(r"behind (\d+)", track)
+        ahead = re.search(r"ahead (\d+)", track) if commit else None
+        behind = re.search(r"behind (\d+)", track) if commit else None
         refs.append(
             {
                 "id": _text(ident, 300),
                 "name": _text(re.sub(r"^refs/(heads|remotes|tags)/", "", ident), 250),
-                "hash": (peeled or obj)[:40],
+                "hash": commit[:40],
                 "type": kind,
                 "current": ident == head_ref,
                 "upstream": _text(upstream, 250),
-                "upstream_gone": "[gone]" in track,
+                # Git calls an upstream it can't compare against gone.
+                "upstream_gone": bool(commit) and "[gone]" in track,
                 "ahead": int(ahead.group(1)) if ahead else 0,
                 "behind": int(behind.group(1)) if behind else 0,
+                "available": bool(commit),
             }
         )
-    return refs[:REF_LIMIT]
+    return refs
 
 
 def parse_history(output: str) -> list[dict[str, Any]]:
@@ -401,31 +409,53 @@ def parse_history(output: str) -> list[dict[str, Any]]:
 
 
 def history(root: str, refs: Any = None, limit: Any = None) -> dict[str, Any]:
-    """Commits for the branch graph: newest first in topological order, with parents."""
-    available = _refs(root)
+    """Commits for the branch graph: newest first in topological order, with parents.
+
+    Branches and tags whose commit isn't in the repository yet come back as
+    ``unavailable``, and the graph shows the rest.
+    """
+    listed = _refs(root)
+    available = [
+        {key: value for key, value in ref.items() if key != "available"}
+        for ref in listed
+        if ref["available"]
+    ]
+    unavailable = [
+        {"id": ref["id"], "name": ref["name"], "type": ref["type"]}
+        for ref in listed
+        if not ref["available"]
+    ]
+    missing = {ref["id"] for ref in unavailable}
     head = _quiet(root, "rev-parse", "--verify", "-q", "HEAD").strip()
-    categories = {"local": "--branches", "remote": "--remotes", "tag": "--tags"}
+    head = head if head and _peeled(root, [head])[0] else ""
+    categories = ("local", "remote", "tag")
     if refs is None:
-        revisions = ["--branches", "--remotes", "--tags", *(["HEAD"] if head else [])]
+        selected: list[Any] = ["HEAD", *categories]
     else:
         if not isinstance(refs, list) or len(refs) > 50:
             raise Refused("invalid", NO_REFS)
         known = {ref["id"] for ref in available}
-        revisions = []
-        for ref in dict.fromkeys(refs):
-            if ref == "HEAD":
-                revisions += ["HEAD"] if head else []
-            elif ref in categories:
-                if any(item["type"] == ref for item in available):
-                    revisions.append(categories[ref])
-            elif isinstance(ref, str) and ref in known:
-                revisions.append(ref)
-            else:
+        for ref in refs:
+            if not isinstance(ref, str) or not (
+                ref == "HEAD" or ref in categories or ref in known or ref in missing
+            ):
                 raise Refused("invalid", NO_REFS)
+        selected = list(refs)
+    # Refs by name, not --branches/--remotes/--tags, which would also walk the missing ones.
+    revisions: list[str] = []
+    for ref in selected:
+        if ref == "HEAD":
+            revisions += ["HEAD"] if head else []
+        elif ref in categories:
+            revisions += [item["id"] for item in available if item["type"] == ref]
+        elif ref not in missing:
+            revisions.append(ref)
+    revisions = list(dict.fromkeys(revisions))
     count = limit if type(limit) is int else HISTORY_STEP
     count = max(HISTORY_STEP, min(HISTORY_LIMIT, count))
-    if not revisions or (not head and not available):
-        return {"refs": available, "head": head, "commits": [], "has_more": False}
+    empty = {"refs": available, "unavailable": unavailable, "head": head}
+    if not revisions:
+        return {**empty, "commits": [], "has_more": False}
     output = git(
         root,
         "log",
@@ -436,8 +466,9 @@ def history(root: str, refs: Any = None, limit: Any = None) -> dict[str, Any]:
         "--diff-merges=first-parent",
         "--no-color",
         "--pretty=format:%x00%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%B%x1f%D%x1f%P",
-        *revisions,
+        "--stdin",
         "--",
+        input="".join(f"{revision}\n" for revision in revisions),
     )
     commits = parse_history(output)
     labels: dict[str, list[str]] = {}
@@ -447,7 +478,7 @@ def history(root: str, refs: Any = None, limit: Any = None) -> dict[str, Any]:
         {**commit, "labels": labels.get(commit["hash"], []), "is_head": commit["hash"] == head}
         for commit in commits[:count]
     ]
-    return {"refs": available, "head": head, "commits": shown, "has_more": len(commits) > count}
+    return {**empty, "commits": shown, "has_more": len(commits) > count}
 
 
 def _commit_id(root: str, value: Any) -> str:

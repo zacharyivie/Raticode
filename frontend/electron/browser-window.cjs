@@ -4,65 +4,19 @@
 // studio page. This module decides whether that window may open, where it goes,
 // remembers its place, keeps it on a screen that exists, and makes sure closing
 // it gives the tabs back to Raticode's window before it goes.
-const fs = require("node:fs");
 const path = require("node:path");
+const { createWindowPlaceStore, placeOnScreen: placeWindow } = require("./window-place.cjs");
 
 const FRAME_NAME = "raticode-browser-window";
 const STORE_FILE = "browser-window.json";
 const DEFAULT_SIZE = { width: 1200, height: 860 };
 const MIN_SIZE = { width: 560, height: 420 };
-// Enough of the window on a screen to grab its title bar.
-const MIN_VISIBLE = 80;
-const SAVE_DELAY_MS = 400;
 const CLOSE_TIMEOUT_MS = 8000;
-
-function whole(value) {
-  return Number.isFinite(value) ? Math.round(value) : NaN;
-}
-
-function overlap(a, b) {
-  const width = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-  const height = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
-  return width > 0 && height > 0 ? { width, height } : null;
-}
 
 // Where the window opens: its saved place when that is still on a screen, or
 // centred on the screen Raticode's window is on.
 function placeOnScreen(saved, displays = [], fallback = null) {
-  const areas = displays.map((display) => display?.workArea).filter((area) => area && area.width > 0 && area.height > 0);
-  const home = fallback?.workArea || areas[0] || { x: 0, y: 0, width: 1280, height: 800 };
-  const size = {
-    width: whole(saved?.width),
-    height: whole(saved?.height),
-  };
-  const widthOk = size.width >= MIN_SIZE.width;
-  const heightOk = size.height >= MIN_SIZE.height;
-  const x = whole(saved?.x);
-  const y = whole(saved?.y);
-  if (widthOk && heightOk && Number.isFinite(x) && Number.isFinite(y)) {
-    const rect = { x, y, width: size.width, height: size.height };
-    // The top strip, where the title bar is, has to be reachable.
-    const titleBar = { x, y, width: size.width, height: Math.min(size.height, 40) };
-    const area = areas.find((candidate) => {
-      const shared = overlap(titleBar, candidate);
-      return shared && shared.width >= MIN_VISIBLE;
-    });
-    if (area) {
-      return {
-        ...rect,
-        width: Math.min(rect.width, Math.max(MIN_SIZE.width, area.width)),
-        height: Math.min(rect.height, Math.max(MIN_SIZE.height, area.height)),
-      };
-    }
-  }
-  const width = Math.max(MIN_SIZE.width, Math.min(widthOk ? size.width : DEFAULT_SIZE.width, home.width));
-  const height = Math.max(MIN_SIZE.height, Math.min(heightOk ? size.height : DEFAULT_SIZE.height, home.height));
-  return {
-    x: Math.round(home.x + (home.width - width) / 2),
-    y: Math.round(home.y + (home.height - height) / 2),
-    width,
-    height,
-  };
+  return placeWindow(saved, displays, fallback, { minSize: MIN_SIZE, defaultSize: DEFAULT_SIZE });
 }
 
 function createBrowserWindowManager({
@@ -76,41 +30,13 @@ function createBrowserWindowManager({
   log = () => {},
   closeTimeoutMs = CLOSE_TIMEOUT_MS,
 }) {
-  const storePath = path.join(dataDir, STORE_FILE);
+  const place = createWindowPlaceStore(path.join(dataDir, STORE_FILE), { what: "browser window", log });
   let window = null;
   let closing = false;
-  let saveTimer = null;
   let closeTimer = null;
 
-  function readSaved() {
-    try {
-      const saved = JSON.parse(fs.readFileSync(storePath, "utf8"));
-      return saved && typeof saved === "object" ? saved : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function save() {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    if (!window || window.isDestroyed()) return;
-    // A maximized or full-screen window remembers the size it goes back to.
-    const bounds = typeof window.getNormalBounds === "function" ? window.getNormalBounds() : window.getBounds();
-    const record = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized: window.isMaximized?.() === true };
-    try {
-      fs.mkdirSync(path.dirname(storePath), { recursive: true });
-      fs.writeFileSync(storePath, JSON.stringify(record), { mode: 0o600 });
-    } catch (error) {
-      log("warn", `Could not remember the browser window's place: ${error.message}`);
-    }
-  }
-
-  function saveSoon() {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, SAVE_DELAY_MS);
-    saveTimer.unref?.();
-  }
+  const readSaved = place.read;
+  const save = () => place.save(window);
 
   function mainDisplay() {
     const main = getMainWindow();
@@ -158,7 +84,8 @@ function createBrowserWindowManager({
         minHeight: MIN_SIZE.height,
         title: "Raticode browser",
         ...(icon ? { icon } : {}),
-        backgroundColor,
+        // A function gives the current theme's colour each time the window opens.
+        backgroundColor: typeof backgroundColor === "function" ? backgroundColor() : backgroundColor,
         autoHideMenuBar: true,
         show: true,
         webPreferences: {
@@ -191,10 +118,7 @@ function createBrowserWindowManager({
     contents.on("will-attach-webview", (event) => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
     if (readSaved()?.maximized) child.maximize?.();
-    child.on("move", saveSoon);
-    child.on("resize", saveSoon);
-    child.on("maximize", saveSoon);
-    child.on("unmaximize", saveSoon);
+    place.track(child);
     child.on("close", (event) => {
       if (closing) return;
       // The studio first takes the tabs back, then asks for the window to close.

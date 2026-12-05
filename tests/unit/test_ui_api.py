@@ -1041,6 +1041,60 @@ def test_rattish_resume_refuses_node_options_and_missing_runs_without_running(
     assert list_workflow_run_logs_payload(workflow_id, app_data)["runs"] == []
 
 
+def test_foreground_run_refusal_is_a_run_error_and_leaves_no_active_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.rattish.run_service import RattishResumeRefused
+
+    app_data, workflow_id = _registered_rattish(
+        tmp_path,
+        "Rattish: 1\n\nWorkflow:\n  name: Audit\n\nNode first:\n"
+        "  type: bash-command\n  command: printf ok\n",
+    )
+    monkeypatch.setattr(api_module, "_active_rattish_runs", {})
+    seen: list[tuple[str, str, str]] = []
+
+    async def refuse(*_args: Any, run_id: str, **_kwargs: Any) -> Any:
+        seen.extend(key for key in api_module._active_rattish_runs if key[-1] == run_id)
+        raise RattishResumeRefused("This run is already being resumed.")
+
+    monkeypatch.setattr(api_module, "run_rattish_file", refuse)
+
+    with pytest.raises(WorkflowRunError, match="already being resumed"):
+        anyio.run(lambda: run_workflow_payload(workflow_id, app_data))
+
+    assert len(seen) == 1
+    assert seen[0] not in api_module._active_rattish_runs
+    assert api_module._active_rattish_runs == {}
+
+
+def test_background_start_is_refused_with_32_active_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    app_data, workflow_id = _registered_rattish(
+        tmp_path,
+        "Rattish: 1\n\nWorkflow:\n  name: Audit\n\nNode first:\n"
+        "  type: bash-command\n  command: printf ok\n",
+    )
+    busy = {("base", "flow", f"run-{index}"): threading.Event() for index in range(32)}
+    monkeypatch.setattr(api_module, "_active_rattish_runs", dict(busy))
+    started: list[str] = []
+
+    async def record(*_args: Any, run_id: str, **_kwargs: Any) -> Any:
+        started.append(run_id)
+        raise AssertionError("a refused start must not run")
+
+    monkeypatch.setattr(api_module, "run_rattish_file", record)
+
+    with pytest.raises(WorkflowRunError, match="Too many active workflow runs"):
+        anyio.run(lambda: run_workflow_payload(workflow_id, app_data, background=True))
+
+    assert started == []
+    assert api_module._active_rattish_runs == busy
+
+
 def test_rattish_sync_run_uses_cli_run_ids_and_omits_duplicate_log_text(tmp_path: Path) -> None:
     app_data, workflow_id = _registered_rattish(
         tmp_path,

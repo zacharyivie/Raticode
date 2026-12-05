@@ -87,7 +87,7 @@ async function main() {
         const tag = `${theme}-${width}-${scene}`;
         if (scene === "search") { await evaluate(`__sb.updateSearch({ text: '"event journal" OR snapshot', filters: { ...__sb.getState().views['brain-research']?.search?.filters, tags: ['architecture'] } })`); await shot(tag); }
         if (scene === "reader") { await evaluate("__sb.updateSearch({ text: 'citation' }); __sb.openDocument('doc-citation-ux', { blockId: 'cux-2', preview: false }); __sb.openDocument('doc-w3c')"); await shot(tag); }
-        if (scene === "filters") { await evaluate("__sb.updateSearch({ text: 'search published:2009..2026 colour:red' })"); await clickText("More filters filter"); await shot(tag); }
+        if (scene === "filters") { await evaluate("__sb.updateSearch({ text: 'search published:2009..2026 tpye:red' })"); await clickText("More filters filter"); await shot(tag); }
         if (scene === "details") { await evaluate("__sb.openDocument('doc-index-review', { preview: false })"); await clickText("Details"); await shot(tag); }
         if (scene === "original") { await evaluate("__sb.openDocument('doc-second-brain-report', { preview: false })"); await clickText("Original"); await shot(tag); }
         if (scene === "collection") { await evaluate("__sb.navigate('collections', { collectionId: 'col-launch', collectionTab: 'evidence' })"); await shot(tag); }

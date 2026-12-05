@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
 
 from gofer.core.agent import AgentResult
+from gofer.core.credential_mask import WriteLimit
 from gofer.core.prompt_envelope import AgentResources
 from gofer.core.provider_capabilities import ProviderId, resolve_provider_executable
 from gofer.core.provider_permissions import provider_permission_args
@@ -26,6 +27,7 @@ from gofer.subscriptions.acp_config import (
 from gofer.subscriptions.acp_session import initialize_session, prompt_session, wait_grok_mcp
 from gofer.subscriptions.acp_transport import AcpTransportError, RequestHandler, open_acp_transport
 from gofer.subscriptions.base import Subscription
+from gofer.subscriptions.event_stream import collect_stream, final_text, stream_result
 from gofer.subscriptions.grok_identity import grok_build_version
 from gofer.subscriptions.usage import normalize_usage, track_invocation
 
@@ -67,12 +69,15 @@ async def stream_acp(
     cancel_event: threading.Event | None = None,
     timeout: float | None = None,
     max_output_bytes: int | None = None,
-    trusted_swarm_url: str | None = None,
     second_brain_cli_path: Path | None = None,
     image_paths: list[Path] | None = None,
     session_id: str | None = None,
     session_dir: Path | None = None,
+    hidden: Iterable[Path] = (),
+    write_limit: WriteLimit | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
+    # hidden: folders covered like the credential folders, such as private Second Brains.
+    # write_limit: an unattended turn's writable folders (credential_mask.WriteLimit).
     require_acp_permissions(provider, permission_mode)
     command = acp_command(provider, executable)
     if provider == "grok":
@@ -83,7 +88,6 @@ async def stream_acp(
         provider,
         cwd,
         resources or AgentResources(),
-        trusted_swarm_url=trusted_swarm_url,
         second_brain_cli_path=second_brain_cli_path,
         session_dir=session_dir,
     ) as config:
@@ -104,6 +108,8 @@ async def stream_acp(
             timeout=timeout,
             max_output_bytes=max_output_bytes,
             request_handler=handle_permission,
+            hidden=hidden,
+            write_limit=write_limit,
         ) as rpc:
             selected_effort = effort if effort != "cli-default" else None
             if selected_effort and provider != "grok":
@@ -228,8 +234,6 @@ class AcpSubscription(Subscription):
     ) -> AgentResult:
         started = time.monotonic()
         command = self._build_command(prompt, tools, mcp_servers, extra_paths, provider_settings)
-        final: dict[str, Any] = {"error": "Provider ended without a result", "exitCode": 1}
-        thoughts: list[str] = []
         source = stream_acp(
             self.provider,
             prompt,
@@ -243,31 +247,11 @@ class AcpSubscription(Subscription):
             cancel_event=cancel_event,
             max_output_bytes=max_output_bytes,
         )
-        try:
-            async for event in source:
-                if event["type"] == "thought":
-                    thoughts.append(event["text"])
-                    if on_thought:
-                        on_thought(event["text"])
-                else:
-                    final = event
-        except (ValueError, OSError, AcpTransportError) as exc:
-            final = {"error": str(exc), "exitCode": 1}
-        finally:
-            await source.aclose()
-        text = (
-            (final.get("message") or {}).get("body")
-            or "".join(thoughts)
-            or final.get("error")
-            or ""
+        # A broken connection is a failed result, and a final event without a body
+        # answers with the thoughts streamed before it.
+        final, thoughts = await collect_stream(
+            source, on_thought, errors=(ValueError, OSError, AcpTransportError)
         )
-        return AgentResult(
-            agent_id="",
-            success=not final.get("error"),
-            output=text,
-            message=text,
-            exit_code=final["exitCode"],
-            duration_seconds=time.monotonic() - started,
-            thoughts=thoughts,
-            usage_metadata=final.get("usage", {}),
-        )
+        if final is None:
+            final = {"error": "Provider ended without a result", "exitCode": 1}
+        return stream_result(final, thoughts, started, text=final_text(final, thoughts))

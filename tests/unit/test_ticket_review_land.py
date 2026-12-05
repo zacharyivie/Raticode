@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from gofer.ui.organization_store import OrganizationConflict
 from gofer.ui.rem_kanban import KanbanRefused, get_ticket, put_ticket
-from tests.helpers.organizations import act
-from tests.unit.test_organization_plans import _repo, company, read, settle, start
+from tests.helpers.git import git
 from tests.unit.test_rem_kanban import add
 from tests.unit.test_rem_kanban import board as board
 
@@ -20,21 +17,13 @@ ENV = {
     "GIT_AUTHOR_EMAIL": "t@x",
     "GIT_COMMITTER_NAME": "t",
     "GIT_COMMITTER_EMAIL": "t@x",
-    "PATH": "/usr/bin:/bin",
 }
 
 
 @pytest.fixture(autouse=True)
 def identity(monkeypatch: pytest.MonkeyPatch) -> None:
     for key, value in ENV.items():
-        if key.startswith("GIT_"):
-            monkeypatch.setenv(key, value)
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, env=ENV, capture_output=True, text=True
-    ).stdout.strip()
+        monkeypatch.setenv(key, value)
 
 
 def commit(cwd: Path, name: str, text: str, message: str) -> str:
@@ -42,82 +31,6 @@ def commit(cwd: Path, name: str, text: str, message: str) -> str:
     git(cwd, "add", "-A")
     git(cwd, "commit", "-qm", message)
     return git(cwd, "rev-parse", "HEAD")
-
-
-# Organizations -----------------------------------------------------------------------------
-
-
-def test_only_the_user_lands_an_organization_ticket_after_a_clean_check(tmp_path: Path) -> None:
-    root = _repo(tmp_path / "project")
-    holder: dict[str, Any] = {}
-
-    async def employee(**options: Any) -> Any:
-        work = Path(options["working_dir"])
-        commit(work, "board.js", "export const columns = 5;\n", "Board")
-        yield {"type": "final", "message": {"body": "Done."}}
-
-    manager = start(tmp_path, employee)
-    holder["manager"] = manager
-    org = company(manager, root)
-    task = act(manager, org, "task_create", title="Drag cards", assignee="builder")
-    act(manager, org, "control", state="running")
-    manager.dispatch()
-    settle(manager)
-    act(manager, org, "control", state="paused")
-
-    def current() -> dict[str, Any]:
-        return next(t for t in read(manager, org)["runtime"]["tasks"] if t["id"] == task["id"])
-
-    assert current()["status"] == "in_review"
-    patch = act(manager, org, "ticket_patch", taskId=task["id"])
-    assert patch["baseBranch"] == "main" and patch["baseBranchGuessed"] is False
-    assert [(f["path"], f["original"], f["modified"]) for f in patch["files"]] == [
-        ("board.js", "", "export const columns = 5;\n")
-    ]
-    assert patch["merge"] == {"state": "fast_forward", "conflicts": []}
-
-    params = {
-        "taskId": task["id"],
-        "expectedRevision": current()["revision"],
-        "patchRevision": patch["revision"],
-    }
-    # Rem, its consented requests and workers can't land; only the user's own click can.
-    for actor in ("Rem", "Rem:kanban"):
-        with pytest.raises(ValueError, match="Only you"):
-            act(manager, org, "land", actor, **params)
-    with pytest.raises(ValueError, match="Only you"):
-        manager.call(
-            org["projectRoot"],
-            "Rem",
-            {"organizationId": org["id"], "action": "land", "params": params},
-            consented=True,
-        )
-    with pytest.raises(OrganizationConflict, match="moved"):
-        act(manager, org, "land", **{**params, "patchRevision": "stale"})
-
-    # A competing change on main: nothing lands, the conflict is named.
-    commit(root, "board.js", "export const columns = 3;\n", "Competing")
-    conflicted = act(manager, org, "land", **params)
-    assert conflicted["conflict"] is True and conflicted["conflicts"] == ["board.js"]
-    assert current()["status"] == "in_review"
-    assert (root / "board.js").read_text() == "export const columns = 3;\n"
-
-    git(root, "reset", "-q", "--hard", "HEAD~1")
-    landed = act(manager, org, "land", **params, body="Looks right")
-    assert landed["landed"] is True and landed["how"] == "fast_forward"
-    assert git(root, "rev-parse", "main") == landed["commit"] == patch["tip"]
-    assert (root / "board.js").read_text() == "export const columns = 5;\n"
-    done = current()
-    assert done["status"] == "done" and done["landed"]["baseBranch"] == "main"
-    bodies = [c["body"] for c in done["comments"] if c.get("kind") != "status"]
-    assert "Looks right" in bodies
-    assert f"Landed {patch['branch']} in main (fast-forwarded" in bodies[-1]
-
-    # Removing the finished worktree no longer tells the user to merge it by hand.
-    manager.release_worktrees(read(manager, org))
-    last = [c["body"] for c in current()["comments"] if c.get("kind") != "status"][-1]
-    assert "already in main" in last
-    manager.close()
 
 
 # Rem's board ---------------------------------------------------------------------------------

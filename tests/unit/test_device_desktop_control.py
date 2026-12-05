@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,13 +22,10 @@ from gofer.devices import desktop_control as module
 from gofer.devices import wake
 from gofer.devices.control import DeviceControl
 from gofer.devices.registry import PairingError
-from gofer.devices.remote_control import swarm_wire_id
-from gofer.ui.organizations import OrganizationManager
 from gofer.ui.rem_kanban import add_report, new_ticket, put_ticket, read_tickets
 from tests.unit.test_device_application import TestSecrets, event
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_parity import parity
-from tests.unit.test_device_remote_control import Swarms
 from tests.unit.test_rem_home import home as home
 
 
@@ -86,6 +84,10 @@ class RemStore:
             "messages": shown,
             "earlier": len(self.messages) - len(shown),
         }
+
+    def reply_extras(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Groups of replies are the real store's (test_rem_chat_replies); none here.
+        return []
 
     def find_message(self, identity: str, *, waiting: bool = False) -> dict[str, Any] | None:
         return next((m for m in self.messages if m.get("id") == identity), None)
@@ -226,7 +228,7 @@ def test_desktop_control_is_off_until_the_user_allows_it(phone):
             payload={"after_sequence": None, "limit": 10, "include_connection": True},
         ),
     )[-1]["payload"]["connection"]
-    # Full desktop control includes approvals and swarm controls.
+    # Full desktop control includes approvals.
     assert connection["desktop_control"] and connection["remote_control"]
     assert send("desktop.read", "rem.home")["ok"]
     # Turning thread sync off also turns desktop control off.
@@ -442,178 +444,42 @@ def test_a_repeated_action_event_runs_once(phone):
     ]
 
 
-def test_organizations_use_the_desktop_manager(phone, tmp_path):
-    app, peer, context, send = phone
+@pytest.mark.parametrize(
+    ("kind", "op", "params"),
+    [
+        ("desktop.read", "organizations.list", {}),
+        ("desktop.read", "organizations.read", {"organization_id": "engineering"}),
+        ("desktop.action", "organizations.control", {"organization_id": "a1", "state": "paused"}),
+        (
+            "desktop.action",
+            "organizations.worker",
+            {"organization_id": "a1", "employee_id": "lead", "paused": True},
+        ),
+        ("desktop.action", "computers.place", {"consumer": "org:a1", "strategy": "balanced"}),
+        (
+            "desktop.action",
+            "computers.run_there",
+            {"organization_id": "a1", "task_id": "t1", "computer_id": "c1"},
+        ),
+        (
+            "desktop.action",
+            "kanban.ticket",
+            {"action": "create", "scope": "organization", "organization_id": "a1", "title": "x"},
+        ),
+        ("desktop.read", "kanban.timeline", {"ticket_id": "t1", "scope": "organization"}),
+    ],
+)
+def test_an_older_phones_organizations_requests_say_organizations_was_removed(
+    phone, kind, op, params
+):
+    # Organizations was removed. A phone on an older release can still ask for it; it
+    # hears why in words, and the session goes on.
+    app, peer, _, send = phone
     app.desktop.enable(peer, True)
-
-    async def stream(**_: Any) -> Any:
-        if False:
-            yield {}
-
-    manager = OrganizationManager(tmp_path / "orgs", stream=stream, start_runtime=False)
-    root = context["projects"][0]["root"]
-    try:
-        app.desktop.organizations = manager
-        org = manager.call(
-            root,
-            "user",
-            {
-                "action": "create",
-                "params": {
-                    "config": {
-                        "name": "Eng",
-                        "projectRoots": [root],
-                        "employees": [{"id": "lead", "name": "Lead", "title": "CTO"}],
-                    }
-                },
-            },
-        )
-        listed = send("desktop.read", "organizations.list")["value"]["organizations"]
-        assert listed[0]["projects"] == ["Notes"] and root not in json.dumps(listed)
-        assert (listed[0]["needs_you"], listed[0]["archived"]) == (0, False)
-        oid = org["id"]
-        created = send(
-            "desktop.action",
-            "organizations.task",
-            {"organization_id": oid, "action": "create", "title": "Ship", "assignee": "lead"},
-        )["value"]
-        task = created["tasks"][0]
-        assert task["assignee"] == "Lead" and task["status"] == "todo"
-        commented = send(
-            "desktop.action",
-            "organizations.task",
-            {
-                "organization_id": oid,
-                "action": "comment",
-                "task_id": task["task_id"],
-                "body": "Looks good",
-            },
-        )["value"]
-        assert commented["tasks"][0]["comments"][-1]["body"] == "Looks good"
-        stale = send(
-            "desktop.action",
-            "organizations.task",
-            {
-                "organization_id": oid,
-                "action": "cancel",
-                "task_id": task["task_id"],
-                "expected_revision": 1,
-            },
-        )
-        assert stale["code"] == "conflict"
-        cancelled = send(
-            "desktop.action",
-            "organizations.task",
-            {
-                "organization_id": oid,
-                "action": "cancel",
-                "task_id": task["task_id"],
-                "expected_revision": 2,
-            },
-        )["value"]
-        assert cancelled["tasks"][0]["status"] == "cancelled"
-        paused = send(
-            "desktop.action", "organizations.control", {"organization_id": oid, "state": "paused"}
-        )["value"]
-        assert paused["state"] == "paused"
-        assert paused["pause_reason"] == "Paused by you"
-        assert paused["usage"]["runs"] == 0 and paused["pending_requests"] == 0
-        # A phone with Use Raticode from this phone on is the user (phone_guard.py).
-        current = manager.store.get("", oid)
-        manager.call(
-            "",
-            "user",
-            {
-                "action": "configure",
-                "organizationId": oid,
-                "params": {
-                    "config": {
-                        **current["config"],
-                        "employees": [
-                            {
-                                **current["config"]["employees"][0],
-                                "permissionMode": "danger-full-access",
-                            }
-                        ],
-                    },
-                    "expectedRevision": current["revision"],
-                    "reason": "Full access",
-                },
-            },
-        )
-        # The phone is the user: it starts an organization with full-access workers too.
-        started = send(
-            "desktop.action", "organizations.control", {"organization_id": oid, "state": "running"}
-        )
-        assert started["ok"], started
-        assert manager.store.get("", oid)["runtime"]["state"] == "running"
-        send("desktop.action", "organizations.control", {"organization_id": oid, "state": "paused"})
-        # Configuration, imports and secrets are not phone operations.
-        assert (
-            send(
-                "desktop.action",
-                "organizations.task",
-                {"organization_id": oid, "action": "configure"},
-            )["code"]
-            == "invalid"
-        )
-        manager.enabled = False
-        assert send("desktop.read", "organizations.list")["code"] == "unavailable"
-    finally:
-        manager.close()
-
-
-def test_organization_read_says_why_the_next_worker_waits_for_a_computer(phone, tmp_path):
-    app, peer, context, send = phone
-    app.desktop.enable(peer, True)
-
-    async def stream(**_: Any) -> Any:
-        if False:
-            yield {}
-
-    manager = OrganizationManager(tmp_path / "orgs", stream=stream, start_runtime=False)
-    root = context["projects"][0]["root"]
-    try:
-        app.desktop.organizations = manager
-        org = manager.call(
-            root,
-            "user",
-            {"action": "create", "params": {"config": {"name": "Eng", "projectRoots": [root]}}},
-        )
-        reason = "Waiting for a free worker: Workstation is full (2 of 2 running)"
-
-        def waiting(state: str) -> Any:
-            def change(current: dict[str, Any]) -> dict[str, Any]:
-                current["runtime"].update(state=state, placementWait=reason)
-                return {"probe": True}
-
-            return change
-
-        manager.store.mutate("", org["id"], "test", "probe", waiting("running"))
-        read = send("desktop.read", "organizations.read", {"organization_id": org["id"]})
-        assert read["value"]["placement_wait"] == reason
-        # A paused organization starts nothing, so it isn't waiting for a computer.
-        manager.store.mutate("", org["id"], "test", "probe", waiting("paused"))
-        read = send("desktop.read", "organizations.read", {"organization_id": org["id"]})
-        assert read["value"]["placement_wait"] == ""
-    finally:
-        manager.close()
-
-
-def test_swarms_start_in_shared_projects_only(phone):
-    app, peer, context, send = phone
-    root = context["projects"][0]["root"]
-    swarms = Swarms(root)
-    swarms.start = lambda r, i, task, **kw: swarms.calls.append(("start", (r, i, task)))
-    app.remote.swarms = swarms
-    app.desktop.enable(peer, True)
-    wire = swarm_wire_id(root, "swarm1")
-    assert send("desktop.action", "swarms.start", {"swarm_id": wire, "task": "Add previews"})["ok"]
-    assert swarms.calls[-1] == ("start", (root, "swarm1", "Add previews"))
-    other = swarm_wire_id("/elsewhere", "swarm1")
-    assert send("desktop.action", "swarms.start", {"swarm_id": other, "task": "x"})["code"] == (
-        "invalid"
-    )
+    refused = send(kind, op, params)
+    assert refused["code"] == "unsupported"
+    assert refused["detail"].startswith("Organizations was removed from Raticode.")
+    assert send("desktop.read", "overview")["value"]["organizations"] is False
 
 
 def test_settings_round_trip_through_the_desktop_window(phone):
@@ -625,7 +491,7 @@ def test_settings_round_trip_through_the_desktop_window(phone):
     assert unavailable["code"] == "unavailable"
     window: dict[str, dict[str, Any]] = {
         "appearance": {"theme": "light", "reducedMotion": "system"},
-        "assistant": {"provider": "codex", "model": "model-a", "swarmAccessEnabled": True},
+        "assistant": {"provider": "codex", "model": "model-a"},
         "browser": {"remConfirm": "signed-in"},
         "editor": {"fontSize": 13},
     }
@@ -634,7 +500,6 @@ def test_settings_round_trip_through_the_desktop_window(phone):
     assert view["available"] and view["values"]["appearance.theme"] == "light"
     # Settings that widen agent permissions are never offered or accepted.
     assert "browser.remConfirm" not in view["values"]
-    assert "assistant.swarmAccessEnabled" not in view["values"]
     models = next(s for s in view["settings"] if s["key"] == "assistant.model")["options"]
     assert ["model-a", "model-a"] in models
     for changes in (
@@ -770,6 +635,29 @@ def test_phone_usage_and_self_work_report_carry_verified_work(phone, tmp_path):
         "accepted": 3,
         "first_pass": 1,
     }
+
+
+def test_phone_self_work_report_rows_keep_the_desktops_full_length():
+    """A long row, such as Tokens by account, reaches the phone as long as the desktop shows it."""
+    from gofer.devices.desktop_control import DesktopControl
+    from gofer.ui.rem_self_work_stats import VALUE_MAX
+
+    value = "x" * VALUE_MAX
+    item = DesktopControl._rem_message(
+        {
+            "id": "r",
+            "role": "assistant",
+            "body": "Report",
+            "kind": "self_work_report",
+            "self_work_report": {
+                "items": [],
+                "rows": [
+                    {"key": "tokens_by_account", "label": "Tokens by account", "value": value}
+                ],
+            },
+        }
+    )
+    assert item["self_work_report"]["rows"][0]["value"] == value
 
 
 def test_phone_usage_asks_for_its_period_and_gets_the_token_chart(phone, tmp_path):
@@ -1482,19 +1370,38 @@ def test_message_images_are_fetched_by_the_desktop(phone, monkeypatch):
     image = send("desktop.read", "media.image", {"url": url})["value"]
     assert image["url"] == url and image["mime"] == "image/png"
     assert base64.b64decode(image["data"]) == png
-    assert send("desktop.read", "media.image", {"url": "https://x.test/big"})["code"] == "invalid"
+    big = send("desktop.read", "media.image", {"url": "https://x.test/big"})
+    assert big["code"] == "invalid"
+    assert big["detail"] == "This image is too large to show on the phone."
     page = send("desktop.read", "media.image", {"url": "https://x.test/page"})
     assert page["code"] == "invalid" and "isn't a JPEG" in page["detail"]
     assert send("desktop.read", "media.image", {"url": ""})["code"] == "invalid"
 
 
 def test_image_fetches_refuse_private_addresses():
-    from gofer.ui.link_previews import PreviewError
-
-    with pytest.raises(PreviewError):
+    with pytest.raises(module.Refused) as refused:
         module.fetch_image("http://127.0.0.1/cat.png")
-    assert module.image_type(b"RIFF\0\0\0\0WEBPVP8 ") == "image/webp"
-    assert module.image_type(b"<svg") is None
+    assert refused.value.code == "invalid"
+    assert str(refused.value) == "Previews only reach public web addresses"
+
+
+def test_phone_image_fetch_is_the_chat_image_fetch(monkeypatch):
+    from gofer.ui import link_previews
+
+    calls: list[str] = []
+
+    def chat_image(url: str) -> dict[str, Any]:
+        calls.append(url)
+        if "long" in url:
+            raise link_previews.PreviewError("Images need a web address of at most 2,048 chars.")
+        return {"url": url, "mime": "image/png", "data": ""}
+
+    monkeypatch.setattr(link_previews, "chat_image", chat_image)
+    assert module.fetch_image("https://x.test/cat.png")["mime"] == "image/png"
+    with pytest.raises(module.Refused, match="at most 2,048 chars") as refused:
+        module.fetch_image("https://x.test/long")
+    assert refused.value.code == "invalid"
+    assert calls == ["https://x.test/cat.png", "https://x.test/long"]
 
 
 def test_offered_file_names_match_what_the_phone_accepts():
@@ -1502,6 +1409,15 @@ def test_offered_file_names_match_what_the_phone_accepts():
     assert module._phone_name("audit report.html")
     for name in ("", ".", "..", " padded", "a\\b", "line\nbreak", "evil‮exe.txt"):
         assert not module._phone_name(name)
+
+
+def test_phone_task_summaries_name_each_tasks_rem(phone):
+    # The phone's Rem header counts each Rem's own running tasks; a task without one is Rem's.
+    app, peer, _, _ = phone
+    task = {**app.desktop.rem.store.task, "id": "t-cody", "rem_id": "cody-f70f"}
+    assert app.desktop._task_summary(peer, task)["rem_id"] == "cody-f70f"
+    mine = {key: value for key, value in task.items() if key != "rem_id"}
+    assert app.desktop._task_summary(peer, mine)["rem_id"] == "rem"
 
 
 def test_finished_one_time_tasks_leave_the_list_but_their_links_still_open(phone):
@@ -1786,6 +1702,7 @@ def test_phone_retries_a_review_and_reads_the_reply_as_it_grows(phone):
     assert overview["review_retry"] is True and overview["draft_deltas"] is True
     assert overview["thread_read"] is True
     assert overview["thread_purge"] is True
+    assert overview["thread_edit_fork"] is True
     rem.store.task.update(
         active_run=None,
         last_run={"id": "run1", "state": "blocked", "review_retryable": True, "thread_id": "t"},
@@ -1891,6 +1808,77 @@ def test_a_phone_message_sent_while_rem_replies_shows_as_waiting(phone, home):
         ("What is running?", None),
         ("And what finished?", "waiting"),
     ]
+
+
+def test_a_phone_sees_the_seconds_left_and_reads_now(phone, home):
+    from gofer.ui import rem_unread
+
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    home.quiet_seconds = rem_unread.QUIET_SECONDS
+    assert send("desktop.read", "rem.home")["value"]["read_now"] is True
+    assert send("desktop.action", "rem.message", {"body": "Report how this project works"})["ok"]
+    assert send("desktop.action", "rem.message", {"body": "The Raticode project"})["ok"]
+    home._promote_waiting()
+    view = send("desktop.read", "rem.home")["value"]
+    assert view["turn_state"] == "waiting"
+    assert view["turn_label"] == rem_unread.QUIET_LABEL
+    # The seconds left, as the desktop counts them, and when that is.
+    assert rem_unread.QUIET_SECONDS - 5 <= view["read_in"] <= rem_unread.QUIET_SECONDS
+    assert view["read_due_at"]
+    read = send("desktop.action", "rem.read_now", {})
+    assert read["ok"], read
+    after = read["value"]
+    # Both are read together at once, and nothing counts down any more.
+    assert after["turn_state"] == "replying"
+    assert after["read_in"] == 0 and after["read_due_at"] == ""
+    assert home.store.conversation()["conversation"]["batch"] == [
+        m["id"] for m in after["messages"][-2:]
+    ]
+    # While Rem replies, Read now changes nothing.
+    again = send("desktop.action", "rem.read_now", {})["value"]
+    assert again["turn_state"] == "replying" and again["messages"] == after["messages"]
+
+
+def test_a_phone_cancels_rem_s_reply_while_it_thinks_and_sees_cancel_only_then(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    calls: list[threading.Event] = []
+
+    def generate(prompt, config, cancel):
+        calls.append(cancel)
+        cancel.wait(30)
+        raise InterruptedError("stopped")
+
+    home.generate = generate
+    assert send("desktop.action", "rem.message", {"body": "Summarize the repo"})["ok"]
+    view = send("desktop.read", "rem.home")["value"]
+    asked = view["messages"][-1]["id"]
+    # The phone shows Cancel only while the desktop names a request it can cancel.
+    assert view["turn_state"] == "replying" and view["cancel_reply"] == asked
+    worker = threading.Thread(target=home._reply, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not calls:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        cancelled = send("desktop.action", "rem.reply.cancel", {"message_id": asked})
+        assert cancelled["ok"], cancelled
+        # The answer is the chat, free again, with the note and the request to resend.
+        after = cancelled["value"]
+        assert after["turn_state"] == "idle" and after["cancel_reply"] == ""
+        assert after["messages"][-1]["body"].startswith("Cancelled.")
+        assert after["messages"][-1]["suggestions"] == ["Summarize the repo"]
+        assert calls[0].is_set()
+    finally:
+        worker.join(10)
+    assert not worker.is_alive()
+    # Again after it settled: nothing changes.
+    again = send("desktop.action", "rem.reply.cancel", {"message_id": asked})["value"]
+    assert again["messages"] == after["messages"]
 
 
 def test_phone_reads_and_changes_rem_memories_like_the_desktop_panel(phone, home):
@@ -2767,7 +2755,7 @@ def research_round(home, session: str, *titles: str) -> None:
     }
     record = {"title": "Research", "target": "/project", "session_id": session}
     with home.store.connect() as db:
-        home.self_work._ingest(db, run, record, [], {"/project"})
+        home.self_work._ingest(db, run, record, {"/project"})
 
 
 def check_phone_can_read(answer: dict[str, Any]) -> None:
@@ -2778,7 +2766,7 @@ def check_phone_can_read(answer: dict[str, Any]) -> None:
             "reply",
             "task_update",
             "proposals",
-            "organization",
+            "self_work",
             "workflow",
             "decision",
         }
@@ -2957,7 +2945,8 @@ def test_rem_home_carries_the_board_tickets_named_in_chat(phone, home):
     key = f"REM-{created['number']}"
     assert list(tickets) == [key]
     assert tickets[key]["title"] == "Fix login" and tickets[key]["ticket_id"] == created["id"]
-    assert tickets[key]["status"] == "todo" and tickets[key]["scope"] == "rem"
+    # Every ticket is Rem's; phones read a missing scope as Rem's.
+    assert tickets[key]["status"] == "todo" and "scope" not in tickets[key]
 
 
 def test_alert_filter_reports_each_self_work_round_once(phone, home):
@@ -3050,8 +3039,8 @@ def test_alert_filter_reports_self_work_tickets_outside_the_chat(phone, home):
     )["value"]
     check_phone_can_read(read)
     assert [(n["title"], n["kind"], n["reason"], n["needs_user"]) for n in read["notices"]] == [
-        ("Stuck", "organization", "needs_you", True),
-        ("Shipped", "organization", "finished", False),
+        ("Stuck", "self_work", "needs_you", True),
+        ("Shipped", "self_work", "finished", False),
     ]
     assert read["notices"][0]["body"] == "“Stuck” needs you."
     # Reading again from the new position reports nothing twice.
@@ -3065,124 +3054,22 @@ def test_alert_filter_reports_self_work_tickets_outside_the_chat(phone, home):
     )
 
 
-def test_alert_filter_reports_organization_tasks(phone, home, tmp_path):
-    app, peer, context, send = alerting_phone(phone, home)
-
-    async def stream(**_: Any) -> Any:
-        if False:
-            yield {}
-
-    manager = OrganizationManager(tmp_path / "orgs", stream=stream, start_runtime=False)
-    root = context["projects"][0]["root"]
-    try:
-        app.desktop.organizations = manager
-        org = manager.call(
-            root,
-            "user",
-            {
-                "action": "create",
-                "params": {
-                    "config": {
-                        "name": "Eng",
-                        "projectRoots": [root],
-                        "employees": [{"id": "lead", "name": "Lead", "title": "CTO"}],
-                    }
-                },
-            },
-        )
-        oid = org["id"]
-        tasks: dict[str, str] = {}
-        for title in ("Stuck", "Review me", "Shipped", "Mine", "Waiting", "Heartbeat", "Undone"):
-            created = manager.call(
-                root,
-                "user",
-                {
-                    "action": "task_create",
-                    "organizationId": oid,
-                    "params": {"title": title, "assignee": "lead"},
-                },
-            )
-            tasks[title] = created["id"]
-        start = send("desktop.read", "rem.notices", {"include": ALL_ALERTS})["value"]
-
-        def change(actor: str, title: str, status: str, **extra: Any) -> None:
-            def apply(current: dict[str, Any]) -> dict[str, Any]:
-                task = next(t for t in current["runtime"]["tasks"] if t["id"] == tasks[title])
-                task.update(status=status, **extra)
-                return {}
-
-            manager.store.mutate(root, oid, actor, "state_updated", apply)
-
-        employee = "employee:lead"
-        change(employee, "Stuck", "blocked", blockReason="Needs a decision")
-        change(employee, "Review me", "in_review")
-        change(employee, "Shipped", "done")
-        # None of these is something to tell the user about.
-        change("user", "Mine", "done")
-        change(employee, "Waiting", "blocked", blockReason="dependencies")
-        change(employee, "Heartbeat", "done", heartbeat=True)
-        change(employee, "Undone", "in_review")
-        change(employee, "Undone", "todo")
-
-        def ask(current: dict[str, Any]) -> dict[str, Any]:
-            current["runtime"].setdefault("consentRequests", {})["req"] = {
-                "id": "req",
-                "status": "pending",
-            }
-            return {"requestId": "req", "action": "control", "summary": "Start it"}
-
-        manager.store.mutate(root, oid, "Rem", "consent_requested", ask)
-
-        params = {"after": start["cursor"], "include": ALL_ALERTS, "mark": start["mark"]}
-        read = send("desktop.read", "rem.notices", params)["value"]
-        check_phone_can_read(read)
-        assert [(n["title"], n["reason"], n["kind"]) for n in read["notices"]] == [
-            ("Stuck", "needs_you", "organization"),
-            ("Review me", "needs_you", "organization"),
-            ("Shipped", "finished", "organization"),
-            ("Eng", "needs_you", "organization"),
-        ]
-        assert read["notices"][0]["body"] == "Eng: “Stuck” needs you."
-        assert read["notices"][3]["body"] == "Eng: A change needs you."
-        assert read["notices"][0]["needs_user"] is True
-        assert read["more"] is False
-        # IDs are the same if the phone names the same place twice.
-        again = send("desktop.read", "rem.notices", params)["value"]
-        assert [n["id"] for n in again["notices"]] == [n["id"] for n in read["notices"]]
-
-        # A newly shared item starts from the saved mark; nothing from before repeats.
-        following = send(
-            "desktop.read",
-            "rem.notices",
-            {"after": start["cursor"], "include": ["needs_you"], "mark": read["mark"]},
-        )["value"]
-        assert following["notices"] == [] and following["mark"] == read["mark"]
-        change(employee, "Stuck", "done")
-        turned_on = send(
-            "desktop.read",
-            "rem.notices",
-            {"after": start["cursor"], "include": ["finished"], "mark": following["mark"]},
-        )["value"]
-        assert [n["title"] for n in turned_on["notices"]] == ["Stuck"]
-
-        # Organizations turned off report nothing, and the mark still works.
-        manager.enabled = False
-        off = send(
-            "desktop.read",
-            "rem.notices",
-            {"after": start["cursor"], "include": ALL_ALERTS, "mark": turned_on["mark"]},
-        )["value"]
-        assert off["notices"] == [] and off["mark"].startswith("n1.")
-    finally:
-        manager.close()
-        app.desktop.organizations = None
-
-
-def test_alert_filter_without_organizations_keeps_the_mark_readable(phone, home):
+def test_alert_filter_keeps_the_mark_readable(phone, home):
     _, _, _, send = alerting_phone(phone, home)
     first = send("desktop.read", "rem.notices", {"include": ["finished"]})["value"]
-    # No organizations here: "-", then the workflow alert position.
+    # The report position, "-" where the removed Organizations' position was, then the
+    # workflow alert position.
     assert re.fullmatch(r"n1\.\d+\.-\.\d+", first["mark"])
+    # A mark saved while Organizations was still here keeps working; its middle place
+    # is ignored.
+    report, _, workflow = first["mark"][3:].split(".")
+    old = f"n1.{report}.42.{workflow}"
+    again = send(
+        "desktop.read",
+        "rem.notices",
+        {"after": first["cursor"], "include": ["finished"], "mark": old},
+    )["value"]
+    assert again["notices"] == [] and again["mark"] == first["mark"]
     read = send(
         "desktop.read",
         "rem.notices",
@@ -4109,3 +3996,82 @@ def test_phone_decisions_say_which_commit_added_a_record_read_from_the_repositor
     later = {**item, "history": [*item["history"], {"actor": "user", "action": "changed"}]}
     assert module._decision_item(later)["read_from"] is None
     assert module._decision_item({**item, "source": {"via": "chat"}})["read_from"] is None
+
+
+def test_a_phone_gets_whole_groups_of_replies_with_their_root_summed_up(phone, home, tmp_path):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    report = tmp_path / "evidence.html"
+    report.write_text("<p>ok</p>")
+    with home.store.connect() as db:
+        work = {"task_id": "t1", "run_id": "r1", "thread_id": "th1", "title": "Fix it"}
+        home.store.message(
+            db, "Started Fix it.", identity="queued-r1", work={**work, "state": "queued"}
+        )
+        for number in range(90):
+            home.store.message(db, f"filler {number}")
+        home.store.message(
+            db,
+            f"Fixed: [evidence](<{report}>).",
+            identity="finished-r1-0",
+            kind="task_update",
+            refers_to="queued-r1",
+            work={**work, "state": "succeeded"},
+        )
+    view = send("desktop.read", "rem.home")["value"]
+    assert view["reply_groups"] is True
+    update = next(m for m in view["messages"] if m["id"] == "finished-r1-0")
+    assert update["reply_root"] == "queued-r1"
+    # The root is older than the 80 messages the phone gets: it comes in reply_extras.
+    assert all(m["id"] != "queued-r1" for m in view["messages"])
+    [root] = [m for m in view["reply_extras"] if m["id"] == "queued-r1"]
+    replies = root["replies"]
+    assert (replies["count"], replies["ids"]) == (1, ["finished-r1-0"])
+    assert [(t["task_id"], t["state"], t["message_id"]) for t in replies["tasks"]] == [
+        ("t1", "succeeded", "queued-r1")
+    ]
+    assert [(f["name"], f["href"]) for f in replies["files"]] == [("evidence.html", str(report))]
+    # Paging back brings the same group from the other side.
+    page = send("desktop.read", "rem.history", {"before": view["messages"][0]["id"]})["value"]
+    [again] = [m for m in page["messages"] if m["id"] == "queued-r1"]
+    assert again["replies"]["ids"] == ["finished-r1-0"]
+    assert [m["id"] for m in page["reply_extras"]] == ["finished-r1-0"]
+
+
+def test_a_phone_lists_conversation_threads_and_pins_one(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    with home.store.connect() as db:
+        home.store.message(db, "Plan the release", identity="p1")
+        home.store.message(db, "Move it a week", identity="u1", role="user", refers_to="p1")
+    view = send("desktop.read", "rem.home")["value"]
+    [thread] = view["conversation_threads"]
+    assert (thread["id"], thread["title"], thread["replies"], thread["pinned"]) == (
+        "p1",
+        "Plan the release",
+        1,
+        False,
+    )
+    # Who started it and which Rems wrote in it, for its pill and pictures.
+    assert (thread["started_by"], thread["rems"]) == ("rem", ["rem"])
+    view = send("desktop.action", "rem.conversation_thread", {"root_id": "p1", "pinned": True})[
+        "value"
+    ]
+    assert view["conversation_threads"][0]["pinned"] is True
+    refused = send("desktop.action", "rem.conversation_thread", {"root_id": "nope", "read": True})
+    assert (refused["ok"], refused["code"]) == (False, "not_found")
+
+
+def test_a_phone_keeps_old_pinned_conversation_threads_past_its_limit():
+    """The desktop lists every pinned thread; the phone's shorter list drops unpinned ones first."""
+    from gofer.devices.desktop_control import REPLY_THREADS_MAX, _conversation_threads
+
+    newest = [{"id": f"t{n}", "replies": 1} for n in range(REPLY_THREADS_MAX)]
+    old_pins = [{"id": f"pin{n}", "pinned": True, "replies": 1} for n in range(3)]
+    listed = _conversation_threads(newest + old_pins)
+    ids = [item["id"] for item in listed]
+    assert len(ids) == REPLY_THREADS_MAX
+    assert ids[-3:] == ["pin0", "pin1", "pin2"]
+    assert ids[:-3] == [f"t{n}" for n in range(REPLY_THREADS_MAX - 3)]

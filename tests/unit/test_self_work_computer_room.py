@@ -1,6 +1,6 @@
 """Self-work starts only as many tickets as Rem's computers have room for.
 
-Organization workers and phone turns share Rem's computers, so self-work reads the same
+Phone turns share Rem's computers, so self-work reads the same
 placement snapshot Rem's admission uses and moves no more tickets to In progress than
 that room allows; with none it says which computers are full.
 """
@@ -38,7 +38,7 @@ def share(home: RemHome, computers: Any, clock: Clock, project: Path, workers: i
     home.placement.clock = clock
     home.placement.computers = computers
     if isinstance(computers, FakeComputers):
-        # Its organization workers hold claims Rem's placement counts, as on the server.
+        # Its phone turns hold claims Rem's placement counts, as on the server.
         computers.attach(home.placement)
 
 
@@ -60,11 +60,11 @@ def passes(home: RemHome, clock: Clock, count: int = 3) -> None:
         clock.now += 1.1
 
 
-def test_two_organization_workers_leave_room_for_one_self_work_ticket(board):
+def test_two_phone_turns_leave_room_for_one_self_work_ticket(board):
     home, fake, project = board
     fake.hold.clear()
     clock = Clock()
-    share(home, FakeComputers(organizations=2, limit=3), clock, project)
+    share(home, FakeComputers(others=2, limit=3), clock, project)
     set_options(home, max_threads=3)
     for title in TITLES:
         add(home, title)
@@ -81,7 +81,7 @@ def test_a_full_computer_starts_nothing_and_says_which_one(board):
     home, fake, project = board
     fake.hold.clear()
     clock = Clock()
-    computers = FakeComputers(organizations=3, limit=3)
+    computers = FakeComputers(others=3, limit=3)
     share(home, computers, clock, project)
     set_options(home, max_threads=3)
     for title in TITLES:
@@ -98,8 +98,8 @@ def test_a_full_computer_starts_nothing_and_says_which_one(board):
     assert "Computers full: Workstation 3 of 3 running" in str(_status(view).text)
     # The report says it once for the session, however often the computer fills again.
     assert computer_notes(home) == 1
-    # Once an organization worker finishes, self-work takes the freed room.
-    computers.organizations = 2
+    # Once a phone turn finishes, self-work takes the freed room.
+    computers.others = 2
     passes(home, clock)
     assert len(in_progress(home)) == 1
     assert home.self_work.view()["state"]["limit_reason"] == (

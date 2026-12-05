@@ -9,13 +9,15 @@
 .rem-result-checks[data-tone=danger] { color: var(--rem-danger); }
 /* minmax(0, 1fr): a long file title shortens instead of widening the column past the pane. */
 .rem-result-files { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0; padding: 0; list-style: none; }
-.rem-result-files li { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--rem-soft-line); border-radius: 12px; background: var(--rem-raised); }
+.rem-result-files li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--rem-soft-line); border-radius: 12px; background: var(--rem-raised); }
 .rem-result-thumb { display: grid; place-items: center; width: 44px; height: 44px; flex-shrink: 0; border-radius: 9px; background: var(--rem-accent-soft); color: var(--rem-accent); }
-.rem-result-file { flex: 1; min-width: 0; }
+.rem-result-file { flex: 1 1 0; min-width: min(9rem, 100%); }
 .rem-result-file strong { display: block; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .rem-result-file small { display: block; color: var(--rem-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .rem-result-open { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border: 1px solid var(--rem-line); border-radius: 8px; color: var(--rem-accent); font-size: 12px; font-weight: 500; }
 .rem-result-open:hover { background: var(--rem-accent-soft); }
+/* Preview and Open move under the title in a narrow pane; an unfolded page takes the row's full width below. */
+.rem-result-buttons { display: flex; flex-shrink: 0; gap: 6px; margin-left: auto; }
 .rem-result-thread { margin-top: 8px; }
 
 .rem-followups { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
@@ -52,24 +54,24 @@
   /* The title keeps its row and the links move under it, instead of the title shrinking to a letter. */
   .rem-work:is(:has(.rem-progress), :has(.rem-work-tickets)) .rem-work-main { flex-basis: calc(100% - 40px); }
   .rem-work .rem-work-tickets { padding-left: 0; }
+  .rem-work .rem-work-result { padding-left: 0; }
   .rem-progress-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }
 }
 
 .rem-turn { display: flex; align-items: center; gap: 8px; }
 .rem-turn-label { color: var(--rem-muted); font-size: 12.5px; }
+/* Cancel beside the progress line: quiet text until pointed at, so it never competes with the reply. */
+.rem-turn-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.rem-turn-cancel, .rem-turn-read-now { padding: 2px 6px; margin: -2px 0; border: 0; border-radius: 6px; background: transparent; color: var(--rem-muted); font-size: 12px; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px; }
+.rem-turn-cancel:hover:not(:disabled), .rem-turn-read-now:hover:not(:disabled) { color: var(--rem-ink); text-decoration-color: currentColor; }
+.rem-turn-cancel:disabled, .rem-turn-read-now:disabled { opacity: .6; }
 
-.rem-new-pill { position: absolute; left: 50%; bottom: 86px; z-index: 2; display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; transform: translateX(-50%); border: 1px solid var(--rem-line); border-radius: 999px; background: var(--rem-raised); color: var(--rem-accent); font-size: 12px; font-weight: 600; box-shadow: 0 4px 14px rgb(0 0 0 / .12); }
+/* Rem home puts the button in .rem-new-anchor, a zero-height line on the composer's top edge. */
+.rem-new-anchor { position: relative; flex-shrink: 0; height: 0; z-index: 2; }
+.rem-new-pill { position: absolute; left: 50%; bottom: 12px; z-index: 2; display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; transform: translateX(-50%); border: 1px solid var(--rem-line); border-radius: 999px; background: var(--rem-raised); color: var(--rem-accent); font-size: 12px; font-weight: 600; box-shadow: 0 4px 14px rgb(0 0 0 / .12); }
 
-/* Presence: a soft ring while Rem thinks or works, a dot when something needs you. */
-.rem-home-header .rem-face { position: relative; }
-.rem-home-header .rem-face[data-presence=thinking]::after,
-.rem-home-header .rem-face[data-presence=working]::after { content: ""; position: absolute; inset: -3px; border: 2px solid var(--rem-accent); border-radius: 50%; opacity: .55; animation: rem-presence 1.8s ease-in-out infinite; }
-.rem-home-header .rem-face[data-presence=working]::after { border-color: var(--rem-success); animation-duration: 2.6s; }
-.rem-home-header .rem-face[data-presence=attention]::after { content: ""; position: absolute; top: -1px; right: -1px; width: 10px; height: 10px; border: 2px solid var(--rem-bg); border-radius: 50%; background: var(--rem-attention); }
-@keyframes rem-presence { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(1.08); opacity: .2; } }
-@media (prefers-reduced-motion: reduce) { .rem-home-header .rem-face::after { animation: none !important; } }
 .rem-draft { opacity: .92; }
-.rem-draft + .rem-turn .rem-typing { padding: 4px; }
+.rem-draft + .rem-turn-line .rem-typing { padding: 4px; }
 .rem-msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
 .rem-msg-foot .rem-msg-actions { margin-top: 0; }
 .rem-result-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }

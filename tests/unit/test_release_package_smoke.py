@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from gofer.cli.main import app
+from tests.helpers.no_core_dump import NO_CORE_DUMP
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -314,7 +315,7 @@ def test_the_mac_speech_helper_probe_needs_a_running_bundled_helper(
     _fake_app(tmp_path / "silent", "print('hello')")
     with pytest.raises(RuntimeError, match="gave no status"):
         smoke.probe_speech_helper(tmp_path / "silent")
-    _fake_app(tmp_path / "crash", "import os; os.abort()")
+    _fake_app(tmp_path / "crash", NO_CORE_DUMP + "import os; os.abort()")
     with pytest.raises(RuntimeError, match="exited with status"):
         smoke.probe_speech_helper(tmp_path / "crash")
 

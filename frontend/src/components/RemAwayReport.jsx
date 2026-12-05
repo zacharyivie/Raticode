@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchAllWorkflowRuns, openWorkflowRuns } from "../lib/allWorkflowRuns.js";
-import { boardOn, markReportSeen, openSelfWorkSettings, useKanban } from "../lib/remKanban.js";
+import { boardOn, markReportSeen, useKanban } from "../lib/remKanban.js";
 import "./Kanban.css";
 
 // The workflow runs since `since`, as one line such as "6 workflow runs: 5 passed,
@@ -26,15 +26,16 @@ export default function RemAwayReport({ loadRuns = fetchAllWorkflowRuns }) {
   const since = report?.unseen ? report.since : "";
   const workflows = useAwayWorkflowRuns(since, report?.updated_at, loadRuns);
   if (!report?.unseen) return null;
-  // With the board off, the full report is in Settings > Rem with self-work's settings.
+  // With the board on, Open the board shows the tickets self-work moved. With it off there is
+  // nothing more to open: the card's summary is the report, and a full one is posted in this
+  // chat when self-work stops. Settings no longer keep a copy.
   const tickets = boardOn(selfWork);
-  const open = () => tickets ? window.dispatchEvent(new CustomEvent("gofer:kanban-open")) : openSelfWorkSettings();
   return <section className="rem-away" aria-label="While you were away" data-testid="rem-away-report">
     <h2>While you were away</h2>
     <p>{report.summary}</p>
     {workflows ? <p className="rem-away-runs"><button type="button" title="Open these runs in Workflow runs" onClick={() => openWorkflowRuns({ since })}>{workflows.summary}</button></p> : null}
     <div className="rem-away-actions">
-      <button type="button" onClick={() => { open(); run(() => markReportSeen(report.updated_at)); }}>{tickets ? "Open the board" : "See the report"}</button>
+      {tickets ? <button type="button" onClick={() => { window.dispatchEvent(new CustomEvent("gofer:kanban-open")); run(() => markReportSeen(report.updated_at)); }}>Open the board</button> : null}
       <button type="button" onClick={() => run(() => markReportSeen(report.updated_at))}>Got it</button>
     </div>
   </section>;

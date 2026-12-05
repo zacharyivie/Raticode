@@ -14,7 +14,7 @@ from typing import Any
 import typer
 
 from gofer.cli import client_options as opts
-from gofer.cli.client import CliError, Output
+from gofer.cli.client import Output
 from gofer.cli.commands import _resources as res
 from gofer.cli.commands._backend import require_user
 from gofer.cli.commands._resources import Backend, finish, session
@@ -94,12 +94,9 @@ def set_key(
 ) -> None:
     """Save a Jev API key in the system keychain. Prompts without echoing it."""
     current = session("provider jev set-key", output, endpoint, token_file, data_dir)
-    try:
+    with res.refusals(current):
         # Refuse before prompting, so an agent turn never reads a key from its input.
         require_user("save a Jev key")
-    except CliError as exc:
-        Output(current.command, current.output).error(exc)
-        raise typer.Exit(int(exc.exit_code)) from None
     key = _read_key(from_stdin)
     if not key:
         res.invalid(current, "No key entered.")

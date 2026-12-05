@@ -24,22 +24,24 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
-from gofer.core.antigravity_models import split_antigravity_model
+from gofer.core.antigravity_models import (
+    ANTIGRAVITY_EFFORTS,
+    effort_name,
+    split_antigravity_model,
+)
 from gofer.core.cursor_models import split_cursor_model
+from gofer.core.provider_groups import (
+    ACP_PERMISSION_MODE_PROVIDERS,
+    ALL_CLI_PROVIDERS,
+    UNSANDBOXED_CLI_PROVIDERS,
+    UNSANDBOXED_EFFORT_PROVIDERS,
+)
+from gofer.core.provider_groups import CLI_PROVIDERS as CLI_PROVIDERS
+from gofer.core.provider_groups import ProviderId as ProviderId
 from gofer.core.provider_permissions import CLAUDE_PERMISSION_MODES, CODEX_PERMISSION_MODES
 from gofer.core.provider_preferences import provider_preference
 from gofer.utils.process import build_subprocess_env, env_with_executable_on_path, run_subprocess
 
-ProviderId = Literal["codex", "claude_code", "cursor", "copilot", "opencode", "antigravity", "grok"]
-CLI_PROVIDERS: tuple[ProviderId, ...] = (
-    "codex",
-    "claude_code",
-    "cursor",
-    "copilot",
-    "opencode",
-    "antigravity",
-    "grok",
-)
 PROVIDER_BINARIES = {
     "codex": "codex",
     "claude_code": "claude",
@@ -49,15 +51,13 @@ PROVIDER_BINARIES = {
     "antigravity": "agy",
     "grok": "grok",
 }
-# Providers whose Rem adapters can deliver images to the model.
-IMAGE_ATTACHMENT_PROVIDERS = frozenset(
-    {"codex", "claude_code", "cursor", "copilot", "opencode", "grok"}
-)
 # Checked against agy 1.5.4, which answers 'stream input content block type "image" is
 # not supported (only "text")' to the input stream Raticode uses.
 NO_IMAGE_ATTACHMENTS = {
     "antigravity": "Antigravity's command line only accepts text in the way Raticode talks to it"
 }
+# Providers whose Rem adapters can deliver images to the model.
+IMAGE_ATTACHMENT_PROVIDERS = ALL_CLI_PROVIDERS.difference(NO_IMAGE_ATTACHMENTS)
 
 
 def image_attachment_refusal(provider: str) -> str:
@@ -178,7 +178,7 @@ class ProviderCapability(BaseModel):
             "supportsImages": self.id in IMAGE_ATTACHMENT_PROVIDERS,
             "version": self.version,
             "supportsCustomModel": self.supports_custom_model
-            or self.id in {"cursor", "copilot", "opencode", "antigravity", "grok"},
+            or self.id in UNSANDBOXED_CLI_PROVIDERS,
             "permissionModes": [
                 {
                     "id": mode,
@@ -186,7 +186,7 @@ class ProviderCapability(BaseModel):
                         "CLI-managed permissions"
                         if mode == "cli-managed"
                         else "Strict resources, unavailable"
-                        if mode == "default" and self.id in {"antigravity", "grok"}
+                        if mode == "default" and self.id in ACP_PERMISSION_MODE_PROVIDERS
                         else "CLI default"
                         if mode == "default"
                         else mode
@@ -198,7 +198,7 @@ class ProviderCapability(BaseModel):
                     else CLAUDE_PERMISSION_MODES
                     if self.id == "claude_code"
                     else ("default", "cli-managed")
-                    if self.id in {"antigravity", "grok"}
+                    if self.id in ACP_PERMISSION_MODE_PROVIDERS
                     else ("default",)
                 )
             ],
@@ -589,13 +589,9 @@ class ProviderCapabilityService:
     """Host-scoped, thread-safe catalog cache for UI and execution validation."""
 
     def __init__(self) -> None:
-        additional: tuple[ProviderId, ...] = (
-            "cursor",
-            "copilot",
-            "opencode",
-            "antigravity",
-            "grok",
-        )
+        additional = [
+            provider for provider in CLI_PROVIDERS if provider in UNSANDBOXED_CLI_PROVIDERS
+        ]
         self._probes: dict[ProviderId, ProviderCapabilityProbe] = {
             "codex": CodexCapabilityProbe(),
             "claude_code": ClaudeCodeCapabilityProbe(),
@@ -682,40 +678,16 @@ class ProviderCapabilityService:
         refresh: bool = False,
     ) -> ProviderCapability:
         _require_sync_context("ProviderCapabilityService.provider", "provider_async")
-        probe = self._probes[provider_id]
-        executable = resolve_provider_executable(provider_id)
-        key = _CacheKey(provider_id, executable, _executable_mtime_ns(executable))
-        now = time.monotonic()
-        wait_for: threading.Event | None = None
-        is_owner = False
-        with self._lock:
-            cached = self._cache.get(key)
-            if not refresh and cached is not None and cached.expires_at > now:
+        if not refresh:
+            # A fresh cache hit returns without an event loop, so model-block checks stay cheap.
+            executable = resolve_provider_executable(provider_id)
+            key = _CacheKey(provider_id, executable, _executable_mtime_ns(executable))
+            with self._lock:
+                cached = self._cache.get(key)
+            if cached is not None and cached.expires_at > time.monotonic():
                 return cached.capability
-            wait_for = self._inflight.get(key)
-            if wait_for is None:
-                wait_for = threading.Event()
-                self._inflight[key] = wait_for
-                is_owner = True
-        if not is_owner:
-            if wait_for is None:
-                return self.provider(provider_id, refresh=False)
-            wait_for.wait(DISCOVERY_TIMEOUT_SECONDS + 1)
-            return self.provider(provider_id, refresh=False)
-
-        try:
-            capability = asyncio.run(probe.discover(executable))
-            with self._lock:
-                self._cache[key] = _CacheEntry(
-                    expires_at=time.monotonic() + CAPABILITY_CACHE_SECONDS,
-                    capability=capability,
-                )
-            return capability
-        finally:
-            with self._lock:
-                event = self._inflight.pop(key, None)
-                if event is not None:
-                    event.set()
+        # Discovery, its cache and the one-probe-at-a-time claim live in provider_async.
+        return asyncio.run(self.provider_async(provider_id, refresh=refresh))
 
     async def payload_async(
         self,
@@ -780,9 +752,9 @@ def _validate_capability_selection(
     model: str | None,
     effort: str | None,
 ) -> None:
-    if capability.id in {"cursor", "copilot", "antigravity", "grok"} and effort == "cli-default":
+    if capability.id in UNSANDBOXED_EFFORT_PROVIDERS and effort == "cli-default":
         effort = None
-    if capability.id in {"cursor", "copilot", "antigravity", "grok"} and model == "cli-default":
+    if capability.id in UNSANDBOXED_EFFORT_PROVIDERS and model == "cli-default":
         model = None
     if not capability.available:
         raise ProviderCapabilityError(f"{capability.display_name} CLI is not available on PATH")
@@ -1569,16 +1541,17 @@ def _antigravity_models_from_listing(stdout: str) -> list[ModelCapability]:
             continue
         slug, label = match.groups()
         base, effort = split_antigravity_model(slug)
-        display = re.sub(r"\s*\((?:High|Medium|Low)\)$", "", label) if effort else label
+        # "Gemini 4 Hydrogen (XHigh)": the effort in brackets names the variant, not the model.
+        display = re.sub(r"\s*\([^()]*\)$", "", label) if effort else label
         model = models.setdefault(
             base, ModelCapability(id=slug, display_name=display, default_effort=effort)
         )
         if effort and effort not in {item.id for item in model.efforts}:
-            model.efforts.append(EffortCapability(id=effort, display_name=effort.title()))
+            model.efforts.append(EffortCapability(id=effort, display_name=effort_name(effort)))
     if not models:
         raise _InvalidCatalogError
     for model in models.values():
-        model.efforts.sort(key=lambda item: ["low", "medium", "high"].index(item.id))
+        model.efforts.sort(key=lambda item: ANTIGRAVITY_EFFORTS.index(item.id))
     return list(models.values())
 
 

@@ -9,7 +9,7 @@ import org.junit.Test
 
 /** Board ticket keys in Rem's chat, the tickets on task cards and self-work batches, read as the desktop sends them. */
 class TicketMentionsTest {
-    private val fix = RemTicket("t5", "REM-5", "Fix sync", "in_progress", "rem", "")
+    private val fix = RemTicket("t5", "REM-5", "Fix sync", "in_progress")
 
     @Test fun keysAreWholeWordsAsOnTheDesktop() {
         assertEquals(listOf("REM-5", "AGE-18", "REM-12"), TicketMentions.keys("See REM-5. (AGE-18), REM-5 again and **REM-12**"))
@@ -23,7 +23,7 @@ class TicketMentionsTest {
         assertEquals(emptyList<Pair<IntRange, RemTicket>>(), TicketMentions.inText("REM-5", emptyMap()))
         assertEquals("Ticket REM-5: Fix sync (In progress)", TicketMentions.label(fix))
         assertEquals("Ticket REM-6: Idea (Backlog, waiting for your approval)",
-            TicketMentions.label(RemTicket("t6", "REM-6", "Idea", "backlog", "rem", "", proposed = true)))
+            TicketMentions.label(RemTicket("t6", "REM-6", "Idea", "backlog", proposed = true)))
     }
 
     @Test fun theDesktopsTicketsReachRemHomeAndTaskCardsBounded() {
@@ -43,13 +43,13 @@ class TicketMentionsTest {
                             .put(JSONObject().put("key", "not a key")))))
                 // A self-work marker without a card isn't a card in a batch.
                 .put(JSONObject().put("id", "n").put("role", "rem").put("body", "x").put("self_work", JSONObject().put("batch", "p1"))))) as RemHome
-        assertEquals(setOf("REM-5", "AGE-18"), view.tickets.keys)
-        assertEquals("org/o18", view.tickets.getValue("AGE-18").uid)
-        assertEquals("/t5", view.tickets.getValue("REM-5").uid)
+        // An organization's ticket from a desktop before Organizations was removed stays plain text.
+        assertEquals(setOf("REM-5"), view.tickets.keys)
+        assertEquals("t5", view.tickets.getValue("REM-5").uid)
         val work = view.messages[0].work!!
         assertEquals("ticket", work.selfWork)
-        assertEquals(listOf("REM-5" to "worked", "REM-9" to "updated"), work.tickets.map { it.key to it.role })
-        assertEquals("rem", work.tickets[1].scope)
+        // A ticket ref with a scope other than Rem's is an organization's from an older desktop, and is left out.
+        assertEquals(listOf("REM-5" to "worked"), work.tickets.map { it.key to it.role })
         assertEquals(RemSelfWork("ticket", "p1"), view.messages[0].selfWork)
         assertNull(view.messages[1].selfWork)
         // An older desktop sends no tickets: nothing changes.
@@ -57,7 +57,7 @@ class TicketMentionsTest {
     }
 
     @Test fun aCardListsTheLiveRunsTicketsElseTheSavedOnes() {
-        val saved = RemTicketRef("t5", "REM-5", "Old", "rem", "", "worked")
+        val saved = RemTicketRef("t5", "REM-5", "Old", "worked")
         val work = RemWork("t", "r", "w", "Task", tickets = listOf(saved))
         val run = RemRun("r", "succeeded", "", "", "", false, false, "w", "")
         assertEquals(listOf(saved), TicketMentions.cardTickets(work, run))
@@ -67,15 +67,11 @@ class TicketMentionsTest {
         assertNull(TicketMentions.live(saved, mapOf("REM-5" to fix.copy(ticketId = "other"))))
         assertEquals(fix, TicketMentions.live(saved, mapOf("REM-5" to fix)))
         val task = RemTask("t", "Task", "develop", "enabled", 1, RemSchedule("once", "", "", emptyList(), 0), "", "",
-            run.copy(id = "a", tickets = listOf(saved)), run.copy(id = "b", tickets = listOf(saved, RemTicketRef("t6", "REM-6", "B", "rem", "", "created"))))
+            run.copy(id = "a", tickets = listOf(saved)), run.copy(id = "b", tickets = listOf(saved, RemTicketRef("t6", "REM-6", "B", "created"))))
         assertEquals(listOf("REM-5", "REM-6"), TicketMentions.taskTickets(task).map { it.key })
     }
 
-    @Test fun aBatchSaysWhatStarted() {
-        fun card(kind: String) = RemMessage(kind, "rem", "", "", RemWork("t", kind, "w", "T", selfWork = kind), "", selfWork = RemSelfWork(kind, "p"))
-        assertEquals("Started 3 things while you were away: 1 ticket, 1 backlog ranking and 1 research run.",
-            TicketMentions.batchLine(listOf(card("ticket"), card("research"), card("triage"))))
-        assertEquals("Started 2 things while you were away: 2 tickets.", TicketMentions.batchLine(listOf(card("ticket"), card("ticket"))))
+    @Test fun noRefsParseToNone() {
         assertTrue(TicketMentions.parseRefs(null).isEmpty())
     }
 }

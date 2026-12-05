@@ -1,21 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-// Board filters, kept on this computer: one set for the global board and one per
-// organization. They come back after leaving the board and after a restart.
+// Board filters, kept on this computer, one set per board. They come back after
+// leaving the board and after a restart.
 // Nothing here is sent to the backend or to a paired phone; the phone keeps its own.
 export const BOARD_FILTERS_KEY = "raticode.boardFilters.v1";
 export const GLOBAL_BOARD = "global";
-export const organizationBoard = id => `organization:${id}`;
-// Old organizations' filters are dropped, least recently changed first; the global board's never are.
+// Other boards' filters are dropped, least recently changed first; the global board's never are.
 const MAX_BOARDS = 100;
 
 export const GLOBAL_BOARD_FILTERS = Object.freeze({ owner: "all", query: "", closed: false, person: "", view: "board" });
-export const ORGANIZATION_BOARD_FILTERS = Object.freeze({ board: "tickets", group: false, fProject: "all", fWorker: "all", fEpic: "all", mine: false });
-// Which values narrow the tickets shown. The rest (the view, the board type and lanes)
-// choose how the board looks; resetting the filters keeps them.
+// Which values narrow the tickets shown. The rest (the view) choose how the board looks;
+// resetting the filters keeps them.
 export const GLOBAL_FILTER_KEYS = Object.freeze(["owner", "query", "closed", "person"]);
-export const ORGANIZATION_FILTER_KEYS = Object.freeze(["fProject", "fWorker", "fEpic", "mine"]);
-const CHOICES = { view: ["board", "people"], board: ["tickets", "epics"] };
+const CHOICES = { view: ["board", "people"] };
 const MAX_TEXT = 500;
 
 function readAll(storage) {
@@ -64,28 +61,16 @@ export function resetFilters(filters, defaults, keys) {
   return { ...filters, ...Object.fromEntries(keys.map(key => [key, defaults[key]])) };
 }
 
-// A saved organization or person that is no longer on the global board shows everyone
-// again; the other filters stay as they were.
+// A saved owner or person that is no longer on the global board shows everyone again;
+// the other filters stay as they were.
 export function liveGlobalFilters(filters, board) {
   if (!board) return filters;
-  const owners = new Set(["all", "rem", ...(board.organizations || []).map(org => org.organization_id)]);
+  const owners = new Set(["all", "rem"]);
   const people = new Set((board.participants || []).map(person => person.participant_id));
   return {
     ...filters,
     owner: owners.has(filters.owner) ? filters.owner : GLOBAL_BOARD_FILTERS.owner,
     person: !filters.person || people.has(filters.person) ? filters.person : GLOBAL_BOARD_FILTERS.person,
-  };
-}
-
-// The same for one organization's board: a removed project, worker or epic falls back alone.
-export function liveOrganizationFilters(filters, model) {
-  if (!model) return filters;
-  const has = (items, id) => Boolean(items && Object.prototype.hasOwnProperty.call(items, id));
-  return {
-    ...filters,
-    fProject: filters.fProject === "all" || has(model.projects, filters.fProject) ? filters.fProject : "all",
-    fWorker: filters.fWorker === "all" || has(model.workers, filters.fWorker) ? filters.fWorker : "all",
-    fEpic: ["all", "none"].includes(filters.fEpic) || has(model.epics, filters.fEpic) ? filters.fEpic : "all",
   };
 }
 

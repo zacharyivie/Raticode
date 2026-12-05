@@ -1,12 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 
 // Controls shared by Settings rows and the sections that load their own values.
 
+// A Settings row's label and description ids. A control given no label of its own is
+// named by its row's label and described by its row's description, so no row can
+// leave its control unnamed.
+export const SettingRowContext = createContext(null);
+
+export function useSettingRowName(label) {
+  const row = useContext(SettingRowContext);
+  if (label || !row) return { "aria-label": label || undefined };
+  return { "aria-labelledby": row.labelId, "aria-describedby": row.descriptionId };
+}
+
 export function SwitchControl({ checked, disabled = false, label, onChange }) {
+  const name = useSettingRowName(label);
   return (
     <button
+      {...name}
       aria-checked={checked}
-      aria-label={label}
       className="ml-auto grid h-7 w-10 place-items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-brand/40 disabled:cursor-wait disabled:opacity-50"
       disabled={disabled}
       role="switch"
@@ -32,6 +44,7 @@ export function SwitchControl({ checked, disabled = false, label, onChange }) {
 // Keeps what is typed until it is committed on blur or Enter, so clearing the field
 // doesn't snap back to the saved value.
 export function NumberControl({ label, max, min, onCommit, step = 1, suffix = "", value }) {
+  const name = useSettingRowName(label);
   const [draft, setDraft] = useState(String(value));
   const focusedRef = useRef(false);
   useEffect(() => {
@@ -51,7 +64,7 @@ export function NumberControl({ label, max, min, onCommit, step = 1, suffix = ""
   return (
     <div className="relative">
       <input
-        aria-label={label}
+        {...name}
         className="h-8 w-full rounded-md border border-line bg-white px-2 pr-10 text-right text-xs text-ink outline-none transition focus:border-brand"
         inputMode="decimal"
         value={draft}

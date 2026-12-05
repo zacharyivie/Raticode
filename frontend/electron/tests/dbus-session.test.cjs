@@ -2,7 +2,6 @@
 // and a real conversation through a private dbus-daemon when one is installed.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -17,6 +16,7 @@ const {
   sessionBusPath,
   splitSignature,
 } = require("../dbus-session.cjs");
+const { fakeBusSkipReason, startBus, unixSocketRefusal } = require("./fake-desktop-bus.cjs");
 
 test("signatures split into complete types", () => {
   assert.deepEqual(splitSignature("sa{sv}(ii)ao"), ["s", "a{sv}", "(ii)", "ao"]);
@@ -123,33 +123,50 @@ test("match rules name only what was asked for", () => {
 
 test("connecting with no session bus fails plainly", async () => {
   await assert.rejects(connect({ socketPath: "" }), /No D-Bus session bus/);
+});
+
+test("connecting to a bus socket that isn't there fails plainly", async (t) => {
+  const refusal = await unixSocketRefusal();
+  if (refusal) {
+    t.skip(refusal);
+    return;
+  }
   await assert.rejects(connect({ socketPath: path.join(os.tmpdir(), "no-bus-here") }), /ENOENT|ECONNREFUSED/);
 });
 
-/** Starts a private dbus-daemon, or returns null when it isn't installed. */
+/** Starts a private dbus-daemon, or returns null where a test can't have one. */
 async function privateBus(t) {
-  if (process.platform !== "linux" || spawnSync("dbus-daemon", ["--version"]).status !== 0) {
-    t.skip("dbus-daemon is not installed");
+  const skipReason = await fakeBusSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
     return null;
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-dbus-"));
-  const socketPath = path.join(dir, "bus");
-  const daemon = spawn("dbus-daemon", [
-    `--config-file=${path.join(__dirname, "test-session-bus.conf")}`,
-    `--address=unix:path=${socketPath}`,
-    "--nofork",
-    "--print-address",
-  ], { stdio: ["ignore", "pipe", "inherit"] });
-  await new Promise((resolve, reject) => {
-    daemon.stdout.once("data", resolve);
-    daemon.once("exit", (code) => reject(new Error(`dbus-daemon exited with ${code}`)));
-  });
-  t.after(() => {
-    daemon.kill();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return socketPath;
+  const bus = await startBus();
+  t.after(() => bus.stop());
+  return bus.socketPath;
 }
+
+test("a private bus whose dbus-daemon quits before giving its address leaves no folder behind", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("the stand-in dbus-daemon is a shell script");
+    return;
+  }
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "failed-bus-"));
+  const bin = path.join(scratch, "bin");
+  const base = path.join(scratch, "temp");
+  fs.mkdirSync(bin);
+  fs.mkdirSync(base);
+  // Stands in for a dbus-daemon that can't start, as where its socket is refused.
+  fs.writeFileSync(path.join(bin, "dbus-daemon"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = savedPath;
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  await assert.rejects(startBus({ base }), /dbus-daemon exited with 3/);
+  assert.deepEqual(fs.readdirSync(base), []);
+});
 
 test("a real dbus-daemon carries calls, replies, errors and matched signals between two connections", async (t) => {
   const socketPath = await privateBus(t);

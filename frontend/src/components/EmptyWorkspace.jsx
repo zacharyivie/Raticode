@@ -136,7 +136,7 @@ export function EmptyWorkspace({
             {importError ? <p className="mt-1 text-xs font-medium text-red-700" role="alert">{importError}</p> : null}
           </div>
           <button
-            className="empty-import-button inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-brand px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-wait disabled:opacity-70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            className="empty-import-button inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-brand-solid px-4 py-2 text-sm font-semibold text-on-brand shadow-sm transition hover:bg-indigo-700 disabled:cursor-wait disabled:opacity-70 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
             disabled={importing}
             type="button"
             onClick={() => importInputRef.current?.click()}

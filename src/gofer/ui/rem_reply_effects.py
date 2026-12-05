@@ -23,6 +23,7 @@ import time
 import unicodedata
 from typing import TYPE_CHECKING, Any, cast
 
+from gofer.ui import rem_routing, rems
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui.rem_home_models import (
     ACTIVE,
@@ -49,6 +50,14 @@ CONTINUATION = re.compile(
     r"keep\s+(?:going|working)|resume(?:\s+(?:that|it|the\s+(?:task|work)))?)\s*[.!]?\s*",
     re.IGNORECASE,
 )
+
+
+# What a task's thread says when a reply starts it again (ReplyEffects.restarted).
+RESTART_WORDS = {
+    "follow_up": "Started again with new instructions.",
+    "retry_review": "Checking the work again.",
+    "resume": "Resumed.",
+}
 
 
 def title_key(title: str) -> str:
@@ -128,7 +137,7 @@ class ReplyEffects:
         known: dict[str, dict[str, Any]],
         pending: Any,
         delegation_context: dict[str, Any],
-        started: float,
+        started: float | None,
         dropped_actions: bool,
         *,
         by_user: bool = True,
@@ -141,11 +150,15 @@ class ReplyEffects:
         self.known = known
         self.pending = pending
         self.delegation_context = delegation_context
-        # When the reply began (its timing) and whether a workflow's work was dropped from it.
+        # When the reply began (its timing; None when no model wrote it, so the message
+        # names no model) and whether a workflow's work was dropped from it.
         self.started = started
         self.dropped_actions = dropped_actions
         # The run this reply follows, whose card the reply message carries.
         self.followed_run: dict[str, Any] | None = None
+        # The run a control of this reply restarted, resumed or gave new instructions, and
+        # which; its task's thread gets a message saying so (post_reply).
+        self.restarted: tuple[dict[str, Any], str] | None = None
         # "new:N" in a task's after names the Nth task of this decision. A task
         # that became a follow-up of existing work is named by that task's ID.
         self.fresh_index: dict[int, int] = {}
@@ -288,6 +301,8 @@ class ReplyEffects:
             else:
                 if followed is not None:
                     self.followed_run = followed
+                    if index == carried:
+                        self.restarted = (followed, control.action)
             finally:
                 db.execute("RELEASE rem_control")
         if failed:
@@ -364,10 +379,20 @@ class ReplyEffects:
         note: dict[str, Any],
         changed_tickets: list[dict[str, Any]],
     ) -> None:
-        """Add the decision's new tasks; the first one's run or message carries the reply."""
+        """Add the decision's new tasks, each in its own message.
+
+        One task's card carries the reply. With several, the reply is a message of its own
+        and each task follows in its own message with its card, so a reply to one of them
+        is about that task alone. Task cards join the replies of the request they came
+        from (``rem_chat_replies.task_origin``).
+        """
         home, decision, pending = self.home, self.decision, self.pending
+        several = len(decision.tasks) > 1
+        if several:
+            home.store.message(db, decision.reply, identity=f"reply-{pending}", **note)
         created: list[str] = []
         for index, recipe in enumerate(decision.tasks):
+            carries = index == 0 and not several
             recipe = recipe.model_copy(
                 update={
                     "after": [
@@ -388,8 +413,8 @@ class ReplyEffects:
                     task,
                     f"message:{pending}:{index}",
                     config,
-                    acknowledgement=decision.reply if index == 0 else None,
-                    message_extra=note if index == 0 else None,
+                    acknowledgement=decision.reply if carries else None,
+                    message_extra=note if carries else None,
                 )
                 if recipe.send_files:
                     home._deliver_files_to(db, queued["id"], pending)
@@ -397,17 +422,27 @@ class ReplyEffects:
                 link_tickets(db, home.store, queued["id"], changed_tickets)
                 task["next_occurrence_at"] = None
                 home.store.put(db, "tasks", task)
+            elif carries:
+                # Found by its ID, like every other answer to a request.
+                home.store.message(db, decision.reply, identity=f"reply-{pending}", **note)
             else:
+                waits = after_tasks.pending(task)
                 home.store.message(
                     db,
-                    decision.reply
-                    if index == 0
-                    else after_tasks.queued_text(task)
-                    if after_tasks.pending(task)
-                    else f"Scheduled {task['title']}.",
-                    # Found by its ID, like every other answer to a request.
-                    identity=f"reply-{pending}" if index == 0 else None,
-                    **(note if index == 0 else {}),
+                    after_tasks.queued_text(task)
+                    if waits
+                    else f"Scheduled {task.get('title', '')}.",
+                    request=str(pending),
+                    # A card with no run yet follows the task until its first run starts.
+                    work={
+                        **rems.tag(rems.of(task)),
+                        "task_id": task["id"],
+                        "run_id": "",
+                        "thread_id": "",
+                        "title": task.get("title", ""),
+                        "type": task.get("type", ""),
+                        "state": "waiting" if waits else "queued",
+                    },
                 )
 
     def post_reply(
@@ -446,6 +481,18 @@ class ReplyEffects:
                 identity=f"reply-{pending}",
                 **message_extra,
             )
+            if self.restarted:
+                # The answer stays with the message that asked; the task's own thread
+                # says it started again, so that thread shows new activity and its run.
+                run, action = self.restarted
+                run = home.store.get(db, "runs", run["id"])
+                home.store.message(
+                    db,
+                    RESTART_WORDS.get(action, "Started again with new instructions."),
+                    identity=f"restarted-{run['id']}-{run['epoch']}-{pending}",
+                    kind="task_update",
+                    work=home.store.work(run),
+                )
         elif file_extra:
             # Task replies are written with their runs; files and phone
             # actions get their own message.
@@ -461,8 +508,12 @@ class ReplyEffects:
             )
         if decision.self_work:
             # A self-work report this request produced goes just under the reply.
-            home.self_work.post_after_reply(db)
+            (
+                home.self_work_for(rems.current())
+                if rems.current() != rems.DEFAULT_ID
+                else home.self_work
+            ).post_after_reply(db)
         home.store.set_setting(db, "memories", remembered)
-        conversation = home.store.setting(db, "conversation")
+        conversation = home.store.setting(db, rem_routing.lane_key(rems.current()))
         conversation.update(turn_state="idle", processed=pending, turn_label=None, draft_reply=None)
-        home.store.set_setting(db, "conversation", conversation)
+        home.store.set_setting(db, rem_routing.lane_key(rems.current()), conversation)

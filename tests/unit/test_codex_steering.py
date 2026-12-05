@@ -242,7 +242,7 @@ async def test_cancel_during_initialization_reaps_process(
     assert processes[0].returncode is not None
 
 
-def test_swarm_identity_reuses_chat_context() -> None:
+def test_agent_instructions_replace_rems_identity() -> None:
     prompt = build_chat_prompt(
         "codex",
         "cli-default",
@@ -340,34 +340,6 @@ async def test_wrong_steering_ack_is_uncertain() -> None:
         await control.steer("May already be accepted")
 
 
-@pytest.mark.parametrize(
-    "registered", [None, "http://127.0.0.1:1234/other", "http://127.0.0.1:1234/turn"]
-)
-def test_only_registered_swarm_tool_receives_approval(
-    tmp_path: Path, registered: str | None
-) -> None:
-    from gofer.core.prompt_envelope import AgentResources, McpReference, codex_mcp_server_names
-    from gofer.ui.chat import _build_chat_command
-
-    resources = AgentResources(
-        mcpServers=[McpReference(name="swarm", url="http://127.0.0.1:1234/turn")]
-    )
-    command = _build_chat_command(
-        "codex",
-        "cli-default",
-        "prompt",
-        data_dir=tmp_path,
-        working_dir=tmp_path,
-        resources=resources,
-        trusted_swarm_url=registered,
-    )
-    actual_name = codex_mcp_server_names(resources, tmp_path)["swarm"]
-    approval = f'mcp_servers.{actual_name}.tools.swarm_action.approval_mode="approve"'
-    assert (approval in command) == (registered == "http://127.0.0.1:1234/turn")
-    if registered == "http://127.0.0.1:1234/turn":
-        assert f'mcp_servers.{actual_name}.enabled_tools=["swarm_action"]' in command
-
-
 @pytest.mark.asyncio
 async def test_single_oversized_record_is_explicit_and_does_not_restart_turn(monkeypatch, tmp_path):
     script = tmp_path / "oversized_server.py"
@@ -409,7 +381,7 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_unlimited_swarm_transport_survives_large_stdout_and_stderr(monkeypatch, tmp_path):
+async def test_unlimited_transport_survives_large_stdout_and_stderr(monkeypatch, tmp_path):
     script = tmp_path / "large.py"
     script.write_text("""import json, sys
 for line in sys.stdin:

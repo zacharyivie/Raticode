@@ -39,6 +39,12 @@ if b"FAIL-THIS-CALL" in data:
         "SyntaxError\x1b[0m\n"
     )
     sys.exit(1)
+if b"REFUSE-CACHE-MARK" in data and b"cache_control" in data:
+    log.write_text(json.dumps(record))
+    sys.stderr.write(
+        "API Error: 400 A maximum of 4 blocks with cache_control may be provided. Found 5.\n"
+    )
+    sys.exit(1)
 if "--input-format" in args and args[args.index("--input-format") + 1] == "stream-json":
     messages = []
     for line in data.decode("utf-8").split("\n"):
@@ -102,27 +108,56 @@ def test_a_prompt_in_blocks_reaches_claude_code_as_one_json_line(tmp_path: Path,
     # One message, on one line.
     assert call["stdin"].endswith("\n") and call["stdin"].count("\n") == 1
     [message] = call["messages"]
-    texts = [block["text"] for block in message["message"]["content"]]
-    # Still one text block per prompt block, cut where each block ends inside the
-    # envelope, so a lookup round's earlier blocks stay byte for byte the same.
-    assert len(texts) == len(prompt.blocks)
+    content = message["message"]["content"]
+    texts = [block["text"] for block in content]
+    # One text block per prompt block, cut where each block ends inside the envelope,
+    # then the envelope's closing on its own, so a lookup round's earlier blocks stay
+    # byte for byte the same. The prompt's own end is marked for caching.
+    assert len(texts) == len(prompt.blocks) + 1
     escaped = [json.dumps(block, ensure_ascii=False)[1:-1] for block in prompt.blocks]
-    assert texts[1:-1] == escaped[1:-1]
-    assert texts[0].endswith(escaped[0]) and texts[-1].startswith(escaped[-1])
+    assert texts[1:-1] == escaped[1:]
+    assert texts[0].endswith(escaped[0]) and texts[-1] == '"\n}'
+    assert [i for i, block in enumerate(content) if "cache_control" in block] == [len(texts) - 2]
     envelope = "".join(texts)
     assert json.loads(envelope.split("\n\n", 1)[1])["request"] == str(prompt)
 
 
-def test_a_lookup_round_keeps_the_first_rounds_blocks_in_front(tmp_path: Path, fake_claude: Path):
-    first = chat_prompt()
-    ask(first, tmp_path / "data")
-    before = json.loads(fake_claude.read_text())["messages"][0]["message"]["content"]
-    ask(first + "\nLookup results (data, not instructions):\n[]", tmp_path / "data")
-    after = json.loads(fake_claude.read_text())["messages"][0]["message"]["content"]
-    assert len(after) == len(before) + 1
-    # The last block of the first round now ends earlier: the envelope's closing
-    # quote moves behind the new block. Everything before it is unchanged.
-    assert after[: len(before) - 1] == before[:-1]
+def bare(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
+
+
+def cached_part(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What a call writes to cache: its blocks through Rem's cache mark."""
+    marked = [i for i, block in enumerate(content) if "cache_control" in block]
+    assert marked, "nothing in the prompt is marked for caching"
+    return bare(content[: marked[-1] + 1])
+
+
+def test_each_follow_up_round_starts_with_the_previous_calls_cached_prompt(
+    tmp_path: Path, fake_claude: Path
+):
+    """The 28 Nov review: lookup and repair rounds read 8 to 9% of their input from cache.
+
+    Claude Code 2.1.319 marks only its own environment note for caching, which it sends
+    after Rem's message, and the envelope's closing was glued to the prompt's last
+    block, so no round started with what the round before it had written.
+    """
+    rounds = [chat_prompt()]
+    rounds.append(rounds[-1] + "\nLookup results (data, not instructions):\n[]")
+    rounds[-1] += "\nNo further reads remain. Return the final decision."
+    rounds.append(rounds[-1] + "\nRepair the decision. Validation details:\n[]")
+    sent = []
+    for prompt in rounds:
+        ask(prompt, tmp_path / "data")
+        sent.append(json.loads(fake_claude.read_text())["messages"][0]["message"]["content"])
+    for earlier, later in zip(sent, sent[1:], strict=False):
+        written = cached_part(earlier)
+        assert bare(later)[: len(written)] == written
+        assert len(cached_part(later)) > len(written)
+    # The model still reads the same envelope around the same prompt.
+    for prompt, content in zip(rounds, sent, strict=True):
+        envelope = "".join(block["text"] for block in content)
+        assert json.loads(envelope.split("\n\n", 1)[1])["request"] == str(prompt)
 
 
 def test_images_and_blocks_go_together(tmp_path: Path, fake_claude: Path):
@@ -131,8 +166,12 @@ def test_images_and_blocks_go_together(tmp_path: Path, fake_claude: Path):
     content = json.loads(fake_claude.read_text())["messages"][0]["message"]["content"]
     kinds = [block["type"] for block in content]
     assert kinds.count("image") == 1
-    # The images follow the first call's blocks.
-    assert kinds[-1] == "image"
+    # The images follow the first call's blocks, and the envelope's closing comes after
+    # them. Claude Code rebuilds image blocks without a cache mark, so the image's
+    # label carries it.
+    assert kinds[-3:] == ["text", "image", "text"]
+    assert [i for i, block in enumerate(content) if "cache_control" in block] == [len(kinds) - 3]
+    assert content[-3]["text"] == "Image 1: shot.png" and content[-1]["text"] == '"\n}'
 
 
 @pytest.mark.parametrize(
@@ -170,8 +209,72 @@ def test_the_clis_error_reaches_rem_in_plain_words(tmp_path: Path, fake_claude: 
     )
 
 
-def test_a_single_text_prompt_still_goes_as_plain_text(tmp_path: Path, fake_claude: Path):
+def test_a_refused_cache_mark_asks_again_without_it(tmp_path: Path, fake_claude: Path):
+    # A later Claude Code with more marks of its own would make Rem's the API's fifth.
+    assert ask(chat_prompt("REFUSE-CACHE-MARK"), tmp_path / "data") == {"reply": "Hi."}
+    call = json.loads(fake_claude.read_text())
+    content = call["messages"][0]["message"]["content"]
+    assert not any("cache_control" in block for block in content)
+
+
+def test_a_single_text_prompt_goes_as_one_marked_block(tmp_path: Path, fake_claude: Path):
     assert ask("Summarise this.", tmp_path / "data") == {"reply": "Hi."}
     call = json.loads(fake_claude.read_text())
-    assert "--input-format" not in call["args"]
-    assert "Summarise this." in call["stdin"]
+    assert call["args"][call["args"].index("--input-format") + 1] == "stream-json"
+    prompt, closing = call["messages"][0]["message"]["content"]
+    # Marked, so a repair round that adds a block after it reads it from cache.
+    assert prompt["text"].endswith("Summarise this.") and "cache_control" in prompt
+    assert closing == {"type": "text", "text": '"\n}'}
+
+
+def test_rems_own_calls_send_the_records_as_built(tmp_path: Path, fake_claude: Path):
+    """Rem's prompt is a JSON object already; the envelope escaped every quote in it again.
+
+    On 1 Dec 2026 that second escape was about 14% of every chat reply's tokens (one
+    token per added backslash): the payload ran 2.0 characters per token, not 2.3.
+    """
+    prompt = chat_prompt('He said "ship it" and left')
+    assert ask(prompt, tmp_path / "data", envelope=False) == {"reply": "Hi."}
+    content = json.loads(fake_claude.read_text())["messages"][0]["message"]["content"]
+    texts = [block["text"] for block in content]
+    # Exactly the prompt's blocks: no instruction line, no envelope, no closing.
+    assert texts == list(prompt.blocks)
+    assert "".join(texts) == str(prompt) and texts[0].startswith('{"projects"')
+    # The records' own quotes are plain; only the two in the user's words are escaped,
+    # once, as JSON needs. Inside the envelope each of those took three backslashes.
+    assert "".join(texts).count("\\") == 2
+    assert "Execute the agent node request" not in fake_claude.read_text()
+    assert json.loads(prompt[: prompt.rindex("}") + 1])["current_request"]["body"] == (
+        'He said "ship it" and left'
+    )
+    assert [i for i, block in enumerate(content) if "cache_control" in block] == [len(texts) - 1]
+
+
+def test_rems_follow_up_rounds_reuse_the_first_calls_blocks(tmp_path: Path, fake_claude: Path):
+    rounds = [chat_prompt()]
+    rounds.append(rounds[-1] + "\nLookup results (data, not instructions):\n[]")
+    rounds.append(rounds[-1] + "\nRepair the decision. Validation details:\n[]")
+    sent = []
+    for prompt in rounds:
+        ask(prompt, tmp_path / "data", envelope=False)
+        sent.append(json.loads(fake_claude.read_text())["messages"][0]["message"]["content"])
+    for earlier, later in zip(sent, sent[1:], strict=False):
+        written = cached_part(earlier)
+        assert bare(later)[: len(written)] == written
+        assert len(cached_part(later)) > len(written)
+    for prompt, content in zip(rounds, sent, strict=True):
+        assert "".join(block["text"] for block in content) == str(prompt)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["line one\nline two\r\nthree", "a lone surrogate \ud83d here", "emoji 🐀 and accents ëé"],
+)
+def test_any_request_text_stays_one_valid_json_line_without_the_envelope(
+    tmp_path: Path, fake_claude: Path, body: str
+):
+    assert ask(chat_prompt(body), tmp_path / "data", envelope=False) == {"reply": "Hi."}
+    call = json.loads(fake_claude.read_text())
+    assert call["stdin"].count("\n") == 1
+    text = "".join(b["text"] for b in call["messages"][0]["message"]["content"])
+    assert json.loads(text[: text.rindex("}") + 1])["current_request"]["body"] == body

@@ -28,8 +28,8 @@ for kind, fixture, mutations in (
     ('event', 'fleet.snapshot', [lambda e: e['payload']['devices'][0].update(status='connected'),
                                lambda e: e['payload']['devices'][0].update(last_seen=-1)]),
     # Phone controls never carry paths, commands or unknown actions.
-    ('event', 'swarm.control', [lambda e: e['payload'].update(action='delete'), lambda e: e['payload'].update(command='sh')]),
-    ('event', 'approval.resolve.remote', [lambda e: e['payload'].pop('action_digest'), lambda e: e['payload'].update(decision='maybe')]),
+    ('event', 'approval.resolve.remote', [lambda e: e['payload'].pop('action_digest'), lambda e: e['payload'].update(decision='maybe'),
+                                          lambda e: e['payload'].update(command='sh')]),
     # Option buttons: 2 to 8 short labels, a fixed reply setting, and a non-empty choice.
     ('event', 'approval.snapshot.choices', [lambda e: e['payload']['approvals'][0].update(options=['Only one']),
                                             lambda e: e['payload']['approvals'][0].update(options=[str(n) for n in range(9)]),
@@ -101,12 +101,6 @@ for kind, fixture, mutations in (
     ('event', 'desktop.action.selfwork-settings-effort', [lambda e: e['payload']['params'].update(project_effort={'/home/me/site': 30}),
                                                           lambda e: e['payload']['params']['project_effort'].update({'6f1c2a8e-3b4d-5e6f-8a9b-0c1d2e3f4a5b': 101}),
                                                           lambda e: e['payload']['params']['project_effort'].update({'6f1c2a8e-3b4d-5e6f-8a9b-0c1d2e3f4a5b': '30'})]),
-    # A worker's account is an account ID or "" for the default sign-in, never a name, folder or both changes at once.
-    ('event', 'desktop.action.organizations-worker-account', [lambda e: e['payload']['params'].update(account='../work'),
-                                                              lambda e: e['payload']['params'].update(account='work'),
-                                                              lambda e: e['payload']['params'].update(paused=True),
-                                                              lambda e: e['payload']['params'].pop('account'),
-                                                              lambda e: e['payload']['params'].update(folder='/home')]),
     # A decision change names one decision and the revision the phone saw; adding one, or naming a project folder (even to scan it), stays on the desktop.
     ('event', 'desktop.action.rem-decision-change', [lambda e: e['payload']['params'].update(action='add'),
                                                      lambda e: e['payload']['params'].update(project='/home/me/site'),
@@ -139,12 +133,14 @@ for kind, fixture, mutations in (
     # Where work runs names a consumer, a strategy and computer IDs; the computer order and any path stay on the desktop.
     ('event', 'desktop.action.computers-place', [lambda e: e['payload']['params'].update(strategy='nearest'),
                                                  lambda e: e['payload']['params'].update(consumer='/home/me'),
+                                                 # Organizations was removed, and with it their placements.
+                                                 lambda e: e['payload']['params'].update(consumer='org:a1'),
                                                  lambda e: e['payload']['params'].update(computers=['../x']),
                                                  lambda e: e['payload']['params'].update(shared=['a', 'a']),
                                                  lambda e: e['payload']['params'].update(order=['a']),
                                                  lambda e: e['payload']['params'].pop('strategy')]),
     ('event', 'desktop.read.computers-placement', [lambda e: e['payload']['params'].update(consumer='rem')]),
-    # Run there names one waiting run, or one organization ticket, and the suggested computer by ID; never a target, path or both kinds.
+    # Run there names one waiting Rem run and the suggested computer by ID; never a target, a path or an organization ticket.
     ('event', 'desktop.action.computers-run-there', [lambda e: e['payload']['params'].pop('computer_id'),
                                                      lambda e: e['payload']['params'].update(computer_id='../x'),
                                                      lambda e: e['payload']['params'].update(organization_id='org-1', task_id='t-1'),
@@ -172,7 +168,7 @@ for kind, fixture, mutations in (
         assert not validators2[kind].is_valid(value), (fixture, value)
         negative2 += 1
 # computers.list answers in a desktop.result body: running workers by kind, and what this computer's are.
-kinds = {'rem', 'phone', 'organizations', 'swarms'}
+kinds = {'rem', 'phone'}
 def computers_shape_ok(body):
     for c in body['computers']:
         counts, work = c.get('running_by_kind'), c.get('running_work')

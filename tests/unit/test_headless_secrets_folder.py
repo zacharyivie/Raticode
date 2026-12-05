@@ -135,31 +135,13 @@ def test_folder_checks(tmp_path: Path) -> None:
     assert secrets_folder.configure_secrets_dir(None) is None
 
 
-def test_file_names_for_org_and_usage_secrets() -> None:
-    assert secrets_folder.org_secret_file("github-hook") == "org-secret-github-hook"
-    assert secrets_folder.org_secret_file("org-1/hook/abc-123") == "org-secret-org-1.hook.abc-123"
-    # A dot can't appear in an account, so no two accounts share a file.
-    assert secrets_folder.org_secret_file("a.b") is None
-    assert secrets_folder.org_secret_file("../etc") is None
-    assert secrets_folder.org_secret_file("") is None
+def test_file_names_for_usage_secrets() -> None:
     assert (
         secrets_folder.usage_secret_file("openai_api", None, "admin_api_key")
         == "usage-openai_api-admin_api_key"
     )
     assert secrets_folder.usage_secret_file("cursor", "work", "email") == "usage-cursor-work-email"
     assert secrets_folder.usage_secret_file("cursor", "bad/profile", "email") is None
-
-
-def test_keychain_then_folder_order(secrets_dir: Path) -> None:
-    put(secrets_dir, "org-secret-hook", "from-folder")
-    assert secrets_folder.keychain_then_folder(lambda: "from-keychain", "org-secret-hook") == (
-        "from-keychain"
-    )
-    assert secrets_folder.keychain_then_folder(lambda: None, "org-secret-hook") == "from-folder"
-    assert secrets_folder.keychain_then_folder(no_keychain, "org-secret-hook") == "from-folder"
-    assert secrets_folder.keychain_then_folder(lambda: None, "org-secret-other") is None
-    with pytest.raises(RuntimeError, match="protected_store_unavailable"):
-        secrets_folder.keychain_then_folder(no_keychain, "org-secret-other")
 
 
 # Jev ---------------------------------------------------------------------------------
@@ -298,29 +280,6 @@ def test_usage_save_never_copies_folder_values_into_the_keychain(
     assert "private-folder-key" not in json.dumps(memory.values)
 
 
-# Organizations secrets and webhooks ------------------------------------------------------
-
-
-def test_org_mcp_secrets_read_the_folder_without_a_keychain(secrets_dir: Path) -> None:
-    from gofer.ui.organization_operations import resolve_secrets
-
-    class Locked:
-        def get(self, account: str) -> str | None:
-            raise RuntimeError("protected_store_unavailable")
-
-    put(secrets_dir, "org-secret-github-token", "folder-github-token")
-    org = {"runtime": {"secrets": {"github": {"account": "github-token", "revoked": False}}}}
-    employee = {"secretRefs": ["github"]}
-    resources = {"mcpServers": [{"env": {"TOKEN": "secret://github"}}]}
-    assert resolve_secrets(org, employee, resources, Locked()) == ["folder-github-token"]
-    assert resources["mcpServers"][0]["env"]["TOKEN"] == "folder-github-token"
-
-    missing = {"mcpServers": [{"env": {"TOKEN": "secret://other"}}]}
-    org["runtime"]["secrets"]["other"] = {"account": "not-in-folder", "revoked": False}
-    with pytest.raises(RuntimeError, match="protected_store_unavailable"):
-        resolve_secrets(org, {"secretRefs": ["other"]}, missing, Locked())
-
-
 # Startup log and doctor ------------------------------------------------------------------
 
 
@@ -362,7 +321,6 @@ def test_log_lines_list_unavailable_features(secrets_dir: Path) -> None:
     assert f"secrets folder {secrets_dir}" in text
     warnings = [line for warning, line in lines if warning]
     assert any("Unavailable: Usage reporting credentials" in line for line in warnings)
-    assert any("Unavailable: Organizations secrets" in line for line in warnings)
     assert any("Unavailable: Phone pairing" in line for line in warnings)
     assert any("Unavailable: Workflow secrets" in line for line in warnings)
     assert not any("Jev" in line for line in warnings)
@@ -378,18 +336,17 @@ def test_doctor_lists_secret_backed_features(tmp_path, monkeypatch) -> None:
     folder = tmp_path / "creds"
     folder.mkdir(mode=0o700)
     put(folder, "jev-key", FAKE_KEY)
-    put(folder, "org-secret-github-token", "folder-github-token")
     put(folder, "workflow-secret-DEPLOY_TOKEN", "folder-workflow-token")
     monkeypatch.setattr(secrets_folder, "keychain_available", lambda: False)
     result = CliRunner().invoke(app, ["doctor", "--format", "json", "--secrets-dir", str(folder)])
-    assert FAKE_KEY not in result.stdout and "folder-github-token" not in result.stdout
+    assert FAKE_KEY not in result.stdout
     assert "folder-workflow-token" not in result.stdout
     report = json.loads(result.stdout)
     by_id = {item["id"]: item for item in report["diagnostics"]}
     assert by_id["secrets.folder"]["detail"]["path"] == str(folder)
     assert by_id["secrets.jev"]["severity"] == "ok"
     assert by_id["secrets.jev"]["detail"]["source"] == "secrets folder"
-    assert by_id["secrets.organization_secrets"]["severity"] == "ok"
+    assert "secrets.organization_secrets" not in by_id
     assert by_id["secrets.workflow_secrets"]["severity"] == "ok"
     assert by_id["secrets.workflow_secrets"]["detail"]["source"] == "secrets folder"
     assert "workflow-secret-DEPLOY_TOKEN" in by_id["secrets.workflow_secrets"]["message"]

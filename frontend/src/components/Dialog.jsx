@@ -104,7 +104,9 @@ export function Dialog({
 
     function keepFocusInside(event) {
       if (!isTopDialog() || panel?.contains(event.target)) return;
-      (focusableElements(panel)[0] ?? panel)?.focus();
+      // Pulled back without scrolling: a dialog drawn inside a scrolled list (such as
+      // a chat message) would otherwise scroll that list to itself.
+      (focusableElements(panel)[0] ?? panel)?.focus({ preventScroll: true });
     }
 
     document.addEventListener("keydown", handleKeyDown);
@@ -114,7 +116,9 @@ export function Dialog({
       document.removeEventListener("focusin", keepFocusInside);
       const stackIndex = dialogStack.lastIndexOf(stackEntry);
       if (stackIndex >= 0) dialogStack.splice(stackIndex, 1);
-      if (opener?.isConnected !== false) opener?.focus?.();
+      // Focus goes back to what opened the dialog without scrolling to it: the list
+      // behind may have moved on, as a chat does when new messages arrive.
+      if (opener?.isConnected !== false) opener?.focus?.({ preventScroll: true });
     };
   }, [initialFocusRef]);
 

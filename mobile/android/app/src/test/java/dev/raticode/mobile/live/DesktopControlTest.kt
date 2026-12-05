@@ -22,8 +22,8 @@ class DesktopControlTest {
     @Test fun resultRecordsAreStrict() {
         MobileCapabilities.validateIncomingType("desktop.result")
         IncomingValidation.validate(result(part()))
-        IncomingValidation.validate(result(JSONObject().put("op", "organizations.task").put("ok", false).put("part", 0).put("parts", 1)
-            .put("body", "").put("code", "conflict").put("detail", "Task changed. Read it before updating.")))
+        IncomingValidation.validate(result(JSONObject().put("op", "kanban.ticket").put("ok", false).put("part", 0).put("parts", 1)
+            .put("body", "").put("code", "conflict").put("detail", "This ticket changed. Check it and try again.")))
         for (bad in listOf(part(op = "terminal.run"), part(parts = 0), part(part = 1, parts = 1), part(parts = DesktopViews.MAX_PARTS + 1),
             part(body = "x".repeat(24001)), part().put("path", "/etc"), part().put("code", "crash"))) {
             assertThrows(IllegalArgumentException::class.java) { IncomingValidation.validate(result(bad)) }
@@ -69,7 +69,6 @@ class DesktopControlTest {
     @Test fun actionsRefreshTheScreenTheyChange() {
         assertEquals("rem.home", DesktopViews.key("rem.task.create", JSONObject()))
         assertEquals("rem.thread:t1", DesktopViews.key("rem.instruct", JSONObject().put("thread_id", "t1")))
-        assertEquals("organizations.read:o1", DesktopViews.key("organizations.task", JSONObject().put("organization_id", "o1")))
         assertEquals("settings.get", DesktopViews.key("settings.update", JSONObject()))
         assertTrue(DesktopViews.READS.none { it in DesktopViews.ACTIONS })
     }
@@ -93,6 +92,8 @@ class DesktopControlTest {
         // Older desktops reject delete_permanently, so the phone offers it only when the overview says so.
         assertFalse((DesktopViews.parse("overview", JSONObject()) as DesktopOverview).threadPurge)
         assertTrue((DesktopViews.parse("overview", JSONObject().put("thread_purge", true)) as DesktopOverview).threadPurge)
+        assertFalse((DesktopViews.parse("overview", JSONObject()) as DesktopOverview).threadEditFork)
+        assertTrue((DesktopViews.parse("overview", JSONObject().put("thread_edit_fork", true)) as DesktopOverview).threadEditFork)
         // Image reads have their own screen key and are a known operation in desktop results.
         assertEquals(ChatImages.KEY + "https://example.com/cat.jpg", DesktopViews.key("media.image", JSONObject().put("url", "https://example.com/cat.jpg")))
         IncomingValidation.validate(result(part(op = "media.image")))
@@ -149,13 +150,6 @@ class DesktopControlTest {
         assertEquals(listOf("Note · standards · scripts/check.sh"), RemTaskChecks.notes(detail.lastRun!!.notes).map { it.reason })
         val thread = DesktopViews.parse("rem.thread:thread1", desktop.getJSONObject("rem.thread")) as RemThread
         assertTrue(thread.running); assertEquals(listOf("t1"), thread.messages.map { it.id })
-        @Suppress("UNCHECKED_CAST")
-        val orgs = DesktopViews.parse("organizations.list", desktop.getJSONObject("organizations.list")) as List<OrganizationSummary>
-        assertEquals(listOf("Notes"), orgs.single().projects)
-        val org = DesktopViews.parse("organizations.read:x", desktop.getJSONObject("organizations.read")) as Organization
-        val ship = org.tasks.single()
-        assertEquals("Lead", ship.assignee); assertTrue(ship.needsApproval); assertEquals("todo", ship.status)
-        assertEquals("CTO", org.employees.single().title)
         val settings = DesktopViews.parse("settings.get", desktop.getJSONObject("settings.get")) as DesktopSettings
         assertTrue(settings.available); assertEquals("dark", settings.values["appearance.theme"])
         assertEquals(12.5, (settings.values["terminal.fontSize"] as Number).toDouble(), 0.0)

@@ -3,11 +3,6 @@ package dev.raticode.mobile.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.annotation.RequiresApi
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +18,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
@@ -292,31 +286,6 @@ internal fun RemProgress(run: RemRun) {
         if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
-}
-
-/** Rem's face in the header: a soft ring while it thinks or works, a dot when something needs you. */
-@Composable
-internal fun RemPresenceFace(presence: RemRich.Presence, size: Dp = 34.dp, icon: Dp = 22.dp) {
-    val colors = LocalRemColors.current
-    val animate = presence == RemRich.Presence.THINKING || presence == RemRich.Presence.WORKING
-    val reduced = reducedMotion()
-    val pulse = if (animate && !reduced) rememberInfiniteTransition(label = "presence")
-        .animateFloat(1f, 1.08f, infiniteRepeatable(tween(if (presence == RemRich.Presence.WORKING) 1300 else 900), RepeatMode.Reverse), label = "ring").value else 1f
-    Box(Modifier.size(size + 6.dp), contentAlignment = Alignment.Center) {
-        if (animate) Box(Modifier.size(size + 6.dp).scale(pulse).border(2.dp,
-            (if (presence == RemRich.Presence.WORKING) Color(0xFF10B981) else MaterialTheme.colorScheme.primary).copy(alpha = .6f), CircleShape))
-        Box(Modifier.size(size).background(colors.sage, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(ThreadIcons.Rem, null, Modifier.size(icon), tint = colors.sageInk)
-        }
-        if (presence == RemRich.Presence.ATTENTION) Box(Modifier.align(Alignment.TopEnd).size(10.dp)
-            .border(2.dp, MaterialTheme.colorScheme.background, CircleShape).background(Color(0xFFF59E0B), CircleShape))
-    }
-}
-
-@Composable
-private fun reducedMotion(): Boolean {
-    val resolver = LocalContext.current.contentResolver
-    return runCatching { android.provider.Settings.Global.getFloat(resolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }.getOrDefault(false)
 }
 
 /** Shown when new messages arrive while you read further up. */

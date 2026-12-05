@@ -6,9 +6,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -121,22 +119,4 @@ internal fun StatusSectionHeader(label: String, count: Int, open: Boolean, onTog
 internal fun animationsOff(): Boolean {
     val resolver = LocalContext.current.contentResolver
     return runCatching { android.provider.Settings.Global.getFloat(resolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }.getOrDefault(false)
-}
-
-/** The desktop's dot status (SwarmWorkspace.css .swarm-state): a small colored dot and the state in words. */
-@Composable
-internal fun DotStatus(text: String, tone: Tone, modifier: Modifier = Modifier) {
-    val color = toneColor(tone)
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.size(7.dp).background(color, CircleShape))
-        Text(text, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-/** Swarm and agent states in the desktop's swarm colors: running and done green, paused or waiting amber, failed red. */
-internal fun swarmTone(state: String): Tone = when (state) {
-    "running", "working", "completed" -> Tone.SUCCESS
-    "paused", "blocked", "stopping", "awaiting_approval", "retry_wait" -> Tone.ATTENTION
-    "failed", "error" -> Tone.DANGER
-    else -> Tone.NEUTRAL
 }

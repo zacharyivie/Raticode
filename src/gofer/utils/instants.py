@@ -11,7 +11,7 @@ def aware_instant(value: Any, label: str, *, future: bool = False) -> datetime:
 
     [label] names the field in errors ("Memory expiry" gives "Memory expiry needs a
     timezone"). With [future], an instant that has already passed is refused too.
-    Organization memories and Rem's memory end dates both use this check.
+    Rem's memory end dates use this check.
     """
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))

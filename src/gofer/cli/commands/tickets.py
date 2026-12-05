@@ -1,9 +1,8 @@
-"""The global Kanban board (Rem's tickets and every organization's) and Rem's self-work.
+"""Rem's Kanban board and Rem's self-work.
 
 Every change carries the ticket's revision, so a script never overwrites a change it
 hasn't seen (exit 4 on a conflict). The board's own rules apply: a proposal must be
-approved before it moves, a running ticket can't be edited, and an organization's
-tickets go to its workers.
+approved before it moves, and a running ticket can't be edited.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from gofer.cli.client import ApiClient, CommandResult, Output
 from gofer.cli.commands import _backend as backend
 
 app = typer.Typer(
-    help="Global Kanban tickets: Rem's and every organization's. Needs a running backend.",
+    help="Rem's Kanban tickets. Needs a running backend.",
     no_args_is_help=True,
 )
 selfwork_app = typer.Typer(
@@ -52,7 +51,6 @@ AUTO_APPROVE_WARNING = (
     "pulling on, Rem then works on them. Proposals already waiting still need you. Add "
     "--confirm-auto-approve to turn it on."
 )
-_ORG = typer.Option(None, "--org", help="Organization ID, for an organization's ticket")
 _REVISION = typer.Option(..., "--expected-revision", help="The ticket's revision from `show`")
 _WAITS_HELP = (
     "A ticket this one waits for, by key such as REM-3 or by ID; repeat for several. "
@@ -64,18 +62,12 @@ def _board(client: ApiClient) -> dict[str, Any]:
     return dict(client.get("/rem/kanban")["board"])
 
 
-def _address(client: ApiClient, identity: str, organization: str | None) -> dict[str, Any]:
-    """The ticket's ID, scope and organization, looked up by ID or key such as REM-12."""
-    if organization:
-        return {"ticket_id": identity, "scope": "organization", "organization_id": organization}
+def _address(client: ApiClient, identity: str) -> dict[str, Any]:
+    """The ticket's ID, looked up by ID or key such as REM-12."""
     for ticket in _board(client)["tickets"]:
         if identity in {ticket["ticket_id"], ticket.get("key")}:
-            return {
-                "ticket_id": ticket["ticket_id"],
-                "scope": ticket["scope"],
-                "organization_id": ticket.get("organization_id") or "",
-            }
-    return {"ticket_id": identity, "scope": "rem", "organization_id": ""}
+            return {"ticket_id": ticket["ticket_id"]}
+    return {"ticket_id": identity}
 
 
 def _act(
@@ -96,7 +88,7 @@ def _act(
 
 
 def _line(ticket: dict[str, Any]) -> str:
-    where = ticket.get("organization_name") or "Rem"
+    where = ticket.get("assignee") or "Rem"
     if ticket.get("proposed"):
         on = ticket.get("proposed_on")
         flags = f" (proposal from {on})" if on else " (proposal)"
@@ -136,9 +128,9 @@ def _comment_line(entry: dict[str, Any]) -> str:
 @app.command("list")
 def list_tickets(
     status: list[str] | None = typer.Option(None, "--status", help="Repeat for several"),
-    scope: str | None = typer.Option(None, "--scope", help="rem or organization"),
-    organization: str | None = _ORG,
-    assignee: str | None = typer.Option(None, "--assignee", help="rem or a worker ID"),
+    assignee: str | None = typer.Option(
+        None, "--assignee", help="Only tickets of this Rem, by id; rem for the default Rem"
+    ),
     project: Path | None = typer.Option(None, "--project", help="Only this project folder"),
     proposals: bool = typer.Option(False, "--proposals", help="Only proposals awaiting you"),
     output: opts.Output = opts.OutputFormat.json,
@@ -155,8 +147,6 @@ def list_tickets(
             t
             for t in board["tickets"]
             if (not status or t["status"] in status)
-            and (scope is None or t["scope"] == scope)
-            and (organization is None or t.get("organization_id") == organization)
             and (assignee is None or t.get("assignee_id") == assignee)
             and (root is None or t.get("project_dir") == root)
             and (not proposals or t.get("proposed"))
@@ -165,7 +155,6 @@ def list_tickets(
             "tickets": tickets,
             "counts": board["counts"],
             "earlier": board["earlier"],
-            "organizations": board["organizations"],
             "participants": board["participants"],
             "projects": board["projects"],
         }
@@ -177,7 +166,6 @@ def list_tickets(
 @app.command("show")
 def show(
     ticket: str = typer.Argument(..., help="Ticket ID or key, such as REM-12"),
-    organization: str | None = _ORG,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -188,7 +176,7 @@ def show(
     from gofer.core.usage_ledger import usage_label
 
     def body(client: ApiClient, out: Output) -> CommandResult:
-        timeline = client.post("/rem/kanban/timeline", _address(client, ticket, organization))
+        timeline = client.post("/rem/kanban/timeline", _address(client, ticket))
         lines = [
             _line(timeline["ticket"]),
             f"Usage: {usage_label(timeline['ticket'].get('usage'))}",
@@ -201,6 +189,11 @@ def show(
             "",
             timeline["ticket"].get("description") or "",
         ]
+        # The files its workers linked in their replies, newest first.
+        files = timeline.get("evidence_files") or []
+        if files:
+            lines += ["", "Evidence:"]
+            lines += [f"  {f['path']}{' (missing)' if f.get('missing') else ''}" for f in files]
         lines.extend(map(_comment_line, timeline.get("comments") or []))
         return CommandResult(data=timeline, text="\n".join(lines))
 
@@ -218,15 +211,16 @@ def create(
     project: Path | None = typer.Option(None, "--project", help="Open project folder"),
     done_when: str | None = typer.Option(None, "--done-when", help="How to tell it's finished"),
     waits_for: list[str] | None = typer.Option(None, "--waits-for", help=_WAITS_HELP),
-    organization: str | None = _ORG,
-    assignee: str | None = typer.Option(None, "--assignee", help="rem, or a worker ID with --org"),
+    assignee: str | None = typer.Option(
+        None, "--assignee", help="The Rem it's for, by name or id; Rem's when left out"
+    ),
     request: opts.RequestId = None,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
     data_dir: opts.DataDir = None,
 ) -> None:
-    """Create a ticket for Rem, or with --org for an organization."""
+    """Create a ticket for Rem."""
     identity = backend.request_id(request)
 
     def body(client: ApiClient, out: Output) -> CommandResult:
@@ -237,16 +231,12 @@ def create(
             "priority": priority,
             "status": status,
         }
-        if organization:
-            payload.update(scope="organization", organization_id=organization)
-        else:
-            payload["scope"] = "rem"
-            if kind:
-                payload["type"] = kind
-            if project:
-                payload["project_dir"] = str(project.expanduser().resolve())
-            if done_when is not None:
-                payload["done_when"] = done_when
+        if kind:
+            payload["type"] = kind
+        if project:
+            payload["project_dir"] = str(project.expanduser().resolve())
+        if done_when is not None:
+            payload["done_when"] = done_when
         if assignee:
             payload["assignee_id"] = assignee
         if waits_for:
@@ -273,7 +263,6 @@ def edit(
         None, "--waits-for", help=_WAITS_HELP + " Replaces the whole list."
     ),
     clear_waits: bool = typer.Option(False, "--clear-waits", help="Stop waiting for other tickets"),
-    organization: str | None = _ORG,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -301,7 +290,7 @@ def edit(
             changes["waits_for"] = list(waits_for or [])
         if not changes:
             raise backend.invalid("Change at least one field.")
-        payload = {"action": "edit", **_address(client, ticket, organization), **changes}
+        payload = {"action": "edit", **_address(client, ticket), **changes}
         return _act(client, payload, "Saved.", expected_revision=expected_revision)
 
     backend.run("tickets edit", output, (endpoint, token_file, data_dir), body)
@@ -312,7 +301,6 @@ def move(
     ticket: str = typer.Argument(...),
     column: str = typer.Argument(..., help="backlog, todo, in_progress, done or cancelled"),
     expected_revision: int = _REVISION,
-    organization: str | None = _ORG,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -325,7 +313,7 @@ def move(
             raise backend.invalid(f"Choose a column: {', '.join(COLUMNS)}.")
         if column == "done":
             backend.require_user("mark a ticket done by hand")
-        payload = {"action": "move", **_address(client, ticket, organization), "column": column}
+        payload = {"action": "move", **_address(client, ticket), "column": column}
         return _act(client, payload, f"Moved to {column}.", expected_revision=expected_revision)
 
     backend.run("tickets move", output, (endpoint, token_file, data_dir), body)
@@ -335,30 +323,24 @@ def move(
 def assign(
     ticket: str = typer.Argument(...),
     expected_revision: int = _REVISION,
-    assignee: str | None = typer.Option(
-        None, "--assignee", help="A worker ID in the ticket's organization, or rem"
+    assignee: str = typer.Option(
+        ..., "--assignee", help="The Rem to give it to, by name or id; rem for the default Rem"
     ),
-    to_organization: str | None = typer.Option(
-        None, "--to-org", help="Hand a Rem ticket to this organization"
-    ),
-    organization: str | None = _ORG,
     request: opts.RequestId = None,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
     data_dir: opts.DataDir = None,
 ) -> None:
-    """Assign an organization's ticket to a worker, or hand a Rem ticket to an organization."""
+    """Give a ticket that isn't running to one of your Rems."""
     identity = backend.request_id(request)
 
     def body(client: ApiClient, out: Output) -> CommandResult:
         payload: dict[str, Any] = {
             "action": "assign",
-            **_address(client, ticket, organization),
-            "assignee_id": assignee or "",
+            **_address(client, ticket),
+            "assignee_id": assignee,
         }
-        if to_organization:
-            payload["to_organization_id"] = to_organization
         return _act(
             client,
             payload,
@@ -377,7 +359,6 @@ def comment(
     ticket: str = typer.Argument(...),
     text: str = typer.Argument(None, help="The comment, or - for stdin"),
     file: Path | None = typer.Option(None, "--file"),
-    organization: str | None = _ORG,
     request: opts.RequestId = None,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
@@ -390,7 +371,7 @@ def comment(
     def body(client: ApiClient, out: Output) -> CommandResult:
         payload = {
             "action": "comment",
-            **_address(client, ticket, organization),
+            **_address(client, ticket),
             "body": backend.read_body(text, file, "comment"),
         }
         return _act(client, payload, "Commented.", request_id=identity)
@@ -403,7 +384,6 @@ def comment(
 @app.command("comments")
 def comments(
     ticket: str = typer.Argument(...),
-    organization: str | None = _ORG,
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -412,7 +392,7 @@ def comments(
     """List a ticket's comments and status changes, oldest first."""
 
     def body(client: ApiClient, out: Output) -> CommandResult:
-        timeline = client.post("/rem/kanban/timeline", _address(client, ticket, organization))
+        timeline = client.post("/rem/kanban/timeline", _address(client, ticket))
         data = {"comments": timeline.get("comments") or [], "earlier": timeline.get("earlier", 0)}
         text = "\n".join(map(_comment_line, data["comments"])) or "No comments."
         return CommandResult(data=data, text=text)
@@ -430,7 +410,7 @@ def _decide(
 ) -> None:
     def body(client: ApiClient, out: Output) -> CommandResult:
         backend.require_user(f"{action} Rem's proposals")
-        payload: dict[str, Any] = {"action": action, **_address(client, ticket, None)}
+        payload: dict[str, Any] = {"action": action, **_address(client, ticket)}
         if reason:
             payload["reason"] = reason
         done = "Approved." if action == "approve" else "Declined."
@@ -475,7 +455,7 @@ def projects(
         ..., "--expected-revision", help="The participant's revision from `tickets list`"
     ),
     participant: str = typer.Option(
-        "rem", "--participant", help="rem, or agent:<org>:<worker> from `tickets list`"
+        "rem", "--participant", help="A Rem's id from `tickets list` (rem for the default Rem)"
     ),
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
@@ -485,7 +465,7 @@ def projects(
     """Set the projects a participant may take tickets from in self-work."""
 
     def body(client: ApiClient, out: Output) -> CommandResult:
-        backend.require_user("choose which projects Rem and workers may work in")
+        backend.require_user("choose which projects each Rem may work in")
         payload = {
             "participant_id": participant,
             "projects": [str(p.expanduser().resolve()) for p in paths],
@@ -655,6 +635,18 @@ def _project_root(view: dict[str, Any], name: str) -> str:
             return str(row["root"])
     known = ", ".join(row["name"] for row in rows) or "none"
     raise backend.invalid(f"{name!r} isn't one of Rem's projects ({known}).")
+
+
+def _rem_projects(client: ApiClient, rem: str) -> tuple[str | None, dict[str, Any]]:
+    """The id of the Rem ``rem`` names (None for the default Rem) and its projects."""
+    listing = client.get("/rem/rems")
+    names = {str(p["root"]): str(p.get("name") or p["root"]) for p in listing.get("projects", [])}
+    for item in listing.get("rems", []):
+        if rem == item.get("id") or rem.casefold() == str(item.get("name", "")).casefold():
+            roots = [str(root) for root in item.get("projects") or []]
+            view = {"projects": [{"root": r, "name": names.get(r, Path(r).name)} for r in roots]}
+            return (None if item.get("default") else str(item["id"])), view
+    raise backend.invalid(f"There's no Rem named {rem}.")
 
 
 def _effort_choices(view: dict[str, Any], values: list[str]) -> dict[str, int]:
@@ -1074,6 +1066,9 @@ def selfwork_objectives(
     to_global: bool = typer.Option(
         False, "--global", help="With edit, move the objective to the global ones"
     ),
+    rem: str | None = typer.Option(
+        None, "--rem", help="Another of your Rems, by name or id; Rem's own objectives without it"
+    ),
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -1091,18 +1086,24 @@ def selfwork_objectives(
     def body(client: ApiClient, out: Output) -> CommandResult:
         if action not in OBJECTIVE_ACTIONS:
             raise backend.invalid(f"Choose one of: {', '.join(OBJECTIVE_ACTIONS)}.")
-        root = _project_root(_self_work(client), project) if project else None
+        rem_id, projects = _rem_projects(client, rem) if rem else (None, None)
+        root = _project_root(projects or _self_work(client), project) if project else None
         if action == "list":
             query: dict[str, Any] = {"limit": limit, "offset": offset}
             if root:
                 query["project"] = root
+            if rem_id:
+                query["rem_id"] = rem_id
             view = client.get("/rem/objectives", query=query)
             return CommandResult(data=view, text=_objectives_text(view, project=project))
         backend.require_user("change Rem's self-work objectives")
         if action == "ask":
             if not root:
                 raise backend.invalid("ask needs --project: the project Rem writes them for.")
-            view = client.post("/rem/objectives/ask", {"project": root, "limit": limit})
+            asked: dict[str, Any] = {"project": root, "limit": limit}
+            if rem_id:
+                asked["rem_id"] = rem_id
+            view = client.post("/rem/objectives/ask", asked)
             return CommandResult(data=view, text=_ask_text(view, root, project or root))
         if action == "add" and not text:
             raise backend.invalid("add needs --text.")
@@ -1113,6 +1114,8 @@ def selfwork_objectives(
         if to_global and (action != "edit" or root):
             raise backend.invalid("--global goes with edit, instead of --project.")
         payload: dict[str, Any] = {"action": action, "limit": limit}
+        if rem_id:
+            payload["rem_id"] = rem_id
         if root or to_global:
             payload["project"] = root or ""
         for key, value in (

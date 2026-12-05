@@ -19,7 +19,6 @@ from gofer.cli.client import ExitCode
 from gofer.cli.commands.api import API_PATHS, complete_api_path
 from gofer.cli.main import app
 from gofer.core.approvals import ApprovalRequest, ApprovalStore
-from gofer.core.health import run_health_checks
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "website" / "docs"
@@ -34,7 +33,6 @@ CLIENT_ENV = (
     "RATICODE_DATA_DIR",
     "GOFER_DATA_DIR",
     "RATICODE_AGENT_SESSION",
-    "RATICODE_EXPERIMENTAL_ORGANIZATIONS",
 )
 
 
@@ -141,27 +139,6 @@ def test_root_and_rattish_help_describe_what_the_commands_do() -> None:
     assert "deployment readiness" not in rattish.stdout
 
 
-def test_doctor_reports_the_organizations_preview_switch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def preview() -> dict[str, Any]:
-        payload = run_health_checks(data_dir=tmp_path).to_dict()
-        [item] = [
-            entry
-            for entry in payload["diagnostics"]
-            if entry["id"] == "feature_preview.organizations"
-        ]
-        return dict(item)
-
-    off = preview()
-    assert off["severity"] == "ok"
-    assert off["detail"] == {"env": "RATICODE_EXPERIMENTAL_ORGANIZATIONS", "enabled": False}
-    assert "RATICODE_EXPERIMENTAL_ORGANIZATIONS=1" in off["message"]
-
-    monkeypatch.setenv("RATICODE_EXPERIMENTAL_ORGANIZATIONS", "1")
-    assert preview()["detail"]["enabled"] is True
-
-
 # --- Completion ------------------------------------------------------------------------
 
 
@@ -262,7 +239,6 @@ def _resolve(args: list[str]) -> tuple[Any, list[str]]:
 def test_container_how_to_uses_real_commands_and_options() -> None:
     section = _container_section()
     assert "HEALTHCHECK" in section
-    assert "RATICODE_EXPERIMENTAL_ORGANIZATIONS=1" in section
     lines = [
         line.strip().rstrip("\\").strip()
         for block in re.findall(r"```(?:bash|dockerfile)\n(.*?)```", section, re.S)

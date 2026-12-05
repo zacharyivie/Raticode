@@ -56,7 +56,7 @@ object RemAlertRules {
 
     /**
      * Applies the switches to an answer: a read already on its way when a switch went off can still carry that category, and a
-     * self-work round alerts once. [chatOpen] holds back only what Rem's chat is showing; proposals and organization tasks aren't in it.
+     * self-work round alerts once. [chatOpen] holds back only what Rem's chat is showing; proposals and self-work tickets aren't in it.
      * [settling] names switches just turned on: what they find from before that stays quiet, and a round found then doesn't alert later.
      */
     fun incoming(read: RemNotices, filters: Collection<String>, seen: List<String>, chatOpen: Boolean, settling: Collection<String> = emptyList()): Incoming {

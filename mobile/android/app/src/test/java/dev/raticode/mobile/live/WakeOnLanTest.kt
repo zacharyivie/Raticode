@@ -131,7 +131,7 @@ class WakeOnLanTest {
         assertTrue(WakeOnLan.LIMITS.contains("firmware"))
     }
 
-    private val bar = setOf("Rem", "Threads", "Organizations", "Swarms", "More")
+    private val bar = setOf("Rem", "Threads", "More")
     private fun banner(paired: Boolean = true, cantConnect: Boolean = true, available: Boolean = true, typing: Boolean = false, page: String = "Rem") =
         WakeOnLan.showsBanner(paired, cantConnect, available, typing, page, bar)
 

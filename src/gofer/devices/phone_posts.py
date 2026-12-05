@@ -26,7 +26,6 @@ from typing import Any
 
 from gofer.devices.desktop_control import Refused
 
-READS = frozenset({"posts.list"})
 ACTIONS = frozenset({"posts.decide"})
 DECISIONS = frozenset(
     {

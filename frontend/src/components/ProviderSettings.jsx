@@ -11,6 +11,7 @@ import { checkedLabel } from "../lib/usage.js";
 import { useMinuteClock } from "../lib/timeText.js";
 import { providerAccountUses, changeLinkTarget } from "../lib/providerAccountUses.js";
 import { request as remRequest } from "../lib/remHomeStore.js";
+import { openSelfWorkSettings } from "../lib/remKanban.js";
 import { providersCheckedAt } from "../lib/useProviderSettingsCapabilities.js";
 
 // Each status is a word and a symbol, so color is never the only cue.
@@ -63,7 +64,11 @@ export default function ProviderSettings({ providerState, remAccounts, onOpenSet
   const accountProviders = new Map(accountsState.providers.map(provider => [provider.id, provider]));
   const labelUses = Boolean(remAccounts) && accountsState.providers.length > 0;
   const selfWorkAccounts = useSelfWorkAccounts(labelUses);
-  const onChangeUse = onOpenSetting ? use => onOpenSetting(changeLinkTarget(use)) : undefined;
+  const onChangeUse = use => {
+    const target = changeLinkTarget(use);
+    if (target.remId) openSelfWorkSettings(target.remId);
+    else onOpenSetting?.(target);
+  };
   const usesFor = id => labelUses
     ? providerAccountUses({ provider: id, accounts: accountsState.overview?.accounts ?? [], remAccounts, selfWorkAccounts })
     : null;
@@ -78,7 +83,7 @@ export default function ProviderSettings({ providerState, remAccounts, onOpenSet
   // Re-renders once a minute so "Checked 3 min ago" keeps counting while Settings stays open.
   const now = useMinuteClock();
   return <div className="space-y-5 py-3">
-    <p className="max-w-[60ch] text-xs text-muted">Choose the coding apps Rem and Organizations use, and set up model sources that only workflows use.</p>
+    <p className="max-w-[60ch] text-xs text-muted">Choose the coding apps Rem uses, and set up model sources that only workflows use.</p>
     <section aria-labelledby="providers-coding-apps" className="space-y-2" data-provider-part="coding-apps">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <GroupHeading id="providers-coding-apps">Coding apps</GroupHeading>

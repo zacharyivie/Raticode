@@ -140,12 +140,16 @@ def test_claude_code_sends_images_as_image_blocks_for_every_model(
     assert content[1]["type"] == "image"
     assert content[1]["source"]["media_type"] == "image/png"
     assert base64.b64decode(content[1]["source"]["data"]) == IMAGE.data
-    assert content[-1] == {"type": "text", "text": "What does the screenshot show?"}
+    assert content[-1] == {
+        "type": "text",
+        "text": "What does the screenshot show?",
+        "cache_control": {"type": "ephemeral"},
+    }
     # Nothing is written to disk for Claude Code; the image travels on stdin.
     assert observed["files"] == {}
 
 
-def test_claude_code_without_images_keeps_the_plain_text_prompt(
+def test_claude_code_without_images_sends_the_prompt_as_one_text_block(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     observed: dict[str, Any] = {}
@@ -171,8 +175,8 @@ def test_claude_code_without_images_keeps_the_plain_text_prompt(
     provider_module.generate_decision(
         "Say hi", {"provider": "claude_code"}, threading.Event(), tmp_path
     )
-    assert observed["stdin"] == b"Say hi"
-    assert "--input-format" not in observed["extra"]
+    [block] = json.loads(observed["stdin"])["message"]["content"]
+    assert block == {"type": "text", "text": "Say hi", "cache_control": {"type": "ephemeral"}}
 
 
 @pytest.mark.parametrize(
@@ -331,6 +335,7 @@ def home_for(data: Path, provider: str, monkeypatch: pytest.MonkeyPatch) -> RemH
         steering=ChatSteering(data),
         authorize=lambda c, r: None,
         start=False,
+        quiet_seconds=0,
     )
     home.configure({"provider": "codex", "model": "cli-default", "chat_provider": provider})
     return home
@@ -345,7 +350,7 @@ def test_rem_reply_sends_the_screenshot_to_its_chat_model(
     calls: list[dict[str, Any]] = []
 
     def generate_decision(
-        prompt, config, cancel, data_dir, on_reply=None, images=(), *, system_prompt=""
+        prompt, config, cancel, data_dir, on_reply=None, images=(), *, system_prompt="", **kwargs
     ):
         calls.append(
             {"prompt": prompt, "config": config, "images": list(images), "system": system_prompt}

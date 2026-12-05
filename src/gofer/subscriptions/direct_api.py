@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -369,6 +370,16 @@ def _anthropic_message(payload: dict[str, Any]) -> str:
     return "\n".join(texts)
 
 
+# A 400 whose message names a token or context limit. Anthropic sends these as a
+# plain invalid_request_error ("prompt is too long: 210000 tokens > 200000 maximum"),
+# so the error type alone can't tell them apart. Field errors that merely mention
+# max_tokens ("max_tokens: Field required") don't match.
+_CONTEXT_LIMIT_MESSAGE = re.compile(
+    r"too long|context (?:length|window)|maximum context|token limit|tokens? > \d",
+    re.IGNORECASE,
+)
+
+
 def _normalized_error(status: int, payload: dict[str, Any]) -> str:
     raw_error = payload.get("error")
     error = cast(dict[str, Any], raw_error) if isinstance(raw_error, dict) else {}
@@ -380,7 +391,12 @@ def _normalized_error(status: int, payload: dict[str, Any]) -> str:
         return f"Provider rate limit exceeded: {raw_message}"
     if status == 404 or "model" in code and "not" in code:
         return f"Provider model is unavailable or missing: {raw_message}"
-    if status == 400 and ("context" in code or "token" in code or "length" in code):
+    if status == 400 and (
+        "context" in code
+        or "token" in code
+        or "length" in code
+        or _CONTEXT_LIMIT_MESSAGE.search(raw_message)
+    ):
         return f"Provider context length limit exceeded: {raw_message}"
     if status >= 500:
         return f"Provider service is temporarily unavailable: {raw_message}"

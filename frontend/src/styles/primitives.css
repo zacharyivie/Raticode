@@ -4,7 +4,6 @@ so one class works in light mode, dark mode, and the tinted sidebar and chat reg
 
   Buttons   .ui-button [--primary | --danger] [--sm]
             .ui-icon-button [--sm]
-  Fields    .ui-input (input, textarea, select)
   Status    .ui-badge[data-tone], .ui-notice[data-tone]
             tones: neutral, brand, success, warning, danger, info
   Surfaces  .ui-popover, .ui-menu-item, .ui-dialog, .ui-scrim
@@ -94,40 +93,6 @@ These rules sit in the components layer, so Tailwind utilities on the same eleme
   }
   .ui-icon-button--sm { width: 28px; height: 28px; }
 
-  .ui-input {
-    width: 100%;
-    min-width: 0;
-    min-height: 32px;
-    padding: 6px 10px;
-    border: 1px solid rgb(var(--color-line));
-    border-radius: 6px;
-    background-color: rgb(var(--color-field));
-    color: rgb(var(--color-ink));
-    font-size: 13px;
-    line-height: 1.4;
-    outline: none;
-    transition: border-color 120ms, box-shadow 120ms;
-  }
-  .ui-input::placeholder { color: rgb(var(--color-muted)); opacity: .8; }
-  .ui-input:hover:not(:disabled, :focus) { border-color: rgb(var(--color-muted) / .6); }
-  .ui-input:focus {
-    border-color: rgb(var(--color-brand));
-    box-shadow: 0 0 0 2px rgb(var(--color-brand) / .15);
-  }
-  .ui-input:focus-visible { outline: none !important; }
-  .ui-input[aria-invalid="true"] { border-color: rgb(var(--color-danger)); }
-  .ui-input:disabled { cursor: not-allowed; opacity: .6; }
-  .ui-input:read-only:not(select) { background-color: rgb(var(--color-ink) / .03); }
-
-  select.ui-input {
-    appearance: none;
-    padding-right: 30px;
-    background-image: var(--ui-select-arrow);
-    background-position: right 8px center;
-    background-repeat: no-repeat;
-    background-size: 16px;
-  }
-
   .ui-badge {
     --ui-tone: var(--color-muted);
     --ui-tone-soft: var(--color-ink) / .06;
@@ -214,5 +179,5 @@ These rules sit in the components layer, so Tailwind utilities on the same eleme
     text-transform: uppercase;
   }
   .ui-section-title:has(.ui-badge) { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-  .ui-section-title .ui-badge { padding: 0 5px; font-size: 9px; letter-spacing: .04em; line-height: 14px; }
+  .ui-section-title .ui-badge { padding: 0 5px; font-size: 10px; letter-spacing: .04em; line-height: 14px; }
 }

@@ -285,3 +285,31 @@ function inProject(view, change, apply) {
   if (!next) return null;
   return { ...view, projects: { ...projects, [root]: next } };
 }
+
+// Every Rem's objectives in one list, for the side pane with no Rem picked: the global ones
+// together, then one section per project any Rem works in, each with every Rem's objectives
+// for that project. Projects stay the only grouping; each row carries its Rem (``rem``) for
+// its name tag and so its changes go to that Rem. ``entries`` is [{ rem, view }], view being
+// a Rem's self-work view ({ objectives, projects }). A project's threads add up across Rems;
+// levels of effort belong to one Rem, so the merged sections have none.
+export function everyRemObjectives(entries = []) {
+  const tag = rem => item => ({ ...item, rem: { id: rem.id, name: rem.name, picture: rem.picture } });
+  const items = [];
+  const sections = new Map();
+  for (const { rem, view } of entries) {
+    if (!rem || !view) continue;
+    const objectives = view.objectives || NO_OBJECTIVES;
+    items.push(...(objectives.items || []).map(tag(rem)));
+    for (const row of view.projects || []) {
+      if (!row?.root) continue;
+      const known = sections.get(row.root) || { root: row.root, name: row.name, running_threads: 0, target_threads: 0, items: [] };
+      known.running_threads += Number(row.running_threads) || 0;
+      known.target_threads += Number(row.target_threads) || 0;
+      known.items.push(...(objectives.projects?.[row.root]?.items || []).map(tag(rem)));
+      sections.set(row.root, known);
+    }
+  }
+  const projects = [...sections.values()].map(({ root, name, running_threads, target_threads }) => ({ root, name, running_threads, target_threads }));
+  const byProject = Object.fromEntries([...sections.values()].map(section => [section.root, { items: section.items, offset: 0 }]));
+  return { objectives: { items, offset: 0, projects: byProject }, projects };
+}

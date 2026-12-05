@@ -17,7 +17,7 @@ export const BASIS = {
 export const basisLabel = basis => BASIS[basis]?.label || "Unknown basis";
 export const isSuggestion = basis => BASIS[basis]?.kind === "suggestion";
 
-const MAKER_LABELS = { rem_task: "Rem task", rem_thread: "Rem thread", conversation: "Rem conversation", brain_report: "Second Brain report", organization: "Organization" };
+const MAKER_LABELS = { rem_task: "Rem task", rem_thread: "Rem thread", conversation: "Rem conversation", brain_report: "Second Brain report" };
 export const makerLabel = kind => MAKER_LABELS[kind] || "Unknown";
 
 // Reciprocal rank fusion of documents (k = 60): ranks from exact and meaning search are

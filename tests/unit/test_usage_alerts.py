@@ -294,6 +294,9 @@ def test_window_kinds() -> None:
     assert window_kind({"id": "openai:primary_window", "label": "ChatGPT · 5-hour allowance"}) == (
         "5-hour"
     )
+    # Antigravity names its buckets by the provider's own window, such as "3p-5h".
+    assert window_kind({"id": "Claude and GPT models:3p-5h", "label": "Claude · 5h"}) == "5-hour"
+    assert window_kind({"id": "models:15h", "label": "Models · 15h"}) is None
     assert window_kind({"id": "plan", "label": "Included usage · billing cycle"}) is None
     assert window_kind({"id": "codex:credits", "label": "Codex · credits"}) is None
     assert window_kind({"id": "extra_usage", "label": "Monthly extra usage"}) is None

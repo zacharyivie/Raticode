@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, ChevronDown, ChevronUp, Copy, ExternalLink, Eye, EyeOff, FileClock, Highlighter, Library, ListTree, MessageSquareQuote, MoreHorizontal, PanelLeft, Plus, Quote, Search, Sparkles, Star, Trash2, X, ZoomIn, ZoomOut, Link2, CircleCheck } from "lucide-react";
-import { checkByDue, extractionLabel, formatCitation, libraryDay, formatBytes, isHeadingPassage, newerReports, originLabel, parseQuery, sectionName, sectionStarts, typeLabel, webSourceUrl } from "../lib/secondBrain.js";
+import { checkByDue, extractionLabel, formatCitation, libraryDay, isHeadingPassage, newerReports, originLabel, parseQuery, sectionName, sectionStarts, typeLabel, webSourceUrl } from "../lib/secondBrain.js";
 import { dateTime } from "../lib/timeText.js";
+import { htmlPreviewDocument, htmlWithNearbyPictures, nearbyPicturesNote } from "../lib/htmlPreview.js";
 import { activateTab, closeTab, pinTab, openDocument, toggleReading, saveCitation, removeCitation, addToCollection, evidenceItem, openDialog, notify, libraryFor, documentById, navigate, confirmReplacement, useDocumentHistory } from "../lib/secondBrainStore.js";
 import { Empty, Menu, Pill, Segmented, TypeIcon, askRem } from "./SecondBrainParts.jsx";
 import Connections from "./SecondBrainConnections.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
+import { formatBytes } from "../lib/sizeText.js";
 
 function ranges(text, needle, kind) {
   const out = [];
@@ -22,6 +24,19 @@ export function decorate(text, marks) {
   return points.slice(0, -1).map((start, index) => ({ text: text.slice(start, points[index + 1]), kinds: all.filter(range => range.start <= start && range.end >= points[index + 1]).map(range => range.kind) })).filter(part => part.text);
 }
 
+// An HTML original with the pictures the backend sent from the document's own folder
+// (brain_documents.nearby_pictures) drawn in, as chat previews do.
+async function originalWithPictures(result, docPath) {
+  const pictures = new Map((result.pictures || []).map(picture => [picture.path, picture.data]));
+  const leftOut = new Set(result.picturesLeftOut || []);
+  // A path from the brain's root, so the page's folder is the document's folder.
+  const { html, left } = await htmlWithNearbyPictures(result.content, `/${docPath}`, async path => {
+    const relative = path.slice(1);
+    return leftOut.has(relative) ? { tooLarge: true } : pictures.has(relative) ? { data: pictures.get(relative) } : null;
+  });
+  return { ...result, content: html, left };
+}
+
 export function OriginalDocument({ doc }) {
   const [original, setOriginal] = useState(null);
   const [error, setError] = useState("");
@@ -29,23 +44,30 @@ export function OriginalDocument({ doc }) {
     let active = true;
     let objectUrl;
     setOriginal(null); setError("");
-    import("../lib/secondBrainApi.js").then(({ brainRequest }) => brainRequest("original", { id: doc.id })).then(result => {
+    import("../lib/secondBrainApi.js").then(({ brainRequest }) => brainRequest("original", { id: doc.id })).then(async result => {
       if (!active) return;
       if (result.mime === "application/pdf") {
         const bytes = Uint8Array.from(atob(result.data), value => value.charCodeAt(0));
         objectUrl = URL.createObjectURL(new Blob([bytes], { type: result.mime }));
         setOriginal({ ...result, url: objectUrl });
+      } else if (result.mime === "text/html") {
+        const page = await originalWithPictures(result, doc.path);
+        if (active) setOriginal(page);
       } else setOriginal(result);
     }).catch(reason => { if (active) setError(reason.message); });
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [doc.id, doc.version]);
+  }, [doc.id, doc.version, doc.path]);
   if (error) return <p role="alert">{error}</p>;
   if (!original) return <p role="status">Loading original file…</p>;
   if (original.mime === "application/pdf") return <iframe title={`Original PDF: ${doc.title}`} src={original.url} className="sb-original-frame" referrerPolicy="no-referrer" />;
   if (original.mime === "text/plain") return <pre className="sb-original-text">{original.content}</pre>;
-  // This CSP is prepended before any authored markup. Styling stays intact; network and scripts are blocked.
-  const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'">`;
-  return <iframe title={`Original: ${doc.title}`} className="sb-original-frame" sandbox="" referrerPolicy="no-referrer" srcDoc={policy + original.content} />;
+  // The offline policy goes ahead of the authored markup: styling and data: pictures stay,
+  // network and scripts are blocked.
+  const note = nearbyPicturesNote(original.left);
+  return <>
+    {note ? <p className="sb-original-note" role="note" data-nearby-pictures-note="">{note}</p> : null}
+    <iframe title={`Original: ${doc.title}`} className="sb-original-frame" sandbox="" referrerPolicy="no-referrer" srcDoc={htmlPreviewDocument(original.content)} />
+  </>;
 }
 
 function ReportFamily({ doc, store }) {
@@ -81,7 +103,7 @@ function DocumentDetails({ doc, store }) {
     ["Source", webSourceUrl(doc.source?.url) ? <a key="s" href={webSourceUrl(doc.source.url)} rel="noreferrer" onClick={event => { event.preventDefault(); window.open(webSourceUrl(doc.source.url), "_blank", "noopener,noreferrer"); }}>{doc.source.domain}</a> : "None"], ["DOI", doc.source?.doi || "None"],
     ["Added", libraryDay(doc.dates.added)], ["Modified", libraryDay(doc.dates.modified)], ["Published", doc.dates.published ? libraryDay(doc.dates.published) : "Unknown"], ...(doc.dates.captured ? [["Captured", dateTime(doc.dates.captured)]] : []),
     ["Check by", doc.checkBy ? `${libraryDay(doc.checkBy)}${checkByDue(doc) ? " · due now" : ""}` : "Not set"],
-    ["Origin", originLabel(doc.origin)], ["Extraction", extractionLabel(doc.extraction)], ["Size", formatBytes(doc.size)], ["Document ID", <code className="sb-mono" key="i">{doc.id}</code>]];
+    ["Origin", originLabel(doc.origin)], ["Extraction", extractionLabel(doc.extraction)], ["Size", formatBytes(doc.size, "Unknown size")], ["Document ID", <code className="sb-mono" key="i">{doc.id}</code>]];
   return <div className="sb-details">
     <DocumentSummary doc={doc} />
     <section><div className="sb-details-head"><h4>Metadata</h4><button type="button" className="sb-mini-button" onClick={() => openDialog("edit-metadata", { docId: doc.id })}>Edit metadata</button></div><dl className="sb-facts">{facts.map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}</dl></section>

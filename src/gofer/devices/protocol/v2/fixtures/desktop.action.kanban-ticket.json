@@ -9,13 +9,12 @@
     "op": "kanban.ticket",
     "params": {
       "action": "create",
-      "scope": "organization",
-      "organization_id": "org1",
+      "scope": "rem",
       "title": "Fix the export",
       "description": "CSV export drops the last row.",
       "priority": "high",
       "status": "backlog",
-      "assignee_id": "lead"
+      "assignee_id": "rem"
     }
   }
 }

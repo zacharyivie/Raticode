@@ -207,26 +207,152 @@ def test_a_credits_period_paces_over_its_own_length():
     assert both.window is not None and both.window.kind == pacing.WEEKLY
 
 
-def test_a_nearly_full_five_hour_window_holds_starts():
-    clock = hours(82.5)
-    five = weekly(
-        91,
-        clock,
-        resets=clock + timedelta(hours=2),
-        window_id="five_hour",
-        label="5-hour",
-        kind=pacing.FIVE_HOUR,
-        period=timedelta(hours=5),
+def five_hour(
+    percent: float,
+    observed: datetime,
+    resets: datetime,
+    *,
+    window_id: str = "five_hour",
+    label: str = "Five-hour allowance",
+) -> pacing.Window:
+    return pacing.Window(
+        window_id, label, pacing.FIVE_HOUR, percent, observed, resets, None, pacing.FIVE_HOURS
     )
+
+
+def saved(percent: float, resets: datetime, observed: datetime) -> dict[str, Any]:
+    return {"used_percent": percent, "resets_at": resets.isoformat(), "observed_at": observed}
+
+
+# The reported Codex account on the $20 plan, 4 December: both windows began at 14:05:30 with
+# the user's own work, which used 62% of 5 hours and 10% of the week in half an hour.
+CODEX_BEGAN = datetime(2026, 12, 4, 14, 5, 30, tzinfo=UTC)
+CODEX_FIVE_RESET = CODEX_BEGAN + timedelta(hours=5)
+CODEX_WEEK_RESET = CODEX_BEGAN + timedelta(days=7)
+# "38% left, resets in 1h 5m" and "90% left, resets in 6d 20h" on Settings > Usage.
+CODEX_CLOCK = CODEX_FIVE_RESET - timedelta(hours=1, minutes=5)
+
+
+def codex_windows(five: float, week: float, clock: datetime, five_reset: datetime):
+    return [
+        five_hour(
+            five, clock, five_reset, window_id="codex:primary", label="codex · primary · 5-hour"
+        ),
+        weekly(
+            week,
+            clock,
+            resets=CODEX_WEEK_RESET,
+            window_id="codex:secondary",
+            label="codex · secondary · 7-day",
+        ),
+    ]
+
+
+def test_codex_paces_its_5_hour_and_weekly_windows_together():
+    """Reported 4 December: "Codex's weekly allowance is 10% used, 7.7% ahead of its pace line
+    (2.3%). Next start around Sat 04:39." The 5-hour window was left out, and a burst at the
+    week's start held self-work for 15 hours until a week-long line caught up."""
+    clock = CODEX_CLOCK
+    assert CODEX_WEEK_RESET - clock > timedelta(days=6, hours=20)
+    five, week = codex_windows(62, 10, clock, CODEX_FIVE_RESET)
+    found = pacing.plan([five, week], {}, 0, clock)
+    # The week binds: this 5-hour window's share of it is 3h 55m of the 165 hours to the aim.
+    assert found.held and found.window == week and found.five == five and found.share
+    assert found.line == pytest.approx(97 * (3 + 55 / 60) / 165, abs=0.01)
+    # Work starts again with the next 5-hour window, not when a week-long line catches up.
+    assert found.next_start_at == CODEX_FIVE_RESET
+    assert pacing.limit(found, "Codex", UTC, clock) == (
+        "pace",
+        "Holding new work: Codex's weekly allowance is 10% used, 7.7% ahead of its pace line "
+        "for this 5-hour window (2.3%). Next start around 19:05, when the 5-hour limit resets. "
+        "Running work finishes normally.",
+    )
+    # On its own the 5-hour window has room: its line is at 76% and 62% is used.
+    alone = pacing.plan([five], {}, 0, clock)
+    assert alone.state == pacing.ROOM and alone.line == pytest.approx(97 * 235 / 300)
+
+    # After the 5-hour reset Codex reports 0% with a reset that slides until the next request:
+    # one task starts the new 5-hour window, and the sentence names the 5-hour limit.
+    after = CODEX_FIVE_RESET + timedelta(minutes=5)
+    windows = codex_windows(0, 10, after, after + pacing.FIVE_HOURS)
+    found = pacing.plan(windows, {}, 0, after)
+    assert found.state == pacing.NOT_STARTED and found.starts == 1
+    assert found.window is not None and found.window.kind == pacing.FIVE_HOUR
+    assert pacing.status(found, "Codex", UTC, after).startswith("Pacing Codex's 5-hour limit:")
+    assert pacing.plan(windows, {}, 1, after).starts == 0
+
+    # Two hours into that window the week's line runs from the 10% used when it began to the
+    # aim: what is left of the week, spread evenly over what is left of it.
+    began = CODEX_FIVE_RESET + timedelta(minutes=10)
+    clock = began + timedelta(hours=2)
+    history = {"codex:secondary": [saved(10, CODEX_WEEK_RESET, CODEX_BEGAN + timedelta(hours=2))]}
+    windows = codex_windows(20, 11, clock, began + pacing.FIVE_HOURS)
+    found = pacing.plan(windows, history, 0, clock)
+    finish = CODEX_WEEK_RESET - timedelta(hours=3)
+    assert found.window == windows[1]
+    assert found.line == pytest.approx(10 + 87 * 2 / ((finish - began) / timedelta(hours=1)))
+    assert found.held
+
+
+def test_the_week_binds_before_a_5_hour_window_is_used_up():
+    """Using up 5-hour window after 5-hour window would run the week out. On its week-long
+    line, the week holds new work while the 5-hour window still has room, and work goes on
+    when the next 5-hour window begins with its share of what is left."""
+    clock = hours(100)
+    five = five_hour(60, clock, hours(101))  # began at hour 96; its own line is at 77.6%
+    week = weekly(60, clock)
+    history = {"seven_day": [saved(56, RESET_AT, hours(95))]}
+    found = pacing.plan([five, week], history, 0, clock)
+    # The week-long line (58.8%) is above this 5-hour window's share (56 + 41 * 4/69 = 58.4%).
+    assert found.line == pytest.approx(97 * 100 / 165)
+    assert found.held and found.window == week and found.five == five and not found.share
+    assert found.next_start_at == hours(101)
+    text = (pacing.limit(found, "Claude Code", UTC, clock) or ("", ""))[1]
+    assert text.startswith(
+        "Holding new work: Claude Code's weekly allowance is 60% used, 1.2% ahead of its pace "
+        "line (58.8%). Next start around 10:00, when the 5-hour limit resets."
+    )
+    # The 5-hour window alone would let one more start.
+    assert pacing.plan([five], {}, 0, clock).starts == 1
+    # A 5-hour window's share is above the week-long line after a burst: it paces then.
+    burst = pacing.plan(
+        [five, weekly(70, clock)], {"seven_day": [saved(69, RESET_AT, hours(95))]}, 0, clock
+    )
+    assert burst.share and burst.line == pytest.approx(69 + 28 * 4 / 69)
+
+
+def test_a_5_hour_window_ahead_of_its_own_line_holds_and_is_named():
+    """The week has room, but 40% of 5 hours went in its first hour: the rest waits so the
+    5-hour limit lasts the whole 5 hours."""
+    clock = hours(82.5)
+    five = five_hour(40, clock, hours(86.5))
     found = pacing.plan([weekly(30, clock), five], {}, 0, clock)
-    assert found.state == pacing.CEILING and found.starts == 0
+    assert found.held and found.window == five and found.line == pytest.approx(19.4)
+    # The line reaches 40% plus room for one task (50%) at 50/97 of 5 hours: 17:04.
+    assert found.next_start_at == hours(81.5) + pacing.FIVE_HOURS * (50 / 97)
     key, text = pacing.limit(found, "Claude Code", UTC, clock) or ("", "")
-    assert key == "pace_ceiling" and "Claude Code's 5-hour limit is 91% used" in text
-    # Under 90%, or no current reading of it, the weekly line decides.
-    calm = pacing.Window(**{**five.__dict__, "percent": 80.0})
-    assert pacing.plan([weekly(30, clock), calm], {}, 0, clock).starts == 12
-    old = pacing.Window(**{**five.__dict__, "observed_at": clock - timedelta(hours=1)})
-    assert pacing.plan([weekly(30, clock), old], {}, 0, clock).starts == 12
+    assert key == "pace"
+    assert text.startswith(
+        "Holding new work: Claude Code's 5-hour limit is 40% used, 20.6% ahead of its pace "
+        "line (19.4%). Next start around 17:04."
+    )
+    # Behind its line, it leaves room: 10 points a task.
+    calm = five_hour(5, clock, hours(86.5))
+    assert pacing.plan([weekly(30, clock), calm], {}, 0, clock).starts == 1
+    # An account that reports only a 5-hour window paces on it.
+    assert pacing.plan([five], {}, 0, clock).window == five
+
+
+def test_the_weekly_percent_when_a_5_hour_window_began_is_its_last_saved_reading():
+    rows = [
+        saved(20, RESET_AT, hours(10)),
+        saved(25, RESET_AT, hours(30)),
+        saved(80, START, hours(29)),  # last week's window
+        saved(31, RESET_AT, hours(41)),
+    ]
+    week = weekly(31, hours(42))
+    assert pacing.weekly_at(week, rows, hours(40)) == 25
+    assert pacing.weekly_at(week, rows, hours(5)) is None
 
 
 def test_the_furthest_ahead_weekly_window_binds():
@@ -313,6 +439,83 @@ def test_a_simulated_week_ends_near_the_aim_without_running_out(seed: int):
     assert result["peak"] < 100
     assert 97 - 5 <= result["end"] < 100, result
     assert result["started"] > 20
+
+
+def simulate_codex_week(
+    seed: int,
+    *,
+    five_per_point: float,
+    cost: tuple[float, float],
+    burst: float = 10,
+    threads: int = 4,
+) -> dict[str, Any]:
+    """A week on an account with a 5-hour window beside the weekly one, minute by minute.
+
+    Each weekly point is ``five_per_point`` points of a 5-hour window. A 5-hour window begins
+    with the first use after its reset, as Codex's does; until then its reading is 0% with a
+    reset that slides. The week opens with the user's own burst of ``burst`` weekly points in
+    half an hour, as on 4 December (10 points, 62% of that 5-hour window). Readings come every
+    2 to 10 minutes, and saved rows feed the planner as ``read_history`` does.
+    """
+    rng = random.Random(seed)
+    week, five = 0.0, 0.0
+    five_began: datetime | None = None
+    tasks: list[list[float]] = []
+    rows: list[dict[str, Any]] = []
+    peak_week, peak_five = 0.0, 0.0
+    next_reading = START
+    last: list[pacing.Window] = []
+    minute = START
+    while minute < RESET_AT:
+        if five_began is not None and minute >= five_began + pacing.FIVE_HOURS:
+            five, five_began = 0.0, None
+        spend = sum(min(t[0], t[1]) for t in tasks)
+        for task in tasks:
+            task[0] -= min(task[0], task[1])
+        tasks = [t for t in tasks if t[0] > 1e-9]
+        if minute < START + timedelta(minutes=30):
+            spend += burst / 30
+        if spend > 0:
+            five_began = five_began or minute
+            week += spend
+            five += spend * five_per_point
+        peak_week, peak_five = max(peak_week, week), max(peak_five, five)
+        if minute >= next_reading:
+            reset = (five_began or minute) + pacing.FIVE_HOURS
+            last = [
+                five_hour(float(int(five)), minute, reset),
+                weekly(float(int(week)), minute),
+            ]
+            rows.append(saved(float(int(week)), RESET_AT, minute))
+            next_reading = minute + timedelta(minutes=rng.randint(2, 10))
+        if last:
+            # Over 5 1/2 hours of rows, back to before the 5-hour window began.
+            history = {"seven_day": rows[-200:]}
+            found = pacing.plan(last, history, len(tasks), minute)
+            for _ in range(min(found.starts or 0, threads - len(tasks))):
+                spent = rng.uniform(*cost)
+                tasks.append([spent, spent / rng.randint(20, 120)])
+        minute += timedelta(minutes=1)
+    return {"end": week, "peak_week": peak_week, "peak_five": peak_five}
+
+
+@pytest.mark.parametrize("seed", range(1, 6))
+def test_a_simulated_week_with_a_5_hour_window_where_the_week_binds(seed: int):
+    # Codex's $20 plan: a full 5-hour window is 16 points of the week, so using up every one
+    # would run the week out six times over. The week still ends near the aim.
+    result = simulate_codex_week(seed, five_per_point=6.2, cost=(0.5, 1.5))
+    assert result["peak_week"] < 100 and result["peak_five"] < 100, result
+    assert 97 - 5 <= result["end"] < 100, result
+
+
+@pytest.mark.parametrize("seed", range(1, 4))
+def test_a_simulated_week_with_a_5_hour_window_that_binds(seed: int):
+    # A full 5-hour window is 2 points of the week: 5-hour windows bind, each is spread over
+    # its 5 hours and never used up, and the week ends well short of the aim. Tasks cost 4 to
+    # 10 points of a 5-hour window.
+    result = simulate_codex_week(seed, five_per_point=50, cost=(0.08, 0.2), burst=1)
+    assert result["peak_five"] < 100, result
+    assert 40 <= result["end"] < 80, result
 
 
 # Settings ---------------------------------------------------------------------------------

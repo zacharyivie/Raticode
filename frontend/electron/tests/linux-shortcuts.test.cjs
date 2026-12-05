@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const { connect } = require("../dbus-session.cjs");
 const { createLinuxShortcuts, desktopFileInstalled, hyprlandBind, qtKeyText, requestPath } = require("../linux-shortcuts.cjs");
 const { gnomeBinding, kdeKeys, portalTrigger, readableTrigger } = require("../shortcut-keys.cjs");
-const { dbusDaemonInstalled, startBus, startFakeKde, startFakePortal } = require("./fake-desktop-bus.cjs");
+const { fakeBusSkipReason, startBus, startFakeKde, startFakePortal } = require("./fake-desktop-bus.cjs");
 
 const DICTATE = { id: "dictate-to-rem", description: "Dictate to Rem", accelerator: "Control+Alt+Space" };
 const SCREEN = { id: "ask-rem-about-screen", description: "Ask Rem about your screen", accelerator: "Control+Alt+S" };
@@ -24,8 +24,9 @@ async function until(check, ms = 3000) {
 
 /** A private bus with the given fake services, and shortcuts that talk to it. */
 async function desktop(t, { kde = null, portal = null, env = {}, ...options } = {}) {
-  if (!dbusDaemonInstalled()) {
-    t.skip("dbus-daemon is not installed");
+  const skipReason = await fakeBusSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
     return null;
   }
   const bus = await startBus();

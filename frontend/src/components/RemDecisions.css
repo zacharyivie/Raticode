@@ -74,7 +74,7 @@ button.rem-decision-asked:hover { color: var(--dec-ink); text-decoration: underl
 .rem-decision-tried b { font-weight: 600; }
 .rem-decision-evidence { display: flex; flex-wrap: wrap; gap: 2px 9px; margin: 5px 0 0; color: var(--dec-muted); font-size: 10.5px; line-height: 15px; }
 .rem-decision-evidence > span { display: inline-flex; gap: 3px; min-width: 0; max-width: 100%; }
-.rem-decision-evidence b { flex: none; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 9.5px; }
+.rem-decision-evidence b { flex: none; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 10px; }
 .rem-decision-evidence span span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .rem-decision-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 7px; }
 .rem-decision-actions button, .rem-decision-form-actions button { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 1px solid var(--dec-line); border-radius: 6px; color: var(--dec-ink); font-size: 11.5px; }
@@ -111,7 +111,7 @@ button.rem-decision-row { width: 100%; padding: 3px 4px 3px 5px; }
 .rem-decision-record-detail .rem-decision-check { margin: 4px 0 0; font-size: 11px; }
 .rem-decisions ul.rem-decision-evidence-list { display: grid; gap: 3px; margin: 5px 0 0; }
 .rem-decision-evidence-list li { min-width: 0; color: var(--dec-muted); font-size: 10.5px; line-height: 15px; overflow-wrap: anywhere; }
-.rem-decision-evidence-list b { font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 9.5px; }
+.rem-decision-evidence-list b { font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 10px; }
 .rem-decision-evidence-ref { color: var(--dec-ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .rem-decision-evidence-list small { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-left: 2px; padding-left: 6px; border-left: 2px solid var(--dec-line); font-size: 10.5px; white-space: pre-wrap; }
 .rem-decision-history summary small { margin-left: 3px; font-weight: 400; font-variant-numeric: tabular-nums; }

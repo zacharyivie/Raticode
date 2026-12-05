@@ -21,6 +21,7 @@ import dev.raticode.mobile.live.PhonePostVariant
 import dev.raticode.mobile.live.PlatformCopy
 import dev.raticode.mobile.live.Posts
 import dev.raticode.mobile.live.PostsView
+import org.json.JSONObject
 
 /** A decision waiting for the user's second tap: the action, its post, and the variant it is for. */
 private data class PendingDecision(val decision: String, val post: PhonePost, val variant: PhonePostVariant? = null,
@@ -36,8 +37,6 @@ internal fun PostsPage(client: LiveClient, onBack: (() -> Unit)?) {
     DisposableEffect(Unit) { client.openDesktop(Posts.LIST); onDispose { client.openDesktop(null) } }
     val view = client.desktopViews[Posts.LIST] as? PostsView
     val busy = Posts.LIST in client.desktopBusy
-    var pending by remember { mutableStateOf<PendingDecision?>(null) }
-    var confirmResume by remember { mutableStateOf(false) }
     val waiting = view?.posts?.count { it.lane == "review" } ?: 0
     Column(Modifier.fillMaxSize()) {
         Header("Posts", when {
@@ -46,43 +45,52 @@ internal fun PostsPage(client: LiveClient, onBack: (() -> Unit)?) {
             waiting > 0 -> "$waiting waiting for your review"
             else -> "Nothing waiting for you"
         }, onBack)
-        ExperimentalBanner()
+        ExperimentalBanner(Posts.EXPERIMENTAL, Posts.EXPERIMENTAL_NOTE, "postsExperimental")
         Box(Modifier.weight(1f)) {
-            PostsGate(client) {
-                if (view != null) LazyColumn(Modifier.fillMaxSize().testTag("postsList"), contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item {
-                        PublishingSwitch(view.paused, busy) { pause ->
-                            if (pause) client.desktopAction(Posts.DECIDE, Posts.pause(true)) else confirmResume = true
-                        }
-                    }
-                    view.accounts.filter { it.needsReconnect }.forEach { account ->
-                        item { Note("${account.name} needs to be reconnected in Posts on your computer.") }
-                    }
-                    if (view.posts.isEmpty()) item { PostsWelcome(view.accounts.isEmpty()) }
-                    Posts.LANES.forEach { (lane, heading) ->
-                        val posts = view.posts.filter { it.lane == lane }
-                        if (posts.isNotEmpty()) {
-                            item { Text(heading, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp)) }
-                            items(posts, key = { it.id }) { post -> PostCard(post, busy, startOpen = lane == "review" || lane == "due") { pending = it } }
-                        }
-                    }
-                    if (view.more > 0) item { Note("${view.more} older posts are only on your computer.") }
-                }
+            PostsGate(client) { if (view != null) PostsContent(view, busy, client::desktopAction) }
+        }
+    }
+}
+
+/**
+ * The loaded list: the Publishing switch, each lane's posts, and the second-tap dialogs. Every decision reaches [send]
+ * as the desktop action and the params the desktop receives, and only after the dialog's confirm button.
+ */
+@Composable
+internal fun PostsContent(view: PostsView, busy: Boolean, send: (op: String, params: JSONObject) -> Unit) {
+    var pending by remember { mutableStateOf<PendingDecision?>(null) }
+    var confirmResume by remember { mutableStateOf(false) }
+    LazyColumn(Modifier.fillMaxSize().testTag("postsList"), contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            PublishingSwitch(view.paused, busy) { pause ->
+                if (pause) send(Posts.DECIDE, Posts.pause(true)) else confirmResume = true
             }
         }
+        view.accounts.filter { it.needsReconnect }.forEach { account ->
+            item { Note("${account.name} needs to be reconnected in Posts on your computer.") }
+        }
+        if (view.posts.isEmpty()) item { PostsWelcome(view.accounts.isEmpty()) }
+        Posts.LANES.forEach { (lane, heading) ->
+            val posts = view.posts.filter { it.lane == lane }
+            if (posts.isNotEmpty()) {
+                item { Text(heading, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp)) }
+                items(posts, key = { it.id }) { post -> PostCard(post, busy, startOpen = lane == "review" || lane == "due") { pending = it } }
+            }
+        }
+        if (view.more > 0) item { Note("${view.more} older posts are only on your computer.") }
     }
     pending?.let { decision -> DecisionDialog(decision, onDismiss = { pending = null }) { note, url ->
         val copy = decision.copy
         val params = if (copy != null) Posts.copyDecision(decision.decision, decision.post, copy)
             else Posts.decision(decision.decision, decision.post, decision.variant?.id, note, url,
                 unseenConfirmed = decision.post.unseen && decision.decision in setOf("approve", "approve_now"))
-        client.desktopAction(Posts.DECIDE, params); pending = null
+        send(Posts.DECIDE, params); pending = null
     } }
-    if (confirmResume) AlertDialog(onDismissRequest = { confirmResume = false },
+    if (confirmResume) AlertDialog(onDismissRequest = { confirmResume = false }, modifier = Modifier.testTag("postsResume"),
         title = { Text("Resume publishing?") },
         text = { Text("Approved posts go out at their times again. Times that passed while paused are skipped, not caught up.") },
-        confirmButton = { TextButton(onClick = { client.desktopAction(Posts.DECIDE, Posts.pause(false)); confirmResume = false }) { Text("Resume") } },
+        confirmButton = { TextButton(onClick = { send(Posts.DECIDE, Posts.pause(false)); confirmResume = false }) { Text("Resume") } },
         dismissButton = { TextButton(onClick = { confirmResume = false }) { Text("Keep paused") } })
 }
 
@@ -104,18 +112,18 @@ private fun PostsGate(client: LiveClient, content: @Composable () -> Unit) {
     }
 }
 
-/** Posts is experimental; the banner stays above every state of the page, including loading and errors. */
+/** An experimental page's label; the banner stays above every state of the page, including loading and errors. */
 @Composable
-private fun ExperimentalBanner() {
-    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth().testTag("postsExperimental")) {
+internal fun ExperimentalBanner(label: String, note: String, tag: String) {
+    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth().testTag(tag)) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.tertiary) {
-                Text(Posts.EXPERIMENTAL, Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                Text(label, Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onTertiary)
             }
-            Text(Posts.EXPERIMENTAL_NOTE, style = MaterialTheme.typography.bodySmall,
+            Text(note, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onTertiaryContainer)
         }
     }
@@ -242,7 +250,7 @@ private fun DecisionRow(post: PhonePost, busy: Boolean, onDecide: (PendingDecisi
         if ("approve" in post.actions) Button(enabled = !busy, onClick = { onDecide(PendingDecision("approve", post)) },
             modifier = Modifier.testTag("approve-${post.id}")) { Text(if (post.scheduledAt == null) "Approve and post" else "Approve") }
         if ("approve_now" in post.actions && post.scheduledAt != null) OutlinedButton(enabled = !busy,
-            onClick = { onDecide(PendingDecision("approve_now", post)) }) { Text("Post now") }
+            onClick = { onDecide(PendingDecision("approve_now", post)) }, modifier = Modifier.testTag("approveNow-${post.id}")) { Text("Post now") }
         if ("request_changes" in post.actions) OutlinedButton(enabled = !busy,
             onClick = { onDecide(PendingDecision("request_changes", post)) }) { Text("Ask for changes") }
         if ("decline" in post.actions) TextButton(enabled = !busy, onClick = { onDecide(PendingDecision("decline", post)) }) { Text("Decline") }

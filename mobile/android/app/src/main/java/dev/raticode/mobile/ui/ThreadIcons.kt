@@ -28,6 +28,14 @@ internal object ThreadIcons {
     val Log = lucide("Log", "M15 12h-5", "M15 8h-5", "M19 17V5a2 2 0 0 0-2-2H4",
         "M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3")
     val Plus = lucide("Plus", "M5 12h14", "M12 5v14")
+    // Lucide ArrowDown: Go to result under a finished task's start card, as on the desktop.
+    val ArrowDown = lucide("ArrowDown", "M12 5v14", "m19 12-7 7-7-7")
+    // Lucide Undo2: Take back under a message Rem hasn't read, as on the desktop.
+    val Undo = lucide("Undo", "M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11")
+    // Lucide GitBranch and PencilLine: the desktop's Fork thread from here and Edit message.
+    val Fork = lucide("Fork", "M15 6a9 9 0 0 0-9 9V3", "M18 3a3 3 0 1 0 0 6a3 3 0 1 0 0-6z", "M6 15a3 3 0 1 0 0 6a3 3 0 1 0 0-6z")
+    val Edit = lucide("Edit", "M13 21h8", "m15 5 4 4",
+        "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z")
     val Megaphone = lucide("Megaphone", "M11 6a13 13 0 0 0 8.4-2.8A1 1 0 0 1 21 4v12a1 1 0 0 1-1.6.8A13 13 0 0 0 11 14H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
         "M6 14a12 12 0 0 0 2.4 7.2 2 2 0 0 0 3.2-2.4A8 8 0 0 1 10 14", "M8 6v8")
     // Lucide Brain, the desktop's Memory icon.
@@ -38,7 +46,7 @@ internal object ThreadIcons {
     // Lucide Scale, the desktop's Decisions icon.
     val Scale = lucide("Scale", "m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z", "m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z",
         "M7 21h10", "M12 3v18", "M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2")
-    // Desktop rail: MessageSquare, RatFaceIcon, Building2 and RatSwarmIcon; More is Lucide's Ellipsis.
+    // Desktop rail: MessageSquare, RatFaceIcon and Building2; More is Lucide's Ellipsis.
     val Threads = lucide("Threads", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z")
     val Rem = lucide("Rem",
         "M12 7.4C15.7 7.4 18.2 9.7 18.2 12.6C18.2 15.2 14.6 18.9 12.9 20.3Q12 21 11.1 20.3C9.4 18.9 5.8 15.2 5.8 12.6C5.8 9.7 8.3 7.4 12 7.4Z",
@@ -46,20 +54,6 @@ internal object ThreadIcons {
         "M5.3 7.3A1.6 1.6 0 0 1 7 5.8M18.7 7.3A1.6 1.6 0 0 0 17 5.8",
         "M9.4 16.3 4.2 15.3M9.7 17.4 4.8 18.7M14.6 16.3l5.2-1M14.3 17.4l4.9 1.3",
         dots = listOf(Triple(9.6f, 12.6f, 1f), Triple(14.4f, 12.6f, 1f), Triple(12f, 19.4f, 1.05f)))
-    val Organizations = lucide("Organizations", "M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z", "M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2",
-        "M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2", "M10 6h4", "M10 10h4", "M10 14h4", "M10 18h4")
-    // The desktop draws this trace on a 900-unit canvas offset by (180, 175) with a 45-unit stroke.
-    val Swarms = ImageVector.Builder("Swarms", 24.dp, 24.dp, 900f, 900f).apply {
-        addGroup(translationX = -180f, translationY = -175f)
-        listOf(
-            "M 655 606 C 660 553 631 518 584 498 C 544 481 496 449 524 440 C 583 424 612 388 665 411 C 653 359 714 344 736 390 C 754 424 726 439 707 439 C 751 459 740 478 796 486 C 903 505 968 614 919 734 C 898 776 974 790 1020 749 C 1058 715 1046 683 1018 655",
-            "M 767 620 C 718 643 726 694 749 725 Q 771 749 770 756 M 738 757 C 790 755 820 766 865 779 C 913 793 977 784 1011 758",
-            "M 322 848 C 405 861 390 745 354 697 C 330 664 313 660 277 649 C 236 636 202 613 226 604 C 281 585 310 540 370 561 C 359 516 408 497 434 525 C 460 554 438 582 412 587 C 451 609 462 614 510 610 C 624 596 704 667 696 778 Q 696 802 685 825 C 671 863 758 889 811 866",
-            "M 500 738 C 455 751 453 794 480 825 L 511 856 M 428 869 C 453 846 554 856 609 872 C 686 896 774 891 850 852",
-        ).forEach { addPath(addPathNodes(it), fill = null, stroke = SolidColor(Color.Black), strokeLineWidth = 45f,
-            strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) }
-        clearGroup()
-    }.build()
     val More = lucide("More", dots = listOf(Triple(5f, 12f, 1.6f), Triple(12f, 12f, 1.6f), Triple(19f, 12f, 1.6f)))
     // Other bar destinations. Source control and Workflows match the desktop rail (Lucide GitBranch and Waypoints).
     val SourceControl = lucide("SourceControl", "M6 3v12", "M21 6a3 3 0 1 1 -6 0a3 3 0 1 1 6 0", "M9 18a3 3 0 1 1 -6 0a3 3 0 1 1 6 0", "M18 9a9 9 0 0 1-9 9")

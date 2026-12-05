@@ -14,76 +14,16 @@ import pytest
 from gofer.devices.application import _VALIDATOR
 from gofer.devices.control import DeviceControl
 from gofer.devices.registry import PairingError
-
-
-class TestSecrets:
-    __test__ = False
-
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
-
-
-def wait(condition: Callable[[], Any], timeout: float = 15) -> Any:
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if result := condition():
-            return result
-        time.sleep(0.05)
-    raise AssertionError("condition not met")
-
-
-def pair(initiator: DeviceControl, responder: DeviceControl, name: str = "Desk B") -> None:
-    """``initiator`` pastes ``responder``'s invitation, as in Pair another desktop."""
-    assert responder.invitations is not None and responder.port is not None
-    invite = responder.invitations.create(
-        name, {"host": "127.0.0.1", "port": responder.port}, role="desktop"
-    )
-    preview = initiator.action({"action": "preview", "uri": invite["uri"]})
-    initiator.action(
-        {"action": "pair", "uri": invite["uri"], "fingerprint": preview["fingerprint"]}
-    )
-    peer = initiator.registry.identity.device_id  # type: ignore[union-attr]
-    candidate = wait(
-        lambda: next((p for p in responder.status()["peers"] if p["device_id"] == peer), None)
-    )
-    responder.action(
-        {"action": "confirm", "device_id": peer, "fingerprint": candidate["fingerprint"]}
-    )
-    wait(lambda: initiator.status()["outbound"] == "trust_saved")
-
-
-def peer_row(control: DeviceControl, peer: DeviceControl) -> dict[str, Any]:
-    devices = control.action({"action": "fleet_status"})["devices"]
-    return next(d for d in devices if d["device_id"] == identity(peer))
-
-
-def identity(control: DeviceControl) -> str:
-    assert control.registry is not None
-    return control.registry.identity.device_id
-
-
-@pytest.fixture
-def desktops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], Any]]:
-    for name in ("RATICODE_DEVICE_EXPERIMENTAL_NETWORK", "RATICODE_DEVICE_HOST"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv("RATICODE_DEVICE_PORT", raising=False)
-    created: list[DeviceControl] = []
-
-    def make() -> DeviceControl:
-        control = DeviceControl(tmp_path / str(len(created)), store=TestSecrets())
-        control.action({"action": "enable"})
-        created.append(control)
-        return control
-
-    yield make
-    for control in created:
-        control.close()
+from tests.helpers.paired_desktops import (
+    answer_on,
+    host_for,
+    identity,
+    pair,
+    peer_row,
+    run_turn,
+    wait,
+)
+from tests.helpers.paired_desktops import desktops as desktops  # noqa: F401 - fixture
 
 
 def test_invitation_creator_learns_the_other_desktops_address(desktops):
@@ -292,60 +232,6 @@ def test_fleet_send_matches_the_protocol_text_limit():
     with pytest.raises(ValueError, match="bounded"):
         actions.call("fleet_send", {**arguments, "text": "x" * 4001})
     assert actions.call("fleet_send", {**arguments, "text": "x" * 4000})["kind"] == "job.submit"
-
-
-def host_for(worker: DeviceControl, main: DeviceControl, root: Path) -> None:
-    """The worker allows the main desktop to run threads in one open project."""
-    from gofer.ui.device_context import shared_context
-
-    assert worker.application is not None
-    worker.application.workspace.providers = [
-        {"id": "codex", "models": ["cli-default"], "efforts": {}}
-    ]
-    worker.action({"action": "host_threads", "device_id": identity(main), "enabled": True})
-    context = shared_context(
-        {},
-        {"remThreads": {"projects": [{"root": str(root), "name": root.name}]}},
-        [{"id": "codex", "defaultPermissionMode": "read-only"}],
-        None,
-    )
-    worker.action({"action": "host_template", "device_id": identity(main), "context": context})
-
-
-def run_turn(main: DeviceControl, worker: DeviceControl, **options: Any) -> list[dict[str, Any]]:
-    import asyncio
-
-    from gofer.devices.remote_threads import RemoteThreads
-
-    async def collect() -> list[dict[str, Any]]:
-        return [
-            event
-            async for event in RemoteThreads(main).stream(
-                machine=identity(worker),
-                provider="codex",
-                model="cli-default",
-                **options,
-            )
-        ]
-
-    return asyncio.run(collect())
-
-
-def answer_on(worker: DeviceControl, reply: str) -> Any:
-    """Stand in for the worker's provider: claim the turn, then finish it."""
-    import threading
-
-    assert worker.application is not None
-    app = worker.application
-
-    def work() -> None:
-        claimed = wait(app.claim, timeout=20)
-        time.sleep(1.5)  # long enough for a progress poll to see the running turn
-        app.complete(claimed["peer"], claimed["event"]["request_id"], reply)
-
-    thread = threading.Thread(target=work, daemon=True)
-    thread.start()
-    return thread
 
 
 def test_main_desktop_runs_a_thread_on_another_desktop(desktops, tmp_path):
@@ -609,7 +495,7 @@ def test_a_desktop_shares_its_counts_by_kind_only_when_asked(desktops, tmp_path)
     first, second = desktops(), desktops()
     pair(first, second)
     assert first.application is not None and second.application is not None
-    kinds = {"rem": 1, "phone": 0, "organizations": 1, "swarms": 0}
+    kinds = {"rem": 1, "phone": 1}
     counted = {**READING, "memory_hold": None, "running_by_kind": kinds}
     second.application.desktop.computers = LoadService(counted)
     wait(lambda: peer_row(first, second)["reachability"] == "reachable")
@@ -624,7 +510,11 @@ def test_a_desktop_shares_its_counts_by_kind_only_when_asked(desktops, tmp_path)
         pressure=lambda: (None, None),
     )
     paired = next(c for c in registry.read()["computers"] if c["id"] == identity(second))
-    assert paired["running_by_kind"] == kinds and paired["running_work"] is None
+    from gofer.core.worker_claims import CONSUMERS
+
+    # Each kind this desktop counts is listed, with 0 for one the other didn't send.
+    assert paired["running_by_kind"] == {**dict.fromkeys(CONSUMERS, 0), **kinds}
+    assert paired["running_work"] is None
     # An older asker, which never asks for the counts, gets a reading without them.
     assert "running_by_kind" not in second.application._load_reading(memory_hold=True)
     assert second.application._load_reading(memory_hold=True, running_by_kind=True) == counted
@@ -817,7 +707,7 @@ class Researcher:
         import asyncio
         import json
 
-        from tests.unit.test_swarm_tools import request
+        from tests.unit.test_tool_server import request
 
         if "independent read-only reviewer" in kwargs["agent_instructions"]:
             verdict = [
@@ -888,6 +778,7 @@ def rem_on(control: DeviceControl, data: Path, project: Path, source: Any) -> An
         authorize=lambda c, r: None,
         generate=lambda p, c, e: {"reply": "Noted.", "tasks": [], "memories": []},
         start=False,
+        quiet_seconds=0,
     )
     home.configure(
         {

@@ -24,9 +24,6 @@ from tests.unit.test_rem_kanban import (
 from tests.unit.test_rem_kanban import (
     linked as linked,
 )
-from tests.unit.test_rem_kanban import (
-    org as org,
-)
 
 NOW = datetime(2026, 11, 10, 12, tzinfo=UTC)
 
@@ -150,8 +147,11 @@ def test_work_complete_keeps_long_results_folded() -> None:
 
 
 def timeline(home: Any, title: str) -> Any:
+    """The ticket's entries after the first, which always says who created it."""
     found = ticket(home, title)
-    return home.kanban.timeline({"ticket_id": found["ticket_id"], "scope": "rem"})["comments"]
+    entries = home.kanban.timeline({"ticket_id": found["ticket_id"], "scope": "rem"})["comments"]
+    assert entries[0]["kind"] == "created"
+    return entries[1:]
 
 
 def latest_run(home: Any, title: str) -> Any:
@@ -427,97 +427,11 @@ def test_status_entries_are_written_once_per_event(board):
     assert [e["body"] for e in timeline(home, "Once")] == ["Same", "Different"]
 
 
-# Organization tickets ---------------------------------------------------------------------------
-
-
-def org_task(**fields: Any) -> dict[str, Any]:
-    return {
-        "id": "o1",
-        "title": "Port the importer",
-        "status": "in_progress",
-        "comments": [],
-        "dependsOn": [],
-        "blockReason": "",
-        **fields,
-    }
-
-
-# Not the organization company: a bare stored state for timeline reads.
-def company(*tasks: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "config": {"employees": [{"id": "mira", "name": "Mira"}]},
-        "runtime": {"tasks": list(tasks)},
-    }
-
-
-def test_organization_moves_get_entries_from_the_ticket_and_skip_routine_moves() -> None:
-    final = {"actor": "employee:mira", "at": "x", "body": "Ported it; 12 tests pass."}
-    reviewed = org_task(status="in_review", comments=[final])
-    org = company(reviewed)
-    activity.note_organization_transitions(org, {"o1": "in_progress"}, "employee:mira")
-    entry = reviewed["comments"][-1]
-    assert entry["kind"] == "status" and entry["title"] == "Work complete, moved to In review"
-    # The worker's report is the comment just above; the entry doesn't repeat it.
-    assert entry["body"] == ""
-    # Polling the same state again adds nothing.
-    activity.note_organization_transitions(org, {"o1": "in_review"}, "system")
-    activity.note_organization_transitions(org, {"o1": "in_progress"}, "employee:mira")
-    assert sum(c.get("kind") == "status" for c in reviewed["comments"]) == 1
-    waiting = org_task(status="blocked", blockReason="dependencies", dependsOn=["o2"])
-    other = org_task(id="o2", title="Schema first", status="todo")
-    activity.note_organization_transitions(
-        company(waiting, other), {"o1": "todo", "o2": "backlog"}, "system"
-    )
-    assert waiting["comments"][-1]["title"] == "Blocked: waiting for other tickets"
-    assert "Schema first" in waiting["comments"][-1]["body"]
-    # Leaving Backlog or To do and repeating tickets coming round get no entry.
-    assert other["comments"] == []
-    started = org_task(status="in_progress")
-    activity.note_organization_transitions(company(started), {"o1": "todo"}, "system")
-    assert started["comments"] == []
-    accepted = org_task(
-        status="done",
-        comments=[{"actor": "user", "at": "y", "body": "Looks right.", "decision": "accept"}],
-    )
-    activity.note_organization_transitions(company(accepted), {"o1": "in_review"}, "user")
-    assert accepted["comments"][-1]["title"] == "Verified complete, moved to Done"
-    shown = activity.organization_comment(accepted["comments"][0], company())
-    assert shown["title"] == "Review: accepted" and shown["author_name"] == "You"
-    worker = activity.organization_comment(final, company())
-    assert worker["author"] == "worker" and worker["author_name"] == "Mira"
-
-
-def test_board_timeline_reads_an_organization_ticket(board, org):
-    home, _, _ = board
-    manager, oid = org
-    created = manager.call(
-        "", "user", {"action": "task_create", "organizationId": oid, "params": {"title": "Org"}}
-    )
-    home.kanban.act(
-        "user",
-        {
-            "action": "comment",
-            "scope": "organization",
-            "organization_id": oid,
-            "ticket_id": created["id"],
-            "body": "Check the CSV path too.",
-        },
-        "oc1",
-    )
-    view = home.kanban.timeline(
-        {"ticket_id": created["id"], "scope": "organization", "organization_id": oid}
-    )
-    assert view["ticket"]["title"] == "Org"
-    assert [(c["author"], c["body"]) for c in view["comments"]] == [
-        ("user", "Check the CSV path too.")
-    ]
-
-
 # The phone ---------------------------------------------------------------------------------------
 
 
 def test_phone_reads_a_timeline_without_folder_paths(linked):
-    _, _, _, send, home, _, _, _ = linked
+    _, _, _, send, home, _ = linked
     overview = send("desktop.read", "overview")["value"]
     assert overview["kanban_comments"] is True
     created = add(home, "Phone", project_dir="/home/someone/secret-project")
@@ -533,6 +447,10 @@ def test_phone_reads_a_timeline_without_folder_paths(linked):
     )["value"]
     assert "/home/someone" not in json.dumps(value)
     assert value["ticket"]["title"] == "Phone" and value["can_comment"] is True
-    assert [(c["author"], c["body"]) for c in value["comments"]] == [("user", "From my phone")]
+    # The phone reads the same first entry the desktop shows, then the comment.
+    assert [(c["author"], c["title"] or c["body"]) for c in value["comments"]] == [
+        ("user", "Ticket created by you and assigned to Rem."),
+        ("user", "From my phone"),
+    ]
     refused = send("desktop.read", "kanban.timeline", {"ticket_id": created["id"], "scope": "x"})
     assert refused["code"] == "invalid"

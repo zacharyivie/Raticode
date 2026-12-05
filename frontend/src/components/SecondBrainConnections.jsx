@@ -63,8 +63,8 @@ export default function Connections({ doc, store }) {
     {data.topic ? <p className="sb-conn-line"><Sparkles size={14} aria-hidden="true" />Topic <button type="button" className="sb-link" onClick={() => navigate("map", { mapTopicId: data.topic.id })}>{data.topic.label}</button><Basis basis="suggested" detail="Grouped by similar content and links" /><small className="sb-muted">{data.topic.size} documents</small></p> : null}
     {graph ? <EgoGraph doc={doc} items={items} store={store} /> : <div className="sb-conn-groups">
       <div><h5>Made by</h5>{data.madeBy.length ? <ul>{data.madeBy.map((item, index) => <li key={index}>
-        {item.kind === "organization" ? <Ticket size={13} aria-hidden="true" /> : <Bot size={13} aria-hidden="true" />}
-        <span><strong>{makerLabel(item.kind)}</strong>{item.title ? ` · ${item.title}` : ""}{item.organization ? ` · ${item.organization}${item.ticket ? ` ${item.ticket}` : ""}` : ""}
+        <Bot size={13} aria-hidden="true" />
+        <span><strong>{makerLabel(item.kind)}</strong>{item.title ? ` · ${item.title}` : ""}
           <small>{[item.at ? libraryDay(item.at) : "", item.provider, item.model].filter(Boolean).join(" · ")}</small>
           {item.hashMatches === false ? <small className="sb-warn-text"><TriangleAlert size={11} aria-hidden="true" />The file changed after it was saved.</small> : null}</span>
         <Basis basis={item.basis} />
@@ -77,11 +77,10 @@ export default function Connections({ doc, store }) {
         {item.kind === "report" ? <ScrollText size={13} aria-hidden="true" /> : item.kind === "thread" ? <MessagesSquare size={13} aria-hidden="true" /> : <Ticket size={13} aria-hidden="true" />}
         <span>{item.kind === "report" ? <>Cited {item.count === 1 ? "once" : `${item.count} times`} by <button type="button" className="sb-link" onClick={() => navigate("reports", { reportId: item.reportId })}>{item.title}</button></>
           : item.kind === "thread" ? <>Read in <strong>{item.title}</strong></>
-          : item.kind === "claim" ? <>{item.ticket ? <strong>{item.ticket} </strong> : null}claim “{item.title}” quotes it</>
           : <>{item.relation === "read" ? "Read for" : "Linked to"} <strong>{item.ticket}</strong> {item.title}</>}
-          <small>{[item.organization, item.at ? libraryDay(item.at) : ""].filter(Boolean).join(" · ")}{item.olderVersion ? " · an earlier version" : ""}</small>
+          <small>{item.at ? libraryDay(item.at) : ""}{item.olderVersion ? " · an earlier version" : ""}</small>
           {item.changed ? <small className="sb-warn-text"><TriangleAlert size={11} aria-hidden="true" />{item.changed} citation{item.changed === 1 ? "" : "s"} need review</small> : null}
-          {item.kind === "claim" && item.state !== "ok" ? <small className="sb-warn-text"><TriangleAlert size={11} aria-hidden="true" />The quote no longer matches the note</small> : null}</span>
+</span>
         <Basis basis={item.basis} />
       </li>)}</ul> : <p className="sb-hint">No report, thread or ticket has used this yet.</p>}</div>
       <div className="sb-conn-suggested"><h5>Similar documents <Pill tone="brand">Suggested</Pill></h5>

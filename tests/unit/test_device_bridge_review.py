@@ -46,11 +46,8 @@ class CancelledWork:
         self.done = threading.Event()
         self.error: str | None = None
 
-    def claim(self, **_kinds: bool) -> dict[str, Any] | None:
+    def claim(self) -> dict[str, Any] | None:
         return None
-
-    def incoming_waiting(self) -> bool:
-        return False
 
     def authorized(self, peer: str, thread: str) -> bool:
         return True  # Replacement grant still exists for the same thread.

@@ -3,6 +3,304 @@
 This file records the major user-facing changes in Raticode. Releases through
 version 0.1.3 used an earlier product name.
 
+## 0.7.0 - 2026-12-05
+
+Changes since the `v0.6.2` tag. Raticode Mobile 0.39.0 ships alongside it from
+its own `mobile-v0.39.0` tag; its changes are in `mobile/android/README.md`.
+
+### Added
+
+- Several Rems: add Rems in **Settings > Rem > Rems**, each with its own name,
+  picture, "what it's for" text, enabled projects (several Rems can share one),
+  objectives, max threads, self-work switches, chat and work models and coding
+  agent accounts. The default Rem keeps the name Rem and can't be removed. Rem
+  reads every message first and routes requests for work in another Rem's
+  projects to the Rem that fits, shown only as a small "Auto-routed to NAME"
+  line; quick questions stay with Rem. `@Name` in the message box sends to a
+  Rem, with suggestions as you type and Enter or Tab to complete. Several Rems
+  reply at the same time. Pictures at the top of Rem's chat filter it to one
+  Rem. On the board each Rem is its own assignee, and a Rem asked to can file
+  or give tickets to another Rem. Rems in one project work in their own
+  worktrees and land on its landing branch after a rebase onto the newest tip.
+  Same on the phone, and `Raticode rem rems` from the CLI.
+
+- Settings > Rem > Landing: turn off automatic landing for every project or
+  one, so finished work stays on its task's branch and worktree, and set a
+  default landing branch for projects with no landing branch decision. Each
+  open project's branch there is its landing branch decision. Tell Rem to land
+  one task's work elsewhere ("land this on release") or to leave it on its
+  branch, or ask Rem in chat (desktop or phone) to change the settings; its
+  reply shows the before and after. `Raticode rem landing show` and `set` do
+  the same from the CLI. A task told to land on a branch Raticode can't use
+  stops before any work and says why: the repository has no such branch, the
+  project has no worktree skill on, or the request also says not to land it
+  there. Only a develop or maintain task in a project can name a branch or
+  stay on its branch, so the choice is never quietly dropped. The
+  phone has no landing screen: change it by asking Rem, or edit a project's
+  landing branch decision on the phone's Decisions screen.
+
+- Rem waits until you've finished before it reads: 10 seconds after your last
+  message, longer while you type or dictate, then it reads every unread
+  message together. The line under the chat counts down, **Read now** skips
+  the wait, and your messages show one check until Rem reads them and two
+  after. Under a message Rem hasn't read, **Edit** and **Take back** let you
+  change it first. **Cancel** beside Rem's progress line stops a reply it is
+  still reading or thinking about, and **Edit** under your cancelled message
+  sends a changed one in its place. On the desktop and the phone.
+
+- The Up arrow in Rem's empty message box puts your newest message Rem
+  hasn't read back in the box to change, as its Edit does.
+
+- Conversation threads: Rem's answers, the tasks they start and their files
+  fold under the message they answer, with **3 replies** to open them, and a
+  task keeps one thread for all its messages. A task's update replies to the
+  card that started it, which then ends with **Go to result**. The
+  **Conversations** side pane, and the conversation threads button on the
+  phone, list every thread in Pinned, Unread and Read, with the pictures of
+  the Rems that wrote in it, who started it and its number of replies. Pin,
+  rename and mark threads there or with `Raticode rem conversation-thread`.
+
+- The Rem plugin shows one Rem at a time: pick a Rem's picture at the top of
+  the chat, the side pane or its settings pane to see only its messages,
+  tasks and objectives. The gear beside search opens that Rem's settings
+  beside its chat.
+
+- A self-work report is a table of numbers Raticode counts from its own
+  records: how long it ran, tasks by how they ended, the success rate,
+  commits landed, tokens and tickets completed, then each project's share.
+  **Tasks** under it lists each task, on the desktop and the phone.
+
+- A ticket's **History and comments** begins with who created it and which Rem
+  it is assigned to, on the desktop, the phone and the CLI.
+
+- Each ticket has an **Evidence** section listing the files its workers linked
+  in their replies, with who linked each and when, on the desktop and the
+  phone.
+
+- HTML files in chat open as their page instead of their code, with no
+  scripts and nothing loaded from the network. Reports Rem links show in its
+  chat as one row with **Preview** and **Open**. A message's pictures sit in a
+  grid and open as a set to step through, and the picture viewer zooms and
+  pans like the phone's.
+
+- On the phone, **Edit** on your latest message in a thread runs it again with
+  the new text, and **Fork thread from here** copies a thread up to a message
+  into a new one.
+
+- Raticode makes each Rem task's worktree from local dev before the worker
+  starts and lands the work only after the review accepts it, then removes
+  the worktree and branch unless something still needs them. New worktrees
+  link the project's installed packages when the committed lockfile matches,
+  with no setup file, and you can approve a setup file by telling Rem in chat.
+
+- Rem's sidebar button and the app icon show how many things need you, and
+  the tray menu starts with that count, **Open what needs you** and a **Pause
+  all triggers** checkbox.
+
+- **Reload Window** in the View menu and the command palette (Ctrl+R, Cmd+R on
+  macOS), a right-click menu in the studio with spelling fixes, Cut, Copy and
+  Paste, and a window title that names the file, workflow or plugin in front
+  and its project.
+
+- The main window can shrink to 640×480 for half-screen snapping. Settings >
+  Rem is grouped into short folding sections.
+
+- Rem's chat says when its provider timed out and tries the reply again twice
+  before showing an error. Antigravity's `-xhigh` models show as an Extra High
+  effort of their model.
+
+- Triggered workflows list Rem task steps that run without a sandbox, and
+  adding a trigger to such a workflow asks you to confirm. A task's worker
+  treats instructions a webhook or file wrote as outside text.
+
+### Changed
+
+- The top of Rem's chat, on the desktop and the phone, is now every Rem's
+  picture instead of Rem's rat face and a status line such as "Working on 2
+  things". A Rem's picture pulses in its own colour while it works, with the
+  number of things it's working on over it; an idle one is still. Screen
+  readers hear the count, and reduced motion keeps the ring still. On the
+  phone, the list button beside search opens Rem's Tasks.
+- Asking Rem in chat to change a landing branch needs words of yours that name
+  that branch, and a release branch (`main`, `master`, `stage` or `test`) can
+  only be chosen in Settings > Rem > Landing, the CLI or the project's landing
+  branch decision. Unattended turns can no longer create a missing
+  `config.worktree` in their worktree's git folder, nor read a headless
+  backend's owner token or the other coding agents' sign-ins. Previewing an
+  HTML file full of unclosed picture tags no longer freezes the window.
+
+- Raticode's window reopens at the size and place you left it, maximized only
+  if it was, instead of always maximized. The first start still opens
+  maximized, and a window left on a screen that is no longer connected opens
+  on the main screen.
+
+### Fixed
+
+- An added Rem's coding agent account set back to **Same as Rem** on the
+  desktop follows Rem's account again, instead of the provider's default
+  sign-in. On the phone, **Its own** model starts from what **Same as Rem**
+  ran, as on the desktop, rather than the first provider's first model, and
+  **Same as Rem** says what it runs. The phone also shows a self-work
+  report's long rows in full, keeps a reply group together while the chat is
+  filtered to one Rem, names a task's state in words in a conversation
+  thread, keeps old pinned threads in **Conversations**, uses the report's
+  own words (**Blocked**, **Failed**), stops the daily cap at 1% instead of
+  quietly turning Allowance use off, allows the desktop's 500-character
+  ticket titles, calls the column **In review**, and offers **Unassigned**
+  only when a ticket has no Rem.
+
+- Pace to reset paces an account's 5-hour window as well as its weekly one.
+  It used to pace only the weekly window, from the week's start, so a burst
+  early in the week (a Codex week that began with 10% used in half an hour)
+  held self-work for 15 hours until a week-long line caught up, and the 5-hour
+  window only stopped new work at 90%. Now the 5-hour window has its own line
+  to the aim at its reset, so its work is spread over the whole 5 hours. The
+  weekly line is the higher of the week-long line and this 5-hour window's
+  share of what is left of the week. So a burst is spread over the rest of the
+  week, and using up 5-hour window after 5-hour window can't run the week out.
+  The hold message names the window that holds new work, on the desktop, the
+  phone and the CLI. Antigravity's "5h" windows count as 5-hour windows, for
+  pacing and usage alerts.
+- A self-work report is posted once per period. With a second Rem added, the
+  self-work report could repeat every few seconds, all night, in that Rem's
+  chat. Each Rem's report now lists only its own tasks and tickets. A period in
+  which self-work started and changed nothing, even with earlier tasks still
+  running, gets a line in the running report instead of a chat report.
+- Self-work ending no longer stops Rem's other saves for 10 to 25 seconds,
+  whether its window ended, you turned it off, you cancelled its window or its
+  stop condition was met. The report of what self-work did was read from every
+  self-work run's record while holding Rem's database, decoding each run's full
+  worker traces. It now reads only the fields the report shows, before the
+  save, so the save itself takes a few milliseconds.
+
+- A Rem set to Codex with no model of its own runs Codex's default model
+  instead of Rem's Claude model, and a model never carries over to another
+  provider. Each Rem's settings pick its work and chat provider, model and
+  effort in the same picker as a thread, with **Same as Rem** to follow Rem,
+  also when adding a Rem; the phone uses its thread menus too. Rems and their
+  waiting tasks saved with a model from another maker are cleared on start.
+
+- With a light color theme, Raticode no longer opens on a near-black window:
+  the startup screen and the window behind it use the theme you last had, or
+  the system's theme on a first start, and the Browser's own window follows
+  it too.
+
+- A reviewer can now read the evidence folder of the run it checks, such as a
+  spec the worker saved there, but can't change it. A Claude Code reviewer's
+  shell couldn't open the folder before, so a worker that pointed to a spec in
+  its evidence couldn't be checked against it. Other runs' scratch folders
+  stay hidden from a Claude Code reviewer.
+- Rem's update for a finished task no longer tells you to review and land work
+  Raticode already landed: it is told whether Raticode landed the work after
+  the review (and on which branch and commit) or left it on its branch, which
+  outranks the worker's result written before the review. Rem's chat now knows
+  how landing works and stops telling workers to land work themselves.
+- A git quarantine record planted in Raticode's data folder, which Codex turns
+  may write, can no longer make Raticode delete a folder of yours when it
+  cleans up after a stopped backend: only records naming a folder Raticode
+  made are followed. Codex turns and workflow steps also can't change another
+  turn's git wrapper any more.
+- Raticode moves a reused task branch onto the landing branch only while the
+  worktree is still on that branch. Before, a worker that switched its
+  worktree to another branch, such as `main`, had Raticode rebase that branch.
+- The release's npm audit passes again: cross-spawn moves to 7.1.2 for a
+  critical Windows command-injection advisory and glob to 13.0.7, both in
+  build tools only.
+- A Rem task that was running when Raticode quit or restarted its backend, as
+  turning a Feature Preview on or off does, carries on
+  when the backend starts again. Before, it ended as "Work stopped", its
+  ticket moved to **Blocked**, and it waited for you to resume it.
+- Self-work keeps to each project's level of effort when only one task can
+  start at a time, as under the allowance's pace: the next start goes to the
+  project furthest behind its level of effort in thread-minutes over the last
+  6 hours, so 50/50 takes turns and 40/30/30 follows its numbers. Before, the
+  project whose work came first won every start and could work alone for
+  hours. The status line names whose turn is next, and a project with nothing
+  to start lends its turn without losing it.
+
+### Security
+
+- The desktop app moves to Electron 45.6.1 (Chromium 156.0.8078.129), which
+  carries Chromium's 151 security fixes from its 1 December update, 15 of them
+  rated critical, for the web pages and files Raticode shows.
+- DOMPurify moves to 3.5.1 for GHSA-hrxw-jjj6-2g2j, where output it had made
+  template-safe could turn back into a template expression when read again.
+  Raticode doesn't use that option, but the code editor ships DOMPurify.
+- Several Rems: a Rem's self-work switches take only on or off, so a value
+  such as `1` can no longer turn on "Approve its own backlog tickets" without
+  its confirmation. Each Rem keeps its own self-work windows and stop
+  condition, so a window for Rem no longer turns on self-work for a Rem you
+  left off.
+- Thread summaries on Claude Code no longer load the project's own Claude Code
+  settings, whose hooks would run outside any sandbox.
+- Unattended Cursor, Copilot, OpenCode, Antigravity and Grok turns, and
+  worktree setup commands on Linux, can no longer reach your session bus, SSH
+  agent or display. Their sandbox made the disk read-only but left the sockets
+  in `/run/user/<uid>` connectable, so a turn could ask systemd to run a
+  program outside the sandbox or read the system keyring. A provider whose only
+  sign-in is in the keyring can't sign in during those unattended turns.
+- Unattended Codex turns (self-work, reviews and tasks a paired desktop
+  handed over) and Codex workflow agent steps can no longer
+  reach your session bus, keyring, SSH and GPG agents or display either.
+  Codex's permission profile now denies `/run/user/<uid>`, the system bus,
+  `/tmp/.X11-unix` and an SSH agent folder kept elsewhere, the X cookie file
+  is hidden, and the variables naming those sockets are unset. Codex itself
+  keeps the session bus when its own sign-in is in the keyring. Codex turns
+  you watch keep your sockets.
+- Unattended Cursor, Copilot, OpenCode, Antigravity and Grok turns in a
+  plain checkout, whose `.git` is a folder inside the project, can no longer
+  change its `hooks`, `config`, `config.worktree` or `info`, which name
+  programs git you run later outside the turn starts, or its `commondir` and
+  `gitdir`, which could send git to a folder the turn wrote. The project's
+  own linked worktrees keep their admin files and `.git` files the same way.
+  They could already write none of these in a linked worktree. Commits still
+  work; a missing `commondir` is written as `.`, which git reads as no file.
+- Sandboxed commands can no longer reach Raticode's own single-instance
+  socket (`/tmp/scoped_dir*/SingletonSocket` on Linux), through which a
+  command could have made the running app open links, toggle dictation or
+  press workflow shortcuts. Unattended turns, MCP servers and unattended Codex
+  turns now hide its folder with your session's other sockets.
+- The summary Raticode makes of a long thread's older messages runs with no
+  tools. On Claude Code it had Read, Glob, Grep and LSP with no sandbox, so
+  text in the transcript could have it read a file such as `~/.ssh` into the
+  summary; it now gets no tools, no MCP servers and no allow rules. On Codex
+  its read-only sandbox now hides the home credential stores, a headless
+  backend's owner token and your session's sockets, as an unattended Codex
+  turn's does.
+- A task's own landing branch can no longer be a release branch (`main`,
+  `master`, `stage` or `test`) unless it is already the project's landing
+  branch: the task stops before any work and says how to set it in Settings.
+  Rem writes a task's recipe, sometimes from a ticket's or a worker's text, so
+  a task could land work straight on the branch the app runs from. Only the
+  user's own message can name a branch for a task, never queued work.
+- The release npm audit gate passes again. node-tar's 18 new advisories and a
+  new minimatch advisory reach only electron-builder and node-gyp at build
+  time, and their fixes need tar 8 and minimatch 11, which those tools can't
+  use yet, so each has a reviewed exception that expires on 15 December.
+- Unattended worktree turns and workflow agent steps can no longer write the
+  repository's shared git `objects` folder, where a turn could replace an
+  object `dev` already uses. Their new commits go to a folder of the turn's
+  own; when the turn ends, Raticode checks every object against its name
+  (`git index-pack --strict` for packs), copies in only the ones the
+  repository lacks, never overwrites one and logs any it refuses. A `git`
+  wrapper on the turn's `PATH` keeps that folder to the worktree's own
+  repository, so git in other repositories, submodules and clones works as
+  usual. The wrapper sits in the data folder, where the turn can read it
+  but never change it.
+
+### Removed
+
+- Organizations is gone: the plugin, its Feature Preview switch, the phone's
+  Organizations pages, the `Raticode org` commands (now a stub that says it was
+  removed) and its tickets on the board. On the first start, Raticode writes
+  everything the organizations database held to
+  `organizations-export-<date>/` in the data folder, then deletes the database
+  and the organization worker folders. Several Rems replace it.
+- Swarms are gone: the Swarms plugin, the `Raticode swarm` commands, Rem's
+  swarm tool and its **Swarm access** setting, and swarm controls on the
+  phone. Swarm data saved in the data
+  folder stays where it is, and Raticode ignores it.
+
 ## 0.6.2 - 2026-11-28
 
 Changes since the `v0.6.1` tag. Raticode Mobile 0.38.0 ships alongside it from

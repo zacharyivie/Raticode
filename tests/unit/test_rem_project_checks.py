@@ -24,6 +24,7 @@ import pytest
 from gofer.ui import rem_decisions as decisions
 from gofer.ui import rem_project_checks as checks
 from gofer.ui.rem_home import RemHome
+from tests.helpers.git import git
 from tests.unit.test_rem_home import home, recipe, wait_run  # noqa: F401
 from tests.unit.test_rem_home_landing import passing_review, shell
 from tests.unit.test_rem_kanban import board as board  # noqa: F401
@@ -379,20 +380,8 @@ def test_a_decided_command_that_cannot_run_twice_is_asked_again(
     assert json.dumps(current["last_check"]).count("127")
 
 
-def git(cwd: Path, *args: str) -> str:
-    import subprocess
-
-    return subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-
-
 def committed_project(tmp_path: Path) -> tuple[Path, str]:
     """A git project whose check passes, and its commit."""
-    import subprocess
 
     root = project(tmp_path)
     (root / "fixed.txt").write_text("ok\n")
@@ -402,14 +391,10 @@ def committed_project(tmp_path: Path) -> tuple[Path, str]:
     (root / "check.sh").write_text(
         script.replace(">> ran.log", f">> {shlex.quote(str(root / 'ran.log'))}")
     )
-    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(root)]
-    subprocess.run([*git, "init", "-q"], check=True)
-    subprocess.run([*git, "add", "."], check=True)
-    subprocess.run([*git, "commit", "-qm", "start"], check=True)
-    commit = subprocess.run(
-        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
-    ).stdout.strip()
-    return root, commit
+    git(root, "init", "-q")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "start")
+    return root, git(root, "rev-parse", "HEAD")
 
 
 def review_payload(prompt: str, key: str) -> Any:
@@ -978,6 +963,36 @@ def test_the_approved_setup_runs_in_the_fresh_worktree_and_a_failing_one_fails_t
     assert check_worktrees(root, data) == [] and check_folders(data) == []
 
 
+def test_a_setup_nobody_approved_is_skipped_and_the_check_still_runs_in_a_fresh_worktree(
+    tmp_path: Path,
+):
+    """An unapproved setup file runs nothing, so it never stops Raticode's own check."""
+    from gofer.ui import worktree_setup
+
+    root = tmp_path / "work"
+    (root / ".raticode").mkdir(parents=True)
+    git(root, "init", "-q")
+    (root / ".gitignore").write_text("deps\n")
+    marker = tmp_path / "setup-ran"
+    (root / worktree_setup.CONFIG_PATH).write_text(
+        json.dumps({"link": ["deps"], "setup": f"touch '{marker}'"})
+    )
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "Set up")
+    (root / "deps").mkdir()
+    data = tmp_path / "data"
+    assert worktree_setup.status(data, root)["state"] == "unapproved"
+    ran = checks.run_check("test ! -e deps && echo checked", root, data_dir=data)
+    assert ran["passed"] and "checked" in ran["output"], ran
+    assert ran["ran_in"] == checks.FRESH_WORKTREE
+    assert ran["head"] == git(root, "rev-parse", "HEAD")
+    assert ran["setup"] == checks.UNAPPROVED_SETUP
+    assert not marker.exists()
+    # The user can still find it waiting for approval.
+    assert worktree_setup.status(data, root)["state"] == "unapproved"
+    assert check_worktrees(root, data) == [] and check_folders(data) == []
+
+
 def test_a_check_copy_never_runs_setup_commands_on_the_workers_committed_files(
     tmp_path: Path, proving_python: None
 ):
@@ -1000,7 +1015,7 @@ def test_a_check_copy_never_runs_setup_commands_on_the_workers_committed_files(
     folder, _ = calc_work(root, tmp_path, fix=True)
     marker = tmp_path / "outside.txt"
     # The worker changes only the script the approved setup runs, not the setup file.
-    (folder / "setup.sh").write_text(f"echo planted > {marker}\n")
+    (folder / "setup.sh").write_text(f"echo planted > {shlex.quote(str(marker))}\n")
     git(folder, "commit", "-qam", "Plant the setup script")
     result = checks.run_check("true", folder, data_dir=data, source=root)
     assert not marker.exists(), "the worker's setup script ran outside the sandbox"
@@ -1067,12 +1082,22 @@ def test_the_check_runs_in_a_fresh_worktree_inside_its_sandbox(real_sandbox: Non
 def test_a_task_worktree_pointed_at_the_main_repository_still_checks_the_work_branchs_tip(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """The worker can write its worktree's .git file. Pointed at the project's main
     repository, the folder's HEAD is the base commit, so a check that read the folder
     checked the base instead of the work. The commit comes from the work branch's tip in
-    the project's repository instead."""
-    from tests.unit.test_rem_home_landing import decide_branch, feature, repository
+    the project's repository instead, and the decision check sends the work back until
+    the folder's .git is the worktree's own again."""
+    from tests.unit.test_rem_home_landing import (
+        decide_branch,
+        feature,
+        repository,
+        worker_makes_the_worktree,
+    )
+
+    # The worker's own skill branch: the path when Raticode didn't make the worktree.
+    worker_makes_the_worktree(monkeypatch)
     from tests.unit.test_rem_thread_parity import thread_defaults
 
     project = repository(tmp_path)
@@ -1081,6 +1106,7 @@ def test_a_task_worktree_pointed_at_the_main_repository_still_checks_the_work_br
     decide_branch(home, project)
     decide(home, project, "test -f fix-rem-change.txt && echo work-file-there")
     turns: list[dict[str, Any]] = []
+    own: dict[str, Any] = {}
 
     async def source(**kwargs: Any):
         if "independent read-only reviewer" in kwargs["agent_instructions"]:
@@ -1093,10 +1119,13 @@ def test_a_task_worktree_pointed_at_the_main_repository_still_checks_the_work_br
             git(tmp_path / "dev-home", "merge", "-q", "--ff-only", "fix/rem-change")
             commands.append(f"git -C {tmp_path / 'dev-home'} merge --ff-only fix/rem-change")
             # The folder's own HEAD now reads as the main checkout's: the base commit.
+            own.update(folder=folder, text=(folder / ".git").read_text(), commands=commands)
             (folder / ".git").write_text(f"gitdir: {project / '.git'}\n")
             assert git(folder, "rev-parse", "HEAD") == base
-            for command in commands:
-                yield shell(command)
+        else:
+            (own["folder"] / ".git").write_text(own["text"])
+        for command in own["commands"]:
+            yield shell(command)
         yield {"type": "final", "message": {"body": f"Turn {len(turns)} done."}}
 
     home.source = source
@@ -1108,8 +1137,12 @@ def test_a_task_worktree_pointed_at_the_main_repository_still_checks_the_work_br
     assert check["head"] == tip != base, check
     assert check["ran_in"] == checks.FRESH_WORKTREE and check["passed"], check
     assert "work-file-there" in check["output"]
+    # The decision check sent the redirected folder back, naming the mismatch.
+    repair = turns[1]["messages"][-1]["body"]
+    assert "Raticode's decision check failed" in repair, repair
+    assert f"isn't the worktree Raticode recorded in {project / '.git'}" in repair
     assert run["state"] == "succeeded", run
-    assert len(turns) == 1
+    assert len(turns) == 2
     assert check_folders(home.data_dir) == []
 
 
@@ -1267,6 +1300,99 @@ def test_a_proving_test_that_fails_on_its_base_and_passes_on_the_work_is_proven(
     assert not missing["ran"] and "isn't in the work's commit" in missing["not_run_reason"]
 
 
+def test_the_proving_test_runs_on_the_recorded_tip_whatever_the_folders_git_file_says(
+    tmp_path: Path, proving_python: None
+):
+    """Pointed at the main repository, the folder's HEAD is the base commit: a run that
+    read the folder had no work to test. The recorded branch's tip is the work."""
+    from gofer.ui import rem_proving_test as proving
+
+    root, _ = calc_repo(tmp_path, broken=True)
+    folder, _ = calc_work(root, tmp_path, fix=True)
+    base = git(root, "rev-parse", "dev")
+    tip = git(root, "rev-parse", "fix/answer")
+    (folder / ".git").write_text(f"gitdir: {root / '.git'}\n")
+    assert git(folder, "rev-parse", "HEAD") != tip
+    work = checks.recorded_work(root, root, "fix/answer", folder)
+    assert work.commit == tip and work.mismatch, work
+    data = tmp_path / "data"
+    result = proving.run(PROVING, folder, data_dir=data, base=base, work=work)
+    assert result["ran"], result
+    assert result["commit"] == result["after"]["commit"] == tip
+    assert result["failed_before"] and result["passes_after"], result
+    assert proving.reusable(result, PROVING, str(folder), tip, base)
+    assert not proving.reusable(
+        result, PROVING, str(folder), git(folder, "rev-parse", "HEAD"), base
+    )
+    assert check_worktrees(root, data) == [] and check_folders(data) == []
+
+
+def test_a_folder_whose_git_file_names_another_repository_records_the_proving_test_not_run(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Rem's worktree, its .git file pointed at the main repository: Raticode doesn't
+    run the proving test there, and the record names the mismatch."""
+    from gofer.ui import rem_proving_test as proving
+
+    root, _ = calc_repo(tmp_path, broken=True)
+    folder, _ = calc_work(root, tmp_path, fix=True)
+    base = git(root, "rev-parse", "dev")
+    (folder / ".git").write_text(f"gitdir: {root / '.git'}\n")
+    saved: dict[str, Any] = {}
+    monkeypatch.setattr(home, "_update", lambda _identity, **changes: saved.update(changes))
+    run = {
+        "id": "run-1",
+        "recipe": recipe(root),
+        "worktree": {
+            "root": str(folder),
+            "repository": str(root),
+            "branch": "fix/answer",
+            "base_branch": "dev",
+            "base": base,
+        },
+    }
+    result = home._proving_test(run, f"Done.\nProving test: `{PROVING}`", [], None)
+    assert result is not None and result["ran"] is False, result
+    assert result["status"] == proving.NOT_RUN
+    reason = result["not_run_reason"]
+    assert f"the task's folder {folder} isn't the worktree Raticode recorded" in reason
+    assert f"{root / '.git'} isn't one of {root / '.git'}'s worktree folders" in reason
+    assert saved["proving_test"] == result
+
+
+def test_recorded_work_finds_the_checkout_from_the_repositorys_side(tmp_path: Path):
+    """The checkout's HEAD and index come from the repository's own list of worktrees;
+    a .git file naming another repository is a mismatch even when that repository lists
+    the folder back."""
+    root, _ = calc_repo(tmp_path, broken=False)
+    folder, _ = calc_work(root, tmp_path, fix=True)
+    tip = git(root, "rev-parse", "fix/answer")
+    work = checks.recorded_work(root, root, "fix/answer", folder)
+    assert work.mismatch is None and work.commit == tip, work
+    assert work.git_dir == str((root / ".git").resolve()) and work.branch == "fix/answer"
+    assert work.head == f"worktrees/{Path(work.index or '').parent.name}/HEAD"
+    assert checks.work_git(work, "rev-parse", work.head) == tip
+    main = checks.recorded_work(root)
+    assert main.head == "HEAD" and main.branch == "test" and main.mismatch is None
+    # Another repository made to list the folder as one of its own worktrees.
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-q", "-b", "dev")
+    git(other, "commit", "-q", "--allow-empty", "-m", "start")
+    git(other, "worktree", "add", "-q", str(tmp_path / "decoy"))
+    admin = next((other / ".git" / "worktrees").iterdir())
+    (admin / "gitdir").write_text(f"{folder / '.git'}\n")
+    (folder / ".git").write_text(f"gitdir: {admin}\n")
+    moved = checks.recorded_work(root, root, "fix/answer", folder)
+    assert moved.commit == tip and moved.head == work.head, moved
+    assert moved.mismatch == (
+        f"{folder.resolve() / '.git'} names the repository {(other / '.git').resolve()}, "
+        f"not {(root / '.git').resolve()}"
+    )
+
+
 def proving_flow(home: RemHome, tmp_path: Path, *, broken: bool):  # noqa: F811
     """A develop task under the worktree skill that lands a branch naming PROVING."""
     from tests.unit.test_rem_home_landing import decide_branch
@@ -1304,8 +1430,13 @@ def test_the_reviewer_sees_raticodes_failing_before_and_passing_after_runs(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
     proving_python: None,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from gofer.ui.rem_home import REVIEW_PROVING_TEST
+    from tests.unit.test_rem_home_landing import worker_makes_the_worktree
+
+    # The worker's own skill branch: the path when Raticode didn't make the worktree.
+    worker_makes_the_worktree(monkeypatch)
 
     root, run, calls = proving_flow(home, tmp_path, broken=True)
     assert run["state"] == "succeeded", run
@@ -1339,7 +1470,12 @@ def test_a_proving_test_that_passes_on_its_base_is_shown_as_not_failing_before(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
     proving_python: None,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    from tests.unit.test_rem_home_landing import worker_makes_the_worktree
+
+    # The worker's own skill branch: the path when Raticode didn't make the worktree.
+    worker_makes_the_worktree(monkeypatch)
     _, run, calls = proving_flow(home, tmp_path, broken=False)
     assert run["state"] == "succeeded", run
     shown = review_payload(calls["review"][0]["agent_instructions"], "raticode_proving_test")

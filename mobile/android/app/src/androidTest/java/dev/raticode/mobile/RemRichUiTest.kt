@@ -67,6 +67,87 @@ class RemRichUiTest {
                 phaseLabel = "Checking the work", checks = RemChecks(1, 0, 3)), null),
     ), turnLabel = if (replying) "Reading earlier messages" else "", draftReply = if (replying) "Here's what I found so f" else "")
 
+    @Test fun cancelSitsBesideRemsProgressOnlyWhileTheDesktopCanStopTheReply() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var client: LiveClient
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        val notice = "Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)"
+        var state by mutableStateOf(home(replying = true).copy(turnLabel = notice, draftReply = "", cancelReply = "ask"))
+        compose.setContent {
+            RaticodeTheme { Surface(color = MaterialTheme.colorScheme.background) {
+                RemConversation(client, state, onTask = {}, onThread = {}, onSuggest = {})
+            } }
+        }
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasText("$notice…"))
+        compose.onNodeWithText("$notice…").assertExists()
+        compose.onNodeWithContentDescription("Cancel Rem's reply").assertExists()
+        // Not connected to the desktop: shown, but it can't be tapped until the phone is.
+        compose.onNodeWithContentDescription("Cancel Rem's reply").assertIsNotEnabled()
+        screenshot("rem-cancel-reply.png")
+        // Rem acts on its reply (the desktop sends no message to cancel): Cancel goes.
+        state = state.copy(turnLabel = "Starting a task", cancelReply = "")
+        compose.onNodeWithText("Starting a task…").assertExists()
+        compose.onNodeWithContentDescription("Cancel Rem's reply").assertDoesNotExist()
+    }
+
+    @Test fun readNowSitsBesideTheWaitingLineWithTheSecondsLeft() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var client: LiveClient
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        var state by mutableStateOf(home().copy(turnState = RemHome.WAITING, turnLabel = "Waiting for more messages",
+            readNow = true, readDueAt = "2026-12-03T10:00:10+00:00", readIn = 7))
+        compose.setContent {
+            RaticodeTheme { Surface(color = MaterialTheme.colorScheme.background) {
+                RemConversation(client, state, onTask = {}, onThread = {}, onSuggest = {})
+            } }
+        }
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasTestTag("remReadNow"))
+        compose.onNodeWithTag("remProgressLine").assertTextEquals("Waiting for more messages")
+        compose.onNodeWithTag("remReadCountdown").assertTextContains("· reading in ", substring = true)
+        compose.onNodeWithContentDescription("Have Rem read your messages now").assertExists()
+        // Not connected to the desktop: shown, but it can't be tapped until the phone is.
+        compose.onNodeWithContentDescription("Have Rem read your messages now").assertIsNotEnabled()
+        screenshot("rem-read-now.png")
+        // Typing: no countdown, Read now stays.
+        state = state.copy(turnLabel = "Waiting for you to finish typing", readDueAt = "", readIn = 0)
+        compose.onNodeWithText("Waiting for you to finish typing…").assertExists()
+        compose.onNodeWithTag("remReadCountdown").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Have Rem read your messages now").assertExists()
+        // An older desktop that can't take it: the line as before, without Read now.
+        state = state.copy(readNow = false)
+        compose.onNodeWithContentDescription("Have Rem read your messages now").assertDoesNotExist()
+    }
+
+    @Test fun editAndTakeBackShowUnderAnUnreadMessageAndNeitherUnderARead() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var client: LiveClient
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        val read = RemMessage("read", "user", "Rem read this one", now.minusMinutes(3).toString(), null, "", read = true)
+        val unread = RemMessage("unread", "user", "Fix the login page", now.minusSeconds(5).toString(), null, RemRich.WAITING, canEdit = true)
+        var state by mutableStateOf(home().copy(turnState = RemHome.WAITING, editUnread = true, messages = listOf(read, unread)))
+        val edited = mutableListOf<String>()
+        compose.setContent {
+            RaticodeTheme { Surface(color = MaterialTheme.colorScheme.background) {
+                RemConversation(client, state, onTask = {}, onThread = {}, onSuggest = {}, onEditUnread = { edited += it.id })
+            } }
+        }
+        // One check: Edit and Take back under it. Two checks: neither.
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasTestTag("remTakeBack"))
+        compose.onAllNodesWithTag("remEditUnread").assertCountEquals(1)
+        compose.onAllNodesWithTag("remTakeBack").assertCountEquals(1)
+        compose.onNodeWithContentDescription("Edit your message before Rem reads it").performClick()
+        assertEquals(listOf("unread"), edited)
+        // Not connected to the desktop: Take back shows, but waits for the phone to connect.
+        compose.onNodeWithContentDescription("Take back your message before Rem reads it").assertIsNotEnabled()
+        screenshot("rem-edit-unread.png")
+        // Rem read it: neither shows any more, and neither does it with a desktop that can't take them.
+        state = state.copy(messages = listOf(read, unread.copy(state = "", read = true, canEdit = false)))
+        compose.onAllNodesWithTag("remEditUnread").assertCountEquals(0)
+        compose.onAllNodesWithTag("remTakeBack").assertCountEquals(0)
+        state = state.copy(editUnread = false, messages = listOf(read, unread))
+        compose.onAllNodesWithTag("remTakeBack").assertCountEquals(0)
+    }
+
     @Test fun richReplyPartsWorkOnThePhone() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from gofer.rattish.preflight import run_preflight
 from gofer.rattish.run_service import RattishRunResult, run_rattish_file
 from gofer.rattish.trigger_service import TriggerEngine, TriggerRun
 from gofer.ui import ticket_patch, worktree_setup
+from tests.helpers.git import git
 from tests.unit.test_rattish_triggers import START, Clock, _settled
 
 ENV = {
@@ -62,13 +64,6 @@ Node look:
   type: bash-command
   command: pwd && cat README
 """
-
-
-def git(cwd: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
-    )
-    return result.stdout.strip()
 
 
 @pytest.fixture
@@ -213,7 +208,6 @@ def test_a_run_works_in_its_own_worktree_and_lands_by_fast_forward(
     # Of the repository's .git folder, the step may write only what its own branch needs.
     common = (repo / ".git").resolve()
     assert call["settings"]["sandbox"]["filesystem"]["allowWrite"][1:] == [
-        str(common / "objects"),
         str(common / "worktrees" / run_id),
         str(common / "refs" / "heads" / "raticode" / "run"),
         str(common / "logs" / "refs" / "heads" / "raticode" / "run"),
@@ -733,7 +727,6 @@ def test_a_run_step_may_write_only_its_own_parts_of_the_git_folder(
     )
 
     assert _git_writes(settings, common) == [
-        str(common / "objects"),
         str(common / "worktrees" / "run-1"),
         str(common / "refs/heads/raticode/run"),
         str(common / "logs/refs/heads/raticode/run"),
@@ -744,6 +737,10 @@ def test_a_run_step_may_write_only_its_own_parts_of_the_git_folder(
     deny_write = settings["sandbox"]["filesystem"]["denyWrite"]
     for name in ("commondir", "gitdir", "config.worktree"):
         assert str(admin / name) in deny_write
+    # So does the checkout's .git file naming that folder, for the Edit and Write tools too.
+    pointer = planned.checkout.resolve() / ".git"
+    assert str(pointer) in deny_write
+    assert f"Edit(/{pointer})" in settings["permissions"]["deny"]
     # The step's own git settings come first.
     assert env["GIT_CONFIG_COUNT"] == "3"
     assert (env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]) == ("gc.auto", "0")
@@ -791,7 +788,9 @@ def test_a_run_of_a_project_in_a_linked_worktree_writes_its_repositorys_git(
     assert access is not None
     assert access.common_dir == common
     assert access.admin_dir is not None and access.admin_dir.parent == common / "worktrees"
-    assert str(common / "objects") in [str(path) for path in access.writable()]
+    assert str(common / "refs/heads/raticode/run") in [str(path) for path in access.writable()]
+    # New objects go to the step's own folder (git_quarantine), never the shared one.
+    assert str(common / "objects") not in [str(path) for path in access.writable()]
 
 
 def test_a_run_of_a_project_whose_dot_git_names_another_repository_writes_no_git(
@@ -834,7 +833,6 @@ def _check_step_git(run: Any, repo: Path, planned: run_worktrees.RunWorktree) ->
     assert added.returncode == 0, added.stderr
     committed = run("commit", "-q", "-m", "step commit")
     assert committed.returncode == 0, committed.stderr
-    assert git(repo, "show", f"{planned.branch}:step.txt") == "from the step"
 
     moved = run("update-ref", "refs/heads/main", "HEAD")
     assert moved.returncode != 0
@@ -845,6 +843,16 @@ def _check_step_git(run: Any, repo: Path, planned: run_worktrees.RunWorktree) ->
     assert git(repo, "rev-parse", "refs/heads/main") == main
     assert git(repo, "tag", "--list") == ""
     assert "other" not in _branches(repo)
+
+
+def _finish_step(env: dict[str, str], repo: Path, planned: run_worktrees.RunWorktree) -> None:
+    """Copy the step's new objects back, as its end does, and find its commit there."""
+    from gofer.utils.git_quarantine import ObjectQuarantine
+
+    quarantine = ObjectQuarantine(Path(env["GIT_OBJECT_DIRECTORY"]), ((repo / ".git").resolve(),))
+    assert quarantine.copy_back().refused == []
+    assert git(repo, "show", f"{planned.branch}:step.txt") == "from the step"
+    assert git(repo, "fsck", "--strict", "--no-dangling") == ""
 
 
 @pytest.mark.skipif(
@@ -876,6 +884,7 @@ def test_the_step_git_folders_are_enough_to_commit_and_nothing_more(
     finally:
         for folder in folders:
             folder.chmod(0o755)
+    _finish_step(env, repo, planned)
 
 
 def _bubblewrap_starts() -> bool:
@@ -914,6 +923,7 @@ def test_a_sandboxed_step_commits_on_its_run_branch_but_cannot_move_main(
         )
 
     _check_step_git(run, repo, planned)
+    _finish_step(env, repo, planned)
     # The step can't repoint its worktree at another repository or checkout.
     admin = (repo / ".git" / "worktrees" / "run-1").resolve()
     for name in ("commondir", "gitdir"):
@@ -925,6 +935,19 @@ def test_a_sandboxed_step_commits_on_its_run_branch_but_cannot_move_main(
         )
         assert rewritten.returncode != 0
         assert (admin / name).read_text() == before
+    # Nor rewrite, replace or remove the checkout's .git file that names that folder.
+    pointer = planned.checkout / ".git"
+    before = pointer.read_text()
+    quoted, spare = shlex.quote(str(pointer)), shlex.quote(str(planned.checkout / "spare"))
+    for attempt in (
+        f"echo 'gitdir: /elsewhere' > {quoted}",
+        f"echo 'gitdir: /elsewhere' > {spare} && mv -f {spare} {quoted}",
+        f"mv {quoted} {spare}",
+        f"rm {quoted}",
+    ):
+        changed = subprocess.run([*command, "sh", "-c", attempt], capture_output=True, text=True)
+        assert changed.returncode != 0, attempt
+        assert pointer.read_text() == before, attempt
 
 
 # Deleting a workflow and the startup sweep ------------------------------------------

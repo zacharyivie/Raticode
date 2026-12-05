@@ -86,3 +86,22 @@ export function layoutHistoryGraph(commits) {
   });
   return { rows, width: (width - 1) * GRAPH_LANE_SPACING + GRAPH_LANE_INSET * 2 };
 }
+
+// Why a branch or tag is missing from History: a worker's turn keeps its new commits in
+// an objects folder of its own and adds them to the repository when it ends.
+export function unavailableRefReason(type) {
+  return type === "tag" ? "Its commit is still with a worker." : "Its newest commit is still with a worker.";
+}
+
+// One line above the graph naming the branches and tags History can't show yet.
+export function unavailableHistoryNote(unavailable) {
+  const items = Array.isArray(unavailable) ? unavailable.filter(item => item?.name) : [];
+  if (!items.length) return "";
+  const tags = items.filter(item => item.type === "tag").length;
+  const one = items.length === 1;
+  const noun = tags === items.length ? (one ? "tag" : "tags") : tags ? "branches and tags" : one ? "branch" : "branches";
+  const shown = items.slice(0, 3).map(item => item.name);
+  const names = items.length > 3 ? `${shown.join(", ")} and ${items.length - 3} more` : shown.join(", ");
+  const commit = tags ? "commit" : "newest commit";
+  return `${items.length} ${noun} ${one ? "isn't" : "aren't"} shown yet: ${names}. ${one ? `Its ${commit} is` : `Their ${commit}s are`} still with a worker.`;
+}

@@ -104,7 +104,8 @@ test("Mac menus retain application, editing, services, window and help roles; ot
   for (const platform of ["darwin", "linux", "win32"]) {
     let template;
     const sent = [];
-    const mainWindow = { isDestroyed: () => false, show() {}, webContents: { send: (channel, payload) => sent.push([channel, payload]) } };
+    let reloads = 0;
+    const mainWindow = { isDestroyed: () => false, show() {}, webContents: { send: (channel, payload) => sent.push([channel, payload]), reload: () => { reloads += 1; } } };
     vm.runInNewContext(source.slice(start, end), { helpMenuTemplate, mainWindow, process: { platform }, Menu: { buildFromTemplate: value => value, setApplicationMenu: value => { template = value; } } });
     if (platform !== "darwin") { assert.equal(template, null); continue; }
     assert.deepEqual(Array.from(template.filter(item => item.role), item => item.role), ["appMenu", "editMenu", "windowMenu", "help"]);
@@ -112,5 +113,12 @@ test("Mac menus retain application, editing, services, window and help roles; ot
     const help = template.find(item => item.role === "help");
     help.submenu.find(item => item.label === "Report a Problem...").click();
     assert.deepEqual(JSON.parse(JSON.stringify(sent)), [["gofer:browser-command", { action: "help-menu", item: "help.reportProblem" }]]);
+    // View > Reload Window shows Command+R but leaves the key to the window, which gives
+    // it to a focused terminal, code editor or web tab.
+    const reload = template.find(item => item.label === "View").submenu.find(item => item.label === "Reload Window");
+    assert.equal(reload.accelerator, "Command+R");
+    assert.equal(reload.registerAccelerator, false);
+    reload.click();
+    assert.equal(reloads, 1);
   }
 });

@@ -33,7 +33,6 @@ from typing import Any
 from gofer.devices.desktop_control import _HIDDEN, Refused
 from gofer.devices.files import MAX_FILE
 
-READS = frozenset({"files.list", "files.text"})
 ACTIONS = frozenset({"files.open"})
 ENTRY_LIMIT = 1000
 PATH_LIMIT = 1024

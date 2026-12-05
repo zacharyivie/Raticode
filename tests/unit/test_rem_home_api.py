@@ -26,6 +26,7 @@ def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         steering=server.chat_steering,
         authorize=server._authorize_rem_home,
         start=False,
+        quiet_seconds=0,
     )
     server.rem_home = service
     service._lease()

@@ -10,7 +10,13 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
+from gofer.core.antigravity_models import ANTIGRAVITY_EFFORTS
 from gofer.core.cursor_models import cursor_model_id
+from gofer.core.provider_groups import (
+    ACP_PERMISSION_MODE_PROVIDERS,
+    UNSANDBOXED_CLI_PROVIDERS,
+    UNSANDBOXED_EFFORT_PROVIDERS,
+)
 from gofer.utils.atomic_output import atomic_binary_output
 from gofer.utils.paths import get_data_dir
 
@@ -117,6 +123,13 @@ class ResolvedProviderSettings(BaseModel):
     provider_options: dict[str, Any] = Field(default_factory=dict)
     local: bool = False
     account_id: str | None = None
+    # Folders a sandboxed workflow step's commands can't read or write, such as private
+    # Second Brains (agent_sandbox.private_brains_to_hide). Set only by prepare_step,
+    # never by a profile.
+    hidden_folders: list[Path] = Field(default_factory=list, exclude=True)
+    # Folders a sandboxed workflow step's commands may read but never write, such as its
+    # git wrapper (git_quarantine.wrapper_folder). Set only by prepare_step.
+    read_only_folders: list[Path] = Field(default_factory=list, exclude=True)
 
 
 def profile_store_path(data_dir: Path | None = None) -> Path:
@@ -430,23 +443,18 @@ def validate_provider_settings(settings: ResolvedProviderSettings) -> None:
     if settings.subscription == "antigravity" and settings.effort not in (
         None,
         "cli-default",
-        "low",
-        "medium",
-        "high",
+        *ANTIGRAVITY_EFFORTS,
     ):
         raise ValueError(f"Unsupported Antigravity effort {settings.effort!r}")
     if settings.subscription == "cursor":
         cursor_model_id(settings.model, settings.effort)
-    if settings.subscription in {"cursor", "copilot", "opencode", "antigravity", "grok"}:
+    if settings.subscription in UNSANDBOXED_CLI_PROVIDERS:
         unsupported = [
             name
             for name in ("effort", "extra_args", "tools", "mcp_servers", "provider_options")
             if getattr(settings, name)
             and getattr(settings, name) != "cli-default"
-            and not (
-                settings.subscription in {"cursor", "copilot", "antigravity", "grok"}
-                and name == "effort"
-            )
+            and not (settings.subscription in UNSANDBOXED_EFFORT_PROVIDERS and name == "effort")
         ]
         unsupported += [
             name
@@ -454,7 +462,8 @@ def validate_provider_settings(settings: ResolvedProviderSettings) -> None:
             if getattr(settings, name)
             not in (
                 (None, "default", "cli-managed")
-                if name == "approval_mode" and settings.subscription in {"antigravity", "grok"}
+                if name == "approval_mode"
+                and settings.subscription in ACP_PERMISSION_MODE_PROVIDERS
                 else (None, "default")
             )
         ]

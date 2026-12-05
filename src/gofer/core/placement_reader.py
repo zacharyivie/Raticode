@@ -1,22 +1,21 @@
 """The computers a start can be placed on, read from the registry for any consumer.
 
-Rem (gofer.ui.rem_placement) and organizations (gofer.ui.organizations) both place
-their starts with the placement engine (gofer.core.placement_engine). This module is
-the part they share: it reads the computer registry (gofer.core.computers) and the
-placement settings (gofer.core.placement_settings), and builds the engine's list of
-computers for one consumer, ``rem`` or ``org:<organization ID>``.
+Rem (gofer.ui.rem_placement) places its starts with the placement engine
+(gofer.core.placement_engine). This module reads the computer registry
+(gofer.core.computers) and the placement settings (gofer.core.placement_settings), and
+builds the engine's list of computers for one consumer, ``rem``.
 
 Every consumer's workers count on the computer they share. This computer's workers
 are counted live from the worker claims (gofer.core.worker_claims) by kind (``rem``,
-``phone``, ``organizations``, ``swarms``), not from the registry's reading, which can be up to
+``phone``), not from the registry's reading, which can be up to
 ``STALE_SECONDS`` old: a worker that started or ended since the reading is counted
 as it is now. CPU and memory pressure lower the room through ``computers.capacity``,
 and a computer short of memory with a worker running has none (its ``memory_hold``:
 this computer's from the claims, a paired desktop's from the reading it shared), so
 every start waits with "Waiting for free memory (…)".
 Each paired desktop is checked for each start (gofer.core.placement_eligibility):
-pairing, its status and worker limit, the catalog it shared, the start's provider and
-project, and for an organization the owner's execution target. It stays unusable with
+pairing, its status and worker limit, the catalog it shared, and the start's provider
+and project. It stays unusable with
 the first failed check as its reason, or, when every check passes, a reason saying
 work doesn't start on other computers yet.
 
@@ -123,6 +122,14 @@ class Snapshot:
     def room(self) -> int:
         """New workers this consumer could start now, summed over the computers it may use."""
         return room_for(self.consumer, self.computers)
+
+    def free_workers(self) -> int:
+        """Workers free under the worker limit of each computer this consumer may use.
+
+        Counts workers only: unlike ``room``, CPU or memory pressure lowers nothing here,
+        so a busy computer still has these free.
+        """
+        return sum(max(0, (c.max_threads or 0) - max(0, c.running)) for c in self.usable())
 
     def full(self) -> str:
         """Why this consumer has no room, naming each full computer it may use."""

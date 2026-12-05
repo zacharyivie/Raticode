@@ -3,14 +3,16 @@ package dev.raticode.mobile.live
 /** What kind of file an attachment is, for its tile and its preview. Matches the desktop's fileKinds.js groups. */
 enum class FileKind { IMAGE, VIDEO, AUDIO, PDF, SHEET, CODE, TEXT, ARCHIVE, DOCUMENT, FILE }
 
-/** How tapping an attachment shows it: as a picture, a video, text, or by opening it in another app. */
-enum class PreviewMode { IMAGE, VIDEO, TEXT, OTHER }
+/** How tapping an attachment shows it: as a picture, a video, a page (HTML drawn as it looks), text, or by opening it in another app. */
+enum class PreviewMode { IMAGE, VIDEO, PAGE, TEXT, OTHER }
 
 /** The start of a text file and whether there is more after it. */
 data class TextPreview(val text: String, val truncated: Boolean)
 
 object FileKinds {
     const val TEXT_PREVIEW_BYTES = 256 * 1024
+    /** How much of an HTML file a page preview reads; reports often carry their pictures inline. Matches the desktop. */
+    const val HTML_PREVIEW_BYTES = 5 * 1024 * 1024
     private val GROUPS = listOf(
         FileKind.IMAGE to setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "ico", "svg", "heic", "heif", "tif", "tiff"),
         FileKind.VIDEO to setOf("mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi", "3gp"),
@@ -25,6 +27,7 @@ object FileKinds {
         FileKind.DOCUMENT to setOf("doc", "docx", "odt", "rtf", "ppt", "pptx", "odp", "key", "pages", "epub"),
     )
     private val TEXT_SHEETS = setOf("csv", "tsv")
+    private val HTML_PAGES = setOf("html", "htm")
 
     fun extension(name: String): String {
         val base = name.substringAfterLast('/').substringAfterLast('\\')
@@ -38,12 +41,13 @@ object FileKinds {
     fun label(name: String): String = extension(name).takeIf { it.matches(Regex("[a-z0-9]{1,5}")) }?.uppercase() ?: "FILE"
 
     /**
-     * Pictures and videos this phone can show itself (the same names Rem's media previews use); text by its
-     * extension; everything else opens in another app.
+     * Pictures and videos this phone can show itself (the same names Rem's media previews use); HTML drawn as a page;
+     * text by its extension; everything else opens in another app.
      */
     fun previewMode(name: String): PreviewMode = when {
         ChatMedia.kind(name) == MediaKind.IMAGE -> PreviewMode.IMAGE
         ChatMedia.kind(name) == MediaKind.VIDEO -> PreviewMode.VIDEO
+        extension(name) in HTML_PAGES -> PreviewMode.PAGE
         kind(name) in setOf(FileKind.TEXT, FileKind.CODE) || extension(name) in TEXT_SHEETS -> PreviewMode.TEXT
         else -> PreviewMode.OTHER
     }

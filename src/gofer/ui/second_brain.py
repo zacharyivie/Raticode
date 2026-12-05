@@ -188,7 +188,7 @@ def uses_registered_brains(config: dict[str, Any]) -> bool:
 
 
 # Set only by library_brain_config: the brain is the folder the user approved by path
-# (Settings > Memory, an organization's knowledge folder), so it needs no cloud permission.
+# (Settings > Memory), so it needs no cloud permission.
 MEMORY_FOLDER_KEY = "memoryFolder"
 # The index SecondBrain kept inside a folder before the library served registered brains.
 FOLDER_INDEX_NAMES = tuple(
@@ -530,9 +530,10 @@ REGISTERED_SEARCH_DESCRIPTION = (
     "agent, generated) and brain: (an ID or name). Date ranges use modified:, added:, "
     "published:, captured: or generated: with YYYY, YYYY-MM or YYYY-MM-DD, for example "
     "modified:2026-11..2026-11-14, published:2025.. or added:2026-03. Quote values with "
-    'spaces, like tag:"hybrid search", and text with a colon, like "https://example.com". '
-    "A query with only fields and exclusions lists the matching documents, newest first. "
-    "An unknown field, a bad date or an unclosed quote returns an error naming what to fix."
+    'spaces, like tag:"hybrid search". Any other word: is plain text, so web addresses, '
+    "file:// paths and pasted logs search as words. A query with only fields and "
+    "exclusions lists the matching documents, newest first. A misspelt field such as "
+    "tpye:, a bad date or an unclosed quote returns an error naming what to fix."
 )
 REGISTERED_READ_DESCRIPTION = (
     "Read a document by documentId, or by brainId and path, with its origin and status "
@@ -1201,9 +1202,8 @@ def serve_registered_brains(
 ) -> None:
     """Serve the selected library brains.
 
-    memory_folder is the folder the user approved by path (Settings > Memory or an
-    organization's knowledge folder). The brain registered there is usable without
-    Allow cloud processing, as that folder always was.
+    memory_folder is the folder the user approved by path (Settings > Memory). The brain
+    registered there is usable without Allow cloud processing, as that folder always was.
     """
     from gofer.ui.brain_documents import read_source
     from gofer.ui.brain_library import BrainLibrary, library_busy

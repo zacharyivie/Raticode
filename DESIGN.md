@@ -87,7 +87,7 @@ The hierarchy stays compact: 14px titles, 13px body copy, 11px supporting labels
 
 ## Layout
 
-The desktop layout uses a 41px activity rail within a resizable 272px project pane, a flexible tabbed editor, and a 380px assistant pane. Rem, Workflows, Files, Search, Source control, Swarms, Organizations, and Second Brain share the rail. Rem leads it with a rat-face icon. The recent-project selector sits below the sidebar identity header and stays in place across activities. New Workflow belongs inside the Workflows panel, to the right of the activity rail. When the sidebar is collapsed, File > Open Recent retains project access. Each graph view owns its toolbar, camera, selection, and inspector. Graph headers wrap controls when space is limited. Below 1000 CSS pixels, both side panes collapse; users can open one at a time, and desktop preferences return when the window widens.
+The desktop layout uses a 41px activity rail within a resizable 272px project pane, a flexible tabbed editor, and a 380px assistant pane. Rem, Workflows, Files, Search, Source control, Organizations, and Second Brain share the rail. Rem leads it with a rat-face icon. The recent-project selector sits below the sidebar identity header and stays in place across activities. New Workflow belongs inside the Workflows panel, to the right of the activity rail. When the sidebar is collapsed, File > Open Recent retains project access. Each graph view owns its toolbar, camera, selection, and inspector. Graph headers wrap controls when space is limited. Below 1000 CSS pixels, both side panes collapse; users can open one at a time, and desktop preferences return when the window widens.
 
 Floating canvas controls must keep 16px from the viewport edge and move clear of the inspector. The application targets desktop windows and keeps keyboard access for every graph action.
 
@@ -158,27 +158,6 @@ Outline and minimap share one bottom-right Map popover. The popover defaults clo
 - **Don't** stack multiple permanent panels over the canvas.
 - **Don't** use native selects for provider and model discovery when grouped availability matters.
 - **Don't** add explanatory wireframe notes to the product UI.
-
-### Swarm dashboard
-
-Swarms use one Operate-mode mission dashboard. The current task and run controls lead;
-message board, accepted milestone progress, and agent roster share the page. At widths
-above 740px within the workspace, the board takes the wider left column and progress
-sits above the roster on the right. Narrow panes stack these sections in reading order.
-
-Agent identity groups a 48×56 portrait slot, name, responsibility, and role. Initials
-occupy the portrait until character sprites are available. Inset activity updates and
-thin accepted-milestone meters borrow from a game party stats screen. Progress uses
-real weighted accepted work; agents without assigned milestones have no invented meter.
-Three-dot menus open individual agent settings. Activity and conversation expand inline.
-Team setup uses the quiet header settings action. Previous runs are collapsed below the
-live dashboard and open the same composition with read-only controls and an explicit
-return to the current run. The sidebar lists teams without duplicating their rosters.
-
-Swarm surfaces retain the studio's indigo actions and semantic state colors. Dark mode
-uses #18181a for the workspace, #1e1e21 for the board, and #151517 for inset status areas.
-Light mode uses the existing warm workspace, paper, and stone colors. Task titles can
-reach 32px; roster names remain 14px. Progress fill transitions honor reduced motion.
 
 ### Second Brain workspace
 

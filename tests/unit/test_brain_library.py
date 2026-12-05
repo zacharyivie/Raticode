@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 import sys
 import threading
 import zipfile
@@ -10,8 +12,8 @@ from typing import Any
 
 import pytest
 
+from gofer.ui import brain_documents, brain_packages
 from gofer.ui import brain_library as library_module
-from gofer.ui import brain_packages
 from gofer.ui.brain_documents import checked_archive, extract, source_path
 from gofer.ui.brain_library import BrainLibrary
 from tests.helpers.brain_library import library as library  # noqa: F401 - fixture
@@ -487,6 +489,49 @@ def test_automatic_report_threshold_and_optional_limit_apply_to_preview_and_gene
     assert "Top 1 matches requested" in Path(task["result"]["path"]).read_text()
 
 
+def test_a_search_stand_in_set_on_the_library_is_what_report_jobs_reach(library, tmp_path):
+    """Twin of the search spy above: the same stand-in counts when job sources do search."""
+    brain, original = opened(library, tmp_path)
+    root = Path(brain["root"])
+    (root / "partial.md").write_text("# Observations\n\nIndex durability matters.")
+    (root / "weak.md").write_text("# Observations\n\nAn index.")
+    (root / "none.md").write_text("# Observations\n\nCooking vegetables.")
+    library.scan(brain["id"])
+    library.update_brain({"id": brain["id"], "patch": {"settings": {"semantic": True}}})
+    searches = []
+
+    def search(params):
+        searches.append(params)
+        return {"hits": [{"docId": original["id"]}]}
+
+    library.search = search
+    library.put(
+        "savedSearches",
+        {
+            "id": "meaning",
+            "brainId": brain["id"],
+            "name": "Related",
+            "text": "index durability",
+            "mode": "semantic",
+        },
+    )
+    job = {
+        "id": "search-twin",
+        "brainId": brain["id"],
+        "name": "Digest",
+        "recipe": "digest",
+        "scope": "Saved search: Related",
+        "enabled": False,
+        "trigger": {"kind": "manual"},
+        "destination": "Summaries",
+        "limits": {"documents": 5, "turns": 1},
+        "sourceRules": {"location": {"kind": "saved-search", "id": "meaning"}},
+    }
+    sources = library.request("job_sources", {"job": job})["sources"]
+    assert [params["mode"] for params in searches] == ["semantic"]
+    assert [source["id"] for source in sources] == [original["id"]]
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -571,6 +616,76 @@ def test_automatic_report_with_no_matches_never_sends_all_sources(library, tmp_p
     assert library.request("report_sources", params)["sources"] == []
     with pytest.raises(ValueError, match="No eligible sources match"):
         library.report(params, threading.Event(), lambda _: None)
+
+
+def test_automatic_report_with_a_match_calls_the_generate_stand_in(library, tmp_path):
+    """Twin of the spy above: a matching question reaches the same patched generate."""
+    brain, doc = opened(library, tmp_path)
+    calls = []
+
+    def generate(prompt, provider, cancel):
+        calls.append(prompt)
+        return cited_output(prompt, provider, cancel)
+
+    library.generate = generate
+    params = {
+        "brainId": brain["id"],
+        "question": "Index evidence",
+        "sourceSelection": "auto",
+        "allowCloudForTask": True,
+    }
+    assert [source["id"] for source in library.request("report_sources", params)["sources"]] == [
+        doc["id"]
+    ]
+    result = library.report(params, threading.Event(), lambda _: None)
+    assert len(calls) == 1 and result["citations"] == 1
+
+
+@pytest.mark.parametrize("action", ["report", "compare"])
+def test_research_without_cloud_permission_names_the_brain_and_never_calls_generate(
+    library, tmp_path, action
+):
+    brain, doc = opened(library, tmp_path)
+    (Path(brain["root"]) / "second.md").write_text("# Other\n\nA different observation.")
+    library.scan(brain["id"])
+    doc_ids = [item["id"] for item in library.entities("documents", brain["id"])]
+    library.mutate(
+        {
+            "kind": "collections",
+            "id": "compared",
+            "item": {"brainId": brain["id"], "name": "Research", "brief": "", "sections": []},
+        }
+    )
+    calls = []
+    library.generate = lambda *args: calls.append(args)
+    provider = {"id": "codex", "model": "cli-default"}
+    assert not library.brain(brain["id"])["settings"].get("allowCloud")
+    refusal = re.escape(
+        f"Allow cloud processing for {brain['name']} before sending evidence to Rem"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        if action == "report":
+            library.report(
+                {
+                    "brainId": brain["id"],
+                    "docIds": doc_ids,
+                    "question": "Why?",
+                    "provider": provider,
+                },
+                threading.Event(),
+                lambda _: None,
+            )
+        else:
+            library.compare(
+                {
+                    "collectionId": "compared",
+                    "docIds": doc_ids,
+                    "question": "Why?",
+                    "provider": provider,
+                },
+                threading.Event(),
+            )
+    assert calls == []
 
 
 def test_automatic_cross_brain_selection_keeps_cloud_permission_checks(library, tmp_path):
@@ -1405,6 +1520,46 @@ def test_document_export_is_plain_zip_and_html_preview_blocks_navigation(library
     assert 'href="https' not in html and "color:teal" in html and "Report" in html
 
 
+def test_original_html_brings_pictures_from_its_own_folder_only(library, tmp_path, monkeypatch):
+    root = tmp_path / "brain"
+    (root / "reports" / "shots").mkdir(parents=True)
+    png = b"\x89PNG\r\n\x1a\n picture"
+    (root / "reports" / "shots" / "a.png").write_bytes(png)
+    (root / "reports" / "shots" / "b.svg").write_text("<svg/>", "utf-8")
+    (root / "reports" / "big.png").write_bytes(b"x" * 64)
+    (root / "beside.png").write_bytes(png)
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"private")
+    (root / "reports" / "linked.png").symlink_to(outside)
+    (root / "reports" / "r.html").write_text(
+        "<html><head><title>Shots</title></head><body><p>Screens</p>"
+        '<img src="shots/a.png"><img src="./shots/a.png?v=1"><img src="../beside.png">'
+        '<img src="/etc/x.png"><img src="shots/b.svg"><img src="https://example.org/c.png">'
+        '<img src="linked.png"><img src="gone.png"><img src="big.png">'
+        '<img src="private/p.png"></body></html>',
+        "utf-8",
+    )
+    # A private brain inside this one keeps its pictures out of this one's pages.
+    (root / "reports" / "private").mkdir()
+    (root / "reports" / "private" / "p.png").write_bytes(png)
+    library.open({"root": str(root / "reports" / "private")})
+    library.open({"root": str(root)})
+    for task in library.snapshot()["tasks"]:
+        assert wait_task(library, task)["state"] == "done"
+    doc = next(d for d in library.entities("documents") if d["path"] == "reports/r.html")
+    monkeypatch.setattr(brain_documents, "NEARBY_PICTURE_BYTES", len(png) + 10)
+
+    original = library.request("original", {"id": doc["id"]})
+
+    assert original["mime"] == "text/html" and 'src="shots/a.png"' in original["content"]
+    # Only the picture inside the document's folder comes back, read once; a link out
+    # of the brain, a file above the folder, SVG and web addresses never do.
+    assert original["pictures"] == [
+        {"path": "reports/shots/a.png", "data": base64.b64encode(png).decode()}
+    ]
+    assert original["picturesLeftOut"] == ["reports/big.png"]
+
+
 def test_document_export_names_an_oversized_file_before_reading_any(library, tmp_path, monkeypatch):
     brain, _ = opened(library, tmp_path)
     (Path(brain["root"]) / "attachment.bin").write_bytes(b"x" * 4096)
@@ -1533,6 +1688,32 @@ def test_native_research_uses_selected_model_effort_and_cancellation(
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("events", "message"),
+    [
+        # A final event with a nonzero exit code fails even without an error.
+        ([{"type": "final", "message": {"body": "partial"}, "exitCode": 2}], "partial"),
+        # A stream with no final or error event fails; thoughts are not the answer.
+        (
+            [{"type": "session", "sessionId": "s"}, {"type": "thought", "text": "hmm"}],
+            "Rem report generation failed",
+        ),
+    ],
+)
+def test_native_research_needs_a_final_event_with_exit_code_zero(
+    library, monkeypatch, events, message
+):
+    from gofer.subscriptions import acp_providers
+
+    async def stream(*args, **kwargs):
+        for event in events:
+            yield event
+
+    monkeypatch.setattr(acp_providers, "stream_acp", stream)
+    with pytest.raises(ValueError, match=message):
+        library._provider_generate("Evidence only", {"id": "grok"}, threading.Event())
+
+
 def test_research_default_and_job_selection_survive_reload(library, tmp_path):
     brain, doc = opened(library, tmp_path)
     provider = {"id": "opencode", "model": "chosen-model", "effort": "high", "profile": None}
@@ -1630,6 +1811,30 @@ def test_manual_consent_does_not_override_brain_availability(library, tmp_path):
             threading.Event(),
             lambda _: None,
         )
+
+
+def test_manual_consent_with_the_brain_available_calls_the_generate_stand_in(library, tmp_path):
+    """Twin of the spy above: with the folder still there, the same patched generate runs."""
+    brain, doc = opened(library, tmp_path)
+    calls = []
+
+    def generate(prompt, provider, cancel):
+        calls.append(provider)
+        return cited_output(prompt, provider, cancel)
+
+    library.generate = generate
+    result = library.report(
+        {
+            "brainId": brain["id"],
+            "docIds": [doc["id"]],
+            "question": "Evidence?",
+            "provider": {"id": "cursor"},
+            "allowCloudForTask": True,
+        },
+        threading.Event(),
+        lambda _: None,
+    )
+    assert calls == [{"id": "cursor"}] and result["citations"] == 1
 
 
 def test_note_front_matter_with_yaml_aliases_is_ignored_without_expanding() -> None:

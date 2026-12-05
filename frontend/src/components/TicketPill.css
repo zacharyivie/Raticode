@@ -28,6 +28,8 @@ button.ticket-pill:focus-visible { outline: 2px solid rgb(var(--color-brand)); o
 .ticket-pill-mark { flex-shrink: 0; color: var(--tp-mark); }
 .ticket-pill-key { flex-shrink: 0; font-family: ui-monospace, "JetBrains Mono", "SF Mono", Consolas, monospace; font-size: .9em; font-weight: 600; color: rgb(var(--color-muted)); }
 .ticket-pill-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+/* On a task card, the project the ticket is assigned to, after a thin rule. */
+.ticket-pill-project { flex-shrink: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; padding-left: 6px; border-left: 1px solid rgb(var(--color-line)); color: rgb(var(--color-muted)); font-size: .9em; }
 .ticket-pill[data-status=in_progress], .ticket-pill[data-status=in_review] { --tp-mark: rgb(var(--color-brand)); }
 .ticket-pill[data-status=done] { --tp-mark: #047857; }
 .ticket-pill[data-status=blocked] { --tp-mark: #b45309; }

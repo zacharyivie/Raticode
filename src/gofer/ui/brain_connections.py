@@ -43,23 +43,10 @@ def projects(library: BrainLibrary, brain_id: str) -> dict[str, Any]:
     )
 
 
-def read_organizations(library: BrainLibrary) -> list[dict[str, Any]]:
-    if library.organization_source is None:
-        return []
-    try:
-        return list(library.organization_source())
-    except Exception:  # noqa: BLE001 - organization trouble must not hide knowledge
-        log.exception("Could not read organizations for the Second Brain")
-        return []
-
-
 def connections(library: BrainLibrary, doc_id: str) -> dict[str, Any]:
     """Everything known about one document, each relationship labelled with its basis."""
-    from gofer.ui.brain_graph import organization_references
-
     doc = library.entity("documents", doc_id)
     brain_id = doc["brainId"]
-    brain = library.brain(brain_id)
     documents = {item["id"]: item for item in library.entities("documents", brain_id)}
     reports = library.entities("reports", brain_id)
     record = next(
@@ -104,15 +91,6 @@ def connections(library: BrainLibrary, doc_id: str) -> dict[str, Any]:
                     "at": record.get("generatedAt", ""),
                 }
             )
-    organizations = organization_references(library._organizations(), Path(brain["root"]))
-    if doc["path"] in organizations["made"]:
-        made_by.append(
-            {"kind": "organization", "basis": "observed", **organizations["made"][doc["path"]]}
-        )
-    elif doc.get("organization"):
-        made_by.append(
-            {"kind": "organization", "basis": "written", "organization": doc["organization"]}
-        )
     used_by: list[dict[str, Any]] = []
     for report in reports:
         cited = [c for c in report.get("citations", []) if c.get("docId") == doc_id]
@@ -151,7 +129,6 @@ def connections(library: BrainLibrary, doc_id: str) -> dict[str, Any]:
                 "olderVersion": item["version"] != doc["version"],
             }
         )
-    used_by.extend(organizations["used"].get(doc["path"], []))
     similar_items = library._similar(doc)
     assignment = projects["assignments"].get(doc_id)
     project = {**assignment, "name": names.get(assignment["projectId"], "")} if assignment else None

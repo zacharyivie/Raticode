@@ -27,11 +27,8 @@ class Work:
     def record_attachments(self, peer, request_id, attachments):
         self.recorded.append((peer, request_id, attachments))
 
-    def claim(self, **_kinds):
+    def claim(self):
         return None
-
-    def incoming_waiting(self):
-        return False
 
     def authorized(self, peer, thread):
         return self.granted
@@ -330,7 +327,6 @@ def submit(app: DeviceApplication, peer: str, project: Path, kind: str) -> dict[
             "resource_ids": [],
             "intent": "Run the checks",
             "expected_policy_revision": 1,
-            "organization": {"organizationId": "org-1", "taskId": "t-1", "parentRunId": "run-1"},
         }
     app.handle(peer, event)
     return event
@@ -393,57 +389,48 @@ def until(condition: Any, timeout: float = 5) -> Any:
     raise AssertionError("condition not met")
 
 
-def test_organization_job_from_a_paired_desktop_waits_for_a_free_worker(full_desktop, tmp_path):
+def test_an_organization_job_queued_before_the_removal_fails_with_the_reason(
+    full_desktop, tmp_path
+):
+    """Work a removed organization sent from another desktop never starts here."""
+    from gofer.devices.application import RETIRED_JOB
+
     app, bridge, provider, rem = full_desktop
     desktop = paired(app.registry, "desktop")
     job = submit(app, desktop, tmp_path, "job.submit")
-    # No room under the worker limit: nothing starts and the job stays accepted.
-    assert not bridge._tick()
-    assert not bridge._tick()
-    assert work_state(app, job) == "accepted"
+    # Queued by an older Raticode, before job.submit lost its organization field.
+    old = {
+        **job,
+        "payload": {
+            **job["payload"],
+            "organization": {"organizationId": "org-1", "taskId": "t-1", "parentRunId": "r"},
+        },
+    }
+    app.registry.db.execute(
+        "UPDATE device_work SET event=? WHERE request=?",
+        (app._encode(desktop, old), job["request_id"]),
+    )
+    rem[0].release()
+    assert app.claim() is None
+    assert work_state(app, job) == "failed"
     assert provider.started == []
-    assert bridge.claims.running("pc-1") == {"rem": 2, "phone": 0, "organizations": 0, "swarms": 0}
-    # The sending desktop is told once why it waits.
-    waiting = [
+    told = [
         e["payload"]
         for e in app.pending(desktop)
         if e["type"] == "job.status" and e["request_id"] == job["request_id"]
     ]
-    assert waiting[-1] == {
-        "job_id": job["payload"]["job_id"],
-        "state": "accepted",
-        "revision": 1,
-        "detail": "Waiting for a free worker on Workstation",
-    }
-    assert len([p for p in waiting if p["detail"].startswith("Waiting")]) == 1
-    # A Rem worker ends: the job starts and takes that worker.
-    rem[0].release()
-    assert bridge._tick()
-    until(lambda: provider.started)
-    assert work_state(app, job) == "running"
-    assert bridge.claims.running("pc-1") == {"rem": 1, "phone": 0, "organizations": 1, "swarms": 0}
-    # Settings › Computers names it as work from the desktop that sent it.
-    assert [w for w in bridge.claims.running_work("pc-1") if w["kind"] == "organizations"] == [
-        {"kind": "organizations", "label": "work from another desktop"}
-    ]
-    # The computer is full again, counted once: no other start fits.
-    assert bridge.claims.claim("pc-1", "rem", 2) is None
-    provider.release.set()
-    until(lambda: work_state(app, job) == "completed")
-    until(lambda: bridge.claims.held("pc-1") == 1)
+    assert told[-1]["state"] == "failed" and told[-1]["detail"] == RETIRED_JOB
 
 
 def test_phone_turn_still_starts_on_a_full_desktop_and_is_counted(full_desktop, tmp_path):
     app, bridge, provider, rem = full_desktop
-    desktop, phone = paired(app.registry, "desktop"), paired(app.registry, "controller")
-    job = submit(app, desktop, tmp_path, "job.submit")
+    phone = paired(app.registry, "controller")
     turn = submit(app, phone, tmp_path, "chat.submit")
-    # Your own turn waits only for your other turns, even behind a waiting job.
+    # Your own turn waits only for your other turns, not for Rem's workers.
     assert bridge._tick()
     until(lambda: provider.started)
     assert work_state(app, turn) == "running"
-    assert work_state(app, job) == "accepted"
-    assert bridge.claims.running("pc-1") == {"rem": 2, "phone": 1, "organizations": 0, "swarms": 0}
+    assert bridge.claims.running("pc-1") == {"rem": 2, "phone": 1}
     assert {"kind": "phone", "label": "phone turn"} in bridge.claims.running_work("pc-1")
     assert bridge.running() == 1
     provider.release.set()
@@ -453,9 +440,7 @@ def test_phone_turn_still_starts_on_a_full_desktop_and_is_counted(full_desktop, 
 
 @pytest.fixture
 def idle_desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """This desktop with room for work, counting worker claims and room reads."""
-    from gofer.ui import device_chat
-
+    """This desktop with room for work, counting worker claims."""
     write_settings(slots_root(tmp_path), validate_settings({"maxWorkers": 4}))
     registry = DeviceRegistry(tmp_path / "devices", Secrets(), initialize=True)
     app = DeviceApplication(registry)
@@ -464,19 +449,14 @@ def idle_desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     bridge = DeviceChatBridge(app, jobs, steering, tmp_path, source=provider)
     bridge.claims = WorkerClaims()
     bridge.computer_id = lambda: "pc-1"
-    calls: dict[str, list[Any]] = {"claim": [], "room": []}
+    calls: dict[str, list[Any]] = {"claim": []}
     claim = bridge.claims.claim
 
     def counted_claim(*args: Any, **kwargs: Any) -> Any:
         calls["claim"].append(args)
         return claim(*args, **kwargs)
 
-    def counted_room(data_dir: Path) -> int:
-        calls["room"].append(data_dir)
-        return 4
-
     monkeypatch.setattr(bridge.claims, "claim", counted_claim)
-    monkeypatch.setattr(device_chat, "local_room_limit", counted_room)
     try:
         yield app, bridge, provider, calls
     finally:
@@ -493,145 +473,18 @@ def idle_desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_empty_ticks_never_take_a_worker(idle_desktop):
     app, bridge, provider, calls = idle_desktop
     assert not any(bridge._tick() for _ in range(20))
-    # No worker was claimed, even for a moment, and the room was never read.
-    assert calls == {"claim": [], "room": []}
+    # No worker was claimed, even for a moment.
+    assert calls == {"claim": []}
     assert bridge.claims.held("pc-1") == 0
     assert provider.started == []
 
 
-def test_waiting_organization_job_takes_exactly_one_worker(idle_desktop, tmp_path):
-    app, bridge, provider, calls = idle_desktop
-    desktop = paired(app.registry, "desktop")
-    app.registry.save_name(desktop, "Laptop")
-    job = submit(app, desktop, tmp_path, "job.submit")
-    assert bridge._tick()
-    until(lambda: provider.started)
-    # One worker, claimed for organizations on this computer and labelled by sender.
-    assert calls["claim"] == [("pc-1", "organizations", 4)]
-    assert len(calls["room"]) == 1
-    assert work_state(app, job) == "running"
-    assert bridge.claims.running("pc-1") == {"rem": 0, "phone": 0, "organizations": 1, "swarms": 0}
-    assert bridge.claims.running_work("pc-1") == [
-        {"kind": "organizations", "label": "work from Laptop"}
-    ]
-    # With nothing else waiting, later ticks take no more workers.
-    assert not bridge._tick()
-    assert len(calls["claim"]) == 1
-    provider.release.set()
-    until(lambda: work_state(app, job) == "completed")
-    until(lambda: bridge.claims.held("pc-1") == 0)
-
-
-def test_older_device_database_marks_its_waiting_organization_jobs(tmp_path):
-    registry = DeviceRegistry(tmp_path / "devices", Secrets(), initialize=True)
-    app = DeviceApplication(registry)
-    desktop, phone = paired(registry, "desktop"), paired(registry, "controller")
-    job = submit(app, desktop, tmp_path, "job.submit")
-    submit(app, phone, tmp_path, "chat.submit")
-    # A database from before the incoming column: drop it, keeping the queued work.
-    registry.db.execute("DROP INDEX device_work_incoming_queued")
-    registry.db.execute("ALTER TABLE device_work DROP COLUMN incoming")
-    reopened = DeviceApplication(registry)
-    assert reopened.incoming_waiting()
-    marked = registry.db.execute("SELECT request FROM device_work WHERE incoming=1").fetchall()
-    assert [row[0] for row in marked] == [job["request_id"]]
-    registry.close()
-
-
-def test_organization_job_from_another_desktop_runs_under_unattended_limits(tmp_path):
-    """Work a paired desktop's organization sends gets a handed-over task's limits.
-
-    A phone turn on the same grant keeps the grant's Second Brain and resources.
-    """
-    captured: list[dict[str, Any]] = []
-
-    async def source(**kwargs):
-        captured.append(kwargs)
-        yield {"type": "final", "message": {"body": "done"}}
-
-    brain = {"enabled": True, "root": str(tmp_path / "brain")}
-    resources = {
-        "shell": True,
-        "web": True,
-        "agents": True,
-        "browser": True,
-        "mcpServers": [{"name": "notes", "type": "stdio", "command": "notes"}],
-    }
-    grant = {
-        "provider": "claude_code",
-        "model": "cli-default",
-        "project_path": str(tmp_path),
-        "workflow": {
-            "remSecondBrain": brain,
-            "remResources": resources,
-            "remBrowser": {"target": "chromium"},
-            "remSwarmAccess": {"enabled": True, "grantId": "grant-1"},
-        },
-    }
-    work = Work()
-    jobs, steering = ChatJobs(tmp_path), ChatSteering(tmp_path)
-    bridge = DeviceChatBridge(work, jobs, steering, tmp_path, source=source)
-
-    def run(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        task = request(tmp_path)
-        task["context"] = grant
-        task["peer_role"] = "desktop" if kind == "job.submit" else "controller"
-        task["event"]["type"] = kind
-        task["event"]["payload"] = payload
-        task["messages"] = []
-        work.done.clear()
-        bridge.dispatch(task)
-        assert work.done.wait(5)
-        list(jobs.events(task["event"]["thread_id"], task["turn_id"]))
-        return captured[-1]
-
-    organization = {"organizationId": "org-1", "taskId": "t-1", "parentRunId": "run-1"}
-    job = run("job.submit", {"text": "Run the checks", "organization": organization})
-    workflow = job["workflow"]
-    assert workflow["remManagedTask"] == {
-        "readOnly": False,
-        "unattended": True,
-        "networkAccess": True,
-        "claudeSandbox": True,
-        "limitDataFolder": True,
-    }
-    assert workflow["remBlockGitPush"] is True
-    assert workflow["remUnattended"] is True
-    assert "remSecondBrain" not in workflow
-    assert "remBrowser" not in workflow
-    assert workflow["remResources"] == {
-        **resources,
-        "agents": False,
-        "browser": False,
-        "mcpServers": [],
-    }
-    assert workflow["remSwarmAccess"] == {"enabled": False, "grantId": "grant-1"}
-    assert workflow["organizationRun"] == organization
-    assert "An organization on a paired desktop sent this work" in job["agent_instructions"]
-    assert "Nobody is watching this run" in job["agent_instructions"]
-
-    phone = run("chat.submit", {"text": "How is it going?"})
-    assert phone["workflow"]["remSecondBrain"] == brain
-    assert phone["workflow"]["remResources"] == resources
-    assert phone["workflow"]["remBrowser"] == {"target": "chromium"}
-    assert phone["workflow"]["remSwarmAccess"] == {"enabled": True, "grantId": "grant-1"}
-    assert "remManagedTask" not in phone["workflow"]
-    assert "remBlockGitPush" not in phone["workflow"]
-    assert "agent_instructions" not in phone
-    assert [result[3] for result in work.results] == [None, None]
-    bridge.close()
-    jobs.close()
-    steering.close()
-
-
-def test_work_a_paired_desktop_sends_runs_under_handed_over_limits_with_or_without_organization(
-    tmp_path,
-):
+def test_work_a_paired_desktop_sends_runs_under_handed_over_limits(tmp_path):
     """Limits come from who sent the work, its kind and the grant, not a sender's field.
 
-    A job.submit with no organization mark (sent by the other desktop's fleet tools) and
-    a chat.submit on a project grant both run unattended. A phone turn and a thread the
-    desktop runs here through Run threads from this desktop keep their grant.
+    A job.submit (sent by the other desktop's fleet tools) and a chat.submit on a project
+    grant both run unattended. A phone turn and a thread the desktop runs here through
+    Run threads from this desktop keep their grant.
     """
     from gofer.devices.application import host_template
 
@@ -701,7 +554,6 @@ def test_work_a_paired_desktop_sends_runs_under_handed_over_limits_with_or_witho
         assert workflow["remManagedTask"]["claudeSandbox"] is True
         assert "remSecondBrain" not in workflow
         assert workflow["remResources"]["agents"] is False
-        assert "organizationRun" not in workflow
         assert "Rem on a paired desktop sent this work" in turn["agent_instructions"]
         assert "Nobody is watching this run" in turn["agent_instructions"]
 
@@ -755,3 +607,33 @@ def test_work_a_paired_desktop_sends_runs_under_handed_over_limits_with_or_witho
         jobs.close()
         steering.close()
         registry.close()
+
+
+def test_phone_edit_resets_the_session_and_a_fork_copies_its_parent(tmp_path):
+    """An edit's turn starts a new provider session; a fork's turn names its parent."""
+    captured = []
+
+    async def source(**kwargs):
+        captured.append(kwargs)
+        yield {"type": "final", "message": {"body": "answer"}}
+
+    work = Work()
+    jobs, steering = ChatJobs(tmp_path), ChatSteering(tmp_path)
+    bridge = DeviceChatBridge(work, jobs, steering, tmp_path, source=source)
+    edited = request(tmp_path)
+    edited["event"]["session"] = "reset"
+    edited["context"]["forked_from"] = "parent-thread"
+    bridge.dispatch(edited)
+    assert work.done.wait(5)
+    list(jobs.events(edited["event"]["thread_id"], edited["turn_id"]))
+    assert captured[0]["reset_session"] is True
+    assert captured[0]["fork_from"] == "parent-thread"
+    work.done.clear()
+    plain = request(tmp_path)
+    bridge.dispatch(plain)
+    assert work.done.wait(5)
+    list(jobs.events(plain["event"]["thread_id"], plain["turn_id"]))
+    assert "reset_session" not in captured[1] and "fork_from" not in captured[1]
+    bridge.close()
+    jobs.close()
+    steering.close()

@@ -13,9 +13,9 @@ import pytest
 import gofer.ui.rem_home as rem_home_module
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
-from gofer.ui.organizations import OrganizationManager
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import Decision, TicketRequest
+from gofer.ui.rem_home_store import RUN_TICKET_ID
 from gofer.ui.rem_kanban import KanbanRefused, same_work
 from gofer.ui.rem_screen import acts
 from gofer.ui.rem_self_work import IDLE_AFTER, read_research
@@ -157,6 +157,7 @@ def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         authorize=lambda c, r: None,
         generate=lambda p, c, e: {"reply": "Noted.", "tasks": [], "memories": []},
         start=False,
+        quiet_seconds=0,
     )
     fake.home = instance
     instance.configure(
@@ -197,6 +198,7 @@ def api_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         steering=server.chat_steering,
         authorize=server._authorize_rem_home,
         start=False,
+        quiet_seconds=0,
     )
     server.rem_home = service
     service._lease()
@@ -209,34 +211,6 @@ def api_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     server.chat_jobs.close()
     server.chat_steering.close()
     server.generation_jobs.close()
-
-
-@pytest.fixture
-def org(board, tmp_path):
-    home, _, project = board
-
-    async def stream(**_: Any) -> Any:
-        if False:
-            yield {}
-
-    manager = OrganizationManager(tmp_path / "orgs", stream=stream, start_runtime=False)
-    created = manager.call(
-        str(project),
-        "user",
-        {
-            "action": "create",
-            "params": {
-                "config": {
-                    "name": "Eng",
-                    "projectRoots": [str(project)],
-                    "employees": [{"id": "lead", "name": "Lead", "title": "CTO"}],
-                }
-            },
-        },
-    )
-    home.organizations = manager
-    yield manager, created["id"]
-    manager.close()
 
 
 def at(home: RemHome, minutes: float) -> None:
@@ -254,7 +228,8 @@ def tick(home: RemHome) -> bool:
     home.tick()
     planner = home.self_work._planner
     if home.self_work._planner_mode == "empty" and planner is not None and planner is not before:
-        planner.join(timeout=5)
+        # A deadline, not a wait; a busy computer can take more than 5 s (2026-12-01).
+        planner.join(timeout=30)
         home.next_self_work = 0
         home.tick()
     return False
@@ -276,8 +251,10 @@ def ticket(home: RemHome, title: str) -> dict[str, Any]:
     return next(t for t in home.kanban.board()["tickets"] if t["title"] == title)
 
 
+# Deadlines here return as soon as the board gets there; 8 s failed under a full parallel
+# run on a busy computer (2026-12-01), so they allow 30.
 def settle(home: RemHome, *titles: str, states: tuple[str, ...] = ("done", "blocked")) -> None:
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         tick(home)
         if all(ticket(home, title)["status"] in states for title in titles):
@@ -303,55 +280,16 @@ def wait_for(condition: Any, timeout: float = 5) -> None:
 # The board -----------------------------------------------------------------------
 
 
-def test_board_shows_rem_and_every_organizations_tickets_without_touching_them(board, org):
-    home, _, _ = board
-    manager, oid = org
-    manager.call(
-        "", "user", {"action": "task_create", "organizationId": oid, "params": {"title": "Org bug"}}
-    )
-    add(home, "Rem bug")
-    view = home.kanban.board()
-    tickets = {t["title"]: t for t in view["tickets"]}
-    assert tickets["Rem bug"]["scope"] == "rem" and tickets["Rem bug"]["assignee_id"] == "rem"
-    assert tickets["Org bug"]["scope"] == "organization"
-    assert tickets["Org bug"]["organization_name"] == "Eng"
-    assert tickets["Org bug"]["key"].endswith("-1")
-    assert view["organizations"][0]["employees"][0]["employee_id"] == "lead"
-    # Reading the board doesn't start the organization.
-    assert manager.store.get("", oid)["runtime"]["state"] == "paused"
-
-
-def test_board_shows_each_tickets_done_when_as_stored(board, org):
-    home, _, _ = board
-    manager, oid = org
-    manager.call(
-        "",
-        "user",
-        {
-            "action": "task_create",
-            "organizationId": oid,
-            "params": {"title": "Org finish", "doneWhen": "C passes"},
-        },
-    )
-    add(home, "Finish line", done_when="A\nB")
-    add(home, "Open-ended")
-    tickets = {t["title"]: t for t in home.kanban.board()["tickets"]}
-    assert tickets["Finish line"]["done_when"] == "A\nB"
-    assert tickets["Open-ended"]["done_when"] == ""
-    assert tickets["Org finish"]["done_when"] == "C passes"
-
-
-def test_board_without_organizations_still_works(board):
+def test_a_request_for_a_removed_organization_ticket_is_refused(board):
     home, _, _ = board
     add(home, "Solo")
     assert [t["title"] for t in home.kanban.board()["tickets"]] == ["Solo"]
-    with pytest.raises(KanbanRefused):
-        home.kanban.create("user", {"title": "x", "organization_id": "gone"}, "r1")
+    with pytest.raises(KanbanRefused, match="Organizations was removed"):
+        home.kanban.act("user", {"action": "create", "title": "x", "organization_id": "gone"}, "r1")
 
 
-def test_rem_creates_and_assigns_from_chat_for_itself_and_an_organization(board, org):
+def test_rem_creates_tickets_from_chat(board):
     home, _, _ = board
-    manager, oid = org
     decisions = [
         {
             "reply": "On it.",
@@ -359,15 +297,8 @@ def test_rem_creates_and_assigns_from_chat_for_itself_and_an_organization(board,
             "memories": [],
             "tickets": [
                 {"action": "create", "title": "Mine", "status": "todo"},
-                {
-                    "action": "create",
-                    "title": "Theirs",
-                    "status": "backlog",
-                    "scope": "organization",
-                    "organization_id": oid,
-                    "assignee_id": "lead",
-                },
-                {"action": "create", "title": "Nope", "organization_id": "missing"},
+                {"action": "create", "title": "Later", "status": "backlog"},
+                {"action": "create", "title": "Nope", "assignee_id": "someone"},
             ],
         }
     ]
@@ -377,37 +308,29 @@ def test_rem_creates_and_assigns_from_chat_for_itself_and_an_organization(board,
     wait_for(lambda: home.store.conversation()["conversation"].get("turn_state") == "idle")
     reply = home.store.conversation()["messages"][-1]["body"]
     # The reply names each new ticket by its key, which chat shows as a pill with its title.
-    mine, org_key = ticket(home, "Mine")["key"], ticket(home, "Theirs")["key"]
+    mine, later = ticket(home, "Mine")["key"], ticket(home, "Later")["key"]
     assert f"Added {mine} to my To do." in reply
-    assert f"Added {org_key} to Eng’s Backlog." in reply
+    assert f"Added {later} to my Backlog." in reply
     assert "Couldn't update the board for “Nope”" in reply
     assert ticket(home, "Mine")["assignee_id"] == "rem"
-    theirs = next(
-        t for t in manager.store.get("", oid)["runtime"]["tasks"] if t["title"] == "Theirs"
-    )
-    assert theirs["status"] == "backlog" and theirs["assignee"] == "lead"
-    assert manager.store.get("", oid)["runtime"]["state"] == "paused"
     added = {a["title"] for a in home.self_work.view()["report"]["tickets_added"]}
-    assert added == {"Mine", "Theirs"}
+    assert added == {"Mine", "Later"}
 
 
-def test_replaying_a_decision_after_a_crash_adds_nothing_twice(board, org):
+def test_replaying_a_decision_after_a_crash_adds_nothing_twice(board):
     home, _, _ = board
-    manager, oid = org
     requests = [
         TicketRequest(action="create", title="Once"),
-        TicketRequest(action="create", title="Org once", organization_id=oid, scope="organization"),
+        TicketRequest(action="create", title="Twice", status="backlog"),
     ]
-    home.kanban.apply_decision(requests, "same")
-    home.kanban.apply_decision(requests, "same")
-    assert sum(t["title"] == "Once" for t in home.kanban.board()["tickets"]) == 1
-    assert (
-        sum(t["title"] == "Org once" for t in manager.store.get("", oid)["runtime"]["tasks"]) == 1
-    )
+    home.kanban.apply_changes(requests, "same")[0]
+    home.kanban.apply_changes(requests, "same")[0]
+    titles = [t["title"] for t in home.kanban.board()["tickets"]]
+    assert titles.count("Once") == 1 and titles.count("Twice") == 1
 
 
 def test_rem_is_told_text_on_the_board_is_not_a_request():
-    # Organization tickets can come from outside, such as imported GitHub issues, and a To do
+    # Ticket text can come from outside, such as imported GitHub issues, and a To do
     # Rem adds runs unattended, so only the user's own words may change the board.
     rules = " ".join(rem_home_module.KANBAN_RULES.split())
     assert "when the user asks in their own words" in rules
@@ -423,43 +346,6 @@ def test_a_decision_with_tickets_counts_as_acting():
         TicketRequest(action="create", title="  ")
     with pytest.raises(ValueError):
         TicketRequest(action="move", ticket_id="x")
-
-
-def test_handing_a_ticket_to_an_organization_keeps_one_copy_each_way(board, org):
-    home, _, _ = board
-    manager, oid = org
-    first = add(home, "Hand over", status="backlog")
-    home.kanban.assign(
-        "user",
-        {
-            "ticket_id": first["id"],
-            "expected_revision": 1,
-            "to_organization_id": oid,
-            "assignee_id": "lead",
-        },
-        "h1",
-    )
-    organizations = manager.store.get("", oid)["runtime"]["tasks"]
-    assert [t["assignee"] for t in organizations if t["title"] == "Hand over"] == ["lead"]
-    rem = [
-        t
-        for t in home.kanban.board()["tickets"]
-        if t["title"] == "Hand over" and t["scope"] == "rem"
-    ]
-    assert rem[0]["status"] == "cancelled"
-    organization_ticket = next(t for t in organizations if t["title"] == "Hand over")
-    with pytest.raises(KanbanRefused, match="owns its tickets"):
-        home.kanban.assign(
-            "user",
-            {
-                "ticket_id": organization_ticket["id"],
-                "scope": "organization",
-                "organization_id": oid,
-                "expected_revision": organization_ticket["revision"],
-                "assignee_id": "rem",
-            },
-            "h2",
-        )
 
 
 def test_rem_cannot_approve_or_finish_its_own_work(board):
@@ -638,7 +524,10 @@ def test_a_ticket_finishes_only_through_independent_review_and_is_reported(board
 
     wait_for(lambda: not tick(home) and len(cards()) == 2)
     started, finished = cards()
-    assert started["body"] == f"Started {done['key']} from my To do while you were away."
+    # The start names the ticket's project.
+    assert started["body"] == (
+        f"Started {done['key']} (project: {done['project']}) from my To do while you were away."
+    )
     assert started["self_work"]["kind"] == "ticket" and started["self_work"]["batch"]
     assert finished["kind"] == "task_update"
     assert finished["work"]["run_id"] == started["work"]["run_id"] == done["run_id"]
@@ -664,7 +553,7 @@ def test_a_failed_ticket_is_blocked_and_followed_up_once_not_in_a_loop(board):
 
     assert attempts() == 1
     # Self-work looks at its blocked ticket first and follows it up once, in its thread.
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 30
     while attempts() < 2 and time.monotonic() < deadline:
         tick(home)
         time.sleep(0.01)
@@ -711,13 +600,12 @@ def test_unattended_runs_lose_outside_reach(board, provider):
     worker = next(c for c in fake.calls if "Careful" in c["workflow"]["chatThreadTitle"])
     workflow = worker["workflow"]
     assert workflow["remBlockGitPush"] is True
-    assert workflow["remSwarmAccess"]["enabled"] is False
     resources = workflow["remResources"]
     assert resources["browser"] is False and resources["agents"] is False
     # Only Rem's own per-turn sleep tool remains; it reaches nothing outside the run.
     assert [s["name"] for s in resources.get("mcpServers", [])] == ["rem_wait"]
     assert "git push is blocked" in worker["agent_instructions"]
-    # The desktop's task source leaves out fleet and Organizations tools for these.
+    # The desktop's task source leaves out fleet tools for these.
     assert workflow["remUnattended"] is True
     assert workflow["remManagedTask"]["unattended"] is True
     calls = [c for c in fake.calls if "Careful" in c["workflow"]["chatThreadTitle"]]
@@ -824,6 +712,7 @@ def test_a_ticket_survives_a_restart_and_keeps_its_claim(board, tmp_path):
         authorize=lambda c, r: None,
         generate=home.generate,
         start=False,
+        quiet_seconds=0,
     )
     other.self_work.reconcile()
     assert ticket(home, "Long")["status"] == "in_progress"
@@ -1099,20 +988,13 @@ def test_approved_backlog_is_pulled_when_the_setting_is_on(board):
     assert ticket(home, "Approved idea")["status"] == "done"
 
 
-def test_review_merges_duplicates_researches_and_proposes_for_approval(board, org):
+def test_review_merges_duplicates_researches_and_proposes_for_approval(board):
     home, fake, project = board
-    manager, oid = org
-    manager.call(
-        "",
-        "user",
-        {"action": "task_create", "organizationId": oid, "params": {"title": "Payroll export"}},
-    )
     add(home, "Dark mode", status="backlog")
     add(home, "Support dark mode", status="backlog")
     fake.answers["Research new features for project"] = "Findings.\n" + (
         '```json\n{"proposals":['
         '{"title":"Voice shortcuts","description":"Hands-free","why":"Asked twice"},'
-        '{"title":"Payroll export","description":"Same as the org","why":"x"},'
         '{"title":"Add dark mode","description":"Same as ours","why":"x"}'
         '],"duplicates":[]}\n```'
     )
@@ -1125,9 +1007,6 @@ def test_review_merges_duplicates_researches_and_proposes_for_approval(board, or
     idea = ticket(home, "Voice shortcuts")
     assert idea["proposed"] and idea["status"] == "backlog"
     assert idea["proposal_reason"] == "Asked twice"
-    assert ticket_or_none(home, "Payroll export") is None or (
-        ticket(home, "Payroll export")["scope"] == "organization"
-    )
     assert sum(t["title"] == "Add dark mode" for t in home.kanban.board()["tickets"]) == 0
     report = home.self_work.view()["report"]
     assert [a["title"] for a in report["tickets_added"]] == ["Voice shortcuts"]
@@ -1607,6 +1486,69 @@ def test_unreadable_research_is_sent_back_before_review_not_guessed(board, monke
     assert home.kanban.board()["tickets"] == []
 
 
+def test_research_unreadable_twice_in_a_row_blocks_after_the_follow_up(board):
+    home, fake, _ = board
+    title = "Research new features for project"
+    fake.answers[title] = 'Findings.\n```json\n{"proposals":[{"title":"Voice",}]}\n```'
+    at(home, 15)
+    tick(home)
+    wait_for(
+        lambda: (
+            not tick(home)
+            and (research_run(home, title) or {}).get("state") in {"blocked", "succeeded"}
+        ),
+        8,
+    )
+    run = research_run(home, title)
+    assert run is not None and run["state"] == "blocked" and run["repair_count"] == 1
+    assert len(worker_turns(fake, title)) == 2
+    assert run["summary_short"].startswith(
+        "The worker repeated the same answer without a readable JSON block after my "
+        "follow-up, so I stopped. The research answer still has no readable proposal block:"
+    )
+    assert run.get("verification_thread_id") is None
+
+
+def test_repair_or_block_spends_two_repairs_and_stops_on_a_repeat(board, monkeypatch):
+    home: RemHome = board[0]
+    finished: list[str] = []
+    updates: list[dict[str, Any]] = []
+    monkeypatch.setattr(home, "_finish", lambda i, s, summary, e: finished.append(summary))
+    monkeypatch.setattr(home, "_update", lambda i, **fields: updates.append(fields))
+
+    def gate(run: dict[str, Any], **fields: Any) -> bool:
+        return home._repair_or_block("r", 3, run, feedback="fix", reason="why", **fields)
+
+    # A check with no fingerprint repairs even though the run has none saved either.
+    assert gate({"repair_count": 0}) is False
+    assert updates.pop() == {
+        "expected_epoch": 3,
+        "state": "repairing",
+        "repair_count": 1,
+        "review_feedback": "fix",
+    }
+    assert (
+        gate({"repair_count": 1}, repeated="f", repeat_reason="again", last_save_error=None)
+        is False
+    )
+    assert finished == [] and updates.pop() == {
+        "expected_epoch": 3,
+        "state": "repairing",
+        "repair_count": 2,
+        "review_feedback": "fix",
+        "unresolved_fingerprint": "f",
+        "last_save_error": None,
+    }
+    assert gate(
+        {"repair_count": 1, "unresolved_fingerprint": "f"}, repeated="f", repeat_reason="again"
+    )
+    assert gate(
+        {"repair_count": 2, "unresolved_fingerprint": "f"}, repeated="f", repeat_reason="again"
+    )
+    assert gate({"repair_count": 2})
+    assert finished == ["again", "why", "why"] and updates == []
+
+
 def test_research_repaired_after_an_unreadable_block_files_its_proposals(board):
     home, fake, _ = board
     title = "Research new features for project"
@@ -1716,6 +1658,7 @@ def test_the_report_persists_and_each_device_clears_it_once(board):
         authorize=lambda c, r: None,
         generate=home.generate,
         start=False,
+        quiet_seconds=0,
     )
     kept = other.self_work.view()["report"]["work_done"]
     assert [w["title"] for w in kept if w.get("state") != "researched"] == ["Report"]
@@ -1728,14 +1671,12 @@ def test_the_report_persists_and_each_device_clears_it_once(board):
 
 
 @pytest.fixture
-def linked(phone, board, org):
+def linked(phone, board):
     app, peer, context, send = phone
     home, fake, project = board
-    manager, oid = org
     app.desktop.enable(peer, True)
     app.desktop.rem = home
-    app.desktop.organizations = manager
-    yield app, peer, context, send, home, fake, manager, oid
+    yield app, peer, context, send, home, fake
 
 
 def test_http_routes_require_authentication_and_report_conflicts(api_server):
@@ -1780,23 +1721,210 @@ def test_http_routes_require_authentication_and_report_conflicts(api_server):
     assert seen.status == 200 and seen.json()["self_work"]["report"]["unseen"] is False
 
 
-def test_phone_reads_the_board_and_never_sees_a_folder_path(linked):
-    _, _, _, send, home, _, manager, oid = linked
-    assert send("desktop.read", "overview")["value"]["kanban"] is True
-    manager.call(
-        "", "user", {"action": "task_create", "organizationId": oid, "params": {"title": "Org"}}
+def test_settings_read_and_save_self_work_without_the_board_tickets(api_server):
+    # Settings > Rem asks with ?only=self_work: the self-work view and the board's Rems and
+    # projects, but none of the tickets, whose runs' usage is the slow part of a big board.
+    request, service = api_server
+    created = request(
+        "POST",
+        "/api/rem/kanban/ticket",
+        body={"action": "create", "title": "Kept off the settings", "request_id": "r1"},
     )
+    assert created.status == 200, created.json()
+    whole = request("GET", "/api/rem/kanban").json()
+    assert [t["title"] for t in whole["board"]["tickets"]] == ["Kept off the settings"]
+    only = request("GET", "/api/rem/kanban?only=self_work")
+    assert only.status == 200
+    light = only.json()
+    assert set(light["board"]) == {"participants", "projects"}
+    assert light["board"]["participants"] == whole["board"]["participants"]
+    assert light["board"]["projects"] == whole["board"]["projects"]
+    assert light["self_work"]["settings"] == whole["self_work"]["settings"]
+    assert "Kept off the settings" not in json.dumps(light)
+    # Polled like the board: the same answer again costs no download.
+    again = request(
+        "GET", "/api/rem/kanban?only=self_work", headers={"X-Gofer-Known": light["version"]}
+    )
+    assert again.json()["unchanged"] is True
+    revision = light["self_work"]["settings"]["revision"]
+    saved = request(
+        "PUT",
+        "/api/rem/kanban/settings?only=self_work",
+        body={"max_threads": 3, "expected_revision": revision},
+    )
+    assert saved.status == 200, saved.json()
+    assert set(saved.json()["board"]) == {"participants", "projects"}
+    assert saved.json()["self_work"]["settings"]["max_threads"] == 3
+    rem = light["board"]["participants"][0]
+    chosen = request(
+        "POST",
+        "/api/rem/kanban/participant?only=self_work",
+        body={
+            "participant_id": rem["participant_id"],
+            "projects": [],
+            "expected_revision": rem["revision"],
+        },
+    )
+    assert chosen.status == 200, chosen.json()
+    assert "tickets" not in chosen.json()["board"]
+    # Without the query every route still answers with the whole board, as the phone and
+    # the CLI expect.
+    full = request(
+        "PUT",
+        "/api/rem/kanban/settings",
+        body={"max_threads": 2, "expected_revision": revision + 1},
+    )
+    assert full.status == 200 and "tickets" in full.json()["board"]
+
+
+def test_a_ticket_change_answers_with_that_ticket_alone_when_asked(api_server, monkeypatch):
+    # Every change answered with the whole board and self-work view: on a board of 917
+    # tickets that was about 220 ms of work and 447 KB per click, so changing an assignee,
+    # a priority or a column took that long to show. The board's own changes ask for the
+    # changed ticket alone, which reads only that ticket.
+    request, service = api_server
+    created = request(
+        "POST",
+        "/api/rem/kanban/ticket",
+        body={"action": "create", "title": "Quick", "request_id": "r1"},
+    )
+    item = created.json()["board"]["tickets"][0]
+    monkeypatch.setattr(service.kanban, "board", lambda: pytest.fail("built the whole board"))
+    monkeypatch.setattr(service.self_work, "view", lambda: pytest.fail("built self-work's view"))
+    address = {"ticket_id": item["ticket_id"], "scope": "rem"}
+    edited = request(
+        "POST",
+        "/api/rem/kanban/ticket?only=ticket",
+        body={
+            **address,
+            "action": "edit",
+            "expected_revision": item["revision"],
+            "priority": "high",
+        },
+    )
+    assert edited.status == 200, edited.json()
+    assert set(edited.json()) == {"ticket"}
+    assert edited.json()["ticket"]["priority"] == "high"
+    assert edited.json()["ticket"]["revision"] == item["revision"] + 1
+    move = {
+        **address,
+        "action": "move",
+        "expected_revision": item["revision"] + 1,
+        "column": "backlog",
+    }
+    moved = request("POST", "/api/rem/kanban/ticket?only=ticket", body=move)
+    assert moved.status == 200, moved.json()
+    assert moved.json()["ticket"]["status"] == "backlog"
+    # A refusal is the same as without the query.
+    conflict = request("POST", "/api/rem/kanban/ticket?only=ticket", body=move)
+    assert conflict.status == 409 and conflict.json()["code"] == "conflict"
+
+
+def test_one_tickets_view_is_the_boards_and_reads_no_other_ticket(board, monkeypatch):
+    from gofer.ui import rem_kanban
+    from gofer.ui.rem_kanban import new_ticket, put_ticket
+
+    home, _, _ = board
+    first = add(home, "First")
+    second = add(home, "Second", waits_for=[first["id"]])
+    home.kanban.move(
+        "user", {"ticket_id": first["id"], "expected_revision": 1, "column": "in_progress"}
+    )
+    settle(home, "First")
+    for title in ("First", "Second"):
+        shown = ticket(home, title)
+        assert home.kanban.ticket(shown["ticket_id"]) == shown
+    assert ticket(home, "First")["run_id"], "its runs and usage count too"
+    with home.store.connect() as db:
+        declined = new_ticket(
+            db, title="Declined", status="cancelled", proposal={"state": "declined"}
+        )
+        put_ticket(db, declined)
+    assert home.kanban.ticket(declined["id"]) is None, "the board leaves a declined proposal out"
+    # Building it doesn't read the board's other tickets or every run's ticket.
+    monkeypatch.setattr(rem_kanban, "read_tickets", lambda *_: pytest.fail("read every ticket"))
+    monkeypatch.setattr(rem_kanban, "FEW_TICKETS", 1)
+    seen: list[str] = []
+    with home.store.read() as db:
+        db.set_trace_callback(seen.append)
+        rem_kanban.rem_ticket_usage(db, [second], home.kanban.data_dir)
+        db.set_trace_callback(None)
+    assert any(" IN (" in sql for sql in seen) and not any("IS NOT NULL" in sql for sql in seen)
+    assert home.kanban.ticket(second["id"])["waits_for"][0]["ticket_id"] == first["id"]
+
+
+def test_a_tickets_runs_are_found_by_index_not_by_reading_every_run(board):
+    # The board's usage per ticket read every run's whole body; on a store of a few GB that
+    # took over a second for each poll. The partial index answers it without the bodies.
+    # A run whose body isn't JSON is left out of it rather than failing its write.
+    home, _, _ = board
+    with home.store.read() as db:
+        plan = db.execute(
+            f"EXPLAIN QUERY PLAN SELECT id, {RUN_TICKET_ID} FROM runs "
+            f"WHERE {RUN_TICKET_ID} IS NOT NULL"
+        ).fetchall()
+    assert any("run_self_work_ticket" in str(row[-1]) for row in plan), [tuple(r) for r in plan]
+    with home.store.connect() as db:
+        db.execute("INSERT INTO runs VALUES('damaged', 't', 'o-damaged', 'failed', 'not json')")
+    assert home.kanban.board()["tickets"] == []
+
+
+def test_phone_reads_the_board_and_never_sees_a_folder_path(linked):
+    _, _, _, send, home, _ = linked
+    assert send("desktop.read", "overview")["value"]["kanban"] is True
     add(home, "Rem", priority="critical", project_dir="/home/someone/secret-project")
     value = send("desktop.read", "kanban.board")["value"]
     assert "/home/someone" not in json.dumps(value)
     tickets = {t["title"]: t for t in value["tickets"]}
     assert tickets["Rem"]["priority"] == "urgent"
-    assert tickets["Org"]["organization_id"] == oid
-    assert value["organizations"][0]["employees"][0]["employee_id"] == "lead"
+
+
+def test_phone_change_asking_for_its_ticket_alone_gets_only_that_ticket(linked, monkeypatch):
+    # The phone shows a change on the tap and asks for the changed ticket alone, so the
+    # desktop doesn't build the whole board for every change. Its project is a catalog ID,
+    # never a folder, as on the board.
+    _, _, _, send, home, _ = linked
+    project_id = send("desktop.read", "overview")["value"]["projects"][0]["project_id"]
+    created = send(
+        "desktop.action",
+        "kanban.ticket",
+        {"action": "create", "title": "Quick", "priority": "high", "project_id": project_id},
+    )["value"]
+    item = next(t for t in created["tickets"] if t["title"] == "Quick")
+    address = {"ticket_id": item["ticket_id"], "scope": "rem"}
+    monkeypatch.setattr(home.kanban, "board", lambda: pytest.fail("built the whole board"))
+    edited = send(
+        "desktop.action",
+        "kanban.ticket",
+        {
+            **address,
+            "action": "edit",
+            "expected_revision": item["revision"],
+            "priority": "urgent",
+            "only": "ticket",
+        },
+    )
+    assert edited["ok"], edited
+    assert set(edited["value"]) - {"digest"} == {"ticket"}, "no board"
+    answer = edited["value"]["ticket"]
+    assert answer["priority"] == "urgent" and answer["revision"] == item["revision"] + 1
+    assert answer["project_id"] == project_id and "project_dir" not in answer
+    assert str(project_of(home)) not in json.dumps(edited["value"])
+    move = {
+        **address,
+        "action": "move",
+        "expected_revision": answer["revision"],
+        "column": "backlog",
+    }
+    moved = send("desktop.action", "kanban.ticket", {**move, "only": "ticket"})
+    assert moved["ok"] and moved["value"]["ticket"]["status"] == "backlog", moved
+    # A refusal is the same as without the request.
+    stale = send("desktop.action", "kanban.ticket", {**move, "only": "ticket"})
+    assert not stale["ok"] and stale["code"] == "conflict", stale
 
 
 def test_phone_creates_moves_and_decides_like_the_desktop(linked):
-    _, _, _, send, home, _, manager, oid = linked
+    _, _, _, send, home, _ = linked
     project_id = send("desktop.read", "overview")["value"]["projects"][0]["project_id"]
     created = send(
         "desktop.action",
@@ -1807,20 +1935,6 @@ def test_phone_creates_moves_and_decides_like_the_desktop(linked):
     from_phone = next(t for t in created["value"]["tickets"] if t["title"] == "From phone")
     assert from_phone["priority"] == "urgent"
     assert ticket(home, "From phone")["created_by"] == "user"
-    org_created = send(
-        "desktop.action",
-        "kanban.ticket",
-        {
-            "action": "create",
-            "scope": "organization",
-            "organization_id": oid,
-            "title": "Org from phone",
-            "status": "backlog",
-            "assignee_id": "lead",
-        },
-    )
-    assert org_created["ok"], org_created
-    assert manager.store.get("", oid)["runtime"]["tasks"][0]["status"] == "backlog"
     moved = send(
         "desktop.action",
         "kanban.ticket",
@@ -1872,7 +1986,7 @@ def test_phone_creates_moves_and_decides_like_the_desktop(linked):
 
 
 def test_phone_refuses_a_path_and_is_gated_by_its_device_permission(linked):
-    app, peer, _, send, home, _, _, _ = linked
+    app, peer, _, send, home, _ = linked
     send(
         "desktop.action",
         "kanban.ticket",
@@ -1887,7 +2001,7 @@ def test_phone_refuses_a_path_and_is_gated_by_its_device_permission(linked):
 
 
 def test_phone_reads_and_changes_self_work_and_clears_the_report(linked):
-    _, _, _, send, home, _, _, _ = linked
+    _, _, _, send, home, _ = linked
     view = send("desktop.read", "selfwork.read")["value"]
     assert view["limits"] == {
         "max_threads_min": 1,
@@ -1931,7 +2045,7 @@ def test_phone_reads_and_changes_self_work_and_clears_the_report(linked):
 
 
 def test_phone_starting_a_ticket_goes_through_the_same_claim(linked):
-    _, _, _, send, home, fake, _, _ = linked
+    _, _, _, send, home, fake = linked
     fake.hold.clear()
     add(home, "Phone start")
     current = ticket(home, "Phone start")

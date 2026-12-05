@@ -15,10 +15,10 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 
-/** Rem, organizations, desktop settings, usage and swarm start against
+/** Rem, desktop settings and usage against
  * `live-device-fixture.py --workspace --remote --desktop`. The fixture uses the desktop's real
- * device application and organization manager, an in-memory Rem and a stand-in settings window.
- * No provider, workflow, agent or swarm runs. */
+ * device application, an in-memory Rem and a stand-in settings window.
+ * No provider, workflow or agent runs. */
 class LiveDesktopControlTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
@@ -46,7 +46,7 @@ class LiveDesktopControlTest {
         compose.onNodeWithContentDescription(target).performClick()
     }
 
-    @Test fun remOrganizationsSettingsAndUsage() {
+    @Test fun remSettingsAndUsage() {
         val path = InstrumentationRegistry.getArguments().getString("desktopInvitationFile")
         assumeTrue("Requires disposable fixture with --workspace --remote --desktop", path != null)
         compose.runOnUiThread { compose.activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
@@ -88,7 +88,7 @@ class LiveDesktopControlTest {
             compose.onAllNodesWithText("Chat").assertCountEquals(0)
             compose.onNodeWithTag("remMessages").performScrollToIndex(0)
             compose.onNodeWithText("Hi, I am Rem on your fixture desktop.").assertIsDisplayed()
-            compose.onNodeWithTag("remStatusHeader").assertHasClickAction().performClick()
+            compose.onNodeWithTag("remTasks").assertHasClickAction().performClick()
             compose.onNodeWithTag("remTasks").assertIsDisplayed()
             compose.onNodeWithTag("remComposer").assertDoesNotExist()
             screenshot("desktop-rem-tasks.png")
@@ -96,7 +96,7 @@ class LiveDesktopControlTest {
             compose.waitForIdle()
             compose.onNodeWithTag("remComposer").assert(hasText("A draft I'm keeping"))
             compose.onNodeWithText("Hi, I am Rem on your fixture desktop.").assertIsDisplayed()
-            compose.onNodeWithTag("remStatusHeader").performClick()
+            compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("Check failed workflow runs").performClick()
             waitFor("task detail", client) { client.desktopViews["rem.task:fixture-task"] is RemTask }
             compose.onNodeWithText("Mon at 09:00", substring = true).assertExists()
@@ -115,24 +115,6 @@ class LiveDesktopControlTest {
             // The top-left arrow goes back to the chat, which kept the draft through the task, its thread and the list.
             compose.onNodeWithContentDescription("Back to chat").performClick()
             compose.onNodeWithTag("remComposer").assert(hasText("A draft I'm keeping"))
-
-            // Organizations: a real desktop organization; approve its ticket's plan, then start and pause it.
-            navigate("Organizations")
-            waitFor("organizations", client) { client.desktopViews["organizations.list"] is List<*> }
-            compose.onNodeWithText("Fixture engineering").performClick()
-            waitFor("organization", client) { client.desktopViews.values.filterIsInstance<Organization>().firstOrNull()?.plan != null }
-            compose.onNodeWithTag("orgTab-issues").performClick()
-            compose.onNodeWithText("Ship the fixture release").performClick()
-            compose.onNodeWithText("Approve plan", substring = false).performClick()
-            waitFor("approval", client) {
-                client.desktopViews.values.filterIsInstance<Organization>().firstOrNull()?.tasks?.first { it.title == "Ship the fixture release" }?.needsApproval == false
-            }
-            screenshot("desktop-organization.png")
-            compose.onNodeWithContentDescription("Back").performClick()
-            compose.onNodeWithTag("orgControl").performClick(); compose.onNodeWithTag("orgConfirm").performClick()
-            waitFor("organization running", client) { client.desktopViews.values.filterIsInstance<Organization>().firstOrNull()?.state == "running" }
-            compose.onNodeWithTag("orgControl").performClick(); compose.onNodeWithTag("orgConfirm").performClick()
-            waitFor("organization paused", client) { client.desktopViews.values.filterIsInstance<Organization>().firstOrNull()?.state == "paused" }
 
             // Desktop settings: the window applies the change and publishes it back.
             navigate("More")

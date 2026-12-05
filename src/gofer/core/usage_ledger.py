@@ -17,6 +17,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec
 
+from gofer.core.sqlite_busy import begin
 from gofer.utils.paths import get_data_dir
 
 P = ParamSpec("P")
@@ -73,8 +74,14 @@ def profile_usage_identity(name: str, data_dir: Path | None = None) -> str:
 
 
 # Raised when the ledger's tables, columns, indexes or triggers change, so an open only
-# prepares the file when it is older than this code.
-USAGE_SCHEMA = 8
+# prepares the file when it is older than this code. Version 10 switched it to WAL.
+USAGE_SCHEMA = 10
+# How the ledger is named in the log.
+USAGE_DATABASE_NAME = "the usage ledger"
+# How long SQLite waits for another writer on each try, and how long a ledger write waits
+# in all before it gives up (gofer.core.sqlite_busy.begin).
+USAGE_BUSY_TIMEOUT = 10.0
+USAGE_LOCK_WAIT = 30.0
 _USAGE_TABLES = (
     "CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS usage_invocations (
@@ -116,10 +123,13 @@ _USAGE_TABLES = (
     # why the call was asked (turn_context.ATTEMPTS) and ``failed`` that its answer was
     # still unusable, so Rem's re-asks can be counted. ``rules_version`` names the call's
     # fixed rules (turn_context.rules_version), so re-asks can be counted per rules change.
+    # ``faults`` names the fields of the call's answer that didn't validate, by location
+    # and error type only (turn_context.answer_faults), and whether code fixed each one.
     """CREATE TABLE IF NOT EXISTS usage_turn_context (
         id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, provider TEXT, model TEXT,
         observed_at TEXT NOT NULL, resumed INTEGER NOT NULL DEFAULT 0, parts TEXT NOT NULL,
-        call TEXT, attempt TEXT, failed INTEGER NOT NULL DEFAULT 0, rules_version TEXT
+        call TEXT, attempt TEXT, failed INTEGER NOT NULL DEFAULT 0, rules_version TEXT,
+        faults TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS usage_turn_context_thread ON usage_turn_context"
     "(thread_id, observed_at)",
@@ -131,7 +141,11 @@ def _prepare_usage_db(db: sqlite3.Connection) -> None:
     """Create or upgrade the ledger once; later opens see the schema version and skip it."""
     if db.execute("PRAGMA user_version").fetchone()[0] >= USAGE_SCHEMA:
         return
-    db.execute("BEGIN IMMEDIATE")
+    # Write-ahead logging lets a write go ahead while others read, so a long read (the
+    # usage history's slice readers) never holds a call's row back. The mode stays in the
+    # file, and it can't change inside a transaction.
+    db.execute("PRAGMA journal_mode=WAL")
+    begin(db, lock_wait=USAGE_LOCK_WAIT, name=USAGE_DATABASE_NAME, log=logger)
     try:
         # Another process may have prepared it while this one waited for the lock.
         if db.execute("PRAGMA user_version").fetchone()[0] >= USAGE_SCHEMA:
@@ -164,6 +178,8 @@ def _prepare_usage_db(db: sqlite3.Connection) -> None:
             ("failed", "INTEGER NOT NULL DEFAULT 0"),
             # Which fixed rules each of Rem's calls was sent with.
             ("rules_version", "TEXT"),
+            # Which fields of each call's answer didn't validate.
+            ("faults", "TEXT"),
         ):
             if column not in turn_columns:
                 db.execute(f"ALTER TABLE usage_turn_context ADD COLUMN {column} {kind}")
@@ -184,14 +200,27 @@ def _prepare_usage_db(db: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def usage_db(data_dir: Path | None = None) -> Iterator[sqlite3.Connection]:
+def usage_db(data_dir: Path | None = None, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    """Open the ledger. ``write`` reserves it first, waiting out another write.
+
+    A write starts with BEGIN IMMEDIATE through gofer.core.sqlite_busy, so another write
+    holding the ledger delays it for up to ``USAGE_LOCK_WAIT`` seconds in all instead of
+    failing once SQLite's own wait ends. Reads take no lock a write waits on.
+    """
     root = data_dir or get_data_dir()
     root.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(root / "usage.sqlite3", timeout=10)
+    db = sqlite3.connect(root / "usage.sqlite3", timeout=USAGE_BUSY_TIMEOUT)
     db.row_factory = sqlite3.Row
     try:
         _prepare_usage_db(db)
-        yield db
+        if write:
+            begin(db, lock_wait=USAGE_LOCK_WAIT, name=USAGE_DATABASE_NAME, log=logger)
+        try:
+            yield db
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
         # Only writes open a transaction; a read-only open commits nothing.
         if db.in_transaction:
             db.commit()
@@ -241,7 +270,7 @@ def record_invocation(
     keeps the call-by-call rows under its own account, so the row is left out of this
     computer's account totals (``LOCAL_ROWS``) and counts only for its run.
 
-    ``run_id`` and ``thread_id`` name the Rem or organization run and the chat thread that
+    ``run_id`` and ``thread_id`` name the Rem run and the chat thread that
     made the call, when there is one. A call made inside a Rattish run's node is tagged
     with that run and node, and counted by the run. A child workflow's calls belong to the
     run and node that called the child.
@@ -257,7 +286,7 @@ def record_invocation(
     tokens = ledger_tokens(metadata)
     recorded_model = served_model(model, metadata)
     try:
-        with usage_db(data_dir) as db:
+        with usage_db(data_dir, write=True) as db:
             db.execute(
                 """INSERT INTO usage_invocations (id, provider, profile, model, observed_at,
                 status, tokens, estimated, partial, run_id, thread_id, node_id, cost_usd,
@@ -343,8 +372,13 @@ def record_invocation(
 
                     record_allowance_readings(db, provider, identity, windows, observed_at)
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-        # Accounting must never fail the user's model invocation.
-        logger.warning("Could not save provider usage (%s)", type(exc).__name__)
+        # Accounting must never fail the user's model invocation. The ID finds the call
+        # whose row is missing; the error's own text could carry the call's data.
+        logger.warning(
+            "Could not save provider usage for invocation %s (%s)",
+            invocation_id,
+            type(exc).__name__,
+        )
     invocation = current_invocation()
     if invocation is not None and invocation.invocation_id != invocation_id:
         invocation = None
@@ -470,15 +504,12 @@ def summarize_calls(rows: Iterable[Any]) -> dict[str, Any]:
 def usage_scope(workflow: Any, conversation_id: Any = None) -> dict[str, str | None]:
     """The run and thread a chat call belongs to, from the options Raticode passes it.
 
-    Organization runs name their run in ``organizationRun``; Rem tasks in ``remManagedTask``.
-    The thread is the chat thread the call shows in, else the conversation it continues.
+    Rem tasks name their run in ``remManagedTask``. The thread is the chat thread the call
+    shows in, else the conversation it continues.
     """
     workflow = workflow if isinstance(workflow, dict) else {}
-    organization = workflow.get("organizationRun")
     task = workflow.get("remManagedTask")
-    run = (organization.get("parentRunId") if isinstance(organization, dict) else None) or (
-        task.get("runId") if isinstance(task, dict) else None
-    )
+    run = task.get("runId") if isinstance(task, dict) else None
     thread = workflow.get("chatThreadId") or conversation_id
     return {
         "run_id": run if isinstance(run, str) and run else None,
@@ -554,24 +585,38 @@ def usage_label(usage: dict[str, Any] | None) -> str:
     return text
 
 
-def run_usage(run_ids: Iterable[Any], data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+def run_usage(
+    run_ids: Iterable[Any],
+    data_dir: Path | None = None,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
     """Usage per run from the calls recorded for it. Estimated counts are left out.
 
     A run with no recorded call has no entry. ``unknown_calls`` counts calls the provider
     didn't report tokens for, so a total is never shown as complete when it isn't.
+    ``since`` and ``until`` keep only the calls recorded from one instant up to another.
     """
     wanted = sorted({r for r in run_ids if isinstance(r, str) and r})
     totals: dict[str, dict[str, Any]] = {}
     if not wanted:
         return totals
+    between, bounds = "", []
+    if since is not None:
+        between += " AND observed_at >= ?"
+        bounds.append(since.astimezone(UTC).isoformat())
+    if until is not None:
+        between += " AND observed_at <= ?"
+        bounds.append(until.astimezone(UTC).isoformat())
     try:
         with usage_db(data_dir) as db:
             for start in range(0, len(wanted), 500):
                 chunk = wanted[start : start + 500]
                 rows = db.execute(
                     "SELECT run_id, tokens, estimated, partial FROM usage_invocations "
-                    f"WHERE run_id IN ({','.join('?' * len(chunk))})",
-                    chunk,
+                    f"WHERE run_id IN ({','.join('?' * len(chunk))}){between}",
+                    [*chunk, *bounds],
                 ).fetchall()
                 for row in rows:
                     tokens = {} if row["estimated"] else json.loads(row["tokens"])
@@ -580,6 +625,83 @@ def run_usage(run_ids: Iterable[Any], data_dir: Path | None = None) -> dict[str,
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.warning("Could not read run usage (%s)", type(exc).__name__)
     return totals
+
+
+def run_usage_by_account(
+    run_ids: Iterable[Any],
+    data_dir: Path | None = None,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """What the runs used together on each provider account, as ``run_usage`` counts it.
+
+    One item per (``provider``, ``profile``), ``profile`` "" for the provider's default
+    sign-in, with ``run_usage``'s totals; the most tokens first. A Rem whose work and chat
+    use different providers, or several accounts, gets one item for each.
+    """
+    wanted = sorted({r for r in run_ids if isinstance(r, str) and r})
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    if not wanted:
+        return []
+    between, bounds = "", []
+    if since is not None:
+        between += " AND observed_at >= ?"
+        bounds.append(since.astimezone(UTC).isoformat())
+    if until is not None:
+        between += " AND observed_at <= ?"
+        bounds.append(until.astimezone(UTC).isoformat())
+    try:
+        with usage_db(data_dir) as db:
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start : start + 500]
+                rows = db.execute(
+                    "SELECT provider, profile, tokens, estimated, partial FROM usage_invocations "
+                    f"WHERE run_id IN ({','.join('?' * len(chunk))}){between}",
+                    [*chunk, *bounds],
+                ).fetchall()
+                for row in rows:
+                    tokens = {} if row["estimated"] else json.loads(row["tokens"])
+                    key = (str(row["provider"]), str(row["profile"] or ""))
+                    target = groups.setdefault(key, empty_usage())
+                    count_tokens(target, tokens, bool(row["partial"]))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logger.warning("Could not read run usage by account (%s)", type(exc).__name__)
+    found = [{"provider": p, "profile": a, **usage} for (p, a), usage in groups.items()]
+    return sorted(found, key=lambda g: (-(g["total_tokens"] or 0), g["provider"], g["profile"]))
+
+
+def calls_between(
+    since: datetime, until: datetime, data_dir: Path | None = None
+) -> list[dict[str, Any]]:
+    """Every call recorded from ``since`` up to ``until``, with its account and tokens.
+
+    Each has ``provider``, ``profile`` ("" for the default sign-in), ``run_id`` ("" for a
+    call no run made), ``observed_at`` and ``tokens``: the reported or estimated total,
+    0 when the provider gave none.
+    """
+    with usage_db(data_dir) as db:
+        rows = db.execute(
+            "SELECT provider, profile, run_id, observed_at, tokens FROM usage_invocations "
+            "WHERE observed_at >= ? AND observed_at <= ?",
+            (since.astimezone(UTC).isoformat(), until.astimezone(UTC).isoformat()),
+        ).fetchall()
+    found = []
+    for row in rows:
+        tokens = json.loads(row["tokens"])
+        total = tokens.get("total_tokens")
+        if total is None:
+            total = tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)
+        found.append(
+            {
+                "provider": str(row["provider"]),
+                "profile": str(row["profile"] or ""),
+                "run_id": str(row["run_id"] or ""),
+                "observed_at": str(row["observed_at"]),
+                "tokens": int(total or 0),
+            }
+        )
+    return found
 
 
 def run_summary(run_id: str, data_dir: Path | None = None) -> dict[str, Any]:
@@ -622,35 +744,6 @@ def run_summary(run_id: str, data_dir: Path | None = None) -> dict[str, Any]:
     return summary
 
 
-def organization_ticket_usage(org: dict[str, Any], data_dir: Path) -> dict[str, dict[str, Any]]:
-    """Each organization ticket's model use, by task ID.
-
-    A run's calls come from the usage ledger. A run with none there, such as work done on
-    another computer, counts once with what the run reported, or as unknown.
-    """
-    attempts = [a for a in (org["runtime"].get("attempts") or {}).values() if isinstance(a, dict)]
-    used = run_usage((a.get("id") for a in attempts), data_dir)
-    totals: dict[str, dict[str, Any]] = {}
-    for attempt in attempts:
-        task_id = attempt.get("taskId")
-        if not task_id:
-            continue
-        if attempt.get("id") in used:
-            part = used[attempt["id"]]
-        elif attempt.get("finishedAt"):
-            part = empty_usage()
-            tokens = (attempt.get("usage") or {}).get("total_tokens")
-            part["calls"] = 1
-            if type(tokens) is int and tokens >= 0:
-                part.update(reported_calls=1, total_tokens=tokens)
-            else:
-                part["unknown_calls"] = 1
-        else:
-            continue
-        totals[task_id] = merge_usage(totals.get(task_id, empty_usage()), part)
-    return totals
-
-
 def run_tokens_since(since: datetime, data_dir: Path | None = None) -> dict[str, int]:
     """Reported tokens per run for calls recorded at or after ``since``."""
     totals: dict[str, int] = {}
@@ -691,7 +784,7 @@ def record_turn_parts(
     if not isinstance(parts, list):
         return
     try:
-        with usage_db(data_dir) as db:
+        with usage_db(data_dir, write=True) as db:
             record_turn_context(
                 db,
                 invocation_id=invocation_id,
@@ -703,7 +796,11 @@ def record_turn_parts(
                 run_id=run_id,
             )
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-        logger.warning("Could not save the turn's context sizes (%s)", type(exc).__name__)
+        logger.warning(
+            "Could not save the context sizes of invocation %s (%s)",
+            invocation_id,
+            type(exc).__name__,
+        )
 
 
 def record_rem_call(
@@ -732,7 +829,7 @@ def record_rem_call(
     model = config.get("model")
     invocation_id = uuid.uuid4().hex
     try:
-        with usage_db(data_dir) as db:
+        with usage_db(data_dir, write=True) as db:
             record_turn_context(
                 db,
                 invocation_id=invocation_id,
@@ -747,7 +844,9 @@ def record_rem_call(
                 rules_version=rules_version(system),
             )
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-        logger.warning("Could not save the size of Rem's call (%s)", type(exc).__name__)
+        logger.warning(
+            "Could not save the size of Rem's call %s (%s)", invocation_id, type(exc).__name__
+        )
         return None
     return invocation_id
 
@@ -760,19 +859,49 @@ def mark_rem_call_failed(invocation_id: str | None, data_dir: Path | None) -> No
     if not invocation_id:
         return
     try:
-        with usage_db(data_dir) as db:
+        with usage_db(data_dir, write=True) as db:
             db.execute(
                 "UPDATE usage_turn_context SET failed=1 WHERE id=? AND call IS NOT NULL",
                 (invocation_id,),
             )
     except (OSError, sqlite3.Error) as exc:
-        logger.warning("Could not mark Rem's call as failed (%s)", type(exc).__name__)
+        logger.warning(
+            "Could not mark Rem's call %s as failed (%s)", invocation_id, type(exc).__name__
+        )
+
+
+def record_rem_call_faults(
+    invocation_id: str | None, faults: list[dict[str, Any]], data_dir: Path | None
+) -> None:
+    """Save which fields of one of Rem's recorded calls' answer didn't validate.
+
+    ``faults`` comes from turn_context.answer_faults: locations and error types only,
+    never the answer's text. An empty list leaves the record as it is. Never fails the
+    caller.
+    """
+    from gofer.core.turn_context import stored_faults
+
+    kept = stored_faults(faults)
+    if not invocation_id or not kept:
+        return
+    try:
+        with usage_db(data_dir, write=True) as db:
+            db.execute(
+                "UPDATE usage_turn_context SET faults=? WHERE id=? AND call IS NOT NULL",
+                (json.dumps(kept), invocation_id),
+            )
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning(
+            "Could not save which fields Rem's answer to call %s got wrong (%s)",
+            invocation_id,
+            type(exc).__name__,
+        )
 
 
 def track_chat_usage(
     function: Callable[P, AsyncGenerator[dict[str, Any], None]],
 ) -> Callable[P, AsyncGenerator[dict[str, Any], None]]:
-    """One ledger entry for a Rem/swarm turn, including cancelled stream consumers."""
+    """One ledger entry for a Rem turn, including cancelled stream consumers."""
     signature = inspect.signature(function)
 
     @wraps(function)

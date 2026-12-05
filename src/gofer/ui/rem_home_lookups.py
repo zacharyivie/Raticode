@@ -48,15 +48,24 @@ TICKET_ENTRIES = 15
 COMMITS = 10
 CHANGED_FILES = 40
 WORKFLOW_RUNS = 10
-# Rem's chat lists open tasks in full, with prompts cut to PROMPT_CHARS, and only the
-# FINISHED_LISTED newest one-time tasks that finished within FINISHED_WINDOW, in brief.
-# A tasks lookup finds older ones by title and summary. Self-work's own tasks that aren't
-# running are listed shorter (SELF_WORK_PROMPT_CHARS, criteria counted): their prompts
-# carry objectives and ticket lists the task lookup still reads in full.
+# Rem's chat lists open tasks in full, with prompts cut to PROMPT_CHARS and the latest
+# run's worker result to WORKER_RESULT_CHARS, and only the FINISHED_LISTED newest
+# one-time tasks that finished within FINISHED_WINDOW: the FINISHED_SUMMARIZED newest in
+# brief, the rest by title alone (titled_task). A tasks lookup finds older ones by title
+# and summary. Self-work's own tasks that aren't running are listed
+# shorter (SELF_WORK_PROMPT_CHARS, criteria counted): their prompts carry objectives and
+# ticket lists the task lookup still reads in full. A running task's criteria are
+# counted too: the reviewer checks them, and a task lookup reads them before an edit.
+# On 1 Dec 2026 tasks were 12.8% of a chat reply's prompt, with all 30 finished ones in
+# brief and 1,000 characters of each result. Listing only 10 lost the task a request
+# like "link me the resume" meant on a busy day (the prompt replay), so the rest of the
+# 30 keep their titles.
 PROMPT_CHARS = 800
 SELF_WORK_PROMPT_CHARS = 600
+WORKER_RESULT_CHARS = 300
 FINISHED_WINDOW = timedelta(hours=24)
 FINISHED_LISTED = 30
+FINISHED_SUMMARIZED = 10
 FOUND_TASKS = 20
 # One attachment lookup returns at most ATTACHMENT_PART_CHARS of a file's text, and all
 # attachment lookups in one read at most ATTACHMENT_READ_CHARS.
@@ -151,6 +160,18 @@ def brief_task(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def titled_task(task: dict[str, Any]) -> dict[str, Any]:
+    """A finished one-time task by its title alone, past the FINISHED_SUMMARIZED newest."""
+    last = task.get("last_run") or {}
+    return {
+        "id": task["id"],
+        "title": _clip(task["title"], 200),
+        "state": last.get("state"),
+        "finished_at": last.get("finished_at"),
+        "brief": True,
+    }
+
+
 def self_work_waiting(task: dict[str, Any]) -> bool:
     """A task self-work started whose newest run isn't running: blocked, failed, paused or
     waiting for the user. Rem's chat lists it shorter than the user's own tasks."""
@@ -158,16 +179,19 @@ def self_work_waiting(task: dict[str, Any]) -> bool:
 
 
 def open_task(task: dict[str, Any]) -> dict[str, Any]:
-    """A task still in play, as Rem's chat sees it: its prompt cut, its latest run in full.
+    """A task still in play, as Rem's chat sees it: its prompt cut, its latest run in brief.
 
     A self-work task that isn't running (``self_work_waiting``) gets a shorter prompt,
     its acceptance criteria as a count and ``prompt_cut``, since its entry leaves both out.
+    A running task's criteria are counted as well. The run's worker result shows its
+    first WORKER_RESULT_CHARS characters, with ``worker_result_cut`` when there is more.
     """
     run = task.get("active_run") or task.get("last_run") or {}
     prompt = str(task["prompt"])
     short = self_work_waiting(task)
     limit = SELF_WORK_PROMPT_CHARS if short else PROMPT_CHARS
     criteria = task["acceptance_criteria"]
+    result = str(run.get("worker_result") or "")
     return {
         "id": task["id"],
         "title": task["title"],
@@ -182,7 +206,7 @@ def open_task(task: dict[str, Any]) -> dict[str, Any]:
         "schedule": task["schedule"],
         **(
             {"acceptance_criteria_count": len(criteria)}
-            if short
+            if short or task.get("active_run")
             else {"acceptance_criteria": criteria}
         ),
         "state": run.get("state"),
@@ -215,7 +239,8 @@ def open_task(task: dict[str, Any]) -> dict[str, Any]:
                 "waiting_reason",
             )
         }
-        | {"worker_result": str(run.get("worker_result") or "")[:1000]},
+        | {"worker_result": result[:WORKER_RESULT_CHARS]}
+        | ({"worker_result_cut": True} if len(result) > WORKER_RESULT_CHARS else {}),
     }
 
 
@@ -230,15 +255,17 @@ def task_listing(tasks: list[dict[str, Any]], clock: datetime) -> dict[str, Any]
     """The tasks section of Rem's chat prompt, bounded however many tasks finished.
 
     Every open task is listed in full. Of the finished one-time tasks, only the newest
-    ``FINISHED_LISTED`` that finished after ``clock - FINISHED_WINDOW`` are listed, in
-    brief; ``finished_not_shown`` counts the rest, which the tasks lookup can find.
+    ``FINISHED_LISTED`` that finished after ``clock - FINISHED_WINDOW`` are listed: the
+    ``FINISHED_SUMMARIZED`` newest in brief, the others by title. ``finished_not_shown``
+    counts the rest, which the tasks lookup can find.
     """
     finished = _newest_finished(tasks)
     since = clock - FINISHED_WINDOW
     recent = [t for at, t in finished if at and at >= since][:FINISHED_LISTED]
     return {
         "tasks": [open_task(t) for t in tasks if not finished_once(t)]
-        + [brief_task(t) for t in recent],
+        + [brief_task(t) for t in recent[:FINISHED_SUMMARIZED]]
+        + [titled_task(t) for t in recent[FINISHED_SUMMARIZED:]],
         "finished_not_shown": len(finished) - len(recent),
     }
 
@@ -693,13 +720,7 @@ class RemLookups:
             found = next((t for t in board["tickets"] if t["ticket_id"] == wanted), None)
         if found is None:
             raise LookupRefused("No ticket with that key or ID on the board.")
-        timeline = self.kanban.timeline(
-            {
-                "ticket_id": found["ticket_id"],
-                "scope": found.get("scope") or "rem",
-                "organization_id": found.get("organization_id") or "",
-            }
-        )
+        timeline = self.kanban.timeline({"ticket_id": found["ticket_id"]})
         ticket = dict(timeline["ticket"])
         ticket["description"] = _clip(ticket.get("description"), TICKET_DESCRIPTION_CHARS)
         entries = timeline.get("comments") or []

@@ -70,6 +70,17 @@ test("downloads get safe, unique names and dangerous types are flagged", () => {
   }
 });
 
+test("on Windows, files that change how a program beside them runs wait for review", () => {
+  // app.exe.manifest or an app.exe.local folder next to an installer loads other DLLs into it.
+  for (const name of ["setup.exe.manifest", "setup.exe.local", "desktop.ini", "autorun.CFG"]) {
+    assert.equal(policy.isDangerousDownload(name, "win32"), true, name);
+    // Elsewhere they are plain settings files, as Chromium rates them.
+    assert.equal(policy.isDangerousDownload(name, "linux"), false, name);
+    assert.equal(policy.isDangerousDownload(name, "darwin"), false, name);
+  }
+  assert.equal(policy.isDangerousDownload("setup.exe", "linux"), true);
+});
+
 test("popups need a user gesture and sized popups become windows", () => {
   const now = 100000;
   const recent = now - 1000;

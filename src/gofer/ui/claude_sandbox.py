@@ -21,10 +21,13 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gofer.core import trusted_code
 from gofer.core.agent_credentials import (
     HOME_SECRET_PATHS,
     data_credential_names,
@@ -36,16 +39,6 @@ log = logging.getLogger(__name__)
 
 # Credential stores a shell started by an unattended agent has no reason to read.
 SECRET_PATHS = HOME_SECRET_PATHS
-
-
-def data_secrets(data_dir: Path) -> list[str]:
-    """Every credential folder in the data folder, as names (see agent_credentials).
-
-    Raticode's own data folder holds paired-device keys, site grants and every
-    provider's account folders. The shell can't see the folder at all; the Read tool
-    is kept from these parts of it.
-    """
-    return data_credential_names(data_dir)
 
 
 def secrets_folders() -> list[str]:
@@ -88,42 +81,456 @@ def git_common_dir(root: Path) -> Path | None:
     return None if common.is_relative_to(root.resolve()) else common
 
 
-def git_control_paths(root: Path, common: Path | None) -> list[Path]:
-    """Parts of a worktree's shared ``.git`` folder a turn granted that folder can't change.
+# What in a git folder runs or names programs: hooks, config at repository and worktree
+# scope, and info (attributes and excludes). The Edit and Write tools are denied these
+# even before they exist (git_edit_protected_paths).
+_GIT_CONTROL_NAMES = ("hooks", "config", "config.worktree", "info")
 
-    Git runs hooks, and config can name more programs (``core.hooksPath``,
-    ``core.fsmonitor``, filters), the next time anyone runs git in the repository,
-    outside any sandbox. Claude Code protects these only under its own working folder,
-    which for a worktree is the checkout, not the shared folder. The worktree's own
-    ``commondir``, ``gitdir`` and ``config.worktree`` say which repository it belongs to,
-    and other worktrees' admin folders hold their checkouts' state and config. Commits
-    still write objects, refs, logs and the worktree's own index and HEAD.
+
+@dataclass(frozen=True, slots=True)
+class WorktreeGitAccess:
+    """The parts of a linked worktree's shared ``.git`` folder a sandboxed turn may write.
+
+    Built like ``agent_sandbox.RunGitAccess``: the worktree's own admin folder (its
+    HEAD, index and reflog) less ``commondir``, ``gitdir`` and ``config.worktree``, and
+    the turn's branches. The worktree's own ``.git`` file is in ``protected`` too
+    (``checkout_git_file``). Everything else is read-only because it isn't on the list, so a
+    git control file added later is covered too. That includes ``objects``: the turn's
+    new objects go to a quarantine folder of its own (``gofer.utils.git_quarantine``),
+    checked and copied in when it ends, so it can't replace an object a branch uses.
+
+    Git updates a branch by creating ``<branch>.lock`` beside it and renaming that over
+    the ref, so a single ref file can't be made writable: the folder holding it must be.
+    The other refs and folders already in that folder are made read-only one by one
+    (``protected``), and a branch only in ``packed-refs`` gets a loose ref file first,
+    so the turn can't shadow it with one of its own (``_loosen_packed_refs``).
     """
+
+    common_dir: Path
+    admin_dir: Path | None
+    branches: tuple[str, ...]
+    writable: tuple[Path, ...]
+    protected: tuple[Path, ...]
+    # Folders the sandbox may leave mount points in, for ``track_mount_stubs``.
+    stub_folders: tuple[Path, ...]
+
+
+# Refs looked at in a branch's folder before none of them is made writable.
+_REF_ENTRY_LIMIT = 2_000
+_OBJECT_ID = frozenset("0123456789abcdef")
+
+
+def worktree_git_access(
+    root: Path, *, branch: str | None = None, landing: str | None = None
+) -> WorktreeGitAccess | None:
+    """What a sandboxed turn in the linked worktree ``root`` may write in git.
+
+    ``branch`` is the branch Raticode made the worktree on, from its own run record;
+    without one it is the branch checked out in the worktree when the turn starts, read
+    from the repository's side, and only when no other checkout has it. A turn in a
+    worktree Raticode made writes only that branch, since Raticode rebases and
+    fast-forwards the landing branch itself. ``landing`` is the project's decided
+    landing branch, passed only when the worker lands the work itself. None outside a
+    linked worktree, where the turn's project holds its own ``.git``.
+    """
+    common = git_common_dir(root)
     if common is None:
-        return []
+        return None
     from gofer.rattish.agent_sandbox import ADMIN_PROTECTED_FILES, _worktree_admin_dir
 
-    own = _worktree_admin_dir(common, root)
-    paths = [common / "hooks", common / "config", common / "info"]
-    if own is not None:
-        paths += [own / name for name in ADMIN_PROTECTED_FILES]
+    admin = _worktree_admin_dir(common, root)
+    names: list[str] = []
+    if branch is not None:
+        names.append(branch)
+    elif admin is not None:
+        current = _checked_out_branch(admin / "HEAD")
+        if current is not None and not _checked_out_elsewhere(common, admin, current):
+            names.append(current)
+    if landing is not None and landing not in names:
+        names.append(landing)
+    names = [name for name in names if _valid_branch(name)]
+    heads = common / "refs" / "heads"
+    packed = _packed_branches(common)
+    folders: list[Path] = []
+    reflogs: list[Path] = []
+    for name in names:
+        folder = (heads / name).parent
+        if _inside_without_links(common, folder):
+            folder.mkdir(parents=True, exist_ok=True)
+            if folder not in folders:
+                folders.append(folder)
+        reflog = common / "logs" / "refs" / "heads" / name
+        exists = (heads / name).is_file() or name in packed
+        if exists and _inside_without_links(common, reflog) and _make_reflog(reflog):
+            reflogs.append(reflog)
+    keep = {path for name in names for path in (heads / name, heads / f"{name}.lock")}
+    _loosen_packed_refs(heads, folders, keep, packed)
+    others = _other_refs(folders, keep)
+    if others is None:
+        log.warning(
+            "%s holds more than %d refs, so a sandboxed turn in %s can't update a branch.",
+            heads,
+            _REF_ENTRY_LIMIT,
+            root,
+        )
+        folders, others = [], []
+    protected = [admin / name for name in ADMIN_PROTECTED_FILES] if admin is not None else []
+    pointer = checkout_git_file(root)
+    if pointer is not None:
+        protected.insert(0, pointer)
+    return WorktreeGitAccess(
+        common_dir=common,
+        admin_dir=admin,
+        branches=tuple(names),
+        writable=(
+            *([admin] if admin is not None else []),
+            *folders,
+            *reflogs,
+        ),
+        protected=(*protected, *others),
+        stub_folders=(common, *([admin] if admin is not None else []), *folders),
+    )
+
+
+def checkout_git_file(root: Path) -> Path | None:
+    """The ``.git`` file of the linked worktree holding ``root``, or None.
+
+    It names the worktree's admin folder (``gitdir: <repo>/.git/worktrees/<id>``), so a
+    turn that rewrote or replaced it could point the checkout at another repository's
+    folder, which Raticode's own git commands would then read. Committing never writes
+    it, so it is read-only to every sandboxed writer of the worktree. Bound read-only,
+    it can't be renamed or removed either. A link is left out: bubblewrap would follow
+    it, and git refuses such a checkout anyway (``repository_git_dir``).
+    """
+    folder = root.resolve()
+    for candidate in (folder, *folder.parents):
+        dot_git = candidate / ".git"
+        if os.path.lexists(dot_git):
+            return dot_git if dot_git.is_file() and not dot_git.is_symlink() else None
+    return None
+
+
+def checkout_git_folder(root: Path) -> Path | None:
+    """The ``.git`` folder of the plain checkout holding ``root``, or None.
+
+    Found the way git finds it, from ``root`` up to the first ``.git``, without asking
+    git, so a turn that broke the repository can't make it go unfound. None when that
+    ``.git`` is a file (a linked worktree, which ``worktree_git_access`` covers) or a link.
+    """
+    folder = root.resolve()
+    for candidate in (folder, *folder.parents):
+        dot_git = candidate / ".git"
+        if os.path.lexists(dot_git):
+            return dot_git if dot_git.is_dir() and not dot_git.is_symlink() else None
+    return None
+
+
+# Files that send git to another folder: ``commondir`` names the folder whose config,
+# hooks and objects git uses, and ``gitdir`` a worktree's checkout.
+_GIT_LINK_NAMES = ("commondir", "gitdir")
+# Linked worktrees of a plain checkout looked at one by one; past this, the whole
+# ``worktrees`` folder is read-only to the turn instead.
+_ADMIN_FOLDER_LIMIT = 500
+
+
+@dataclass(frozen=True, slots=True)
+class CheckoutGitLimits:
+    """What a write-limited turn in a plain checkout gets in its ``.git`` folder.
+
+    ``writable`` are folders already inside the turn's own folders, bound onto
+    themselves only so they become mount points, which can't be renamed: a turn that
+    moved ``.git`` (or a folder holding a protected file) away would take the
+    read-only mounts with it and could put a copy it can change in its place.
+    ``read_only`` are the files and folders that name programs or other git folders;
+    a missing one is covered by a placeholder (``credential_mask.write_limit``).
+    """
+
+    writable: tuple[Path, ...]
+    read_only: tuple[Path, ...]
+
+
+def checkout_git_limits(dot_git: Path, own_folders: Iterable[Path]) -> CheckoutGitLimits:
+    """The limits for the plain checkout whose ``.git`` folder is ``dot_git``.
+
+    Its ``hooks``, ``config``, ``config.worktree`` and ``info`` (``_GIT_CONTROL_NAMES``)
+    and its ``commondir`` and ``gitdir`` stay read-only; ``refs``, ``objects`` and the
+    index stay writable, so commits work. A missing ``commondir`` is written first,
+    naming the folder itself (``_own_commondir``). Each linked worktree's admin folder
+    (``worktrees/<id>``) keeps its ``commondir``, ``gitdir`` and ``config.worktree``,
+    and a worktree's checkout inside ``own_folders``, such as ``.worktrees/<name>``,
+    keeps its ``.git`` file, so the turn can't send git run there to a folder it wrote.
+    """
+    from gofer.rattish.agent_sandbox import ADMIN_PROTECTED_FILES
+
+    owns = [Path(os.path.realpath(folder)) for folder in own_folders]
+    read_only = [dot_git / name for name in (*_GIT_CONTROL_NAMES, *_GIT_LINK_NAMES)]
+    if not _own_commondir(dot_git):
+        # No commondir to keep read-only, and an empty placeholder breaks git: the
+        # whole folder is read-only instead, so the turn's commits fail with git's error.
+        return CheckoutGitLimits((), (dot_git,))
+    writable: list[Path] = [dot_git]
+    worktrees = dot_git / "worktrees"
     try:
-        admins = sorted((common / "worktrees").iterdir())
+        with os.scandir(worktrees) as entries:
+            admins = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
     except OSError:
         admins = []
-    paths += [path for path in admins if path.is_dir() and path.resolve() != own]
+    if worktrees.is_symlink() or len(admins) > _ADMIN_FOLDER_LIMIT:
+        if len(admins) > _ADMIN_FOLDER_LIMIT:
+            log.warning(
+                "%s holds more than %d worktrees, so a turn in its checkout can't add one.",
+                worktrees,
+                _ADMIN_FOLDER_LIMIT,
+            )
+        return CheckoutGitLimits(tuple(writable), (*read_only, worktrees))
+    if admins:
+        writable += [worktrees, *admins]
+    for admin in admins:
+        read_only += [admin / name for name in ADMIN_PROTECTED_FILES]
+        pointer = _admin_checkout_file(admin)
+        own = next((o for o in owns if pointer and pointer.is_relative_to(o)), None)
+        if pointer is None or own is None:
+            continue
+        read_only.append(pointer)
+        writable += [folder for folder in pointer.parents if folder.is_relative_to(own)][:-1]
+    return CheckoutGitLimits(tuple(dict.fromkeys(writable)), tuple(read_only))
+
+
+def _own_commondir(dot_git: Path) -> bool:
+    """Write ``commondir`` naming ``dot_git`` itself when there is none.
+
+    Git reads the file whenever it exists and stops at an empty one ("failed to read
+    .git/commondir"), so an empty placeholder over a missing one would break every git
+    command in the checkout, the user's own included while the turn runs. ``.``
+    tells git what no file does: the folder is its own common folder. It is left in
+    place, as git reads it the same way every time. Made exclusively, never through a
+    link; False when there is no regular ``commondir`` file afterwards.
+    """
+    path = dot_git / "commondir"
     try:
-        modules = sorted((common / "modules").iterdir())
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return path.is_file() and not path.is_symlink()
+    except OSError as exc:
+        log.warning("Couldn't write %s: %s", path, exc)
+        return False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(".\n")
+    except OSError as exc:
+        log.warning("Couldn't write %s: %s", path, exc)
+        return False
+    return True
+
+
+def _admin_checkout_file(admin: Path) -> Path | None:
+    """The checkout ``.git`` file a worktree admin folder's ``gitdir`` names, or None.
+
+    Git writes an absolute path, or one relative to the admin folder with
+    worktree.useRelativePaths. Only a regular file that isn't a link counts.
+    """
+    try:
+        named = (admin / "gitdir").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not named:
+        return None
+    pointer = Path(os.path.abspath(admin / named))
+    if pointer.is_symlink() or not pointer.is_file():
+        return None
+    return Path(os.path.realpath(pointer))
+
+
+def _checked_out_branch(head: Path) -> str | None:
+    try:
+        text = head.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    prefix = "ref: refs/heads/"
+    return text[len(prefix) :] if text.startswith(prefix) else None
+
+
+def _checked_out_elsewhere(common: Path, admin: Path, branch: str) -> bool:
+    """Whether the main checkout or another worktree has ``branch`` checked out.
+
+    The turn's own HEAD is in a folder an earlier turn could write, so a branch it
+    names counts only when git itself would let this worktree have it.
+    """
+    heads = [common / "HEAD"]
+    try:
+        heads += [p / "HEAD" for p in (common / "worktrees").iterdir() if p.resolve() != admin]
     except OSError:
-        modules = []
-    # Submodules keep their own hooks and config here.
-    paths += [module / name for module in modules for name in ("hooks", "config")]
-    return paths
+        pass
+    return any(_checked_out_branch(head) == branch for head in heads)
+
+
+def _valid_branch(name: str) -> bool:
+    parts = name.split("/")
+    return bool(name) and all(
+        part
+        and not part.startswith(".")
+        and not part.endswith(".lock")
+        and not any(char in part for char in "\\\0\n")
+        for part in parts
+    )
+
+
+def _inside_without_links(common: Path, path: Path) -> bool:
+    """Whether ``path`` is in ``common`` with no link on the way, which bubblewrap follows."""
+    return path.is_relative_to(common) and path.resolve() == path
+
+
+def _make_reflog(path: Path) -> bool:
+    """Make sure the branch's reflog is a regular file, as git appends to it in place."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o666)
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def _packed_branches(common: Path) -> dict[str, str]:
+    """Branch names in ``packed-refs`` and the object each names."""
+    try:
+        lines = (common / "packed-refs").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    found: dict[str, str] = {}
+    for line in lines:
+        oid, _, ref = line.partition(" ")
+        if ref.startswith("refs/heads/") and oid and set(oid) <= _OBJECT_ID:
+            found[ref[len("refs/heads/") :]] = oid
+    return found
+
+
+def _loosen_packed_refs(
+    heads: Path, folders: Iterable[Path], keep: set[Path], packed: dict[str, str]
+) -> None:
+    """Write a loose ref, with the same object, for each packed branch in ``folders``.
+
+    Git reads a loose ref before ``packed-refs``, so in a folder the turn can write it
+    could otherwise move a branch that is only packed by making a loose file for it.
+    The loose one exists, so ``_other_refs`` makes it read-only. Written the way git
+    writes refs: under ``<name>.lock``, taken exclusively, then renamed into place.
+    """
+    granted = list(folders)
+    for name, oid in packed.items():
+        path = heads / name
+        if path in keep or not any(path.is_relative_to(folder) for folder in granted):
+            continue
+        if os.path.lexists(path) or not _valid_branch(name):
+            continue
+        lock = path.with_name(f"{path.name}.lock")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except OSError as exc:
+            log.warning("Couldn't write a loose ref for packed branch %s: %s", name, exc)
+            continue
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{oid}\n")
+            # Read again under the lock: git may have changed it since.
+            current = _packed_branches(heads.parent.parent).get(name)
+            if current == oid and not os.path.lexists(path):
+                os.rename(lock, path)
+        except OSError as exc:
+            log.warning("Couldn't write a loose ref for packed branch %s: %s", name, exc)
+        finally:
+            if os.path.lexists(lock):
+                os.unlink(lock)
+
+
+def _other_refs(folders: list[Path], keep: set[Path]) -> list[Path] | None:
+    """Every entry in ``folders`` but the turn's own refs; None past ``_REF_ENTRY_LIMIT``.
+
+    A folder that holds one of ``folders`` deeper down is looked inside instead, so the
+    turn's own folder stays writable and its neighbours don't.
+    """
+    found: list[Path] = []
+    pending = list(folders)
+    seen = 0
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                children = sorted(Path(entry.path) for entry in entries)
+        except OSError:
+            continue
+        seen += len(children)
+        if seen > _REF_ENTRY_LIMIT:
+            return None
+        for child in children:
+            if child in keep or child in folders:
+                continue
+            if any(granted.is_relative_to(child) for granted in folders):
+                pending.append(child)
+            else:
+                found.append(child)
+    return found
 
 
 def git_control_deny_rules(paths: Iterable[Path]) -> list[str]:
-    """Edit rules for ``git_control_paths``: the sandbox covers only the shell."""
+    """Edit rules for ``git_edit_protected_paths``.
+
+    The sandbox's ``denyWrite`` covers only the shell, so the Edit and Write tools need
+    these rules. Claude Code (measured with 2.1.319) also applies every Edit deny rule
+    to the shell, as a read-only mount over the allowWrite ones, so no path here may
+    hold a path the shell must write.
+    """
     return [f"Edit({spec})" for path in paths for spec in _rule_paths(str(path))]
+
+
+# Entries looked at in the shared .git folder before the Edit and Write tools are
+# denied all of it.
+_GIT_EDIT_ENTRY_LIMIT = 2_000
+
+
+def git_edit_protected_paths(access: WorktreeGitAccess) -> list[Path]:
+    """Everything in the shared ``.git`` folder the shell can't write, for Edit rules.
+
+    Claude Code turns an Edit deny rule into a read-only mount for the shell too, so a
+    rule on the whole ``.git`` folder would cover the worktree's own folder and its
+    branch's ref, and every commit would fail with "Read-only file system". The rules
+    name what lies around those instead: each entry of a folder on the way to a writable
+    path but the one leading there (the shared ``objects`` folder among them), git's
+    control files even before they exist, and the refs and admin files the shell can't
+    change either (``access.protected``). Past ``_GIT_EDIT_ENTRY_LIMIT`` entries the answer is the
+    whole folder, so the turn's commits fail with git's own error instead.
+    """
+    common = access.common_dir
+    writable = [path for path in access.writable if path.is_relative_to(common)]
+    found = [*(common / name for name in _GIT_CONTROL_NAMES), *access.protected]
+    pending = [common]
+    seen = 0
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                children = sorted(Path(entry.path) for entry in entries)
+        except OSError:
+            continue
+        seen += len(children)
+        if seen > _GIT_EDIT_ENTRY_LIMIT:
+            log.warning(
+                "%s holds more than %d entries on the way to a turn's own git folders, so "
+                "a sandboxed turn there can't commit.",
+                common,
+                _GIT_EDIT_ENTRY_LIMIT,
+            )
+            return [common]
+        for child in children:
+            if any(child.is_relative_to(path) for path in writable):
+                continue
+            if any(path.is_relative_to(child) for path in writable):
+                pending.append(child)
+            else:
+                found.append(child)
+    return list(dict.fromkeys(found))
 
 
 def repository_git_dir(root: Path) -> Path | None:
@@ -216,7 +623,7 @@ def permission_deny_rules(data_dir: Path, secret_folders: Iterable[str] = ()) ->
     paths = [
         *SECRET_PATHS,
         *secret_folders,
-        *(str(data_dir / name) for name in data_secrets(data_dir)),
+        *(str(data_dir / name) for name in data_credential_names(data_dir)),
     ]
     return [
         f"{tool}({spec})"
@@ -238,6 +645,15 @@ def hidden_deny_rules(folders: Iterable[str]) -> list[str]:
         for spec in _rule_paths(path)
         for tool in ("Read", "Edit", "Grep", "Glob")
     ]
+
+
+def code_deny_rules(folders: Iterable[Path]) -> list[str]:
+    """Edit deny rules (which cover Write too) for Raticode's own code folders.
+
+    The sandbox's ``denyWrite`` covers the shell only; the Edit and Write tools run in
+    Claude Code itself.
+    """
+    return [f"Edit({spec})" for folder in folders for spec in _rule_paths(str(folder))]
 
 
 def credential_deny_rules(data_dir: Path) -> list[str]:
@@ -278,6 +694,7 @@ def sandbox_settings(
     visible: Iterable[Path | None] = (),
     protected: Iterable[Path | None] = (),
     hidden: Iterable[Path] = (),
+    other_data_dirs: Iterable[Path] = (),
 ) -> dict[str, Any]:
     """Claude Code settings that sandbox the shell and deny secrets to every tool.
 
@@ -289,9 +706,15 @@ def sandbox_settings(
     ``--add-dir`` writable to the shell otherwise). ``hidden`` are folders, inside
     the turn's projects or anywhere else, that neither the shell nor any file tool may
     read or change, such as a Second Brain that keeps cloud processing off.
+    ``other_data_dirs`` are data folders hidden like ``data_dir``, such as the one a
+    turn's account or Second Brain library is in when it isn't ``data_dir``.
     """
     root = root.resolve()
     data_dir = data_dir.resolve()
+    data_dirs = [data_dir]
+    for folder in other_data_dirs:
+        if folder.resolve() not in data_dirs:
+            data_dirs.append(folder.resolve())
     private = [str(Path(path).resolve()) for path in hidden]
     secret_folders = secrets_folders()
     writes = [Path(path).resolve() for path in writable if path is not None]
@@ -299,9 +722,14 @@ def sandbox_settings(
     # that holds one the turn must write, like its scratch folder, stays open.
     # A read-only project is denied regardless.
     kept = [Path(path).resolve() for path in protected if path is not None]
+    still_open = [path for path in kept if any(w.is_relative_to(path) for w in writes)]
+    # Raticode's own code in a folder the turn may write (a source checkout as the
+    # project) stays read-only: the hook and the backend run it outside the sandbox.
+    code = trusted_code.protected_code([*([] if read_only else [root]), *writes, *still_open])
     deny_write = [
         *([root] if read_only else []),
-        *(path for path in kept if not any(w.is_relative_to(path) for w in writes)),
+        *(path for path in kept if path not in still_open),
+        *code,
         *(Path(path) for path in private),
     ]
     # Writable folders must be readable too. A folder re-opened for reading is
@@ -311,7 +739,7 @@ def sandbox_settings(
     allow_read = [
         *(path for path in seen if not any(w != path and w.is_relative_to(path) for w in writes)),
         *writes,
-        *([root] if root.is_relative_to(data_dir) else []),
+        *([root] if any(root.is_relative_to(folder) for folder in data_dirs) else []),
     ]
     for folder in map(Path, private):
         # A folder re-opened for reading would show what is inside it again.
@@ -326,7 +754,12 @@ def sandbox_settings(
             "allowUnsandboxedCommands": False,
             "autoAllowBashIfSandboxed": True,
             "filesystem": {
-                "denyRead": [*SECRET_PATHS, *secret_folders, str(data_dir), *private],
+                "denyRead": [
+                    *SECRET_PATHS,
+                    *secret_folders,
+                    *(str(folder) for folder in data_dirs),
+                    *private,
+                ],
                 "allowRead": _unique(allow_read),
                 "allowWrite": _unique(writes),
                 "denyWrite": _unique(deny_write),
@@ -337,7 +770,18 @@ def sandbox_settings(
         },
         # The sandbox doesn't cover the Read and Edit tools.
         "permissions": {
-            "deny": [*permission_deny_rules(data_dir, secret_folders), *hidden_deny_rules(private)]
+            "deny": [
+                *permission_deny_rules(data_dir, secret_folders),
+                *(
+                    rule
+                    for folder in data_dirs[1:]
+                    for path in data_credential_names(folder)
+                    for spec in _rule_paths(str(folder / path))
+                    for rule in (f"Read({spec})", f"Edit({spec})")
+                ),
+                *hidden_deny_rules(private),
+                *code_deny_rules(code),
+            ]
         },
     }
 
@@ -385,6 +829,29 @@ def sandbox_instructions(*, read_only: bool, scratch: Path | None) -> str:
         + caches
         + "If a command fails only because of the sandbox, say so in your result instead of "
         "working around it."
+    )
+
+
+def write_limit_instructions(*, read_only: bool, scratch: Path | None) -> str:
+    """What an unattended turn on a provider without a sandbox should know about its limit.
+
+    See ``credential_mask.WriteLimit``: its whole CLI runs with the disk read-only apart
+    from its own folders.
+    """
+    project = (
+        "The project is read-only to you. "
+        if read_only
+        else "You can change only this task's project and your own scratch and temp folders. "
+    )
+    caches = f"Test and tool caches go to a private scratch folder, {scratch}. " if scratch else ""
+    return (
+        "\nNobody is watching this run, so Raticode runs you with the rest of the disk "
+        "read-only, and Raticode's credential folders are hidden, as are the SSH agent, "
+        "the keyring and the desktop's message bus and display. "
+        + project
+        + caches
+        + "If a command fails only because a folder is read-only, say so in your result "
+        "instead of working around it."
     )
 
 
@@ -518,17 +985,32 @@ def project_instruction_args(root: Path) -> list[str]:
 # Claude Code removes them when the command ends, but not when the turn is
 # stopped mid-command, and they show in the project as untracked files the
 # whole time a long command runs. Measured with Claude Code 2.1.319 on Linux.
-STUB_FOLDERS = ("", ".claude")
+STUB_FOLDERS: tuple[str, ...] = ("", ".claude")
 STUB_MODE = 0o444
+# In a linked worktree the sandbox also protects files in the repository's shared
+# .git folder, the worktree's own admin folder there and its branch's ref folder
+# (WorktreeGitAccess.stub_folders, or a run worktree's for workflow steps), and leaves
+# the same files for the ones that don't exist, such as a missing config.worktree or a
+# branch deleted while the turn runs. Only their top level is looked at.
+GIT_STUB_FOLDERS: tuple[str, ...] = ("",)
 
 _stub_lock = threading.Lock()
-# Sandboxed turns running in each folder, and what was there before the first.
-_stub_turns: dict[Path, tuple[int, frozenset[str]]] = {}
+# Sandboxed turns using each folder, and what was there before the first. A shared
+# .git folder is counted on its own, as turns in other worktrees use it too.
+_stub_turns: dict[tuple[Path, tuple[str, ...]], tuple[int, frozenset[str]]] = {}
 
 
-def _stub_entries(root: Path) -> frozenset[str]:
+@dataclass(frozen=True, slots=True)
+class MountStubs:
+    """The folders one sandboxed turn's mount points are looked for in."""
+
+    root: Path
+    folders: tuple[tuple[Path, tuple[str, ...]], ...]
+
+
+def _stub_entries(root: Path, subfolders: Iterable[str] = STUB_FOLDERS) -> frozenset[str]:
     names: set[str] = set()
-    for folder in STUB_FOLDERS:
+    for folder in subfolders:
         try:
             with os.scandir(root / folder) as entries:
                 names.update(os.path.join(folder, entry.name) for entry in entries)
@@ -537,7 +1019,7 @@ def _stub_entries(root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def _is_mount_stub(path: Path) -> bool:
+def is_mount_stub(path: Path) -> bool:
     try:
         info = path.lstat()
     except OSError:
@@ -547,16 +1029,19 @@ def _is_mount_stub(path: Path) -> bool:
     )
 
 
-def remove_mount_stubs(root: Path, before: frozenset[str]) -> list[str]:
+def remove_mount_stubs(
+    root: Path, before: frozenset[str], subfolders: Iterable[str] = STUB_FOLDERS
+) -> list[str]:
     """Delete the empty read-only files the sandbox left in ``root`` since ``before``.
 
     Only entries that are new, empty, regular and exactly read-only for everyone
-    go, so nothing a person or agent wrote is touched.
+    go, so nothing a person or agent wrote is touched. Git's own lock files are
+    0666 less the umask, so this never takes one of git's either.
     """
     removed: list[str] = []
-    for name in sorted(_stub_entries(root) - before):
+    for name in sorted(_stub_entries(root, subfolders) - before):
         path = root / name
-        if not _is_mount_stub(path):
+        if not is_mount_stub(path):
             continue
         try:
             path.unlink()
@@ -566,29 +1051,104 @@ def remove_mount_stubs(root: Path, before: frozenset[str]) -> list[str]:
     return removed
 
 
-def track_mount_stubs(root: Path) -> Path:
-    """Note what is in ``root`` before a sandboxed turn starts there."""
+def track_mount_stubs(root: Path, git_folders: Iterable[Path] = ()) -> MountStubs:
+    """Note what is in ``root`` and ``git_folders`` before a sandboxed turn starts there."""
     root = root.resolve()
+    folders: list[tuple[Path, tuple[str, ...]]] = [(root, STUB_FOLDERS)]
+    for folder in git_folders:
+        key = (folder.resolve(), GIT_STUB_FOLDERS)
+        if key[0] != root and key not in folders:
+            folders.append(key)
     with _stub_lock:
-        count, before = _stub_turns.get(root, (0, frozenset()))
-        if count == 0:
-            before = _stub_entries(root)
-        _stub_turns[root] = (count + 1, before)
-    return root
+        for key in folders:
+            count, before = _stub_turns.get(key, (0, frozenset()))
+            if count == 0:
+                before = _stub_entries(*key)
+            _stub_turns[key] = (count + 1, before)
+    return MountStubs(root, tuple(folders))
 
 
-def release_mount_stubs(root: Path) -> list[str]:
-    """Clean up after the last sandboxed turn in ``root`` ends.
+def sandboxed_turn_in(folder: Path) -> bool:
+    """Whether a sandboxed turn of this backend started in ``folder`` or inside it."""
+    folder = folder.resolve()
+    with _stub_lock:
+        return any(root.is_relative_to(folder) for root, _ in _stub_turns)
 
-    While another of Raticode's sandboxed turns still runs there its commands
-    may be using the files, so they stay until that turn ends too.
+
+def release_mount_stubs(stubs: MountStubs) -> list[str]:
+    """Clean up each folder after the last sandboxed turn using it ends.
+
+    While another of Raticode's sandboxed turns still uses a folder its commands
+    may be using the files, so they stay until that turn ends too. Names are
+    relative to the turn's folder; ones in a git folder are absolute.
     """
+    removed: list[str] = []
     with _stub_lock:
-        entry = _stub_turns.pop(root, None)
-        if entry is None:
-            return []
-        count, before = entry
-        if count > 1:
-            _stub_turns[root] = (count - 1, before)
-            return []
-        return remove_mount_stubs(root, before)
+        for key in stubs.folders:
+            entry = _stub_turns.pop(key, None)
+            if entry is None:
+                continue
+            count, before = entry
+            if count > 1:
+                _stub_turns[key] = (count - 1, before)
+                continue
+            folder, subfolders = key
+            names = remove_mount_stubs(folder, before, subfolders)
+            removed += names if folder == stubs.root else [str(folder / n) for n in names]
+    return removed
+
+
+# Leftover mount points the startup sweep looks for: in the shared .git folder, in
+# each worktree's admin folder (.git/worktrees/<name>) and in .git/refs/heads.
+# A plain checkout's missing hooks, info and gitdir are covered too (checkout_git_limits).
+_SWEPT_GIT_STUBS = ("config.lock", "config.worktree", "hooks", "info", "gitdir")
+_SWEPT_ADMIN_STUBS = ("commondir", "gitdir", "config.lock", "config.worktree")
+# A sandboxed command still running in another Raticode may be using a newer one.
+STALE_STUB_SECONDS = 3600
+
+
+def sweep_git_mount_stubs(project_roots: Iterable[Path], *, now: float | None = None) -> list[Path]:
+    """Delete mount points a stopped or crashed sandboxed turn left in projects' ``.git``.
+
+    Runs when the backend starts, before any turn can be using them. Only files with
+    the names the sandbox protects, empty, regular, exactly read-only for everyone and
+    older than STALE_STUB_SECONDS go; each one is logged.
+    """
+    now = time.time() if now is None else now
+    repositories: dict[Path, None] = {}
+    for root in project_roots:
+        common = repository_git_dir(root) if root.is_dir() else None
+        if common is not None:
+            repositories[common] = None
+    removed: list[Path] = []
+    for common in repositories:
+        candidates = [common / name for name in _SWEPT_GIT_STUBS]
+        try:
+            with os.scandir(common / "worktrees") as entries:
+                admins = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            admins = []
+        candidates += [admin / name for admin in sorted(admins) for name in _SWEPT_ADMIN_STUBS]
+        # A branch deleted while a turn ran; a real ref file is never empty.
+        try:
+            with os.scandir(common / "refs" / "heads") as entries:
+                candidates += sorted(
+                    Path(e.path) for e in entries if e.is_file(follow_symlinks=False)
+                )
+        except OSError:
+            pass
+        for path in candidates:
+            try:
+                old = now - path.lstat().st_mtime > STALE_STUB_SECONDS
+            except OSError:
+                continue
+            if not (old and is_mount_stub(path)):
+                continue
+            try:
+                path.unlink()
+            except OSError as exc:
+                log.warning("Couldn't remove a sandbox mount point left at %s: %s", path, exc)
+                continue
+            log.info("Removed a sandbox mount point left at %s", path)
+            removed.append(path)
+    return removed

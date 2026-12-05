@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from gofer.core.prompt_envelope import AgentResources
+from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS
 from gofer.subscriptions.acp_transport import RequestHandler
 from gofer.utils.atomic_output import mkdir_without_links
 
@@ -35,12 +36,11 @@ def acp_session_config(
     cwd: Path,
     resources: AgentResources,
     *,
-    trusted_swarm_url: str | None = None,
     second_brain_cli_path: Path | None = None,
     session_dir: Path | None = None,
 ) -> Iterator[AcpSessionConfig]:
     """Caller must close/drain the ACP process before leaving this context."""
-    if provider not in {"antigravity", "grok"}:
+    if provider not in ACP_PERMISSION_MODE_PROVIDERS:
         raise ValueError("Unsupported ACP provider")
     servers: list[dict[str, Any]] = []
     grants: dict[str, set[str]] = {}
@@ -53,11 +53,7 @@ def acp_session_config(
         # Keep aliases independent of names that might contain that separator.
         alias = f"{prefix}-{sha256(server.name.encode()).hexdigest()[:16]}"
         tools = {"*"}
-        if server.name == "swarm":
-            if server.type != "http" or not trusted_swarm_url or server.url != trusted_swarm_url:
-                raise ValueError("Swarm MCP endpoint does not match the trusted running turn")
-            tools = {"swarm_action"}
-        elif server.name == "second_brain":
+        if server.name == "second_brain":
             if (
                 not second_brain_cli_path
                 or server.type != "stdio"

@@ -12,7 +12,6 @@
   ],
   "rem": true,
   "organizations": true,
-  "swarms": false,
   "settings": true,
   "usage": true,
   "digest": "771ef7d7987e6ed0eddd88ccf1767ec9"

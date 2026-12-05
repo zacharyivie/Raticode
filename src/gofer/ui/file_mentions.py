@@ -47,6 +47,26 @@ _MARKDOWN_LINK = re.compile(
 # At most this many linked files show under one message: the phone's limit for a
 # message's files (desktop_control.REM_FILES).
 LINKED_FILES_MAX = 8
+# Picture, video and sound extensions the desktop and the phone show as media
+# (frontend/src/lib/fileKinds.js, FileKinds.kt). Python's type table calls some other
+# files media, such as a .tap test log (image/vnd.tencent.tap); those go as plain files,
+# or the chat draws them as a picture it can't preview.
+MEDIA_EXTENSIONS = frozenset(
+    "png jpg jpeg gif webp bmp avif ico svg heic heif tif tiff"
+    " mp4 m4v mov webm ogv mkv avi 3gp"
+    " mp3 m4a aac wav ogg oga opus flac aif aiff".split()
+)
+
+
+def linked_file_type(name: str) -> str:
+    """A linked file's MIME type; picture, video or sound only for a media extension."""
+    guessed = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    if (
+        guessed.split("/", 1)[0] in {"image", "video", "audio"}
+        and Path(name).suffix.lower().lstrip(".") not in MEDIA_EXTENSIONS
+    ):
+        return "application/octet-stream"
+    return guessed
 
 
 def file_mentions(text: str) -> list[dict[str, str]]:
@@ -400,7 +420,7 @@ def _linked(text: str, data_dir: str, _period: int) -> tuple[tuple[tuple[str, An
                     ("path", path),
                     ("href", href),
                     ("size", info.st_size),
-                    ("type", mimetypes.guess_type(name)[0] or "application/octet-stream"),
+                    ("type", linked_file_type(name)),
                 )
             )
             break

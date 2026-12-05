@@ -306,7 +306,7 @@ test("the bar is the first thing in the main content, so every area has it", () 
   assert.ok(section > 0);
   const bar = app.indexOf("<BrowserMediaBar viewedTabs={[...viewedCodePaths, ...viewedBrowserMedia(viewedBrowserPaths, browserTabs)]} />", section);
   assert.ok(bar > section);
-  const areas = ["<OrganizationHome", "<SecondBrainWorkspace", "<RemSlot", "<SwarmWorkspace", "<CodeWorkspace"].map((name) => app.indexOf(name, section));
+  const areas = ["<SecondBrainWorkspace", "<RemSlot", "<CodeWorkspace"].map((name) => app.indexOf(name, section));
   for (const area of areas) assert.ok(area > bar, "an area renders above the bar");
   assert.equal(app.indexOf("<BrowserMediaBar", bar + 1), -1);
   // It's told which file and web tabs are on screen, so it skips the tab that plays,

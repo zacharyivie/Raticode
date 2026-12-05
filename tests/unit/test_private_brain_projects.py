@@ -1,7 +1,8 @@
 """A brain with Allow cloud processing off never reaches a cloud provider through a project.
 
 A project that is or sits inside such a brain is refused. A project that holds one runs
-only in Claude Code's sandbox, which hides the brain from the shell and every file tool.
+only where Raticode can hide the brain: Claude Code's sandbox, and on Linux with
+bubblewrap Codex's permission profile or the mask every other CLI starts in.
 """
 
 from __future__ import annotations
@@ -74,7 +75,7 @@ def rem_config(*roots: Path, memory: Path | None = None) -> dict[str, Any]:
 def authorizing_server(data_dir: Path) -> Any:
     server = harness._fake_server(data_dir)
     # Path grants are another check; these tests only look at brains.
-    setattr(server, "_authorize_swarm_workspace", lambda *_args: None)
+    setattr(server, "_authorize_workspace", lambda *_args: None)
     return server
 
 
@@ -135,7 +136,7 @@ class _Store:
 
 
 def test_one_project_turned_private_leaves_rems_context_with_the_other(
-    library, data_dir, tmp_path
+    library, data_dir, tmp_path, monkeypatch
 ) -> None:
     journal = tmp_path / "Journal"
     brain = register(library, journal, cloud=True)
@@ -145,18 +146,27 @@ def test_one_project_turned_private_leaves_rems_context_with_the_other(
     # The saved config still lists the brain: the window only posts its context again
     # when the open projects change.
     setattr(server, "rem_home", SimpleNamespace(store=_Store(rem_config(app, journal))))
-    setattr(
-        server,
-        "organizations",
-        SimpleNamespace(store=SimpleNamespace(summaries=lambda: [])),
-    )
-    setattr(server, "swarms", SimpleNamespace(list=lambda root: [{"projectRoot": root}]))
+    from gofer.ui import server as server_module
+
+    # The projects whose workflows Rem's context lists.
+    listed: list[set[str]] = []
+
+    def workflows(_payloads: Any, roots: set[str]) -> list[Any]:
+        listed.append(set(roots))
+        return []
+
+    monkeypatch.setattr(server_module, "workflow_listing", workflows)
+    monkeypatch.setattr(server_module, "list_workflow_payloads", lambda _d: {"workflows": []})
+    monkeypatch.setattr(server.chat_jobs, "active_snapshot", lambda: [])
+
+    def seen() -> set[str]:
+        server._rem_home_context()
+        return listed[-1]
+
     try:
-        seen = {s["projectRoot"] for s in server._rem_home_context()["swarms"]}
-        assert seen == {str(app), str(journal)}
+        assert seen() == {str(app), str(journal)}
         set_cloud(library, brain, False)
-        seen = {s["projectRoot"] for s in server._rem_home_context()["swarms"]}
-        assert seen == {str(app)}
+        assert seen() == {str(app)}
         # Rem's chat and reviews of tasks elsewhere keep running; a task in it stops.
         server._authorize_rem_home(rem_config(app, journal), {})
         server._authorize_rem_home(
@@ -337,7 +347,7 @@ async def test_a_project_holding_a_private_brain_hides_it_from_the_sandboxed_tur
     assert hidden in settings["sandbox"]["filesystem"]["denyWrite"]
     for tool in ("Read", "Edit", "Grep", "Glob"):
         assert f"{tool}(/{hidden}/**)" in settings["permissions"]["deny"]
-    # A turn that can't be sandboxed has no way to hide it.
+    # Without the mask (off in these tests) an unsandboxed turn has no way to hide it.
     with pytest.raises(ChatProviderError, match="journal.*Allow cloud processing.*localhost"):
         await _turn(monkeypatch, tmp_path, project, sandboxed=False)
 
@@ -494,3 +504,328 @@ def test_a_one_shot_chat_request_refuses_a_project_holding_a_private_brain(
     assert result.status == 400, result.text()
     assert "journal" in result.text() and "Allow cloud processing" in result.text()
     assert started == []
+
+
+# --- Codex's profile and the bubblewrap mask hide private brains too ---------------------
+
+
+@pytest.fixture
+def masking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex's permission profile and the bubblewrap mask on, as on Linux with bwrap."""
+    from gofer.core import codex_sandbox, credential_mask
+
+    monkeypatch.setattr(codex_sandbox, "ENABLED", True)
+    monkeypatch.setattr(credential_mask, "ENABLED", True)
+    monkeypatch.setattr(credential_mask.sys, "platform", "linux")
+    monkeypatch.setattr(credential_mask.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+
+def private_brains(
+    library: BrainLibrary, data_dir: Path, tmp_path: Path
+) -> tuple[Path, list[Path], list[Path]]:
+    """A project holding a private brain, another beside it, and two brains that stay.
+
+    Returns the project, the private brains and the brains a turn may read: the approved
+    Settings > Memory folder and one allowing cloud processing.
+    """
+    project = tmp_path / "project"
+    inside = project / "journal"
+    beside = tmp_path / "Notes" / "Private"
+    memory = tmp_path / "Memory"
+    shared = tmp_path / "Shared"
+    for root, cloud in ((inside, False), (beside, False), (memory, False), (shared, True)):
+        register(library, root, cloud=cloud)
+    store = sqlite3.connect(data_dir / "rem-home.sqlite3")
+    store.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, body TEXT NOT NULL)")
+    store.execute(
+        "INSERT INTO settings VALUES('config', ?)",
+        (json.dumps({"brain": {"enabled": True, "root": str(memory)}}),),
+    )
+    store.commit()
+    store.close()
+    return project, [inside.resolve(), beside.resolve()], [memory.resolve(), shared.resolve()]
+
+
+def mask_mounts(command: list[str]) -> list[str]:
+    from gofer.core import credential_mask
+
+    assert credential_mask.is_masked(command), command
+    return command[: command.index("--")]
+
+
+def assert_mask_covers(command: list[str], hidden: list[Path], kept: list[Path]) -> None:
+    mounts = mask_mounts(command)
+    for folder in hidden:
+        index = mounts.index(str(folder))
+        assert mounts[index - 1] == "--tmpfs" and mounts[index + 1] == "--remount-ro"
+    for folder in kept:
+        assert str(folder) not in mounts
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Raticode hides brains this way on Linux")
+async def test_a_guarded_codex_turn_denies_every_private_brain(
+    monkeypatch, masking, library, data_dir, tmp_path
+) -> None:
+    from tests.unit.test_agent_credentials import codex_access, codex_chat_command, codex_profile
+
+    project, hidden, kept = private_brains(library, data_dir, tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    # Up to dev 2a8ca4de a turn in an unrelated project left a private brain elsewhere,
+    # like ~/Notes/Private, readable to its commands, and a turn in a project holding
+    # one was refused.
+    for work, private in ((app, hidden[1:]), (project, hidden)):
+        command = await codex_chat_command(
+            monkeypatch,
+            tmp_path,
+            data_dir,
+            permission_mode="workspace-write",
+            working_dir=work,
+            workflow={"projectRoot": str(work)},
+        )
+        cwd, rules, _network = codex_profile(command)
+        for folder in private:
+            assert rules.get(str(folder)) == "deny", rules
+            assert codex_access(cwd, rules, folder / "secret.md") == "deny"
+        for folder in kept:
+            assert str(folder) not in rules
+        # Codex's profile hides them itself: no bubblewrap layer around it.
+        assert "--tmpfs" not in command
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Raticode hides brains this way on Linux")
+def test_a_codex_agent_step_denies_every_private_brain(
+    masking, library, data_dir, tmp_path
+) -> None:
+    from gofer.core.provider_profiles import ResolvedProviderSettings
+    from gofer.rattish.agent_sandbox import SandboxError, prepare_step
+    from gofer.subscriptions.codex import CodexSubscription
+    from tests.unit.test_agent_credentials import codex_access, codex_profile
+
+    # The test's home folder (tests/conftest.py), so this is ~/Notes/Private.
+    notes = Path.home() / "Notes"
+    beside = notes / "Private"
+    register(library, beside, cloud=False)
+    shared = tmp_path / "Shared"
+    register(library, shared, cloud=True)
+    project = tmp_path / "project"
+    inside = project / "journal"
+    register(library, inside, cloud=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    kwargs: dict[str, Any] = {
+        "data_dir": data_dir,
+        "run_id": "run-1",
+        "triggered": False,
+        "platform": "linux",
+    }
+
+    def step_command(working_dir: Path, extra_paths: list[Path]) -> list[str]:
+        prepared = prepare_step(
+            "codex",
+            {},
+            ResolvedProviderSettings(subscription="codex"),
+            working_dir=working_dir,
+            extra_paths=extra_paths,
+            **kwargs,
+        )
+        assert prepared.sandboxed
+        return CodexSubscription()._build_command("prompt", [], [], extra_paths, prepared.settings)
+
+    # Up to dev ba2f6add a Codex step's commands could read ~/Notes/Private and a
+    # private brain inside its own project.
+    for working_dir in (work, project):
+        cwd, rules, _network = codex_profile(step_command(working_dir, []))
+        for folder in (beside, inside):
+            assert rules.get(str(folder.resolve())) == "deny", rules
+            assert codex_access(cwd, rules, folder.resolve() / "secret.md") == "deny"
+        assert str(shared.resolve()) not in rules
+    # The prepared step carries the folders it hides, as a Claude Code step's does.
+    prepared = prepare_step(
+        "codex",
+        {},
+        ResolvedProviderSettings(subscription="codex"),
+        working_dir=work,
+        extra_paths=[],
+        **kwargs,
+    )
+    assert set(prepared.hidden) == {inside.resolve(), beside.resolve()}
+    # An extra-paths folder holding one stays writable; the brain in it stays denied.
+    cwd, rules, _network = codex_profile(step_command(work, [notes]))
+    assert codex_access(cwd, rules, notes.resolve() / "todo.md") == "write"
+    assert codex_access(cwd, rules, beside.resolve() / "secret.md") == "deny"
+    # A step whose working-dir or extra-paths entry is or sits inside one is refused.
+    drafts = beside / "drafts"
+    drafts.mkdir()
+    for working_dir, extra_paths in ((beside, []), (drafts, []), (work, [drafts])):
+        with pytest.raises(SandboxError) as refused:
+            step_command(working_dir, extra_paths)
+        assert refused.value.code == "RATTISH_SANDBOX_PRIVATE_BRAIN"
+        assert "Private" in refused.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["claude_code", "codex", "opencode"])
+async def test_masked_turns_cover_every_private_brain(
+    monkeypatch, masking, library, data_dir, tmp_path, provider
+) -> None:
+    """A watched Claude Code turn, Codex with full access and OpenCode start in the mask."""
+    from gofer.subscriptions import cli_providers
+
+    project, hidden, kept = private_brains(library, data_dir, tmp_path)
+    seen: list[list[str]] = []
+    # Claude Code names its session "session_id", OpenCode "sessionID".
+    answer = json.dumps(
+        {"type": "result", "session_id": "s-1", "sessionID": "s-1", "result": "done"}
+    )
+
+    async def fake_stream_subprocess(command: list[str], **_kwargs: Any):
+        seen.append(command)
+        yield {"type": "chunk", "stream": "stdout", "text": answer + "\n", "returncode": None}
+        yield {"type": "exit", "stream": None, "text": "", "returncode": 0}
+
+    async def no_compaction(**options: Any) -> tuple[Any, bool]:
+        return options["messages"], False
+
+    monkeypatch.setattr(chat, "_compact_chat_messages_if_needed", no_compaction)
+    monkeypatch.setattr(chat, "resolve_provider_executable", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(chat, "stream_subprocess", fake_stream_subprocess)
+    monkeypatch.setattr(cli_providers, "stream_subprocess", fake_stream_subprocess)
+    permission = {
+        "claude_code": "dontAsk",
+        "codex": "danger-full-access",
+        "opencode": None,
+    }[provider]
+    events = [
+        event
+        async for event in stream_workflow_chat(
+            provider=provider,
+            model="cli-default",
+            messages=[{"role": "user", "body": "tidy the notes"}],
+            workflow={"projectRoot": str(project), "chatThreadId": f"thread-{next(_threads)}"},
+            working_dir=project,
+            data_dir=data_dir,
+            permission_mode=permission,
+        )
+    ]
+    assert events[-1]["type"] == "final", events[-1]
+    assert len(seen) == 1
+    assert_mask_covers(seen[0], hidden, kept)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Raticode hides brains this way on Linux")
+async def test_a_codex_agent_step_on_older_sandbox_settings_starts_with_its_brains_covered(
+    monkeypatch, masking, library, data_dir, tmp_path
+) -> None:
+    from gofer.core.provider_profiles import ResolvedProviderSettings
+    from gofer.rattish.agent_sandbox import prepare_step
+    from gofer.subscriptions import base
+    from gofer.subscriptions.codex import CodexSubscription
+
+    beside = Path.home() / "Notes" / "Private"
+    register(library, beside, cloud=False)
+    # A config that sets sandbox_mode makes Codex ignore Raticode's permission profile.
+    config = Path.home() / ".codex" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('sandbox_mode = "workspace-write"\n', encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    prepared = prepare_step(
+        "codex",
+        {},
+        ResolvedProviderSettings(subscription="codex"),
+        working_dir=work,
+        extra_paths=[],
+        data_dir=data_dir,
+        run_id="run-1",
+        triggered=False,
+        platform="linux",
+    )
+    seen: list[list[str]] = []
+
+    async def fake_stream_subprocess(command: list[str], **_kwargs: Any):
+        seen.append(command)
+        yield {"type": "exit", "stream": None, "text": "", "returncode": 0}
+
+    monkeypatch.setattr(base, "stream_subprocess", fake_stream_subprocess)
+    await CodexSubscription().execute(
+        "prompt", work, [], [], {}, provider_settings=prepared.settings
+    )
+    assert len(seen) == 1
+    assert_mask_covers(seen[0], [beside.resolve()], [])
+
+
+@pytest.mark.asyncio
+async def test_antigravity_and_grok_start_with_private_brains_covered(
+    monkeypatch, masking, tmp_path
+) -> None:
+    from gofer.subscriptions import acp_transport, antigravity
+
+    brain = tmp_path / "Notes" / "Private"
+    brain.mkdir(parents=True)
+    seen: list[list[str]] = []
+
+    async def fake_stream_subprocess(command: list[str], **_kwargs: Any):
+        seen.append(command)
+        yield {"type": "exit", "stream": None, "text": "", "returncode": 0}
+
+    monkeypatch.setattr(antigravity, "stream_subprocess", fake_stream_subprocess)
+    async for _ in antigravity.stream_antigravity(
+        "hi",
+        cwd=tmp_path,
+        executable="/usr/bin/agy",
+        permission_mode="cli-managed",
+        hidden=[brain],
+    ):
+        pass
+
+    async def refuse(*args: str, **_kwargs: Any) -> None:
+        seen.append(list(args))
+        raise OSError("not started in tests")
+
+    # Grok, Raticode's ACP provider, starts through the ACP transport.
+    monkeypatch.setattr(acp_transport.asyncio, "create_subprocess_exec", refuse)
+    with pytest.raises(OSError):
+        async with acp_transport.open_acp_transport(
+            ["/usr/bin/grok", "agent", "stdio"], cwd=tmp_path, hidden=[brain]
+        ):
+            pass
+    assert len(seen) == 2
+    for command in seen:
+        start = next(i for i, arg in enumerate(command) if arg == "--die-with-parent") - 1
+        assert_mask_covers(command[start:], [brain], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unavailable", "reason"),
+    [({"which": None}, "bubblewrap"), ({"platform": "darwin"}, "only on Linux")],
+    ids=["no-bubblewrap", "macos"],
+)
+async def test_a_turn_that_cant_be_masked_is_still_refused(
+    monkeypatch, masking, library, data_dir, tmp_path, unavailable, reason
+) -> None:
+    from gofer.core import credential_mask
+    from tests.unit.test_agent_credentials import codex_chat_command
+
+    project, _hidden, _kept = private_brains(library, data_dir, tmp_path)
+    if "which" in unavailable:
+        monkeypatch.setattr(
+            credential_mask, "unavailable_reason", lambda: "bubblewrap (bwrap) isn't installed"
+        )
+    else:
+        monkeypatch.setattr(credential_mask.sys, "platform", unavailable["platform"])
+    with pytest.raises(ChatProviderError) as refused:
+        await codex_chat_command(
+            monkeypatch,
+            tmp_path,
+            data_dir,
+            permission_mode="workspace-write",
+            working_dir=project,
+            workflow={"projectRoot": str(project)},
+        )
+    message = str(refused.value)
+    assert "journal" in message and reason in message
+    assert "Allow cloud processing" in message and "localhost" in message

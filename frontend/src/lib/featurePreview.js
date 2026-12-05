@@ -11,7 +11,7 @@ export const FEATURE_PREVIEWS = Object.freeze([
     description: plugin.description,
     badge: plugin.badge ?? null,
     plugin: plugin.id,
-    backend: plugin.id === "organizations",
+    backend: false,
   })),
   {
     id: "device-network",

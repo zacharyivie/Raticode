@@ -9,6 +9,7 @@ pageClass: docs-layout
 The rat-face **Rem** entry at the top of the sidebar opens Rem's home. It holds one ongoing conversation with Rem and the list of work Rem is responsible for. There is no thread picker.
 
 - Rem answers simple questions itself.
+- With [several Rems](./rems.md), each added Rem answers in the same conversation, and Rem hands it the requests that belong to it.
 - For research, a code change or an errand, it starts a linked **worker thread**.
 - Your own threads live in the [Rem pane](./chat.md).
 
@@ -16,11 +17,57 @@ The rat-face **Rem** entry at the top of the sidebar opens Rem's home. It holds 
 
 ## Talk to Rem
 
-Enter sends; Shift+Enter adds a line. While Rem replies, the header says what it's doing. With Claude Code as the chat provider, the reply appears as it's written.
+Enter sends; Shift+Enter adds a line. While Rem replies, the progress line at the end of the chat says what it's doing. With Claude Code as the chat provider, the reply appears as it's written.
+
+### Who is working
+
+The top of Rem's chat shows every Rem's picture with its name, then **+**, which adds a Rem in **Settings › Rem › Rems**. There are no status words.
+
+- While a Rem works on something, its picture pulses in that Rem's own colour: indigo for Rem, teal for a teal Rem, and so on. A number over the picture, white on a dark veil so it reads over any colour, says how many things it's working on: its own tasks running now or queued to start.
+- A Rem that is replying in the chat pulses too, without a number.
+- An idle Rem's picture is still and has no number.
+- With reduced motion turned on in your system, the ring stays still instead of pulsing.
+- Screen readers hear the count in words, such as "Cody, working on 2 things".
+- With [several Rems](./rems.md#see-what-one-rem-is-doing), clicking a picture shows only that Rem's messages.
+
+*Changed in 0.7.0.* Up to 0.6.2, the header showed Rem's rat face, with a green ring while it worked, and a status line such as "Working on 2 things" or "1 thing needs you". The side pane's heading showed the same line under Rem's name; now it shows the name only. What needs you still shows in the side pane's **Needs you** group and as the badge on Rem's sidebar button.
 
 Unsent text in Rem's composer is kept on this computer until you send or clear it, so it's still there after a restart, an update or a reload. Attachments, screenshots and the message you're replying to aren't kept.
 
-Rem's chat provider, model and effort are set in **Settings > Rem**: **Rem chat provider**, or the **Default provider** when it has none of its own. A model left on **Automatic** there uses that app's **Default model** from **Settings > Providers**, and the app's **Default effort** applies until you pick an effort. A model or effort Settings > Rem names wins. See [Which default wins](./providers.md#which-default-wins).
+### Replies
+
+**Reply** under any message, yours or Rem's, links your next message to it. Replies gather under the message they reply to, the way posts and replies work in a Teams channel. *New in Raticode 0.7.0 and Raticode Mobile 0.39.0.*
+
+- **One message, its replies folded under it.** The message you replied to, or that Rem answered, stays in the chat with **1 reply** or **3 replies** under it. Click it to open every reply below the message, in order; **Hide replies** folds them again. Replies start folded.
+- **What's in the replies, at a glance.** Above that button, the message lists every other task its replies started or updated, each with where it stands now, such as **Working** or **Done**, and the files those messages link or attach, each file once however often it was linked. Click a task to open it. When the message is itself a task's card, the card shows that task as it is now.
+- **Your reply and Rem's answer stay together.** A reply to a reply joins the same group. Rem's answer to your reply goes in the group too, with any tasks it starts and files it sends, whichever Rem answers. When you send a reply, its group opens so you see it.
+- **Answered messages move down.** A message with replies sits where its newest reply is, so one that gets a new reply or task update moves to the end of the chat, with its replies.
+- **Quotes only inside replies.** A reply shows the message it answers above it, with who wrote it and its first words, only once its group is open. Click that quote to jump to the whole message: it scrolls into view and is marked for a moment, and earlier chat loads first when it's further back. Messages in the chat itself show no quote. A reply to a message that's no longer in the chat stays where it was, on its own.
+- **Every prompt Rem answers becomes a conversation thread.** Rem's answer to a message you send goes in that message's replies, whichever Rem answers, with any tasks it starts and files it sends. Your message then shows those tasks and files on the outside, with **1 reply** under it. A message you sent from this window opens its replies when the first answer arrives, so you see it. *Changed in 0.7.0.* Up to 0.6.2, Rem's answers stayed in the chat itself.
+- **A task keeps one conversation thread.** Every message about a task goes in the thread the task already has: its **Started** card, a *Scheduled* card, *I'm checking the saved thread and results so I can pick up where it stopped.* after a restart, its updates, and *Started again with new instructions.*, *Checking the work again.* or *Resumed.* when a later message of yours starts it again. Starting an old task from a new message is fine: Rem's answer stays in your new message's thread, and the task's own thread gets the new message, shows as unread, moves to the top of **Conversations** and shows its spinner while the task runs. A new task's thread is the message you asked in. Raticode decides this, not Rem's model. *New in 0.7.0.*
+- **Rem starts threads only for its own new work.** The only Rem messages that start a conversation thread of their own are the cards of new tasks [self-work](#work-rem-starts-on-its-own) starts, or other work with no message behind it, such as a task started from the board; later messages about that task go in its replies.
+- **Several tasks, one message each.** When Rem starts or schedules several tasks at once, its answer is a message of its own and each task follows in its own message with its card, such as *Started Fix the login.*, all in your message's replies. A reply to one of them is about that task alone. A single task's card carries Rem's answer.
+
+When a task finishes, Rem's update is a reply to the message that started it: the card Rem posted when the task started, for work you asked for and for [work Rem starts on its own](#work-rem-starts-on-its-own). It goes in the task's conversation thread, with that card, and the thread moves down to where the update is and shows the task as it is now. Open its replies and click the update's quote to read that start message, so you can tell which update belongs to which request. The link is made by Raticode, not by Rem's model, and it shows on a paired phone too. *New in 0.7.0.*
+
+The other way works too: once the task has finished and its update is in the chat, the start card ends with **Go to result**. Click it, or Tab to it and press Enter, to jump to that update; its replies open, and it scrolls into view and is marked for a moment, like a quote's message. The button isn't there while the task is still running, including while it fixes what its review found. When one run posted more than one update, such as a run that needed you and then finished, it goes to the newest. The jump doesn't animate, and with reduced motion turned on in your system the mark stays still for a moment instead of fading. A paired phone shows **Go to result** at the bottom of the card too, under **Open work thread**; tapping it scrolls the chat to the update. On the phone it needs a computer with Raticode 0.7.0 or later and Raticode Mobile 0.39.0 or later. *New in 0.7.0.*
+
+### Conversation threads
+
+While the Rem plugin fills the main area, the side pane on the right lists **Conversations**: each message in Rem's chat that has replies, or a new task's card that starts one, a conversation thread, in place of Rem threads. *New in 0.7.0.*
+
+- **Every thread a task card starts is listed, even before anyone replies.** A new task's card that [self-work](#work-rem-starts-on-its-own) posts, such as *Started … while you were away*, shows at once with **0 replies**, its spinner while the task runs, and its Rem's name and picture. It pins, renames and marks read like any other thread. *New in 0.7.0.*
+- **Who took part, at a glance.** Under each thread's name, the pictures of every Rem that wrote in it overlap left to right; past three, the last place shows **+N** for the rest, and hovering names them all. A pill names who started the thread, the author of its first message: **You**, or that Rem's name. Then comes the number of replies, and the thread's time sits at the right of its name. *New in 0.7.0.*
+- **The same colours as the rest of the Rem plugin**, in light and dark mode, with roomier rows, a soft tint on the row you hover, and the thread you opened last marked in the list. **Back** returns the keyboard focus to that thread. *New in 0.7.0.*
+
+- **Newest activity first.** A thread moves to the top whenever it gets a new message, from you, Rem or a task.
+- **Pinned, Unread and Read**, as Rem threads are grouped. A thread is unread when a message other than yours arrived since you last opened it; **Mark all read** clears the group. Threads that were already there when this list arrived start read.
+- **A spinner** shows beside a thread while any of its tasks is queued or running; otherwise a blue dot marks new activity.
+- **Pin, rename and mark read or unread** from a thread's **⋮** menu. Renaming takes effect at once; an empty name goes back to the first words of the thread's first message. Your pins, names and read marks are kept on this computer and show on a paired phone too.
+- **Read only.** Click a thread to read its first message and every reply in the pane; Rem's chat jumps to it too. There is no message box in the pane. **Reply** under any message there, or **Reply** at the end of the thread for its first message, puts that message's quote in Rem's message box in the main area and the cursor after it, so you type your reply there.
+- **Rem threads are one click away.** The list button at the top of the pane shows Rem threads; opening a work thread from a task card does too. The **Show conversations** button at the top of Rem threads, or opening the Rem plugin again, brings the conversations back. The `Raticode rem conversation-thread` command pins, renames and marks threads from the [CLI](../reference/cli-rem.md#rem-s-chat).
+
+Rem's chat provider, model and effort are set in **Settings > Rem > Models and accounts**: **Rem chat provider**, or the **Default provider** when it has none of its own. A model left on **Automatic** there uses that app's **Default model** from **Settings > Providers**, and the app's **Default effort** applies until you pick an effort. A model or effort Settings > Rem names wins. See [Which default wins](./providers.md#which-default-wins).
 
 When that app can't run on this computer, Rem's welcome screen says so in place of its suggestions, by name: *Rem's app, Codex, isn't installed on this computer. Choose another in Settings › Rem.* An app that is turned off in Settings > Providers gets the same line, and one that needs sign-in says *needs you to sign in* and points to Settings > Providers. **Open Settings › Rem** goes straight to the provider setting Rem uses. In Settings > Rem, the saved app stays chosen with a label such as **Codex (not installed)** or **Codex (turned off)** and a warning under the list, instead of showing another app in its place.
 
@@ -42,7 +89,7 @@ A task update's message is a few sentences, at most 700 characters, and a chat r
 
 *New in Raticode 0.6.0.*
 
-Rem answers factual questions about your own work in the chat, without starting a worker thread. While it writes the reply it can ask Raticode to look something up, and the header says what it is reading, such as "Checking the project's Git status".
+Rem answers factual questions about your own work in the chat, without starting a worker thread. While it writes the reply it can ask Raticode to look something up, and the progress line says what it is reading, such as "Checking the project's Git status".
 
 | You ask | Rem looks up |
 | --- | --- |
@@ -64,28 +111,39 @@ Rem answers factual questions about your own work in the chat, without starting 
 
 To keep replies quick, the chat doesn't send Rem every task it ever ran:
 
-- Tasks still in play are listed in full: running, queued, scheduled, repeating, paused, waiting for another task, and ones that need you, including failures you haven't dismissed. Only the first 800 or so characters of each request are shown. Rem is told to read the whole request before it changes one.
-- Finished one-time tasks, including failures you dismissed, appear in one line each, and only those that finished in the last 24 hours, at most the 30 newest. Rem is told how many more there are.
+- Tasks still in play are listed in full: running, queued, scheduled, repeating, paused, waiting for another task, and ones that need you, including failures you haven't dismissed. Only the first 800 or so characters of each request are shown, and the first 300 or so of the worker's latest result. A running task's checks are counted rather than listed. Rem is told to read the whole task before it changes one.
+- Finished one-time tasks, including failures you dismissed, appear in one line each, and only those that finished in the last 24 hours, at most the 30 newest. The 10 newest come with their summary, the others with their title only. Rem is told how many more there are.
 - For an older task, Rem searches finished tasks by words from their title and summary, then reads the one it needs. Follow-ups and retries still work on a task the chat no longer lists.
 
-New in 0.6.0. In 0.6.0, Rem sees every task until cleanup removes it, 30 days after it finished.
+New in 0.6.0. In 0.6.0, Rem sees every task until cleanup removes it, 30 days after it finished. *Changed in 0.7.0.* Up to 0.6.2, Rem sees all 30 newest finished tasks with their summary, every running task's checks and 1,000 characters of each result.
 
 #### Which threads Rem's chat sees
 
 Rem's chat doesn't send Rem every thread either:
 
-- Of your own threads, global ones and those in the open projects, Rem sees the 25 you updated most recently, and how many there are in all.
+- Of your own threads, global ones and those in the open projects, Rem sees the 10 you updated most recently, and how many there are in all.
 - Of the task threads linked from its chat, Rem sees the 15 that best match your message, and how many there are in all.
+- Rem reads what a task thread says only when the thread bears on your message: the thread of the message you replied to, a thread your message was queued after, or one whose title or request has a word from your message that few other messages or threads use. It reads at most two that way, the last 6,000 or so characters of each, without its own instructions to the worker, which the task already holds. Any other thread, or the rest of one, it reads when it asks to.
 - For any other thread, Rem searches all of them by words from the title or project folder. Reading a task thread Rem already knows still works whether or not it's listed.
 - The same limits apply when Rem answers a worker's question or decides how a conversation task went.
 
-New in 0.6.0. In 0.6.0, every reply carries all of those threads and up to 60 task threads.
+New in 0.6.0. In 0.6.0, every reply carries all of those threads and up to 60 task threads. *Changed in 0.7.0.* Up to 0.6.2, Rem sees 25 of your threads and reads up to three task threads of 12,000 characters on almost every reply.
+
+#### What Rem's chat sees of earlier messages
+
+Rem sees the last 60 messages of the chat. Your messages and Rem's replies are whole. Rem's own notices, such as task updates, Started cards and self-work reports, show only their first 240 or so characters, and a task card shows only which task it is and where it stands; the task list has the rest. When Rem needs a whole notice it reads it again by itself.
+
+Inside a reply's request, Rem names tasks, runs, threads, tickets and memories by short handles such as `T7`, and Raticode turns them back into the real IDs before it acts. You never see the handles.
+
+*Changed in 0.7.0.* Up to 0.6.2, every notice came whole, with the task's title, tickets and thread, and every ID in full.
 
 ### If a reply fails
 
 If Rem can't finish a reply, for example because its provider kept failing, it changes nothing and says so. Your message stays in the chat. When it was text you typed, here or on the phone, it also appears under the error as a suggestion: tap it to put it back in the message box, then send. A message with attachments has to be sent again with them.
 
-Before showing an error, Rem tries a failed provider call once more on its own, a couple of seconds later. Problems that trying again can't fix are shown at once: being signed out, a billing or usage limit, or an unknown model. The error names the provider and gives its reason in plain words, such as "Claude Code stopped with this error: …", and adds "Trying again once didn't help." when it did retry. A provider that's temporarily overloaded or unreachable is retried a few more times, as before.
+Before showing an error, Rem tries a failed provider call once more on its own, a couple of seconds later. Problems that trying again can't fix are shown at once: being signed out, a billing or usage limit, or an unknown model. The error names the provider and gives its reason in plain words, such as "Claude Code stopped with this error: …", and adds "Trying again once didn't help." (or "twice") when it did retry. A provider that's temporarily overloaded or unreachable is retried a few more times, as before.
+
+When the provider doesn't answer a chat reply within its 3 minutes, Rem waits a few seconds and asks again, up to 2 more times, before it shows the error. While it waits, the chat says so where Rem's progress line usually is, on the desktop and on a paired phone, for example *Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)…*. A temporary provider problem shows a similar line, *Rem hit a temporary problem with Claude Code. Retrying (attempt 2 of 3)…*, and any other retried failure says *Rem got an error from Claude Code*. The line is never a message of its own: it goes back to Rem's usual progress line as soon as the provider starts answering, and it's gone when the reply or the error arrives. Text from the failed attempt is cleared, so you don't see half a reply. Stopping Rem's reply, for example with **Clear history and tasks** or by quitting Raticode, never brings another try. Task updates and Rem's answers to workers keep the single quiet retry. *New in 0.7.0.*
 
 When Rem has already used its reads and still wants more, it's asked once more to answer from what it has, instead of failing.
 
@@ -93,13 +151,42 @@ When a task change in Rem's answer can't be applied, for example because it name
 
 Rem's model answers in a set format that also says what to start or change. When an answer comes back in another form, Rem asks once more and shows the model what it wrote. If the second answer still isn't in that format, the chat shows it as Rem's reply and ends it with "I didn't start or change anything with this reply." Only an answer that came back empty, or stopped before it said anything, still ends in an error that says which of the two happened. Changed in 0.6.2: Raticode 0.6.1 shows "I couldn't read my own reply to that request" for every answer in another form, and asks again without showing the model what it wrote.
 
-While Rem replies, the chat and the phone show what it's doing: "Reading your message" while it gathers the request's context, then "Thinking about your message" while its model works on the answer, until the reply starts to appear (changed in 0.6.2: Raticode 0.6.1 shows "Reading your message" for both). With many tasks and a long chat, each of those steps can take up to half a minute.
+### How Rem reads your messages
+
+Rem doesn't answer each message the moment it arrives. It waits until you've finished, then reads everything you sent together, the way a person would. *New in Raticode 0.7.0 and Raticode Mobile 0.39.0.*
+
+- **Rem waits 10 seconds after your last message.** Each new message starts the 10 seconds again. While Rem waits, the chat and the phone say how long is left where Rem's progress line usually is, such as *Waiting for more messages · reading in 7 s*.
+- **Read now skips the wait.** **Read now** beside that line has Rem read every unread message at once, still together, instead of when the seconds run out. The press shows at once: the line changes to *Reading your messages…* and your messages get their double check while the computer catches up. If the computer can't read them, the waiting line comes back with the reason. It's on the desktop, in the phone's chat and in its voice panel, and `Raticode rem read-now` does the same from a script. While Rem is replying it changes nothing for Rem: Rem reads those messages next anyway. A message for another of your [Rems](./rems.md#who-answers-a-message) alone, such as `@Hamtaro …`, still goes straight to it. On the phone it needs a computer with Raticode 0.7.0 or later. *New in Raticode 0.7.0 and Raticode Mobile 0.39.0.*
+- **Typing or dictating keeps Rem waiting.** Pressing keys in Rem's message box, on the desktop or a paired phone, or dictating into it, holds Rem back and the line says *Waiting for you to finish typing…*, with no countdown (with [several Rems](./rems.md#who-answers-a-message), it names the Rems your messages go to, such as *Hamtaro is waiting for you to finish typing…*), since each keystroke starts the wait again. The 10 seconds count from your last keystroke or the last moment dictation was listening.
+- **A draft you left alone doesn't hold Rem back.** Only keys you press and dictation that's listening count as typing. When no key has been pressed for 5 seconds, Rem treats you as done, even with half a message sitting in the box, and reads your messages 10 seconds after your last activity.
+- **All unread messages are read at once.** Rem gets every message it hasn't read yet in one go and decides what they need together: two messages can become one task, one message can start several tasks, and a message may need only a short answer. A quick follow-up joins the message before it, so "Report how this project works" followed by "The Raticode project" becomes one task to report how the Raticode project works.
+- **Read marks.** A message Rem hasn't read yet shows a single check (*Sent, not read yet*). Once Rem reads it, the check turns double (*Read by Rem*), on the desktop and the phone.
+- **Change a message before Rem reads it.** While a message you typed still shows a single check, **Edit** and **Take back** sit under it, on the desktop and the phone. **Edit** puts its words, files and the message it replied to back in the message box, ahead of anything you'd already typed there, which stays after them, and the box says *Editing a message Rem hasn't read. Sending replaces it.* When you send, the edit takes the old message's place among your unread messages and the 10 seconds start again; Rem never sees the old wording. **Take back** removes the message from what Rem will read and puts its words, files and reply link back in the message box the same way, so nothing is lost. Once Rem has read the message, both go away, and a late Edit or Take back is refused with *Rem has already read this message. Cancel the reply to change it.* To change it then, [cancel the reply](#cancel-a-reply) and use **Edit** there. An edit you started before Rem read the message says the same above the message box and won't send; **×** sends your text as a new message instead. Messages Raticode sends for you, such as a request queued behind tasks, have neither. On the desktop, the Up arrow in an empty message box does what **Edit** does for your newest message that shows it, including one whose reply you cancelled; with text, files or a screenshot in the box, or nothing to edit, the arrow works as usual (*new in 0.7.0*). From a script, `Raticode rem say --replaces ID` sends an edit and `Raticode rem take-back ID` takes a message back and prints its text. On the phone they need a computer with Raticode 0.7.0 or later; with an older computer the phone shows neither. *New in Raticode 0.7.0 and Raticode Mobile 0.39.0.*
+- **Replies show what they answer.** When Rem read several of your replies together, each answer carries a reply banner for every message it answers, the same banner you see on your own reply. An answer that covers two messages, such as a follow-up joined to the message before it, shows both. A message that needs its own answer gets a separate one with its own banner. Like every quote, the banners show inside a group's replies only (*changed in 0.7.0*).
+- **Then Rem looks again.** Messages you send while Rem is replying wait, unread, and Rem reads them together once it's done. When nothing is unread, Rem stays quiet until your next message.
+- No model is asked anything while Rem waits: the wait is part of Raticode itself, not something the model decides. Messages Raticode sends for you, such as a workflow's [Rem prompt](../nodes/rem-prompt.md) or a request queued behind other tasks, are read straight away and on their own.
+
+While Rem replies, the chat and the phone show what it's doing: "Reading your message" while it gathers the request's context, then "Responding to your message" while its model works on the answer, until the reply starts to appear. When Rem read several messages together, they say "Reading your messages" and "Responding to your messages". (Changed in 0.7.0: Raticode 0.6.2 shows "Thinking about your message" while the model works, and 0.6.1 shows "Reading your message" for both.) With many tasks and a long chat, each of those steps can take up to half a minute.
+
+### Cancel a reply
+
+While Rem reads or thinks about your message, including while it waits to retry its provider, a small **Cancel** sits beside its progress line, on the desktop and on a paired phone. Use it when you sent something you didn't mean to, or when Rem seems stuck.
+
+- Rem stops its provider call and any retry it was waiting for, and the chat is free at once.
+- Your message stays in the chat, and Rem's reply to it says *Cancelled.* When it was text you typed, the message also appears under that note as a suggestion: tap it to put it back in the message box, then send.
+- **Edit** under your message lets you fix it and send it again. It puts the message back in the message box, with its attachments and the message it replied to, and the box says *Editing your message*. When you send, the edit takes the place of your message and its *Cancelled.* note, and Rem answers the edit. **Edit** shows only under your last message whose reply you cancelled; once you send anything else it goes away, and **×** on the box's notice sends your text as a new message instead. Both copies stay saved, but the chat and its search show only the edit. A paired phone has the same **Edit** under the message, and its message box says the same notice with the same **×**. The message's files come back as tiles you can remove, and the edit sends the computer's own copies of them, so nothing uploads again. *New in 0.7.0.*
+- Messages you sent while Rem was replying are read next, together, as they would be after a reply. Cancel stops the reply to all the messages Rem was reading; **Edit** shows under the last of them.
+- Cancel goes away once Rem starts acting on its answer, such as starting a task, changing the board or opening a project. From then on the reply finishes, so nothing Rem started is undone. Use the task's own **Stop** for a task that's running.
+- Tapping Cancel just as the reply arrives does nothing: the reply stays.
+- From a script, `Raticode rem cancel-reply` does the same. See [Rem from the CLI](../reference/cli-rem.md).
+
+On the phone, Cancel and Edit need a computer with Raticode 0.7.0 or later and Raticode Mobile 0.39.0 or later. With an older computer the phone doesn't show **Edit**. *New in Raticode 0.7.0.*
 
 ### Ticket pills
 
-A [board ticket](./board.md) key such as `REM-5`, or an organization's `ENG-18`, shows as a pill with the ticket's status mark, key and current title. Click it, or Tab to it and press Enter, to open the ticket on the global board.
+A [board ticket](./board.md) key such as `REM-5` shows as a pill with the ticket's status mark, key and current title. Click it, or Tab to it and press Enter, to open the ticket on the global board.
 
-- A task card lists the tickets its task created, worked on or changed as pills. The task's details list the same tickets under **Tickets**.
+- A task card lists the tickets its task created, worked on or changed as pills. Each of those pills also names the [project](./board.md) its ticket is assigned to, or says **No project**. The task's details list the same tickets under **Tickets**. *Project on the card: new in 0.7.0.*
 - In a table, a ticket shows only its key, as a link, so the column stays narrow. It opens the ticket the same way. Hover over it to see the title and status; screen readers read them too.
 - A deleted ticket keeps its key and old title, struck through. A renamed ticket's pill shows its new title.
 - Only keys of real tickets become pills. A made-up key, text inside code, or part of a longer word (`UTF-8`, `v2-REM-5`) stays as typed.
@@ -110,9 +197,13 @@ A [board ticket](./board.md) key such as `REM-5`, or an organization's `ENG-18`,
 
 [Self-work](./board.md#self-work) shows in the chat like work you asked for: a task card when it starts and an update when it finishes.
 
-- Cards started together share one line, such as "Started 3 things while you were away: 2 tickets and 1 research run."
+- Each card is its own message, so you can reply to one piece of work alone. *Changed in 0.7.0.* Up to 0.6.2, cards started together share one message with a line such as "Started 3 things while you were away: 2 tickets and 1 research run."
+- A ticket's start notice names the ticket's project, such as "Started REM-12 (project: Raticode) from my To do while you were away." *New in 0.7.0.*
+- When the work finishes, its update is a [reply](#replies) to that start notice.
 - Ranking and research updates name the tickets they proposed, left out or closed.
 - Under Rem's name, the side pane has a **Start self-work** button, which reads **Stop self-work** while it's on. It starts self-work now, without waiting for quiet minutes, and runs it toward the current objectives until you stop it; see [Start or stop from Rem's side pane](./board.md#start-or-stop-from-rem-s-side-pane). New in 0.6.1.
+- With [several Rems](./rems.md#one-rem-at-a-time), the side pane starts with every Rem's picture and name. Pick one to see only its self-work button, objectives and tasks; pick none to see every Rem's, each objective and task with its Rem's name tag. It's the same choice as the pictures at the top of the chat. *New in 0.7.0.*
+- The gear at the top right of the chat, beside search and the **⋯** menu, opens the picked Rem's [settings](./rems.md#each-rem-s-settings) (its self-work, projects, max threads, limits and allowance use) in the side pane in place of the threads, with a back arrow to the threads. *New in 0.7.0.*
 - The side pane lists self-work's [Objectives](./board.md#objectives) above the tasks, newest first with open ones on top and [stale ones](./board.md#order-sessions-and-stale-objectives) from earlier sessions folded below, and a task that serves one shows it under its name.
 - The **While you were away** card sums up what self-work did since you last looked. When workflows ran in that time, it adds a line such as "6 workflow runs: 5 passed, 1 failed · est. $0.42". Select it to open [Workflow runs](../studio/runs.md#every-workflow-s-runs) from that moment (from 0.5.5).
 - When self-work stops, after a [timed window](./board.md#timed-self-work), when [its stop condition is met](./board.md#stop-condition-and-latest-time) or when you turn it off, Rem posts [a report](./board.md#the-report-when-self-work-stops) listing each task it worked on and how it went. Select one to open it.
@@ -137,6 +228,8 @@ Rem's chat opens with its newest 200 messages (from 0.5.5). However long the con
 - **Show earlier messages**, at the top of the chat, adds the 40 messages before them. Scrolling up to the top does the same.
 - What you were reading stays in place while earlier messages are added above it.
 - Messages you loaded stay while new ones arrive. The **new messages** button counts only messages that arrive while you read further up.
+- Clicking the **new messages** button jumps straight to the end of the chat, however far up you are and however many earlier messages you loaded; it keeps the end in view while the messages it passed finish laying out. *Changed in 0.7.0.* Up to 0.6.2, from far up it could stop short of the end.
+- A reply's group brings its first message and its other replies along, even when they're older than the messages loaded.
 - A task's **Conversation** updates list the messages loaded in the chat.
 - The phone app pages back through Rem's chat the same way.
 
@@ -152,7 +245,7 @@ Click the magnifying glass in the chat header, or press Ctrl+F (Cmd+F on a Mac) 
 
 ## Tasks
 
-The sidebar groups Rem's tasks:
+The sidebar groups Rem's tasks. Click a task to open its details; Rem's chat, when it shows, also jumps straight to the message that started the task's newest run, opening the replies it's in and loading earlier messages first when it's further back. Another plugin showing in the main area stays. **Edit** in a task's **⋯** menu only opens it. *New in 0.7.0.*
 
 | Group | Holds |
 | --- | --- |
@@ -161,6 +254,26 @@ The sidebar groups Rem's tasks:
 | **Coming up** | Scheduled tasks, tasks waiting for others, and tasks with no schedule |
 | **Paused** | Paused runs (**Paused**, or **Paused for your work**) and tasks whose schedule you paused (**Schedule paused**) |
 | **Done** | Tasks whose last run finished |
+
+### What needs you, outside the side pane
+
+How many things need you also shows when Rem's side pane is closed. It counts the runs under **Needs you** that wait for your answer and the tasks on hold, not the updates you can dismiss. *New in 0.7.0.*
+
+- **Rem's button in the sidebar** gets a small number badge, up to **9+**. Screen readers hear it as "2 things need you", and hovering the button says the same.
+- **The app icon** shows the same count: the dock badge on macOS, and on Windows a dot on Raticode's taskbar button whose description says how many things need you. On Linux the count shows only on docks and launchers that support the LauncherEntry badge, such as KDE Plasma's task manager and the Ubuntu dock; others show nothing.
+- **The tray icon** says it too. Hovering it reads **Raticode · 2 things need you**, or **Raticode · running in background** when nothing does; while you dictate to Rem it reads **Raticode · listening for Rem**.
+- The badges change only when the count does, and go away when nothing needs you.
+- To keep the app icon plain, turn off **Show what needs you on the app icon** in [Settings › General](../reference/settings.md#categories). Rem's sidebar badge and the tray stay. Turning off the Rem plugin clears the app icon and the tray's count too.
+
+The tray icon's menu works with the window closed. Right-click the icon on Windows; on macOS and most Linux desktops, click it. *New in 0.7.0.*
+
+| Item | What it does |
+| --- | --- |
+| **2 things need you** | The count, greyed out. It reads **Nothing needs you** at 0. |
+| **Open what needs you** | Shows the window with Rem's home, and Rem's side pane on its **Needs you** group, open and focused. A task you had open in the side pane goes back to the list. |
+| **Pause all triggers** | Pauses or resumes every workflow trigger on this computer; checked while they're paused. See [Pause all triggers](../workflows/triggers.md#pause-all-triggers). |
+| **Open Raticode** | Shows the window as you left it. On Windows, clicking the tray icon does the same. |
+| **Quit Raticode and stop background work** | Quits Raticode. |
 
 Each task's menu has **Edit**, **Pause** or **Resume** for a run, **Run now** (or **Run again**, or **Stop current run**), **Pause schedule** or **Resume schedule**, **Make it a workflow** for a repeating task that has passed twice, **Dismiss** for runs that need you, and **Delete**.
 
@@ -208,6 +321,8 @@ Any running or waiting task can be paused, whether you asked for it or self-work
 - Restarting Raticode keeps it paused. A pause asked for just before a restart settles as paused, not stopped.
 
 **Resuming** continues the same run, never a fresh copy. **Run again** and a follow-up message in its thread also resume it. **Stop** ends a paused run.
+
+**Quitting or restarting Raticode** stops the turn a task is running but doesn't end the run. That includes the backend restart a change in **Settings > Developer > Feature Preview** causes. When the backend starts again, Rem checks the run's saved thread and continues it in the same thread and worktree, without you asking. A **Stop** or **Pause** you asked for just before the restart still applies.
 
 ### Make it a workflow
 
@@ -292,7 +407,7 @@ Tell Rem when a one-time task should start:
 Each run of a work task goes through **Plan**, **Work**, **Check** and **Report**.
 
 1. **Work.** A worker thread does the work with the task's provider and the project's permissions. Rem answers the worker's routine questions. It asks you only for a missing fact or something only you can authorize, such as publishing, deploying, spending money or deleting something permanently.
-2. **Check.** A separate, read-only **review** checks every acceptance criterion against files, command results and saved reports. Evidence it can't confirm doesn't pass. Research must save a report. When Raticode ran the project's decided check itself, the reviewer sees that result next to the worker's receipts and trusts it over them (see [Raticode runs the project's check itself](#raticode-runs-the-project-s-check-itself)). Develop and maintain work that changes code names the test that proves it (see [Code changes name their proving test](#code-changes-name-their-proving-test)). The review also lists findings, each a blocker, should-fix or note, and for work that changes files it checks the change against the project's standards file (see [Findings and the project's standards](#findings-and-the-project-s-standards)). A Claude Code review runs its commands in [Claude Code's sandbox](./board.md#claude-code-s-sandbox).
+2. **Check.** A separate, read-only **review** checks every acceptance criterion against files, command results and saved reports. Evidence it can't confirm doesn't pass. The worker's receipts it reads are the worker's tool calls and their results; the worker's progress notes and thinking are left out, so the reviewer reads what was done, not the worker's account of it. Research must save a report. When Raticode ran the project's decided check itself, the reviewer sees that result next to the worker's receipts and trusts it over them (see [Raticode runs the project's check itself](#raticode-runs-the-project-s-check-itself)). Develop and maintain work that changes code names the test that proves it (see [Code changes name their proving test](#code-changes-name-their-proving-test)). The review also lists findings, each a blocker, should-fix or note, and for work that changes files it checks the change against the project's standards file (see [Findings and the project's standards](#findings-and-the-project-s-standards)). A Claude Code review runs its commands in [Claude Code's sandbox](./board.md#claude-code-s-sandbox).
 3. **Repair.** If the review fails, or finds a blocker, the work goes back to the worker, up to two times. After that the task moves to **Needs you** with the reason. Notes never send work back and don't count toward the two.
 
 Task cards show how many checks passed, failed or haven't run.
@@ -323,13 +438,42 @@ Long reasons show three lines; **Show more** opens the rest. Before a review run
 
 ### Two tasks in one project
 
-When a task starts while another is already changing the same Git project, Rem gives it a temporary worktree on a `rem/` branch and removes the worktree afterwards, keeping the branch. If the project has an approved [setup file](../studio/worktree-setup.md), it runs in that worktree before the worker starts, and the task's status shows the result.
+When a task starts while another is already changing the same Git project, Rem gives it a temporary worktree on a `rem/` branch and removes the worktree afterwards, keeping the branch. If the project has an approved [setup file](../studio/worktree-setup.md), it runs in that worktree before the worker starts, and the task's status shows the result. A project with a worktree skill and a decided landing branch gets [a worktree for every task](#changes-land-on-the-project-s-branch) instead.
 
 ### Changes land on the project's branch
 
 In 0.5.5 and earlier the branch is always `dev`. From 0.6.0 it is a per-project decision.
 
-This applies when a project has a worktree skill on in **Settings > Thread tools**, such as `worktree-dev-flow`, and a decided **landing branch** (topic `branch.integration` in [Rem's decisions](#rem-s-decisions)). Raticode has no built-in branch: a project scan finds it (see [How Rem finds the answers](#how-rem-finds-the-answers)) and you confirm it, or Rem takes the scan's answer for now in auto mode. A branch a worker suggests always waits for you. A develop or maintain task then:
+This applies when a project has a worktree skill on in **Rem resources** (**Settings > Rem > Chat and threads**), such as `worktree-dev-flow`, and a decided **landing branch** (topic `branch.integration` in [Rem's decisions](#rem-s-decisions)). Raticode has no built-in branch: a project scan finds it (see [How Rem finds the answers](#how-rem-finds-the-answers)) and you confirm it, or Rem takes the scan's answer for now in auto mode. A branch a worker suggests always waits for you. You can also set it, or a default branch for every project, in [the landing settings](#turn-landing-off-or-land-somewhere-else).
+
+**Raticode makes the worktree and lands the work.** *New in 0.7.0.* For a develop or maintain task:
+
+1. Before the worker's first turn, Raticode makes the task's **worktree** under `.worktrees/<slug>` in the repository, on a branch of the same name, from the tip of the local landing branch. It never starts from your checkout's own branch, which may be the one your app runs from. If the project has an approved [setup file](../studio/worktree-setup.md), it runs there first; without one, Raticode links the packages the project folder already has installed, found from its lockfiles (new in 0.7.0). Either way, installed packages are already linked.
+2. The worker makes and commits its change on that branch. It doesn't make a worktree, link packages or land anything.
+3. Nothing reaches the landing branch until the review accepts the work. Then Raticode moves the branch onto the newest local landing branch (a rebase), runs [the project's check](#raticode-runs-the-project-s-check-itself) again if that changed the commit, and fast-forwards the landing branch to it. If the landing branch is checked out in a folder, Raticode fast-forwards it there. It never makes a merge commit and pushes nothing.
+
+When it can't land cleanly, the task goes back to the worker:
+
+- **A conflict**: the message names the conflicting files. The worker resolves them in the worktree, and Raticode lands the branch after the next review.
+- **The check fails** after the rebase: the worker gets the check's output.
+- **The landing branch keeps moving**: after three tries, the worker brings its branch up to date and the next review lands it.
+- **Work on another branch**: commits the worker made on a branch of its own, outside its worktree, go back to it to move onto the task's branch.
+- **Uncommitted changes** in the worktree: the worker commits or undoes them.
+
+If the folder where the landing branch is checked out has uncommitted changes, Raticode can't fast-forward it there, and the task moves to **Needs you** naming that folder.
+
+**Once the work lands, its worktree and branch go.** *New in 0.7.0.* When the task succeeds, Raticode removes the worktree with `git worktree remove`, never forced, and deletes the branch. No model is asked. It checks first, and keeps both when:
+
+- the landing branch doesn't contain every commit of the branch
+- the worktree has uncommitted changes or untracked files
+- another task's run, going or paused, works in that folder, or a sandboxed turn or program does, such as a terminal or a dev server (programs are seen on Linux only)
+- the branch is checked out somewhere else, such as your project folder, or git refuses, for example for a locked worktree
+
+The reason is kept with the task's run and in Raticode's log. A worktree kept only because something was using it is tried again every hour for a week. Ignored files such as builds and a linked `node_modules` go with the folder; a link's target is left alone. Empty read-only files a stopped sandboxed command left there are removed first. A cleanup that fails never undoes the landing, and nothing is pushed. The ticket's **Changes** section still shows the patch that landed.
+
+One the task never used is removed when the task ends. A later run of the same task whose branch hasn't landed continues in the same worktree, and so does a board ticket started again, by Rem or by you: each start is a new task, but the ticket keeps one worktree and branch, and the worker is told to build on the commits already there. Before the worker's first turn, Raticode moves that branch onto the newest landing branch when it can without a conflict, so the check sees what landed since (such as a [setup file](../studio/worktree-setup.md)). It moves the branch only while the worktree is still on it: a worker that switched the worktree to another branch, such as `main`, leaves it where it is rather than having Raticode rebase that branch outside the sandbox. Raticode then runs the project's approved setup there if it never finished in that worktree. Once that branch lands or its worktree is gone, the next start begins from the landing branch. *New in 0.7.0.*
+
+**When Raticode can't make the worktree**, for example because git fails, the worker follows the skill instead:
 
 1. makes its change on its own branch
 2. rebases onto the local landing branch, reruns its checks and fast-forwards that branch, without asking, in whichever folder has it checked out with no uncommitted changes
@@ -341,9 +485,39 @@ The landing branch must also contain the commit [Raticode's own check](#raticode
 
 - The branch is fixed when the task starts, so changing the decision doesn't move a running task's goal.
 - Branches other tasks are working on at the same time don't count.
-- A request to keep the work off the branch ("don't merge it into dev", "don't land it on the integration branch") skips the check.
-- A project without a decided landing branch has no landing check. Its first develop or maintain task scans for one, and the answer waits for you (or is Rem's provisional one in auto mode).
+- A request to keep the work off the branch ("don't merge it into dev", "don't land it on the integration branch") skips the check, and Raticode makes no worktree for it.
+- A project without a decided landing branch has no landing check, unless the [default landing branch](#turn-landing-off-or-land-somewhere-else) exists in its repository. Its first develop or maintain task scans for one, and the answer waits for you (or is Rem's provisional one in auto mode).
 - **Projects that already landed on `dev` keep doing so.** When you update, every project where Rem already checked tasks against `dev` gets a confirmed `branch.integration` decision of `dev`, marked **carried over**, so nothing changes for them. This happens once: if you later forget that decision, it isn't brought back.
+
+### Turn landing off, or land somewhere else
+
+*New in 0.7.0.*
+
+**Settings > Rem > Commits and landing > Landing** shows where finished work lands and whether Raticode lands it by itself:
+
+- **Land finished work automatically**: on by default. Turn it off and Raticode still makes each task's worktree from the landing branch, but nothing lands after the review: the work stays on the task's branch and worktree, the ticket's **Changes** section shows its patch, and you land it with **Accept** or by hand. The worker is told not to land it, even where the task or the worktree skill says to.
+- **Default landing branch**: the branch for a project with no landing branch decision, used only when the project's repository has it. Empty means none, as before. Any name is accepted here, and the field suggests the branches every listed project has. A project whose repository lacks it shows "release isn't in this repository, so nothing lands here" (with your branch's name) instead of a branch, and Rem doesn't tell you its work lands there.
+- **Each open project** has its own **Landing branch** and **Lands automatically** (**Use the default**, **On** or **Off**). The project's branch is its `branch.integration` decision: changing it here records a new decision as yours, which the Decisions list shows, and editing that decision changes it here.
+- **A project's branch must exist in its repository.** Its **Landing branch** field suggests the repository's local branches as you type. A name the repository doesn't have is refused with the reason, such as "devv isn't a branch in Raticode. Its branches include dev, main and test.", and no decision is recorded. The same goes when you ask Rem in chat or use `Raticode rem landing set --project`. A decided branch deleted later shows "devv isn't in this repository, so nothing lands here. Choose one of its branches." *New in 0.7.0.*
+
+A setting applies to tasks that start after the change; a running task keeps the branch and choice it started with.
+
+**One task can land elsewhere.** Tell Rem where ("land this on release") and that task's work lands on `release` instead, even with landing turned off, since you asked. Only a develop or maintain task in a project can name a branch this way, since only their work lands. When Raticode can't use the branch you named, the task stops before any work, marked blocked, and Rem's update says why so you can fix it and start the task again:
+
+- **The branch doesn't exist** in the repository. Create it or name another.
+- **The project has no worktree skill on** in **Rem resources** (**Settings > Rem > Chat and threads**), so Raticode lands nothing there. Turn one on, or tell Rem to leave the work where it is.
+- **The request also says not to land it there**, such as "land this on release" with "don't merge it into release". Tell Rem which you meant.
+- **It's a release branch**: `main`, `master`, `stage` or `test`, unless it's already the project's landing branch. Release work stays your step, and `test` is often the branch your app runs from. To land a project's work on one of them, make it the landing branch in **Settings > Rem > Landing**.
+
+Only your own message, here or on a paired phone, can name a branch for a task's work. When Rem starts a task from queued work, such as a finished task's result or a workflow, the task lands on the project's landing branch as usual.
+
+**One task can stay on its branch.** Ask for one task's work to stay on its branch ("leave it on its branch for me to review") and Raticode lands nothing from that task.
+
+**Ask Rem to change the settings.** Say "turn off automatic landing", "land Raticode's work on release from now on" or "go back to the default for this project" in chat, on the desktop or a paired phone. Rem applies it and its reply says what changed, before and after, such as **Landing settings changed: Automatic landing in Raticode: on → off.** Only your own message counts: a task's result, a workflow, a worker or a file can't change them. A branch change needs words of yours that name the branch, so a reply steered by something Rem read can't take a few unrelated words of your message as the request. A release branch (`main`, `master`, `stage` or `test`) is never set from chat: choose it in **Settings > Rem > Landing**, with `Raticode rem landing set`, or as the project's landing branch decision (*new in 0.7.0*). A project's branch changes as its landing branch decision, recorded as yours with **chat** as where you asked. `Raticode rem landing` does the same from the CLI (see [Landing from the CLI](../reference/cli-rem.md#landing)).
+
+**On a paired phone.** Raticode Mobile has no Settings > Rem screen, since the phone doesn't mirror the desktop's Rem settings. Change landing there by asking Rem in chat, as above. A project's landing branch also shows, and can be changed, as its decision on the phone's Decisions screen.
+
+**What Rem says when work finishes.** Rem's chat sees these settings and how landing works, so it doesn't ask you to review and land work Raticode lands itself. A task's update in chat is told what Raticode did after the review: **landed on** the branch, with the commit, or **stays on** its branch with the reason. That outranks the worker's own result, which is written before the review and so can still say nothing has landed.
 
 ### Raticode runs the project's check itself
 
@@ -351,9 +525,10 @@ New in 0.6.0.
 
 When a project has a decided check command (topic `checks.fast`), a develop or maintain task's own claim that it ran the checks isn't the proof. Before the review, Raticode runs the command itself on the task's work: the worktree branch the worker created, Rem's temporary worktree, or the project when the work was done in place.
 
-**A fresh worktree of the commit that lands.** Raticode doesn't run the command in the task's folder (the worktree branch the worker created, Rem's temporary worktree, or the project when the work was done in place) as it is. It reads the commit that lands from the project's repository, as Raticode recorded the work: the tip of Rem's temporary worktree branch, the tip of the branch the worker's worktree skill created, or the project's own commit for work done in place. It never asks the task's folder, since a worker can point that folder's `.git` file at another commit. Raticode makes a new detached git worktree of that commit in Raticode's data folder, makes the links and copies of the project's approved [worktree setup](../studio/worktree-setup.md) there, runs the command in it and removes it afterwards. The setup's commands never run there: they run outside the sandbox and could run a script the worker committed, such as a `./setup.sh` the setup calls. Only committed files are in it, so a file the worker forgot to `git add` fails the check instead of passing it, and the worker is told so. Uncommitted edits in the task's folder aren't checked either. *New in 0.6.0.*
+**A fresh worktree of the commit that lands.** Raticode doesn't run the command in the task's folder (the worktree branch the worker created, Rem's temporary worktree, or the project when the work was done in place) as it is. It reads the commit that lands from the project's repository, as Raticode recorded the work: the tip of Rem's temporary worktree branch, the tip of the branch the worker's worktree skill created, or the project's own commit for work done in place. It never asks the task's folder, since a worker can point that folder's `.git` file at another commit. Raticode makes a new detached git worktree of that commit in Raticode's data folder, makes the links and copies of the project's approved [worktree setup](../studio/worktree-setup.md) there (or, without one, [links the installed packages](../studio/worktree-setup.md#installed-packages-with-no-setup) it finds from the project's lockfiles), runs the command in it and removes it afterwards. The setup's commands never run there: they run outside the sandbox and could run a script the worker committed, such as a `./setup.sh` the setup calls. Only committed files are in it, so a file the worker forgot to `git add` fails the check instead of passing it, and the worker is told so. Uncommitted edits in the task's folder aren't checked either. *New in 0.6.0.*
 
-- **When it can't make one in a git project**, such as for a commit git can't read or check out, a repository with no commit yet, or a worktree setup that fails or isn't approved, the command doesn't run and the check fails (`ran_in`: `not_run`), with the reason sent back to the worker. It never falls back to the task's folder, where uncommitted files could help it pass. *New in 0.6.1.*
+- **When it can't make one in a git project**, such as for a commit git can't read or check out, a repository with no commit yet, or an approved worktree setup that fails, the command doesn't run and the check fails (`ran_in`: `not_run`), with the reason sent back to the worker. It never falls back to the task's folder, where uncommitted files could help it pass. *New in 0.6.1.*
+- **A setup file you haven't approved is skipped.** Nothing it names runs, and the check still runs in the fresh worktree, without its links and copies. The receipt says setup didn't run because it isn't approved yet, and the file keeps waiting for your approval. *New in 0.7.0.*
 - **It runs in the task's folder only** for a project outside git, or when the project's approved worktree setup runs commands, which would run the worker's committed files outside the sandbox. The reviewer's receipt says where it ran (`ran_in`: `fresh_worktree` or `task_worktree`) and why it couldn't use a fresh worktree.
 - **Nothing is left behind.** The worktree goes after the check passes, fails or is cancelled. One a crash or a backend restart left is removed at the next check and when the backend starts.
 - This temporary worktree isn't one of a project's change worktrees under `.worktrees/<slug>`, and it never has a branch.
@@ -400,11 +575,13 @@ A Guardrail ticket asks for two receipts as well: the new test or check failing 
 - **Before the change**: the commit the work started from (where its branch left the landing branch, found from that branch's history even after the work landed), plus only the test files the task added or changed. The new test is there; the change it tests isn't.
 - **After the change**: the task's commit.
 
+Both commits come from the project's repository and the branch Raticode recorded, as for its own check, never from the task's folder's `.git` file. *New in 0.7.0.*
+
 The reviewer sees both runs (each commit, exit code and last lines of output) as a receipt the worker can't write, and trusts it over the worker's own claim. A test that fails before and passes after proves the change. One that also passed before only shows an existing test still passes: the receipt says it did not fail before the change, and the reviewer accepts that only for an existing test that already covers the change, never as a bug fix's or Guardrail ticket's before-and-after receipts. One that doesn't pass after fails the review.
 
 - **What it can run**: a pytest test written as its node ID (`tests/test_totals.py::test_rounding`) and a Node test file for `node --test` (`frontend/src/totals.test.js`, run from the folder with its `package.json`). pytest runs with the project folder's or the main repository's own `.venv` when there is one, the same Python for both runs, never one inside the task's worktree. Work whose commit adds files under `.venv` isn't run. pytest itself always loads from that environment, so a `pytest` folder in the project can't stand in for it, and a pass counts only when pytest's own results hold the named test alone: each result's real file, class path and name must match it (a test named without parameters matches each of its parametrized runs), every one of them must pass, none skipped, and no other test may appear. A run that only lists tests (`--co` in `addopts`), deselects the named test and runs another, or runs a same-named test from another file reads as *not found*.
 - **What counts as a test file**: files named like `test_*.py`, `*_test.py`, `conftest.py` or `*.test.js` / `*.spec.ts`, and any file in a test folder such as `tests`, `test` or `__tests__`.
-- **When it can't run it**, such as for a name that isn't one of those, a test file the work never committed, work with no commit of its own, a worktree setup with commands, a task with no landing branch or a computer where the sandbox can't start, the receipt says *not run by Raticode* with the reason, and the reviewer looks for the test in the worker's receipts and Raticode's check output as before.
+- **When it can't run it**, such as for a name that isn't one of those, a test file the work never committed, work with no commit of its own, a worktree setup with commands, a task with no landing branch, a task folder whose `.git` file doesn't name its own worktree in the recorded repository (the reason names the mismatch) or a computer where the sandbox can't start, the receipt says *not run by Raticode* with the reason, and the reviewer looks for the test in the worker's receipts and Raticode's check output as before.
 - The same test on the same commits isn't run again when the work is checked again. Each run stops after 10 minutes.
 
 ### Findings and the project's standards
@@ -498,7 +675,7 @@ When a worker or review hits its provider's **usage limit** ("You've hit your us
 
 ## Capacity
 
-**Worker limit** sets how many workers run on this computer at once: Rem tasks, self-work, phone turns, organization workers, swarm turns and work from other desktops. 0 is Auto, which picks a number from this computer's cores and memory. Paused runs don't take a slot. From 0.6.0 it's on this computer's row in **Settings > Computers** (see [Where work runs](#where-work-runs)), and **Settings > Rem** points there.
+**Worker limit** sets how many workers run on this computer at once: Rem tasks, self-work, phone turns and work from other desktops. 0 is Auto, which picks a number from this computer's cores and memory. Paused runs don't take a slot. From 0.6.0 it's on this computer's row in **Settings > Computers** (see [Where work runs](#where-work-runs)), and **Settings > Rem** points there.
 
 Rem's tasks, self-work included, can run as many turns at once as the worker limit allows; chat threads and phone chats have 8 of their own, so busy chats never hold a task back and a full queue of tasks never holds a chat back. A task that finds no room for its next turn, as just after you lower the limit, waits in the queue ("Waiting for room to start its next turn") and starts again by itself, in the same phase, once a turn frees up. *Changed in 0.6.2.* Before this, a limit above 8 let tasks start that then stopped straight away with "Too many active Rem turns, or backend is stopping".
 
@@ -510,13 +687,13 @@ One message can start, resume or follow up on many tasks at once: up to 20 new t
 
 ### Computers and their load
 
-From 0.6.0, Raticode keeps a list of the computers it can run work on: this computer and each desktop paired with it. Each one has an ID, a name, a state (online or offline), a worker limit and a load reading. Each new start of Rem work, and each new organization worker, uses the list to pick its computer (see [Where work runs](#where-work-runs)).
+From 0.6.0, Raticode keeps a list of the computers it can run work on: this computer and each desktop paired with it. Each one has an ID, a name, a state (online or offline), a worker limit and a load reading. Each new start of Rem work uses the list to pick its computer (see [Where work runs](#where-work-runs)).
 
 | Field | What it means |
 | --- | --- |
 | Worker limit (`max_threads`) | On this computer, the same number as **Worker limit** in Settings › Computers. 0 picks one from the cores and memory. A paired desktop reports its own; one on an older Raticode shows it as unknown. |
-| Running (`running_threads`) | Workers running now: Rem tasks, phone turns, organization workers and swarm turns. `running_by_kind` splits them into `rem`, `phone`, `organizations` and `swarms` (work another desktop's organization sent counts as `organizations`). A paired desktop on an older Raticode doesn't share the split, so it shows only its total, and one older still counts only the work other computers sent it. |
-| What's running (`running_work`) | This computer only: what each running worker is, oldest first, as `kind` and `label`, at most 20. The label is the Rem task's title, the organization and worker name (*Acme · Ada*), the swarm's name, *phone turn*, or *work from* and the sending desktop's name. Paired desktops share counts only, never titles, so theirs is empty (`null`). |
+| Running (`running_threads`) | Workers running now: Rem tasks and phone turns. `running_by_kind` splits them by kind, such as `rem` and `phone`. A paired desktop on an older Raticode doesn't share the split, so it shows only its total, and one older still counts only the work other computers sent it. |
+| What's running (`running_work`) | This computer only: what each running worker is, oldest first, as `kind` and `label`, at most 20. The label is the Rem task's title, *phone turn*, or *work from* and the sending desktop's name. Paired desktops share counts only, never titles, so theirs is empty (`null`). |
 | CPU and memory pressure | How hard pressed the computer's CPU and memory are, from 0 to 100%. Each system has its own source (see the table below). A reading the system doesn't give is blank. |
 | Workers that fit (`effective_threads`) | The worker limit, lowered while pressure is high. Up to 20% pressure changes nothing. From there to 80% the number falls in a straight line to one worker. Pressure never raises it above the limit. |
 | Room (`capacity`) | New workers the computer can take now: workers that fit minus workers running. An offline computer has no room, and neither has one that is short of memory while a worker runs there (see the memory hold below). |
@@ -530,7 +707,7 @@ Where each system's readings come from:
 | macOS | The run queue beyond the core count, from the one-minute load average | The system's memory pressure level (`kern.memorystatus_vm_pressure_level`): normal is 0, warning 50 and critical 90 | Free plus inactive pages from `vm_stat` |
 | Windows | Busy time from `GetSystemTimes` since the last reading, at least a second apart. 80% busy or less is 0, 90% is 50 and 100% is 100, so the workers that fit start to fall above 84% busy and reach one at 96%. The first reading after Raticode starts is blank. | Memory in use from `GlobalMemoryStatusEx`, on the same scale: 80% in use or less is 0, 90% is 50 and 100% is 100 | Available physical memory from `GlobalMemoryStatusEx` |
 
-Swap counts toward the memory hold only on Linux. With **Queue tests and builds** on, a test or build also waits for its slot while another one runs and memory pressure is 20% or more, so on a Mac at the warning level, or on Windows with 84% or more of memory in use, they run one at a time.
+On Linux, swap at least 80% full holds new workers back. *New in 0.7.0:* macOS holds them back at its warning memory pressure level, and Windows while 80% or more of the memory and page file it can promise (its commit limit) is in use. Before, only Linux had such a hold. The Linux-only parts are the systemd slice, the per-command scopes, stopping leftover processes and clearing `/tmp`; see [Claude Code's sandbox](./board.md#claude-code-s-sandbox) on the board page. With **Queue tests and builds** on, a test or build also waits for its slot while another one runs and memory pressure is 20% or more, so on a Mac at the warning level, or on Windows with 84% or more of memory in use, they run one at a time.
 
 Paired desktops share their worker limit, running workers and their counts by kind, pressure and memory hold with each other along with their fleet status, every 30 seconds while they can reach each other. A desktop on an older Raticode doesn't share them, and its numbers show as unknown until it's updated. A paired desktop is online while its fleet status is fresh, and offline once it stops answering. When it comes back, it's online again at the next check, but it has room for only one new worker for its first 60 seconds back (`rejoining`), so its whole limit doesn't fill at once.
 
@@ -538,7 +715,7 @@ See the list with [`Raticode computers list`](../reference/cli-headless.md#proje
 
 ### Where work runs
 
-From 0.6.0, Rem and each organization have a placement: the strategy for picking computers from the list above. Every start of Rem work (a task, self-work, or a run started from chat) uses Rem's placement to get a computer before its worker starts, and every organization worker uses its organization's placement the same way.
+From 0.6.0, Rem has a placement: the strategy for picking computers from the list above. Every start of Rem work (a task, self-work, or a run started from chat) uses Rem's placement to get a computer before its worker starts.
 
 | Strategy | Where a new start goes |
 | --- | --- |
@@ -546,30 +723,28 @@ From 0.6.0, Rem and each organization have a placement: the strategy for picking
 | `balanced` | The computer with room whose running workers are the smallest share of its worker limit. On a tie, the one earlier in your order. |
 | `manual` | Only the computers you assign, one or more, in your order. Never any other computer. |
 
-Assign computers only with `manual`. Each computer can go to Rem or to any organization, so Rem can have one computer, organization A two others, and organizations B and C can share a fourth. A computer is in two manual placements only when you share it on purpose: each placement that has it must mark it shared. Mark it shared in the first placement before you add it to the second. Raticode refuses a placement that names a computer it doesn't list, or a manual placement with no computers, and says why.
+Assign computers only with `manual`. Raticode refuses a placement that names a computer it doesn't list, or a manual placement with no computers, and says why.
 
-A desktop you unpair after assigning it stays in the placement and shows under `missing_computers`. The next save of that placement has to leave it out. When you delete an organization, its placement goes with it.
+A desktop you unpair after assigning it stays in the placement and shows under `missing_computers`. The next save of that placement has to leave it out.
 
-Work starts only on this computer for now, so a `manual` placement whose computers don't include this computer leaves its work nowhere to start. Raticode still saves it, and its `notice` says so, for example *Rem's work starts only on this computer for now, so with only Desktop B picked, every task waits. A waiting research or conversation task can still go to Desktop B when you pick Run there.* For an organization it says its tickets wait unless they run through a fleet execution target there. `notice` is empty for every other placement.
+Work starts only on this computer for now, so a `manual` placement whose computers don't include this computer leaves its work nowhere to start. Raticode still saves it, and its `notice` says so, for example *Rem's work starts only on this computer for now, so with only Desktop B picked, every task waits. A waiting research or conversation task can still go to Desktop B when you pick Run there.* `notice` is empty for every other placement.
 
 Your order of computers decides which one `overflow` fills first. A computer you pair later goes to the end until you move it. Raticode refuses an order that names a computer it doesn't list.
 
-See the placements with `Raticode computers placement` or `GET /api/computers/placement`. Change one with `Raticode computers place rem manual --computer ID`, or `POST /api/computers/placement` with `consumer` (`rem` or `org:<organization ID>`), `strategy`, and for manual, `computers` and `shared`. Set the order with `Raticode computers order ID ID...`, or `POST /api/computers/placement` with `order` alone. Placements and the order are saved in `computers.json` in the data folder.
+See the placements with `Raticode computers placement` or `GET /api/computers/placement`. Change one with `Raticode computers place rem manual --computer ID`, or `POST /api/computers/placement` with `consumer` (`rem`), `strategy`, and for manual, `computers` and `shared`. Set the order with `Raticode computers order ID ID...`, or `POST /api/computers/placement` with `order` alone. Placements and the order are saved in `computers.json` in the data folder.
 
 How a start gets its computer:
 
-- Your own Rem runs go first: tasks you start or run, chat requests and follow-ups, tickets you move to **In progress** and your scheduled tasks. While one waits for a worker on a computer, nothing else claims a worker there. Self-work pauses as many of its tasks as yours need, counting everything running on the computer ([Your work comes first](./board.md#your-work-comes-first)), and organizations start no new worker and claim no ticket, showing *Waiting so your own Rem task can start first: …*. When a worker frees up, your run gets it. Self-work and organizations come after. Organization workers already running keep running, and phone turns never wait for this.
-- No start takes a computer past its worker limit. Rem tasks, phone turns, organization workers, swarm turns and work sent from other desktops all count on the computer they share. Each start takes its worker at the moment it starts, counting the workers running right then, so two starts at the same moment can't both take the last one.
+- Your own Rem runs go first: tasks you start or run, chat requests and follow-ups, tickets you move to **In progress** and your scheduled tasks. While one waits for a worker on a computer, nothing else claims a worker there. Self-work pauses as many of its tasks as yours need, counting everything running on the computer ([Your work comes first](./board.md#your-work-comes-first)). When a worker frees up, your run gets it. Self-work comes after. Phone turns never wait for this.
+- No start takes a computer past its worker limit. Rem tasks, phone turns and work sent from other desktops all count on the computer they share. Each start takes its worker at the moment it starts, counting the workers running right then, so two starts at the same moment can't both take the last one.
 - Your own turns are the exception to the limit: a request from your phone, or a turn in a thread you chose to run on this desktop from another desktop. They count toward it, but wait only for your other such turns, so other work never holds them back.
-- Every start waits while the computer is short of memory: less than 1.5 GB free, or swap at least 80% full. The memory hold applies to every start except your own phone and remote-thread turns: Rem tasks, self-work, your own Rem runs, organization workers, swarm turns and work another desktop's organization sends. It holds only once a worker already runs on the computer, so the first worker always starts. Waiting work shows *Waiting for free memory (0.9 GB available)*, or *Waiting for free memory (swap is 85% full)*, on the task, the organization's banner, the swarm's run and in the job status sent back to the other desktop. Workers already running keep running. A paired desktop under the hold shares it in its reading, so it has no room for this computer's work meanwhile. A desktop on an older Raticode doesn't share it and is placed as before.
-- Work another desktop's organization sends here waits for room like everything else. While this computer is full it stays accepted, not running, and the job status this computer sends back says *Waiting for a free worker on Workstation* (this computer's name). It starts as soon as a worker frees up.
-- An organization worker whose ticket runs on a paired desktop (an execution target of kind `fleet`) takes no worker on the computer that sent it: it only waits for that desktop's answer. The desktop that runs it counts it, so the same turn counts once. It doesn't wait for room on the sending computer either: when a ticket that needs a worker there waits for room, tickets for paired desktops behind it can still start. They still count toward the organization's **Workers at once**.
-- Every [swarm](../advanced/swarms.md) member turn takes a worker on this computer before it starts and gives it back when the turn ends. A turn of an organization's swarm run counts as an organization worker. Every other turn counts under `swarms`, including turns of a swarm Rem starts from chat. A turn that can't get a worker stays queued, and the swarm's run shows *Waiting for a free worker on Studio*, with your computer's name. The swarm limits still apply as well: each team's member turns at once (three by default), and `GOFER_SWARM_MAX_CONCURRENCY` for all swarms together (8 by default). Starting or messaging a swarm never waits for its turns, so a Rem worker that starts one never holds the swarm back. Its turns start once a worker frees up, for example when Rem's own turn ends.
+- Every start waits while the computer is short of memory: less than 1.5 GB free, or swap at least 80% full. The memory hold applies to every start except your own phone and remote-thread turns: Rem tasks, self-work, your own Rem runs and work another desktop sends. It holds only once a worker already runs on the computer, so the first worker always starts. Waiting work shows *Waiting for free memory (0.9 GB available)*, or *Waiting for free memory (swap is 85% full)*, on the task and in the job status sent back to the other desktop. Workers already running keep running. A paired desktop under the hold shares it in its reading, so it has no room for this computer's work meanwhile. A desktop on an older Raticode doesn't share it and is placed as before.
+- Work another desktop sends here waits for room like everything else. While this computer is full it stays accepted, not running, and the job status this computer sends back says *Waiting for a free worker on Workstation* (this computer's name). It starts as soon as a worker frees up.
 - Self-work reads the same room before it starts anything, so it starts no more tickets than Rem's computers have room for, and says which computers are full when there is none (see [Room on Rem's computers](./board.md#room-on-rem-s-computers)).
 - An offline computer is skipped, and so is one that hasn't shared its worker limit.
-- High CPU or memory pressure lowers how many workers fit (see **Workers that fit** above), so a computer can be *busy* below its worker limit, for example *Workstation is busy (2 of 4 running)*. This counts for every start: swarm turns and work sent from other desktops take their workers against the lowered number too. A computer that just came back online takes one new worker for its first 60 seconds.
+- High CPU or memory pressure lowers how many workers fit (see **Workers that fit** above), so a computer can be *busy* below its worker limit, for example *Workstation is busy (2 of 4 running)*. This counts for every start: work sent from other desktops takes its workers against the lowered number too. A computer that just came back online takes one new worker for its first 60 seconds.
 - If Raticode can't read the list of computers, queued runs wait and say why, for example *Waiting for the computers' reading: …*, instead of starting without it.
-- When no computer has room, the start waits, and the task shows why, naming each computer, for example *Waiting for a free worker: Workstation is full (4 of 4 running: 2 organization workers, 1 Rem task, 1 swarm turn)*. It never runs somewhere else without saying so.
+- When no computer has room, the start waits, and the task shows why, naming each computer, for example *Waiting for a free worker: Workstation is full (4 of 4 running: 3 Rem tasks, 1 phone turn)*. It never runs somewhere else without saying so.
 - The computer is picked when a run starts and doesn't change while it runs. A run that resumes, such as after a sleep or a restart, goes back to its computer if it can still use it, and waits there if that computer is only full. If its computer is offline, unpaired or no longer assigned, a new one is picked and the run says why it moved. A run on a paired desktop never moves: its work is there, so while that desktop is offline it waits with *Waiting for Desktop B to come back; this run's work is there*.
 - Each run keeps the computer it was placed on, the strategy and the reason (`placement` on the run), so you and Rem can see where it ran. A task you pinned to a computer also has `chosen_by: user`.
 
@@ -595,9 +770,8 @@ Only a task you pin goes to a paired desktop. Nothing moves there on its own.
 *Experimental, new in 0.6.0.* When this computer is full and a paired desktop has a free worker and passes every check below for a waiting start, the waiting work suggests it: *Desktop B has room: Run there*. Nothing starts there until you pick it. No setting starts work on a paired desktop without your pick.
 
 - **A Rem task.** Only a research or conversation task that waits for a worker gets a suggestion, because those are the tasks a pin can hand over. It shows under the waiting reason in the task's details on the desktop, on the task's screen on the phone, and in `Raticode rem runs show RUN_ID --output text`. **Run there** (or `Raticode rem runs run-there RUN_ID`, or the phone's **Run there**) pins that run to the desktop, so it runs there as that desktop's own Rem task, as described in [Run a task on a paired desktop](#run-a-task-on-a-paired-desktop). Its placement record says `chosen_by: user`. The pick makes it your own start: self-work's pace and daily cap don't count it.
-- **An organization ticket.** A ticket that waits for room shows its suggestion in the ticket's details on the desktop, on the ticket's screen on the phone, and on its own line in `Raticode org show ORG_ID --output text`. **Run there** (or `Raticode org tickets run-there ORG_ID TICKET_ID`) only points the ticket at a fleet execution target you already made on that desktop for the ticket's worker, in that project. The ticket's execution checks still apply, and nothing new is granted. Without such a target the suggestion says what to grant, such as *Desktop B has room. To run it there, grant Worker 0 a fleet execution target on Desktop B for Raticode*, and offers no **Run there**.
 - A suggestion goes away when the work starts here, when that desktop no longer has room or passes the checks, or once you pick it. **Run there** is refused when the suggestion has gone or names another computer.
-- Only you can pick. Rem, its Auto mode, organization workers and agent tokens are refused.
+- Only you can pick. Rem and agent tokens are refused.
 
 #### Whether a start could run on a paired desktop
 
@@ -614,46 +788,33 @@ Only a task you pin goes to a paired desktop. Nothing moves there on its own.
 | It allows the start's provider for this computer's work | *Desktop B doesn't allow Claude Code for this computer's work* |
 | The start has a project, and that project is a git repository here | *This work has no project to match on Desktop B*, or *notes isn't a git repository here, so no project on Desktop B can match it* |
 | Exactly one project there is the same repository | *Desktop B has no open project matching Raticode*, *Two projects on Desktop B match Raticode*, or, for a moment after it opens a project, *Waiting for Desktop B to read its projects' repositories* |
-| For an organization: the owner made a fleet execution target on that desktop for the ticket's worker, for that project | *No execution target on Desktop B is granted to Worker 0*, or *Worker 0's execution target on Desktop B is for another project than Raticode* |
 | For a Rem task you pinned there: it is a research or conversation task | *Only research and conversation tasks run on other computers for now* |
 
 When every check passes, a research or conversation task you pinned to that desktop runs there. For any other start the reason is *Desktop B could run this work in its Raticode project, but work doesn't start on other computers yet*. With the default `overflow` the start runs on this computer. With `manual` and only paired desktops it waits with these reasons.
 
 The same repository means the same root commits, so every clone matches wherever its folder is. Paired desktops send each other a hash of a project's root commits, never its folder path. When two projects there are clones of the same repository, the one whose folder has the same name wins. Otherwise neither does. A start never falls back to another project on that desktop. Desktops ask each other for their projects every 30 seconds along with their status. An older desktop that can't answer stays paired and works as before. It's listed with *Update Raticode on Desktop B*.
 
-#### Organization workers
-
-An organization's placement is its `org:<organization ID>` entry. Each time it would start a worker on a ticket, it asks for a computer first:
-
-- Its **Workers at once** still caps its own workers. Placement adds the computer's worker limit on top, shared with Rem tasks, phone turns and every other organization's workers.
-- Your own Rem runs go first. While one waits for a worker on a computer the organization could use, the organization claims no worker there and no ticket, even below its maximum, and shows *Waiting so your own Rem task can start first: “…”*, naming the task. Its running workers keep running.
-- Organization workers run only on this computer for now, so every paired desktop is skipped with the reason for that ticket (see [Whether a start could run on a paired desktop](#whether-a-start-could-run-on-a-paired-desktop)). An organization set to `manual` with only paired desktops starts nothing and says why. A waiting ticket can still suggest a paired desktop with room, which you pick with **Run there** (see [Run waiting work on a paired desktop](#run-waiting-work-on-a-paired-desktop)).
-- When no computer has room, the organization claims no ticket and shows why, for example *Waiting for a free worker: Workstation is full (4 of 4 running: 2 organization workers, 1 Rem task, 1 swarm turn)*: in a banner on its page, on its page on the phone (`placement_wait` in `organizations.read`), and on the `Waiting:` line of `Raticode org show`. The reason goes away once a worker starts or nothing is left waiting to start.
-- Each run records its computer, strategy and reason (`placement` on the run's attempt record), for review.
-- Delegated work to an owner-granted execution target (a swarm, a paired desktop or an HTTPS gateway) works as before; its worker on this computer counts like any other.
-
 #### Settings › Computers
 
 *New in 0.6.0.* Desktop **Settings › Computers** shows the same settings with buttons.
 
-- The section starts with where work runs today: *Work starts on this computer for now. A paired desktop takes work only when you pick Run there on waiting work, or through an organization's fleet execution target.*
-- **Your computers** lists this computer and each paired desktop in your order. Each row shows the name, online or offline, running workers out of the worker limit with what kinds they are, such as *4 of 4 running: 2 organization workers, 1 Rem task, 1 swarm turn*, room for new workers and, while it's online, CPU and memory pressure. A paired desktop on an older Raticode shows only its total. This computer's row has **What's running**, which opens to list each worker by name: a Rem task's title, an organization and worker, a swarm, a phone turn or work from another desktop. The up and down arrows move a computer in the order.
-- This computer's row has **Worker limit**: how many workers run here at once, counting Rem tasks, self-work, phone turns, organization workers, swarm turns and work from other desktops. 0 is Auto, and the row says the number Auto picks from this computer's cores and memory. Change a paired desktop's limit in Raticode on that desktop. **Settings > Rem** has a line pointing here.
+- The section starts with where work runs today: *Work starts on this computer for now. A paired desktop takes work only when you pick Run there on waiting work.*
+- **Your computers** lists this computer and each paired desktop in your order. Each row shows the name, online or offline, running workers out of the worker limit with what kinds they are, such as *4 of 4 running: 3 Rem tasks, 1 phone turn*, room for new workers and, while it's online, CPU and memory pressure. A paired desktop on an older Raticode shows only its total. This computer's row has **What's running**, which opens to list each worker by name: a Rem task's title, a phone turn or work from another desktop. The up and down arrows move a computer in the order.
+- This computer's row has **Worker limit**: how many workers run here at once, counting Rem tasks, self-work, phone turns and work from other desktops. 0 is Auto, and the row says the number Auto picks from this computer's cores and memory. Change a paired desktop's limit in Raticode on that desktop. **Settings > Rem** has a line pointing here.
 - An online paired desktop also says why no work from this computer can run there, such as *Update Raticode on Desktop B so it can say which of its projects match* or *Desktop B hasn't allowed this computer to run work there*. Once those checks pass, it lists the projects and providers it shares with this computer. The checks that depend on the start, its provider, project and worker, show on the waiting work. `GET /api/computers` has the same line as `work_reason`, and each paired desktop's `catalog`.
-- **Where work runs** has a row for Rem and one for each organization, with a strategy menu: **Fill one computer, then the next** (`overflow`), **Spread evenly** (`balanced`) or **Only computers I pick** (`manual`). A change saves at once.
+- **Where work runs** has a row for Rem, with a strategy menu: **Fill one computer, then the next** (`overflow`), **Spread evenly** (`balanced`) or **Only computers I pick** (`manual`). A change saves at once.
 - **Only computers I pick** shows a checkbox for each computer, and a **Shared** checkbox beside each one you pick. Nothing is saved until at least one computer is picked.
 - When Raticode refuses a change, such as a computer another placement holds without sharing, the reason shows under that row and your picks stay so you can fix them.
 - A computer unpaired after you picked it shows under its row as missing. Uncheck it to save that placement again.
 - An **Only computers I pick** placement without this computer shows its `notice` under its row as a warning, because its work waits everywhere (see [Where work runs](#where-work-runs)). The phone's **Where work runs** tab shows the same line under the placement, and `Raticode computers placement --output text` prints it under the table, after the placement's name.
 
-- **Suggestions are pick-only.** A waiting Rem task or organization ticket can suggest a paired desktop with room (see [Run waiting work on a paired desktop](#run-waiting-work-on-a-paired-desktop)), but no strategy or setting here sends work to a paired desktop on its own. Automatic placement on paired desktops stays off until these two-desktop checks pass, each run between two real paired desktops:
+- **Suggestions are pick-only.** A waiting Rem task can suggest a paired desktop with room (see [Run waiting work on a paired desktop](#run-waiting-work-on-a-paired-desktop)), but no strategy or setting here sends work to a paired desktop on its own. Automatic placement on paired desktops stays off until these two-desktop checks pass, each run between two real paired desktops:
   1. A handed-over task runs on the other desktop and its answer, report path and usage come back to the stand-in here, counted once.
   2. **Stop** here stops the run there, and the stand-in settles as stopped.
   3. After either desktop restarts, the stand-in follows the same task there and never sends it twice.
   4. While the other desktop is offline the run waits for it with the reason, and never runs here instead.
   5. The other desktop refuses work it shouldn't take (no **Run threads from this desktop**, a task type that changes files, a provider it doesn't allow), and this computer shows the refusal.
   6. Work from another desktop takes a worker under the receiving desktop's **Worker limit** and waits there while it is full, so neither desktop goes past its limit.
-  7. An organization ticket runs there only through the owner's fleet execution target for its worker, and its usage and attempt record stay correct on both desktops.
 
 On the phone, **Usage › See computers › Where work runs** shows and changes the same placements ([Raticode Mobile](../mobile/workspace.md#desktop-settings-usage-and-the-developer-log)).
 
@@ -692,7 +853,7 @@ Each candidate keeps the exact line it came from, which becomes the recommendati
 
 ### Auto mode decides for you
 
-With self-work on and **Approve its own backlog tickets** turned on in **Settings > Rem**, Rem confirms its own decisions, the same way it approves its own backlog tickets:
+With self-work on and **Approve its own backlog tickets** turned on in the **Self-work** group of Rem's [settings pane](./rems.md#each-rem-s-settings), Rem confirms its own decisions, the same way it approves its own backlog tickets:
 
 - A question whose answer can be undone is decided with Rem's recommendation straight away, marked **Rem decided (auto mode)**, recorded and reused. The work keeps going. You can still **Use this** to confirm it or **Change…** it later.
 - A question whose answer can't be undone, or one that would change a decision already recorded, waits for you. In auto mode the work doesn't stop for it: the worker finishes everything that doesn't depend on it and says what's left.
@@ -763,7 +924,7 @@ New in 0.6.0.
 
 When a develop or maintain task in a project with a landing branch finishes a turn, Raticode compares the files it changed since that branch with the decisions in force, before any review:
 
-- **Raticode's decision check.** A change inside the decision folder, or one that adds or modifies a path a record forbids, fails with no model involved. The changes are counted from the landing branch's tip when the task started, so work the worker already fast-forwarded into that branch is still checked. Other work that landed meanwhile isn't counted against it, and a record edit you commit on the landing branch while the task runs stays yours. Every other new commit counts as the task's, including one the worker made without `git commit`. The work goes back to the worker with the record it broke; after two failed repairs the task is blocked with the reason. This needs no sandbox, because it only reads git.
+- **Raticode's decision check.** A change inside the decision folder, or one that adds or modifies a path a record forbids, fails with no model involved. The changes are counted from the landing branch's tip when the task started, so work the worker already fast-forwarded into that branch is still checked. Other work that landed meanwhile isn't counted against it, and a record edit you commit on the landing branch while the task runs stays yours. Every other new commit counts as the task's, including one the worker made without `git commit`. The work goes back to the worker with the record it broke; after two failed repairs the task is blocked with the reason. This needs no sandbox, because it only reads git. Like [Raticode's own check](#raticode-runs-the-project-s-check-itself), it reads the work's commits from the project's repository and the branch Raticode recorded, never from the task's folder, whose `.git` file a worker can point at another repository. Only uncommitted and untracked files come from the folder itself. When that `.git` file doesn't name the folder's own worktree in the recorded repository, the check fails with the reason, and the paths the recorded branch adds are still checked. *New in 0.7.0.*
 - **The reviewer checks the records that apply.** Each record whose paths the change touches goes to the reviewer in full, as an added check. A record the reviewer finds broken sends the work back even when every acceptance criterion passed. One it couldn't confirm sends it back too, except in auto mode, where it is noted as not verified.
 - **Conflicting decisions get one clean fix.** If two decisions can't both hold, Rem doesn't try to satisfy both. The reviewer or Rem reports the conflict with one recommended replacement, which waits for you as a single card, auto mode or not: **Use this** replaces every decision it names with the new one. Until then the work that depends on them is set aside and the rest goes on.
 - **Self-work can't work around a decision.** Self-work is held to the decisions in force at four points, all checked by Raticode with no model involved. See [Self-work keeps to decisions](board.md#self-work-keeps-to-decisions) for what you see on the board.
@@ -817,7 +978,7 @@ A memory can have an end date, for a fact that only holds until a day or an even
 - The end date counts through that whole day in your computer's timezone. After it, the memory is no longer sent to Rem's chat or to worker tasks.
 - An ended memory is never deleted on its own. **What Rem remembers** shows it dimmed with an **Ended** tag and two buttons: **Keep** removes the end date so Rem uses it again, and **Forget** deletes it. A memory that hasn't ended yet shows an **Until** tag.
 - Every memory row has **Set an end date**, which picks the last day Rem uses it. **No end date** removes a date you set, and correcting a memory's words keeps its date.
-- An end date given as a date and time must include its timezone, the same check [organization memories](../advanced/organizations.md) use for their expiry, and a day that has already passed is refused.
+- An end date given as a date and time must include its timezone, and a day that has already passed is refused.
 - On the phone, the memory list shows the same **Until** and **Ended** tags, dims ended memories, and has **Set an end date** and **Keep**.
 
 **Clear history and tasks**, in the same menu, asks first. It stops Rem's running work and deletes its conversation, tasks, memories and worker threads. Your own threads, project files and saved reports stay.

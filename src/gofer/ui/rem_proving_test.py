@@ -111,9 +111,9 @@ def is_test_path(path: str) -> bool:
     )
 
 
-def changed_test_files(folder: Path, base: str, commit: str) -> list[str]:
+def changed_test_files(work: checks.Work, base: str, commit: str) -> list[str]:
     """Test files added or changed from ``base`` to ``commit``, from the repository's top."""
-    raw = checks._git(folder, "diff", "--name-status", "--no-renames", "-z", base, commit)
+    raw = checks.work_git(work, "diff", "--name-status", "--no-renames", "-z", base, commit)
     fields = raw.split("\0")
     found = []
     for status, path in zip(fields[0::2], fields[1::2], strict=False):
@@ -129,23 +129,18 @@ def _venv_python(folder: Path) -> Path | None:
     return None
 
 
-def _python(source: Path, folder: Path) -> str:
+def _python(source: Path, folder: Path, common: Path) -> str:
     """The project's own Python for pytest: the project folder's ``.venv``, the main
     repository's, else ``FALLBACK_PYTHON``.
 
     Never one the worker could have put there: not in a fresh checkout of the work's
     commit, and not in the work's own worktree (``folder``) unless that is the main
     repository itself, where ``.venv`` is the user's own environment (``run`` refuses a
-    commit that tracks files in ``.venv``). Both sides of the pair use this one.
+    commit that tracks files in ``.venv``). The main repository is the one holding
+    ``common``, the recorded shared git folder. Both sides of the pair use this one.
     """
-    places = [source]
-    main: Path | None = None
-    try:
-        common = checks._git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        main = Path(common).parent.resolve()
-        places.append(main)
-    except (checks.NoFreshWorktree, OSError):
-        pass
+    main = common.parent.resolve()
+    places = [source, main]
     own = folder.resolve()
     for place in places:
         try:
@@ -290,6 +285,7 @@ def _side(
     plan: dict[str, str],
     folder: Path,
     *,
+    work: checks.Work,
     data_dir: Path,
     source: Path,
     commit: str,
@@ -305,7 +301,7 @@ def _side(
     try:
         try:
             checkout, made, setup = checks._make_fresh(
-                checks.folder_commit(folder, commit),
+                checks.folder_commit(work, commit),
                 box,
                 data_dir=data_dir,
                 source=source,
@@ -371,16 +367,21 @@ def run(
     *,
     data_dir: Path,
     base: str,
+    work: checks.Work | None = None,
     source: str | Path | None = None,
     cancel: threading.Event | None = None,
     timeout: int = TIMEOUT_SECONDS,
     platform: str | None = None,
 ) -> dict[str, Any]:
-    """Run ``test`` on ``base`` plus the work's test files, then on ``folder``'s commit.
+    """Run ``test`` on ``base`` plus the work's test files, then on the work's commit.
 
     ``base`` is the commit the work started from (the landing branch's fork point).
-    The result has ``ran``; when true, ``before`` and ``after`` hold each run and
-    ``failed_before`` / ``passes_after`` the pair, else ``not_run_reason`` says why.
+    ``work`` is the work as Raticode recorded it (``rem_project_checks.recorded_work``):
+    every git call reads its repository's git folder and its commit is the recorded tip,
+    never what ``folder``'s ``.git`` file names. Without it the folder's own repository
+    and checked-out commit are the work's. The result has ``ran``; when true,
+    ``before`` and ``after`` hold each run and ``failed_before`` / ``passes_after`` the
+    pair, else ``not_run_reason`` says why.
     """
     plan = target(test)
     if isinstance(plan, str):
@@ -390,13 +391,14 @@ def run(
         return not_run(test, f"its sandbox can't start on this computer: {problem}")
     folder = Path(folder).resolve()
     origin = Path(source) if source else folder
+    if work is None:
+        try:
+            work = checks.recorded_work(folder)
+        except (checks.NoFreshWorktree, OSError) as exc:
+            return not_run(test, f"the work's commit can't be read ({exc})")
+    commit, prefix = work.commit, work.prefix
     try:
-        commit = checks._git(folder, "rev-parse", "--verify", "HEAD^{commit}")
-        prefix = checks._git(folder, "rev-parse", "--show-prefix")
-    except checks.NoFreshWorktree as exc:
-        return not_run(test, f"the work's commit can't be read ({exc})")
-    try:
-        start = checks._git(folder, "rev-parse", "--verify", f"{base}^{{commit}}")
+        start = checks.work_git(work, "rev-parse", "--verify", f"{base}^{{commit}}")
     except checks.NoFreshWorktree as exc:
         return not_run(test, f"the work's base commit {base[:12]} can't be read ({exc})")
     found = {"kind": plan["kind"], "folder": str(folder), "commit": commit, "base_commit": start}
@@ -406,7 +408,7 @@ def run(
         )
     own = prefix + plan["file"]
     try:
-        checks._git(folder, "cat-file", "-e", f"{commit}:{own}")
+        checks.work_git(work, "cat-file", "-e", f"{commit}:{own}")
     except checks.NoFreshWorktree:
         return not_run(
             test,
@@ -415,11 +417,13 @@ def run(
             **found,
         )
     try:
-        files = sorted({*changed_test_files(folder, start, commit), own})
+        files = sorted({*changed_test_files(work, start, commit), own})
     except checks.NoFreshWorktree as exc:
         return not_run(test, f"git couldn't list the work's test files ({exc})", **found)
     try:
-        tracked = checks._git(folder, "ls-tree", "-r", "--name-only", commit, "--", ".venv")
+        tracked = checks.work_git(
+            work, "ls-tree", "-r", "--name-only", commit, "--", f"{prefix}.venv"
+        )
     except checks.NoFreshWorktree as exc:
         return not_run(test, f"git couldn't list the work's files ({exc})", **found)
     if tracked.strip():
@@ -443,7 +447,8 @@ def run(
         "cancel": cancel,
         "timeout": timeout,
         "platform": platform,
-        "python": _python(origin, folder),
+        "python": _python(origin, folder, Path(work.git_dir)),
+        "work": work,
     }
     with checks._running:
         checks._sweep(data_dir)

@@ -9,7 +9,6 @@ board's fake provider.
 from __future__ import annotations
 
 import json
-import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import DEVELOP_ACCEPTANCE_CHECK
 from gofer.ui.rem_home_store import RemHomeStore
 from gofer.ui.rem_kanban import get_ticket, new_ticket, put_ticket
+from tests.helpers.git import git
 from tests.unit.test_rem_kanban import BASE, at, project_of, tick, ticket_or_none, wait_for
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_rem_verified_work import FAILURES, Seeder, _run
@@ -1050,15 +1050,6 @@ def test_the_next_retro_is_shown_what_the_user_declined_and_code_refused(board):
 
 
 # What the retro said about the causes it left out -------------------------------------------
-
-
-def git(project: Path | str, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(project), "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
 
 
 def repo_with_dev(project: Path | str) -> tuple[str, str]:

@@ -11,6 +11,7 @@ import base64
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from gofer.core.http import read_response_bytes
 from gofer.core.provider_capabilities import ProviderId, resolve_provider_executable
+from gofer.core.provider_groups import COMMAND_LINE_USAGE_PROVIDERS, SIGN_IN_USAGE_PROVIDERS
 from gofer.core.provider_profiles import (
     DEFAULT_DIRECT_API_BASE_URLS,
     ProfileSubscription,
@@ -42,6 +45,7 @@ from gofer.subscriptions.acp_transport import (
 )
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import env_with_executable_on_path, run_subprocess
+from gofer.utils.terminal_text import one_line
 
 if TYPE_CHECKING:
     from gofer.core.provider_accounts import AccountAdapter
@@ -53,6 +57,13 @@ CLI_REFRESH_TIMEOUT_SECONDS = 40
 # own status display. Back off after a failed read instead of retrying every refresh.
 CLAUDE_FAILURE_BACKOFF_SECONDS = 900
 MAX_OUTPUT_BYTES = 2_000_000
+# The exit code utils.process gives a command it stopped at its timeout.
+TIMED_OUT_EXIT = 124
+# How agy's own error names a missing or expired sign-in; anything else isn't one.
+ANTIGRAVITY_SIGN_IN = re.compile(
+    r"sign(?:ed)?[ -]?in|log(?:ged)?[ -]?in|auth|credential|keyring|keychain",
+    re.IGNORECASE,
+)
 PROVIDER_LABELS = {
     "codex": "Codex",
     "claude_code": "Claude Code",
@@ -567,7 +578,9 @@ def _cursor_native_token(env: dict[str, str], profile: str | None) -> str | None
     database = app / "Cursor" / "User" / "globalStorage" / "state.vscdb"
     if database.is_file():
         try:
-            with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=2) as db:
+            with closing(
+                sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=2)
+            ) as db:
                 row = db.execute(
                     "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'"
                 ).fetchone()
@@ -704,7 +717,13 @@ async def _antigravity_allowance(
         payload = json.loads(stdout)
     except ValueError:
         payload = None
+    if code == TIMED_OUT_EXIT:
+        # A slow network isn't a lost sign-in: saying so would raise a sign-in alert.
+        return "unavailable", "Antigravity's usage check took too long. Refresh to try again.", []
     if code != 0 or not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, str) and error.strip() and not ANTIGRAVITY_SIGN_IN.search(error):
+            return "unavailable", f"Antigravity couldn't read usage: {one_line(error)[:300]}", []
         return "auth_required", "Run agy and sign in, then refresh usage.", []
     command = payload.get("command")
     if not isinstance(command, dict) or command.get("name") != "usage":
@@ -1425,7 +1444,7 @@ async def refresh_provider_usage(
     if adapter is None and reader is None:
         return row
     request = _UsageRequest(provider, profile, settings, config, env, data_dir)
-    command_line = provider in {"claude_code", "antigravity"} or adapter is not None
+    command_line = provider in COMMAND_LINE_USAGE_PROVIDERS or adapter is not None
     try:
         async with asyncio.timeout(
             CLI_REFRESH_TIMEOUT_SECONDS if command_line else REFRESH_TIMEOUT_SECONDS
@@ -1470,7 +1489,7 @@ async def refresh_provider_usage(
                 "scope or sign in again with Claude Code. Anthropic API keys do not apply."
                 if provider == "claude_code" and exc.code in {401, 403}
                 else "Sign in to this provider again to read account allowances."
-                if provider in {"cursor", "opencode"} and exc.code in {401, 403}
+                if provider in SIGN_IN_USAGE_PROVIDERS and exc.code in {401, 403}
                 else "The provider rate-limited usage requests. Try refreshing later."
                 if exc.code == 429
                 else "Reporting API request failed. Check credentials and account access."

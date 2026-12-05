@@ -13,12 +13,12 @@ process ID, so a headless start and the CLI can tell the desktop app is running.
 
 Agent tokens are for scripts and agents that should not act as the owner. Only a hash
 of each token is stored; the token itself is written once, to a file the owner names.
-An agent token may read most state but makes only a short list of writes
-(:func:`agent_request_refusal`): it cannot edit, run or delete workflows, change
-triggers, start or control swarms, approve organization consent requests or Kanban
-proposals, change Rem's settings, pair devices, sign in to providers, read the owner
-token, or manage path grants. It reads only Second Brains with Allow cloud processing
-on, unless the owner created it with ``--private-brains`` (gofer.ui.brain_privacy).
+An agent token may read most state but makes only the reads and writes on two
+allow-lists (:func:`agent_request_refusal`): it cannot edit, run or delete workflows,
+change triggers, approve Kanban proposals, change Rem's settings, pair devices, sign in
+to providers, read the owner token, or manage path grants. It reads only Second Brains
+with Allow cloud processing on, unless the owner created it with
+``--private-brains`` (gofer.ui.brain_privacy).
 
 The backend never hands either kind of token to Rem workers, and the client helpers
 here refuse to read the owner token inside a Rem worker session. Files readable by
@@ -47,6 +47,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from gofer.core.file_locks import exclusive_file_lock
 from gofer.utils.atomic_output import replace_file
 from gofer.utils.private_files import private_file_problem
 
@@ -454,28 +455,10 @@ class AgentTokenStore:
         """
         with self._lock:
             ensure_private_dir(self.path.parent)
-            lock_path = self.path.with_name(f".{self.path.name}.lock")
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(lock_path, flags, 0o600)
-            try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)
-                try:
-                    # Read what's on disk now, never a copy cached before the lock.
-                    self._cache = (None, {})
-                    yield
-                finally:
-                    if sys.platform == "win32":
-                        os.lseek(descriptor, 0, os.SEEK_SET)
-                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-            finally:
-                os.close(descriptor)
+            with exclusive_file_lock(self.path.with_name(f".{self.path.name}.lock")):
+                # Read what's on disk now, never a copy cached before the lock.
+                self._cache = (None, {})
+                yield
 
     def _read(self) -> dict[str, dict[str, Any]]:
         try:
@@ -581,9 +564,9 @@ class AgentTokenStore:
         return None
 
 
-# Path prefixes an agent token may never use, not even to read.
+# Path prefixes an agent token may never use, not even to read. Each one must match a
+# route, a Mount or a dispatcher's path (tests/unit/test_cli_agent_safety.py).
 _AGENT_DENIED_PREFIXES: tuple[str, ...] = (
-    "/api/session",  # returns the owner token
     "/api/desktop/",  # path grants and trusted roots
     "/api/devices",  # pairing and paired-device control
     "/api/provider/auth",  # provider sign-in
@@ -603,6 +586,136 @@ _AGENT_DENIED_PREFIXES: tuple[str, ...] = (
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _SEGMENT = r"[^/]+"
 
+# The reads an agent token may make: GET routes of the backend's route table, by their
+# path, and the GET paths the body-action dispatchers answer (/api/social and the
+# rest), where ``{name}`` stands for one path segment. An allow-list, like the
+# writes below: a GET route added later stays closed to agent tokens until someone adds
+# it here. Every GET route is either here or under _AGENT_DENIED_PREFIXES, and every
+# entry matches a route (tests/unit/test_cli_agent_safety.py).
+_AGENT_READS: frozenset[str] = frozenset(
+    {
+        # Rem: chat history, tasks, threads, runs, notices, objectives, decisions, the
+        # landing settings and memories. Rem's context stays denied above.
+        "/api/rem/conversation",
+        "/api/rem/history",
+        "/api/rem/tasks",
+        "/api/rem/tasks/{task_id}",
+        "/api/rem/objectives",
+        "/api/rem/threads/{thread_id}",
+        "/api/rem/threads/{thread_id}/context",
+        "/api/rem/calls",
+        "/api/rem/runs/{run_id}",
+        "/api/rem/search",
+        "/api/rem/messages",
+        "/api/rem/notices",
+        "/api/rem/decisions",
+        "/api/rem/landing",
+        "/api/rem/memories",
+        "/api/rem/events",
+        "/api/rem/kanban",
+        # The Rems list: names, projects and settings, never a secret.
+        "/api/rem/rems",
+        # Chat threads' events, providers and speech engines.
+        "/api/chat/events",
+        "/api/chat/providers",
+        "/api/chat/steering",
+        "/api/chat/attachments/locate",
+        "/api/chat/transcribe/engines",
+        "/api/chat/transcribe/model",
+        "/api/worktree-setup",
+        "/api/worktree-setup/pending",
+        # Workflows, their runs, tests and shortcuts.
+        "/api/workflows",
+        "/api/workflows/{workflow_id}/run-worktrees",
+        "/api/workflows/{workflow_id}/document",
+        "/api/workflows/{workflow_id}/approvals",
+        "/api/workflows/{workflow_id}/logs",
+        "/api/workflows/{workflow_id}/logs/latest",
+        "/api/workflows/{workflow_id}/logs/{run_id}",
+        "/api/workflows/{workflow_id}/logs/{run_id}/events",
+        "/api/workflows/{workflow_id}/retention",
+        "/api/workflows/{workflow_id}/tests",
+        "/api/workflows/{workflow_id}/tests/results/{result_id}",
+        "/api/workflow-shortcuts",
+        "/api/workflow-shortcuts/target",
+        "/api/workflow-shortcuts/{shortcut_id}",
+        "/api/workflow-shortcuts/{shortcut_id}/changes",
+        # Rattish runs, triggers, starters and the cache. The secrets route lists names
+        # and where each comes from, never a value.
+        "/api/rattish/runs",
+        "/api/rattish/runs/{run_id}/failure",
+        "/api/rattish/runs/{run_id}/changes",
+        "/api/rattish/secrets",
+        "/api/rattish/cache",
+        "/api/rattish/starters",
+        "/api/rattish/triggers",
+        "/api/rattish/triggers/pause",
+        "/api/rattish/triggers/budget",
+        "/api/rattish/triggers/{trigger_id}/changes",
+        # This backend and its computers.
+        "/api/health",
+        "/api/instance/proof",
+        "/api/computers",
+        "/api/computers/placement",
+        "/api/media-image",
+        "/api/link-preview",
+        "/api/doctor",
+        "/api/generation-jobs",
+        # Provider and usage state, without accounts, sign-ins or credentials.
+        "/api/provider/capabilities",
+        "/api/provider/voice-tidy",
+        "/api/provider/commit-settings",
+        "/api/provider/profiles",
+        "/api/classifiers/jev",
+        "/api/usage/alerts",
+        "/api/usage/overview",
+        "/api/usage/verified-work",
+        "/api/retention",
+        # Dispatchers outside the table. The Second Brain handler applies its own agent
+        # rules (private brains).
+        "/api/second-brains",
+        "/api/social",
+        "/api/social/posts",
+        "/api/social/posts/{post_id}",
+        "/api/social/rules",
+        "/api/social/times",
+        "/api/social/templates",
+        # The social service answers these only to the user.
+        "/api/social/accounts",
+        "/api/social/accounts/sign-in/{sign_in_id}",
+    }
+)
+
+# Mounts whose answer for a request under them that no route matches (a 404 or 405) an
+# agent token gets, as anyone does, instead of a refusal. Every Mount is either here or
+# under _AGENT_DENIED_PREFIXES.
+_AGENT_READ_MOUNTS: frozenset[str] = frozenset(
+    {
+        "/api/rattish/triggers",
+        "/api/rattish/secrets",
+        "/api/workflow-shortcuts",
+        "/api/workflows",
+        "/api/worktree-setup",
+        "/api/rem",
+        "/api/rem/kanban",
+        "/api/chat",
+    }
+)
+
+
+def _template_pattern(template: str) -> re.Pattern[str]:
+    return re.compile(
+        "/".join(
+            _SEGMENT if part.startswith("{") and part.endswith("}") else re.escape(part)
+            for part in template.split("/")
+        )
+    )
+
+
+_AGENT_READ_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    _template_pattern(template) for template in sorted(_AGENT_READS)
+)
+
 # The only writes an agent token may make; everything else that changes state is
 # refused. An allow-list, so a route added later stays closed until someone decides an
 # agent may use it. Most of these are POSTs that only read or check something. Each
@@ -616,10 +729,6 @@ _AGENT_ALLOWED_WRITES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("POST", rf"/api/workflows/{_SEGMENT}/document/analyze"),
         ("POST", r"/api/rattish/workflows/import/preview"),
         ("POST", r"/api/rattish/triggers/preview"),
-        # Organizations act on the caller's authority: an agent token acts as Rem, so
-        # starting a company, granting full access or lifting holds records a consent
-        # request, and deciding one is the user's (gofer.ui.organizations).
-        ("POST", r"/api/organizations"),
         # Second Brain reads; the handler refuses the other actions
         # (AGENT_SECOND_BRAIN_ACTIONS).
         ("POST", r"/api/second-brains"),
@@ -648,13 +757,20 @@ AGENT_SECOND_BRAIN_ACTIONS = frozenset(
 )
 
 
-def agent_request_refusal(method: str, path: str) -> str | None:
+def agent_request_refusal(
+    method: str, path: str, *, route: str | None = None, mount: str | None = None
+) -> str | None:
     """Why an agent token can't make this request, or None when it may.
 
-    Agent tokens may read most state and make only the writes in
+    Agent tokens may make only the reads in ``_AGENT_READS`` and the writes in
     ``_AGENT_ALLOWED_WRITES``. They can't edit, run, queue or delete workflows, change
-    triggers, start or control swarms, change Second Brain libraries, talk to Rem or
+    triggers, change Second Brain libraries, talk to Rem or
     change tickets, settings, providers, retention or usage polling.
+
+    The backend passes what its route table answers a read with: the matched route's
+    path as ``route``, or as ``mount`` the prefix of the Mount whose miss answer it gets.
+    Without either (the CLI's guard, and the dispatchers outside the table), the path is
+    matched against the read list's patterns.
     """
     method = method.upper()
     write = method not in _READ_METHODS
@@ -662,7 +778,21 @@ def agent_request_refusal(method: str, path: str) -> str | None:
         if path == prefix.rstrip("/") or path.startswith(prefix):
             return "Agent tokens can't use this part of the API. Use the owner's session."
     if not write:
-        return None
+        if method == "OPTIONS":
+            return None  # The same preflight answer for every path.
+        if route is not None:
+            readable = route in _AGENT_READS
+        elif mount is not None:
+            readable = mount in _AGENT_READ_MOUNTS
+        else:
+            bare = path.split("?", 1)[0]
+            readable = any(pattern.fullmatch(bare) for pattern in _AGENT_READ_PATTERNS)
+        if readable:
+            return None
+        return (
+            "Agent tokens can't read this part of the API until Raticode opens it to them. "
+            "Use the owner's session."
+        )
     if any(
         allowed == method and pattern.fullmatch(path) for allowed, pattern in _AGENT_ALLOWED_WRITES
     ):
@@ -676,8 +806,6 @@ def agent_request_refusal(method: str, path: str) -> str | None:
         return "Agent tokens can't start or steer chat threads."
     if path.endswith(("/approve", "/reject")):
         return "Only the owner can approve or reject a workflow approval."
-    if path == "/api/swarms" or path.startswith("/api/swarms/"):
-        return "Agent tokens can't create, start or control swarms."
     if path.startswith(("/api/workflows", "/api/rattish/", "/api/queue/")):
         return (
             "Agent tokens can read workflows, runs and triggers but can't edit, run, queue "

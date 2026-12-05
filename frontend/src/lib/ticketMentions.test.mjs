@@ -4,13 +4,12 @@ import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { chatRows, selfWorkBatchLine } from "./remHome.js";
 import { findRequestedTicket } from "./remKanban.js";
 import { cardTickets, remarkTicketMentions, splitTicketText, taskTickets, ticketKeys, ticketStatusLabel } from "./ticketMentions.js";
 
 const index = {
   "REM-5": { ticket_id: "t5", key: "REM-5", title: "Fix sync", status: "in_progress", scope: "rem" },
-  "AGE-18": { ticket_id: "o18", key: "AGE-18", title: "Agent eval", status: "done", scope: "organization" },
+  "AGE-18": { ticket_id: "o18", key: "AGE-18", title: "Agent eval", status: "done", scope: "rem" },
 };
 
 function render(markdown, tickets = index) {
@@ -88,22 +87,6 @@ test("a card lists the live run's tickets, else the ones saved with the message"
     recent_runs: [{ tickets: [{ ticket_id: "c", key: "REM-3" }] }],
   };
   assert.deepEqual(taskTickets(task).map(t => t.key), ["REM-1", "REM-2", "REM-3"]);
-});
-
-test("cards one self-work pass started show as one row; others stay single", () => {
-  const card = (id, batch, kind = "ticket", extra = {}) => ({ id, role: "rem", work: { run_id: id, self_work: kind }, self_work: { kind, batch }, ...extra });
-  const rows = chatRows([
-    { id: "u", role: "user" },
-    card("a", "p1"),
-    card("b", "p1", "research"),
-    card("c", "p1", "triage"),
-    card("d", "p2"),
-    { id: "e", role: "rem", kind: "task_update", work: { run_id: "a" }, self_work: { batch: "p1" } },
-    card("f", "p3"),
-  ]);
-  assert.deepEqual(rows.map(row => row.batch ? row.messages.map(m => m.id) : row.message.id), ["u", ["a", "b", "c"], "d", "e", "f"]);
-  assert.equal(selfWorkBatchLine(rows[1].messages), "Started 3 things while you were away: 1 ticket, 1 backlog ranking and 1 research run.");
-  assert.equal(selfWorkBatchLine([card("x", "p"), card("y", "p")]), "Started 2 things while you were away: 2 tickets.");
 });
 
 test("a pill opens its ticket on the board, or says why it can't", () => {

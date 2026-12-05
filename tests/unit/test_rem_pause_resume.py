@@ -191,6 +191,7 @@ def test_a_pause_survives_a_restart_and_a_half_settled_pause_settles_as_paused(b
         authorize=lambda c, r: None,
         generate=home.generate,
         start=False,
+        quiet_seconds=0,
     )
     try:
         later.configure({"provider": "codex", "command_slots": {"maxWorkers": 8}})

@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -114,14 +115,14 @@ class _Transport:
                     continue
                 serial = message.get("id")
                 if "method" in message and serial is not None:
-                    # There is no interactive approval surface in swarm turns.
+                    # There is no interactive approval surface in these turns.
                     # Fail closed rather than granting a provider request.
                     await self.send(
                         {
                             "id": serial,
                             "error": {
                                 "code": -32601,
-                                "message": "Interactive requests are unavailable in swarm turns",
+                                "message": "Interactive requests are unavailable in this turn",
                             },
                         }
                     )
@@ -179,23 +180,31 @@ async def stream_codex_turn(
     cancel_event: threading.Event | None,
     max_output_bytes: int | None,
     env: dict[str, str] | None = None,
+    hidden: Iterable[Path] = (),
 ) -> AsyncIterator[dict[str, Any]]:
     child_env = build_subprocess_env(env_with_executable_on_path(command[0], env))
     # Without Raticode's permission profile (full access), the app-server starts inside
-    # credential_mask, keeping only its own account folder.
+    # credential_mask, keeping only its own account folder and covering ``hidden`` too.
     app_server = credential_mask.mask_unsandboxed(
-        "codex", _app_server_command(command), env=env, check=command
+        "codex", _app_server_command(command), env=env, check=command, hidden=hidden
     )
-    process = await asyncio.create_subprocess_exec(
-        *scoped_command(app_server, child_env),
-        cwd=cwd,
-        env=child_env,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-        limit=(max_output_bytes or 16 * 1024 * 1024) + 1,
-    )
+    # The placeholder files its mask leaves go after the app-server ends.
+    placeholders = ExitStack()
+    placeholders.enter_context(credential_mask.placeholders_cleared(app_server))
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *scoped_command(app_server, child_env),
+            cwd=cwd,
+            env=child_env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            limit=(max_output_bytes or 16 * 1024 * 1024) + 1,
+        )
+    except BaseException:
+        placeholders.close()
+        raise
     transport = _Transport(process, max_output_bytes)
     reader = asyncio.create_task(transport.read())
 
@@ -239,7 +248,7 @@ async def stream_codex_turn(
     try:
         await transport.request(
             "initialize",
-            {"clientInfo": {"name": "raticode", "title": "Raticode swarms", "version": "1.0.0"}},
+            {"clientInfo": {"name": "raticode", "title": "Raticode", "version": "1.0.0"}},
         )
         await transport.send({"method": "initialized", "params": {}})
         params: dict[str, Any] = {"cwd": str(cwd), "approvalPolicy": "never"}
@@ -325,7 +334,10 @@ async def stream_codex_turn(
         for task in (reader, stderr_reader, canceller):
             task.cancel()
         await asyncio.gather(reader, stderr_reader, canceller, return_exceptions=True)
-        await _terminate_process_tree(process)
+        try:
+            await _terminate_process_tree(process)
+        finally:
+            placeholders.close()
 
     if fallback:
         # Only retry before turn/start was sent. A missing start response may

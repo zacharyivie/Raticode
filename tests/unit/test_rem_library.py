@@ -343,9 +343,9 @@ def test_ui_endpoint_reads_and_edits_the_library(api: GoferUiServer, tmp_path: P
     status, payload = call(api, {"action": "save_mcp", "server": {**server, "name": "bad name"}})
     assert status == 400
     assert "pattern" in payload["error"]
-    status, payload = call(api, {"action": "save_mcp", "server": {**server, "name": "swarm"}})
+    status, payload = call(api, {"action": "save_mcp", "server": {**server, "name": "social"}})
     assert status == 400
-    assert payload["error"] == "swarm is reserved for a built-in Raticode connection"
+    assert payload["error"] == "social is reserved for a built-in Raticode connection"
     local = {"name": "gh", "type": "stdio", "command": "npx", "env": ["GITHUB_TOKEN"]}
     status, payload = call(api, {"action": "save_mcp", "server": local})
     assert status == 200

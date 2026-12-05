@@ -7,17 +7,20 @@ This is not Gemini CLI's ACP protocol. Native permissions remain explicit.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
+import anyio
+
 from gofer.core.agent import AgentResult
-from gofer.core.antigravity_models import split_antigravity_model
-from gofer.core.credential_mask import masked_command
+from gofer.core.antigravity_models import ANTIGRAVITY_EFFORTS, split_antigravity_model
+from gofer.core.credential_mask import WriteLimit, masked_command
 from gofer.core.prompt_envelope import AgentResources
 from gofer.core.provider_capabilities import resolve_provider_executable
 from gofer.core.provider_profiles import ResolvedProviderSettings, validate_provider_settings
@@ -25,12 +28,57 @@ from gofer.core.resources import DEFAULT_RESOURCE_LIMITS
 from gofer.subscriptions.acp_config import acp_session_config
 from gofer.subscriptions.acp_providers import require_acp_permissions
 from gofer.subscriptions.base import Subscription
+from gofer.subscriptions.event_stream import collect_stream, stream_result
 from gofer.subscriptions.tool_trace import normalize_tool_trace
 from gofer.subscriptions.usage import track_invocation
+from gofer.ui.turn_failures import INCOMPLETE_JSON_RECORD, NO_FINAL_ANSWER
 from gofer.utils.atomic_output import mkdir_without_links
-from gofer.utils.process import env_with_executable_on_path, stream_subprocess
+from gofer.utils.logging import get_logger
+from gofer.utils.process import env_with_executable_on_path, run_subprocess, stream_subprocess
 from gofer.utils.protocol import ProtocolLines, ProtocolRecordLimitError, retained_text
 from gofer.utils.terminal_text import plain_terminal_text
+
+log = get_logger(__name__)
+
+# agy saves every turn as a conversation (about 450 KB each with agy 1.5.24), and has no
+# option to skip that. A call that is never resumed deletes its own conversation after,
+# by ID, with agy's own command, so Rem's prompts, which carry its memories, and dictated
+# text don't pile up in agy's history.
+FORGET_SECONDS = 15
+CONVERSATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+async def forget_conversation(
+    executable: str,
+    conversation_id: str,
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    hidden: Iterable[Path] = (),
+    write_limit: WriteLimit | None = None,
+) -> bool:
+    """Delete one saved agy conversation; False when agy didn't (it is only logged)."""
+    if not CONVERSATION_ID.fullmatch(conversation_id):
+        return False
+    command = [executable, "conversations", "clean", "--yes", conversation_id]
+    code, stderr = 1, ""
+    # Runs while the turn's stream closes, which may be a cancellation: finish regardless.
+    with anyio.CancelScope(shield=True), anyio.move_on_after(FORGET_SECONDS + 5):
+        try:
+            code, _, stderr = await run_subprocess(
+                masked_command(command, hidden=hidden, write_limit=write_limit),
+                cwd=cwd,
+                env=env_with_executable_on_path(executable, env),
+                timeout=FORGET_SECONDS,
+                max_output_bytes=64 * 1024,
+            )
+        except OSError as exc:
+            stderr = str(exc)
+    if code:
+        log.warning(
+            "Antigravity kept conversation %s: %s", conversation_id, plain_terminal_text(stderr)
+        )
+    return code == 0
 
 
 def antigravity_command(
@@ -46,7 +94,7 @@ def antigravity_command(
         raise ValueError("'agy' CLI is not available on PATH")
     command = [binary, "--input-format", "stream-json", "--output-format", "stream-json"]
     if effort and effort != "cli-default":
-        if effort not in {"low", "medium", "high"}:
+        if effort not in ANTIGRAVITY_EFFORTS:
             raise ValueError(f"Unsupported Antigravity effort '{effort}'")
         if model and split_antigravity_model(model)[1]:
             model = f"{split_antigravity_model(model)[0]}-{effort}"
@@ -62,7 +110,6 @@ def antigravity_workspace(
     cwd: Path,
     resources: AgentResources,
     *,
-    trusted_swarm_url: str | None = None,
     second_brain_cli_path: Path | None = None,
     session_dir: Path | None = None,
 ) -> Iterator[tuple[Path, list[str]]]:
@@ -89,7 +136,6 @@ def antigravity_workspace(
             "antigravity",
             cwd,
             resources,
-            trusted_swarm_url=trusted_swarm_url,
             second_brain_cli_path=second_brain_cli_path,
         ) as config,
         directory_context as directory,
@@ -130,12 +176,22 @@ async def stream_antigravity(
     cancel_event: threading.Event | None = None,
     timeout: float | None = None,
     max_output_bytes: int | None = None,
-    trusted_swarm_url: str | None = None,
     second_brain_cli_path: Path | None = None,
     session_id: str | None = None,
     session_dir: Path | None = None,
     tool_free: bool = False,
+    hidden: Iterable[Path] = (),
+    write_limit: WriteLimit | None = None,
+    keep_conversation: bool | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
+    # hidden: folders covered like the credential folders, such as private Second Brains.
+    # write_limit: an unattended turn's writable folders (credential_mask.WriteLimit).
+    # keep_conversation: False deletes agy's saved conversation when the call ends
+    # (forget_conversation); tool-free calls are never resumed, so they default to False.
+    keep = (not tool_free) if keep_conversation is None else keep_conversation
+    if keep is False and session_id:
+        raise ValueError("A resumed Antigravity conversation can't be deleted after its turn")
+    hidden = tuple(hidden)
     command = antigravity_command(
         executable, model=model, effort=effort, permission_mode=permission_mode
     )
@@ -144,7 +200,6 @@ async def stream_antigravity(
     with antigravity_workspace(
         cwd,
         resources or AgentResources(),
-        trusted_swarm_url=trusted_swarm_url,
         second_brain_cli_path=second_brain_cli_path,
         session_dir=session_dir,
     ) as (process_cwd, workspace_args):
@@ -178,7 +233,7 @@ async def stream_antigravity(
         stdin = (json.dumps({"event": "user", "message": {"content": prompt}}) + "\n").encode()
         source = stream_subprocess(
             # No sandbox of its own: Raticode's credential folders are hidden from it.
-            masked_command(command),
+            masked_command(command, hidden=hidden, write_limit=write_limit),
             cwd=process_cwd,
             env=env_with_executable_on_path(command[0], env),
             stdin=stdin,
@@ -194,6 +249,7 @@ async def stream_antigravity(
         parse_error: str | None = None
         code = 1
         seen_steps: set[int] = set()
+        conversation = ""
         try:
             async for event in source:
                 if event["type"] == "exit":
@@ -211,6 +267,7 @@ async def stream_antigravity(
                             raise ValueError
                         kind = record.get("event")
                         if kind == "init" and isinstance(record.get("conversation_id"), str):
+                            conversation = record["conversation_id"]
                             yield {"type": "session", "sessionId": record["conversation_id"]}
                         if kind == "result":
                             result = record.get("result")
@@ -219,6 +276,8 @@ async def stream_antigravity(
                             ):
                                 raise ValueError
                             final = {**result, "response": retained_text(result["response"])}
+                            if isinstance(final.get("conversation_id"), str):
+                                conversation = final["conversation_id"] or conversation
                         elif kind == "step_update":
                             step = record.get("step_update")
                             if not isinstance(step, dict):
@@ -259,8 +318,9 @@ async def stream_antigravity(
                     except (ValueError, TypeError):
                         parse_error = "Antigravity emitted malformed stream output"
             if lines.buffer.strip():
-                # NDJSON requires a complete terminal record, not a truncated tail.
-                parse_error = "Antigravity emitted an incomplete stream record"
+                # NDJSON requires a complete terminal record, not a truncated tail. Rem
+                # retries this one like a dropped connection, as for every provider.
+                parse_error = INCOMPLETE_JSON_RECORD
             if final and final.get("status") != "SUCCESS":
                 error = str(final.get("error") or f"Antigravity ended with {final.get('status')}")
             # The CLI writes its errors for a terminal; people read them as plain text.
@@ -270,7 +330,8 @@ async def stream_antigravity(
             error_kind = "provider" if error else "protocol" if parse_error else None
             error = error or parse_error
             if not final and not error:
-                error = stderr.strip() or "Antigravity ended without a result"
+                # A clean exit with no result record: the stream ended early. Rem retries it.
+                error = stderr.strip() or NO_FINAL_ANSWER
                 error_kind = "provider" if stderr.strip() else "incomplete"
             if cancel_event is not None and cancel_event.is_set():
                 error, error_kind = "Provider turn cancelled", "cancelled"
@@ -291,6 +352,15 @@ async def stream_antigravity(
             close = getattr(source, "aclose", None)
             if close is not None:
                 await close()
+            if not keep and conversation:
+                await forget_conversation(
+                    command[0],
+                    conversation,
+                    cwd=process_cwd,
+                    env=env,
+                    hidden=hidden,
+                    write_limit=write_limit,
+                )
 
 
 class AntigravitySubscription(Subscription):
@@ -339,8 +409,6 @@ class AntigravitySubscription(Subscription):
     ) -> AgentResult:
         start = time.monotonic()
         command = self._build_command(prompt, tools, mcp_servers, extra_paths, provider_settings)
-        final: dict[str, Any] = {"error": "Antigravity ended without a result", "exitCode": 1}
-        thoughts: list[str] = []
         source = stream_antigravity(
             prompt,
             cwd=working_dir,
@@ -356,26 +424,7 @@ class AntigravitySubscription(Subscription):
             if max_output_bytes is not None
             else DEFAULT_RESOURCE_LIMITS.max_subprocess_output_bytes,
         )
-        try:
-            async for event in source:
-                if event["type"] == "thought":
-                    thoughts.append(event["text"])
-                    if on_thought:
-                        on_thought(event["text"])
-                else:
-                    final = event
-        finally:
-            close = getattr(source, "aclose", None)
-            if close is not None:
-                await close()
-        text = (final.get("message") or {}).get("body") or final.get("error") or ""
-        return AgentResult(
-            agent_id="",
-            success=not final.get("error"),
-            output=text,
-            message=text,
-            exit_code=final["exitCode"],
-            duration_seconds=time.monotonic() - start,
-            thoughts=thoughts,
-            usage_metadata=final.get("usage", {}),
-        )
+        final, thoughts = await collect_stream(source, on_thought)
+        if final is None:
+            final = {"error": NO_FINAL_ANSWER, "exitCode": 1}
+        return stream_result(final, thoughts, start)

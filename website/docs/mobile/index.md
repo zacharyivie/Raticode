@@ -6,7 +6,7 @@ pageClass: docs-layout
 
 # Raticode Mobile
 
-Raticode Mobile is an Android app for using Raticode on your computer from your phone: talk to Rem, follow threads and tasks, read files and Git history, work the board and Organizations, and run workflows.
+Raticode Mobile is an Android app for using Raticode on your computer from your phone: talk to Rem, follow threads and tasks, read files and Git history, work the board, and run workflows.
 
 All the work runs in Raticode on your computer. The phone sends requests and shows results. It never runs coding agents, and there's no Raticode cloud service in between.
 
@@ -60,7 +60,7 @@ Not yet tried on a physical phone: a real signed update installing over an older
 | --- | --- | --- |
 | Pairing | QR pairing, Wi-Fi and Tailscale, waking the computer | [Pair and connect](./pairing.md) |
 | Rem and threads | Rem's chat and tasks, threads, attachments, Share to Rem, dictation, the voice assistant, alerts | [Rem on the phone](./rem.md) |
-| Projects and work | Files, Source control, Organizations, the global board and self-work, workflows, approvals, swarms, the developer log | [Projects, boards and workflows](./workspace.md) |
+| Projects and work | Files, Source control, the global board and self-work, workflows, approvals, the developer log | [Projects, boards and workflows](./workspace.md) |
 | Browser | Raticode (chromium) and Raticode (gecko) tabs in one list, or Firefox, Chrome or Edge | [The phone's browser](./workspace.md#browser) |
 | Privacy | App lock and Child lock | [App lock and Child lock](./locks.md) |
 
@@ -77,9 +77,9 @@ These never happen from the phone:
 
 ## The bottom bar
 
-After pairing, the app opens on the first page of its bottom bar. By default that's **Rem**, **Threads**, **Orgs**, **Swarms** and **More**.
+After pairing, the app opens on the first page of its bottom bar. By default that's **Rem**, **Threads** and **More**.
 
-**More › Bottom bar** lets you pick up to four pages and their order from Rem, Threads, Organizations, Swarms, Source control, Files, Workflows, Approvals, Usage, Voice assistant, Desktop settings, Developer log and Browser. **More** stays last and lists everything else.
+**More › Bottom bar** lets you pick up to four pages and their order from Rem, Threads, Source control, Files, Workflows, Approvals, Usage, Voice assistant, Desktop settings, Developer log and Browser. **More** stays last and lists everything else.
 
 ## Help and reporting a problem
 

@@ -58,22 +58,35 @@ def normalize_tool_trace(trace: dict[str, Any]) -> dict[str, Any]:
 
 # What a result trace knows better than the start and update traces before it.
 OUTCOME_FIELDS = frozenset({"phase", "status", "output", "exitCode", "error"})
+# The worker's own words: its progress notes, messages and Thinking markers.
+NARRATION_TITLES = frozenset({"Summary", "Message", "Thinking", "Thought"})
+
+
+def tool_call_trace(trace: dict[str, Any]) -> bool:
+    """Whether a trace is a tool call or its result, not the worker's narration."""
+    kind = trace.get("kind")
+    if kind:
+        return bool(kind == "tool")
+    return trace.get("title") not in NARRATION_TITLES
 
 
 def per_call_receipts(traces: list[dict[str, Any]], window: int = 80) -> list[dict[str, Any]]:
-    """One entry per tool call seen in the last ``window`` traces, in order of start.
+    """One entry per tool call seen in the last ``window`` tool traces, in order of start.
 
-    A call's start, update and result traces share its ID, and the result already
-    repeats the start's input, so sending the traces as they are spends most of the
-    window on copies. Each entry keeps the call's input, output, exit code and status.
-    Later start and update traces refine what the call was (streamed input arrives in
-    the update); the result only adds its outcome and anything still missing. Traces
+    Receipts are evidence, so the worker's progress notes and Thinking markers are left
+    out before the window is counted, and the window covers only real calls. A call's
+    start, update and result traces share its ID, and the result already repeats the
+    start's input, so sending the traces as they are spends most of the window on
+    copies. Each entry keeps the call's input, output, exit code and status. Later
+    start and update traces refine what the call was (streamed input arrives in the
+    update); the result only adds its outcome and anything still missing. Traces
     without an ID stay as they are. An entry drops only exact copies: JSON input loses
     its indentation, and a detail or command already inside the input goes. Checks
     that judge the work read the full traces.
     """
     if window <= 0:
         return []
+    traces = [trace for trace in traces if tool_call_trace(trace)]
     recent = traces[-window:]
     seen = {str(t["id"]) for t in recent if t.get("id")}
     calls: dict[str, dict[str, Any]] = {}

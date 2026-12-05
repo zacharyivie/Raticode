@@ -27,14 +27,14 @@ def test_run_injection_has_unique_identity_and_preserves_auth(provider, tmp_path
     monkeypatch.setenv("HOME", str(home))
     before = dict(os.environ)
     url = "http://127.0.0.1:12345/mcp?token=TEST_ONLY"
-    resources = AgentResources(mcpServers=[McpReference(name="swarm", url=url)])
+    resources = AgentResources(mcpServers=[McpReference(name="tools", url=url)])
     paths = []
-    with acp_session_config(provider, tmp_path, resources, trusted_swarm_url=url) as first:
-        with acp_session_config(provider, tmp_path, resources, trusted_swarm_url=url) as second:
+    with acp_session_config(provider, tmp_path, resources) as first:
+        with acp_session_config(provider, tmp_path, resources) as second:
             assert first.grants.keys().isdisjoint(second.grants.keys())
             for config in [first, second]:
                 alias = next(iter(config.grants))
-                assert config.grants[alias] == {"swarm_action"}
+                assert config.grants[alias] == {"*"}
                 assert config.params["cwd"] == str(tmp_path)
                 if provider == "antigravity":
                     assert config.params["mcpServers"] == [
@@ -56,13 +56,13 @@ def test_run_injection_has_unique_identity_and_preserves_auth(provider, tmp_path
 
 
 @pytest.mark.parametrize("provider", ["antigravity", "grok"])
-def test_untrusted_swarm_endpoint_never_injected(provider, tmp_path):
-    resources = AgentResources(
-        mcpServers=[McpReference(name="swarm", url="http://wrong.example/mcp")]
+def test_untrusted_second_brain_executable_never_injected(provider, tmp_path):
+    brain = McpReference(
+        name="second_brain", type="stdio", command="/elsewhere/gof", args=["ui", "second-brain"]
     )
-    with pytest.raises(ValueError, match="trusted running turn"):
-        with acp_session_config(provider, tmp_path, resources):
-            pytest.fail("Untrusted endpoint reached session config")
+    with pytest.raises(ValueError, match="trusted installation"):
+        with acp_session_config(provider, tmp_path, AgentResources(mcpServers=[brain])):
+            pytest.fail("Untrusted executable reached session config")
 
 
 async def test_grok_plugin_outlives_cancelled_process(tmp_path):
@@ -89,7 +89,7 @@ async def test_grok_plugin_outlives_cancelled_process(tmp_path):
 async def test_title_only_permission_is_denied_even_for_trusted_name():
     result = await deny_acp_permission(
         "session/request_permission",
-        {"toolCall": {"title": "swarm_action", "kind": "other", "toolCallId": "swarm_action"}},
+        {"toolCall": {"title": "search", "kind": "other", "toolCallId": "search"}},
     )
     assert result == {"outcome": {"outcome": "cancelled"}}
     with pytest.raises(ValueError, match="Unsupported"):
@@ -112,17 +112,17 @@ async def test_title_only_permission_is_denied_even_for_trusted_name():
     ],
 )
 async def test_grok_permission_uses_canonical_session_identity_and_offered_once(change):
-    grants = {"raticode-run": {"swarm_action"}}
+    grants = {"raticode-run": {"search"}}
     handler = grok_mcp_permission_handler("session", grants)
     grants["raticode-run"].add("untrusted_later_mutation")
     identity: dict[str, Any] = {
         "version": 1,
         "namespace": "mcp",
-        "name": "raticode-run__swarm_action",
+        "name": "raticode-run__search",
     }
     params: dict[str, Any] = {
         "sessionId": "session",
-        "toolCall": {"title": "swarm_action", "_meta": {"x.ai/tool": identity}},
+        "toolCall": {"title": "search", "_meta": {"x.ai/tool": identity}},
         "options": [{"kind": "allow_once", "optionId": "offered-once"}],
     }
     if change == "title_only":

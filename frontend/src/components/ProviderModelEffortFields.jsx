@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, LoaderCircle, Sparkles } from "lucide-react";
 
 import { apiUrl } from "../lib/api";
-import { menuModels } from "../lib/providerModels.js";
+import { antigravityFamily as antigravityFamilyOf, menuModels } from "../lib/providerModels.js";
 
 const activePickerStyle = {
   backgroundColor: "var(--model-picker-active-bg)",
@@ -63,6 +63,7 @@ export function ProviderModelEffortFields({
   disabled = false,
   effort,
   loading = false,
+  menuPlacement = "above",
   model,
   onChange,
   onRefresh,
@@ -80,10 +81,8 @@ export function ProviderModelEffortFields({
       ) ?? null,
     [selectedProvider],
   );
-  const antigravityFamily = provider === "antigravity" && model
-    ? selectedProvider?.models?.find(item => item.id.replace(/-(low|medium|high)$/, "") === model.replace(/-(low|medium|high)$/, "")) : null;
-  const nativeEffort = antigravityFamily && model !== antigravityFamily.id
-    ? model.match(/-(low|medium|high)$/)?.[1] : "";
+  const { family: antigravityFamily, effort: nativeEffort } = provider === "antigravity"
+    ? antigravityFamilyOf(selectedProvider?.models, model) : { family: null, effort: "" };
   const configuredModelValue = antigravityFamily?.id ||
     (model?.toLowerCase() === "default" && concreteDefaultModel ? concreteDefaultModel.id : model);
   const selectedModel = useMemo(
@@ -163,6 +162,7 @@ export function ProviderModelEffortFields({
         selectedModelValue={selectedModelValue}
         selectedProvider={selectedProvider}
         showProvider={showProvider}
+        menuPlacement={menuPlacement}
         onEffortChange={(nextEffort) => onChange({ effort: nextEffort })}
         onModelChange={updateModel}
         onProviderChange={updateProvider}
@@ -202,6 +202,7 @@ function ModelPicker({
   capabilities,
   disabled,
   effortOptions,
+  menuPlacement,
   modelOptions,
   onEffortChange,
   onModelChange,
@@ -342,7 +343,7 @@ function ModelPicker({
       </div>
 
       {openMenu === "provider" ? (
-        <PickerMenu label="Provider" menu="provider">
+        <PickerMenu label="Provider" menu="provider" placement={menuPlacement}>
           {capabilities.filter((item) => item.enabled !== false).map((providerOption) => (
             <PickerOption
               key={providerOption.id}
@@ -361,7 +362,7 @@ function ModelPicker({
       ) : null}
 
       {openMenu === "model" ? (
-        <PickerMenu label="Model" menu="model">
+        <PickerMenu label="Model" menu="model" placement={menuPlacement}>
           <div className="workflow-scrollbar max-h-64 overflow-y-auto p-1.5">
             {modelOptions.map((option) => (
               <PickerOption
@@ -377,7 +378,7 @@ function ModelPicker({
       ) : null}
 
       {openMenu === "effort" ? (
-        <PickerMenu label="Effort" menu="effort">
+        <PickerMenu label="Effort" menu="effort" placement={menuPlacement}>
           {effortOptions.map((option) => (
             <PickerOption
               key={option.id || "default"}
@@ -464,11 +465,13 @@ function AccountPicker({ account, disabled, providerName }) {
   );
 }
 
-function PickerMenu({ children, label, menu }) {
+// Menus open above the picker, as in a thread's message box; "below" suits a picker
+// near the top of a scrolling panel such as Settings.
+function PickerMenu({ children, label, menu, placement = "above" }) {
   return (
     <div
       aria-label={`${label} options`}
-      className="model-picker-popover absolute bottom-[calc(100%+8px)] left-0 right-0 z-50 w-full min-w-0 overflow-hidden rounded-[14px] border border-line bg-white p-1.5 shadow-panel"
+      className={`model-picker-popover absolute ${placement === "below" ? "top-[calc(100%+8px)]" : "bottom-[calc(100%+8px)]"} left-0 right-0 z-50 w-full min-w-0 overflow-hidden rounded-[14px] border border-line bg-white p-1.5 shadow-panel`}
       data-picker-menu={menu}
       role="listbox"
     >

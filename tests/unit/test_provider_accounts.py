@@ -385,6 +385,7 @@ def test_a_thread_on_auto_stays_on_its_providers_account(data_dir: Path, stand_i
 def test_turns_get_their_providers_folder_and_every_account_folder_is_hidden(
     data_dir: Path, stand_in: Path
 ) -> None:
+    from gofer.core.agent_credentials import data_credential_names
     from gofer.ui import claude_sandbox
     from gofer.ui.chat import ChatProviderError, _account_env, account_deny_rules
     from gofer.utils.data_folders import is_managed_data_folder
@@ -408,11 +409,11 @@ def test_turns_get_their_providers_folder_and_every_account_folder_is_hidden(
     for folder in ("codex-accounts", "claude-accounts", "cursor-accounts"):
         root = str((data_dir / folder).resolve())
         assert f"Read(/{root}/**)" in rules and f"Edit(/{root}/**)" in rules
-        assert folder in claude_sandbox.data_secrets(data_dir)
+        assert folder in data_credential_names(data_dir)
         assert is_managed_data_folder(folder)
     sandbox_rules = claude_sandbox.permission_deny_rules(data_dir)
     assert f"Read(/{data_dir / 'codex-accounts'}/**)" in sandbox_rules
-    assert "claude-accounts" in claude_sandbox.data_secrets(data_dir)
+    assert "claude-accounts" in data_credential_names(data_dir)
 
 
 def test_generic_account_actions_name_their_provider(data_dir: Path, stand_in: Path) -> None:

@@ -1,4 +1,4 @@
-/* The Posts dashboard reuses the Organizations tokens and buttons (.oh); these add its own parts. */
+/* The Posts dashboard reuses the ticket board tokens and buttons (.oh); these add its own parts. */
 .sp { position: relative; container: oh sp / inline-size; }
 .sp .grow { flex: 1; }
 .sp-top h1 { display: inline-flex; align-items: center; gap: 6px; flex: none; overflow: visible; }

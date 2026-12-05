@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from gofer.core.network_policy import NetworkPolicyViolation, validate_http_request_url
+from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS
 from gofer.core.provider_profiles import (
     load_provider_profiles,
     resolve_provider_settings,
@@ -361,6 +362,63 @@ def _may_be_created_upstream(node: Mapping[str, Any]) -> bool:
     return bool(node["readiness"]["needs"])
 
 
+_PathKind = Literal["file", "folder", "any"]
+# How each kind is tested, the access it needs, and the word its message uses.
+_PATH_KINDS: dict[str, tuple[Callable[[Path], bool], int, str]] = {
+    "file": (Path.is_file, os.R_OK, "unreadable"),
+    "folder": (Path.is_dir, os.R_OK | os.X_OK, "inaccessible"),
+    "any": (Path.exists, os.R_OK, "unreadable"),
+}
+
+
+def _ready_path(
+    node: Mapping[str, Any],
+    context: PreflightContext,
+    field: str,
+    kind: _PathKind,
+    label: str,
+    *,
+    unset_is_project: bool = False,
+) -> Path | PreflightFailure | None:
+    """Check a step's path field before the run.
+
+    Returns the path when it is there and usable, a failure when it isn't, and None
+    when preflight leaves it to the step: a dynamic value, an unset field, or a
+    missing path that a node in `needs` may create earlier in the run.
+    """
+    if _configuration_is_dynamic(node, field):
+        return None
+    value = node["configuration"][field]
+    if value is None:
+        if not unset_is_project:
+            return None
+        path = context.project_root
+    else:
+        path = project_path(context.project_root, value)
+    is_kind, access, unusable = _PATH_KINDS[kind]
+    if is_kind(path) and os.access(path, access):
+        return path
+    if not path.exists() and _may_be_created_upstream(node):
+        return None
+    return PreflightFailure(
+        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
+        f"{label} {path} is unavailable or {unusable}.",
+        {"path": str(path)},
+    )
+
+
+def _path_check(
+    field: str, kind: _PathKind, label: str, *, unset_is_project: bool = False
+) -> PreflightChecker:
+    """A preflight check that only needs the path in `field` to be ready."""
+
+    def check(node: Mapping[str, Any], context: PreflightContext) -> PreflightFailure | None:
+        ready = _ready_path(node, context, field, kind, label, unset_is_project=unset_is_project)
+        return ready if isinstance(ready, PreflightFailure) else None
+
+    return check
+
+
 def _provider_installed(provider_id: str, context: PreflightContext) -> tuple[bool, str]:
     subscription_id: str
     try:
@@ -601,7 +659,7 @@ def _choice_profile_problem(
             data_dir=context.data_dir,
         )
         validate_provider_settings(settings)
-        if subscription_id in {"antigravity", "grok"}:
+        if subscription_id in ACP_PERMISSION_MODE_PROVIDERS:
             from gofer.subscriptions.acp_providers import require_acp_permissions
 
             require_acp_permissions(subscription_id, settings.approval_mode)
@@ -663,51 +721,24 @@ def _choice_profile_problem(
 def _agent_prompt_path_readable(
     node: Mapping[str, Any], context: PreflightContext
 ) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "prompt_path"):
-        return None
-    prompt_path = node["configuration"]["prompt_path"]
-    if prompt_path is None:
-        return None
-    path = project_path(context.project_root, prompt_path)
-    if path.is_file() and os.access(path, os.R_OK):
-        try:
-            validate_prompt_template(
-                path.read_text(encoding="utf-8"),
-                {binding["name"] for binding in node["bindings"]},
-            )
-        except (OSError, UnicodeError, PromptTemplateError) as exc:
-            return PreflightFailure(
-                "RATTISH_PREFLIGHT_PROMPT_TEMPLATE_INVALID",
-                str(exc),
-                {"path": str(path)},
-            )
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may write the prompt. The agent reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Agent prompt file {path} is unavailable or unreadable.",
-        {"path": str(path)},
-    )
+    path = _ready_path(node, context, "prompt_path", "file", "Agent prompt file")
+    if not isinstance(path, Path):
+        return path
+    try:
+        validate_prompt_template(
+            path.read_text(encoding="utf-8"),
+            {binding["name"] for binding in node["bindings"]},
+        )
+    except (OSError, UnicodeError, PromptTemplateError) as exc:
+        return PreflightFailure(
+            "RATTISH_PREFLIGHT_PROMPT_TEMPLATE_INVALID",
+            str(exc),
+            {"path": str(path)},
+        )
+    return None
 
 
-def _agent_working_dir_available(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "working_dir"):
-        return None
-    path = project_path(context.project_root, node["configuration"]["working_dir"])
-    if path.is_dir() and os.access(path, os.R_OK | os.X_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may create the folder. The agent reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Agent working directory {path} is unavailable or inaccessible.",
-        {"path": str(path)},
-    )
+_agent_working_dir_available = _path_check("working_dir", "folder", "Agent working directory")
 
 
 def _sandboxed_choices(
@@ -849,22 +880,7 @@ def _agent_sandbox_widened(
     )
 
 
-def _local_vector_source_readable(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "source_path"):
-        return None
-    path = project_path(context.project_root, node["configuration"]["source_path"])
-    if path.exists() and os.access(path, os.R_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may create the source. The node reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Local vector source {path} is unavailable or unreadable.",
-        {"path": str(path)},
-    )
+_local_vector_source_readable = _path_check("source_path", "any", "Local vector source")
 
 
 def _local_vector_destination_ready(
@@ -885,7 +901,7 @@ def _local_vector_destination_ready(
     )
 
 
-def _local_vector_encoding_supported(
+def _encoding_supported(
     node: Mapping[str, Any], context: PreflightContext
 ) -> PreflightFailure | None:
     _ = context
@@ -919,22 +935,7 @@ def _local_vector_strategy_available(
     )
 
 
-def _local_search_index_readable(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "index_path"):
-        return None
-    path = project_path(context.project_root, node["configuration"]["index_path"])
-    if path.is_file() and os.access(path, os.R_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # An upstream local-vectorize may build the index. The search reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Local vector index {path} is unavailable or unreadable.",
-        {"path": str(path)},
-    )
+_local_search_index_readable = _path_check("index_path", "file", "Local vector index")
 
 
 def _approval_store_ready(
@@ -1045,96 +1046,36 @@ def _bash_shell_available(
     )
 
 
-def _bash_working_dir_available(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "working_dir"):
-        return None
-    working_dir = node["configuration"]["working_dir"]
-    path = (
-        context.project_root
-        if working_dir is None
-        else _project_path(context.project_root, working_dir)
-    )
-    if path.is_dir() and os.access(path, os.R_OK | os.X_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may create the folder. The command reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Bash working directory {path} is unavailable or inaccessible.",
-        {"path": str(path)},
-    )
+_bash_working_dir_available = _path_check(
+    "working_dir", "folder", "Bash working directory", unset_is_project=True
+)
 
 
-def _read_path_readable(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "path"):
-        return None
-    path = _project_path(context.project_root, node["configuration"]["path"])
-    if path.is_file() and os.access(path, os.R_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may create the file. The read reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Input file {path} is unavailable or unreadable.",
-        {"path": str(path)},
-    )
+_read_path_readable = _path_check("path", "file", "Input file")
 
 
-def _folder_path_readable(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "path"):
-        return None
-    path = project_path(context.project_root, node["configuration"]["path"])
-    if path.is_dir() and os.access(path, os.R_OK | os.X_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may create the folder. The node reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Folder {path} is unavailable or inaccessible.",
-        {"path": str(path)},
-    )
+_folder_path_readable = _path_check("path", "folder", "Folder")
 
 
 def _prompt_template_readable(
     node: Mapping[str, Any], context: PreflightContext
 ) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "template_path"):
-        return None
-    template_path = node["configuration"]["template_path"]
-    if template_path is None:
-        return None
-    path = project_path(context.project_root, template_path)
-    if path.is_file() and os.access(path, os.R_OK):
-        variables = node["configuration"].get("variables", {})
-        names = {binding["name"] for binding in node["bindings"]}
-        if isinstance(variables, Mapping):
-            names.update(str(name).lower() for name in variables)
-        try:
-            validate_prompt_template(path.read_text(encoding="utf-8"), names)
-        except (OSError, UnicodeError, PromptTemplateError) as exc:
-            return PreflightFailure(
-                "RATTISH_PREFLIGHT_PROMPT_TEMPLATE_INVALID",
-                str(exc),
-                {"path": str(path)},
-            )
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may write the template. The node reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Prompt template {path} is unavailable or unreadable.",
-        {"path": str(path)},
-    )
+    path = _ready_path(node, context, "template_path", "file", "Prompt template")
+    if not isinstance(path, Path):
+        return path
+    variables = node["configuration"].get("variables", {})
+    names = {binding["name"] for binding in node["bindings"]}
+    if isinstance(variables, Mapping):
+        names.update(str(name).lower() for name in variables)
+    try:
+        validate_prompt_template(path.read_text(encoding="utf-8"), names)
+    except (OSError, UnicodeError, PromptTemplateError) as exc:
+        return PreflightFailure(
+            "RATTISH_PREFLIGHT_PROMPT_TEMPLATE_INVALID",
+            str(exc),
+            {"path": str(path)},
+        )
+    return None
 
 
 def _open_target_ready(
@@ -1642,24 +1583,7 @@ def _interpreter_available(
     )
 
 
-def _script_readable(node: Mapping[str, Any], context: PreflightContext) -> PreflightFailure | None:
-    if _configuration_is_dynamic(node, "script_path"):
-        return None
-    path = _project_path(context.project_root, node["configuration"]["script_path"])
-    if path.is_file() and os.access(path, os.R_OK):
-        return None
-    if not path.exists() and _may_be_created_upstream(node):
-        # A required upstream node may write the script. The node reports it when it runs.
-        return None
-    return PreflightFailure(
-        "RATTISH_PREFLIGHT_RESOURCE_MISSING",
-        f"Script file {path} is unavailable or unreadable.",
-        {"path": str(path)},
-    )
-
-
-def _project_path(project_root: Path, authored: str) -> Path:
-    return project_path(project_root, authored)
+_script_readable = _path_check("script_path", "file", "Script file")
 
 
 def _mutation_path_policy(
@@ -1743,20 +1667,6 @@ def _destination_ready(
             "RATTISH_PREFLIGHT_DESTINATION_INVALID",
             f"Destination parent {parent} is missing and create-dirs is false.",
             {"path": str(parent)},
-        )
-    return None
-
-
-def _write_encoding_supported(
-    node: Mapping[str, Any], context: PreflightContext
-) -> PreflightFailure | None:
-    _ = context
-    encoding = node["configuration"]["encoding"]
-    try:
-        codecs.lookup(encoding)
-    except LookupError as exc:
-        return PreflightFailure(
-            "RATTISH_PREFLIGHT_CONFIGURATION_INVALID", str(exc), {"encoding": encoding}
         )
     return None
 
@@ -1960,7 +1870,7 @@ DEFAULT_PREFLIGHT_CHECKS = PreflightRegistry(
         ("raticode.common_llm_task", "working-dir-available"): _agent_working_dir_available,
         ("raticode.local_vectorize", "source-readable"): _local_vector_source_readable,
         ("raticode.local_vectorize", "index-destination-ready"): _local_vector_destination_ready,
-        ("raticode.local_vectorize", "encoding-supported"): _local_vector_encoding_supported,
+        ("raticode.local_vectorize", "encoding-supported"): _encoding_supported,
         ("raticode.local_vectorize", "strategy-available"): _local_vector_strategy_available,
         ("raticode.local_search", "index-readable"): _local_search_index_readable,
         ("raticode.local_search", "strategy-available"): _local_vector_strategy_available,
@@ -1970,14 +1880,14 @@ DEFAULT_PREFLIGHT_CHECKS = PreflightRegistry(
         ("raticode.notification", "phone-paired"): _notification_phone_paired,
         ("raticode.prompt_file", "template-readable"): _prompt_template_readable,
         ("raticode.prompt_file", "destination-ready"): _destination_ready,
-        ("raticode.prompt_file", "encoding-supported"): _write_encoding_supported,
+        ("raticode.prompt_file", "encoding-supported"): _encoding_supported,
         ("raticode.open_resource", "target-ready"): _open_target_ready,
         ("raticode.open_resource", "opener-available"): _resource_opener_available,
         ("raticode.shell_script", "interpreter-available"): _shell_interpreter_available,
         ("raticode.shell_script", "script-readable"): _script_readable,
         ("raticode.write_file", "path-policy"): _mutation_path_policy,
         ("raticode.write_file", "destination-ready"): _destination_ready,
-        ("raticode.write_file", "encoding-supported"): _write_encoding_supported,
+        ("raticode.write_file", "encoding-supported"): _encoding_supported,
         ("raticode.copy_file", "path-policy"): _mutation_path_policy,
         ("raticode.copy_file", "source-readable"): _source_readable,
         ("raticode.copy_file", "destination-ready"): _destination_ready,

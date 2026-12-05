@@ -1,8 +1,8 @@
-"""Isolated Second Brain backend with projects, report history and an organization.
+"""Isolated Second Brain backend with projects and report history.
 
-Seeds a temporary brain with report folders, a Rem task receipt, an archived Rem
-conversation and a fake organization ticket, so the desktop test can check projects,
-connections and the topic map against the real library service.
+Seeds a temporary brain with report folders, a Rem task receipt and an archived Rem
+conversation, so the desktop test can check projects, connections and the topic map
+against the real library service.
 """
 
 from __future__ import annotations
@@ -112,27 +112,7 @@ if __name__ == "__main__":
         )
         db.commit()
         db.close()
-        organization = {
-            "id": "org-1",
-            "config": {"name": "Lab", "slug": "lab", "projects": []},
-            "runtime": {
-                "tasks": [{"id": "task-3", "number": 3, "title": "Tune ranking", "claim": ""}],
-                "knowledge": {
-                    "k1": {
-                        "id": "k1",
-                        "title": "Ranking",
-                        "summary": "",
-                        "body": "Cosine ranking vector search embedding index.",
-                        "version": 1,
-                        "source": {"path": str(brain / "Notes/ranking.md")},
-                    }
-                },
-                "links": {"l1": {"kind": "read", "from": "ticket:task-3", "to": "kb:k1"}},
-                "claims": {},
-            },
-        }
         server = create_server(port=0, data_dir=data, api_token="second-brain-browser-test")
-        server.second_brains.organization_source = lambda: [organization]
         print(json.dumps({"port": server.server_address[1], "root": str(brain)}), flush=True)
         try:
             server.serve_forever()

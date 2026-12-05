@@ -44,9 +44,42 @@ When one of Rem's messages links to a file on your computer, the file also shows
 - Only a Markdown link to a full path of a file that exists, such as `[screenshot](</home/me/shots/after.png>)`, gets a tile. Web addresses, folders, relative paths, symbolic links and files that are gone don't.
 - A file shows once per message, at most 8 per message. One that already shows on the message, as a file Rem sent or a saved report's card, doesn't get a second tile.
 - Files the [sensitive-file rule](#what-rem-won-t-attach) protects, such as keys, passwords, sign-ins and Raticode's own data, keep their link but get no tile.
-- Nothing is copied or moved. The tile points at the file where it is: click it to preview the file, as with your own attachments. A tile for a file you've since deleted says it's no longer available.
+- Nothing is copied or moved. The tile points at the file where it is: click it to preview the file, as with your own attachments. A file you've since deleted is listed under **No longer available**; see [How a message's files are laid out](#how-a-message-s-files-are-laid-out).
 - In a work thread, only the worker's replies get tiles, not the instructions from Rem or you. A file deleted since the reply also says it's no longer available.
-- On the phone, the same tiles show under the message and under a worker's reply in a work thread. Tapping one fetches the file from the computer the same way tapping its link does, with the same checks. A work thread's file has to be inside an open project or the evidence folder of that thread's task. See [Rem on the phone](../mobile/rem.md).
+- The files a ticket's workers link are also collected on the ticket, under [Evidence](./board.md#evidence), so you can review them later with the rest of the ticket.
+- On the phone, the same tiles show under the message and under a worker's reply in a work thread. Tapping one fetches the file from the computer the same way tapping its link does, with the same checks. A work thread's file has to be inside an open project or the evidence folder of that thread's task. Linked pictures and videos are fetched that way by themselves, at most 10 MB each, so they show as thumbnails; other files wait for a tap (*new in Raticode Mobile 0.39.0*). See [Rem on the phone](../mobile/rem.md).
+
+### How a message's files are laid out
+
+*New in Raticode 0.7.0 and Raticode Mobile 0.39.0.*
+
+A message's files show in three groups, each in the order they came:
+
+- **Pictures and videos** as a grid of thumbnails of the same size, each with its name and size under it. A long name is cut short; hover over it to read all of it. A single picture Rem sends with its reply still shows larger.
+- **Other files**, such as logs, text and PDFs, as one row each under the grid. An HTML page's row has **Preview** and **Open**; see [HTML pages and reports in the chat](#html-pages-and-reports-in-the-chat).
+- **No longer available**: files you've since deleted, listed by name in one faint line at the end instead of taking a tile each.
+
+#### Which pictures and videos show as thumbnails
+
+*New in Raticode 0.7.0.*
+
+On the desktop, PNG, JPEG, GIF, WebP, AVIF, BMP, ICO and SVG pictures show as thumbnails. MP4, M4V, MOV, WebM, OGV, MKV and AVI videos show their first frame when the video's format inside the file is one Raticode can play.
+
+- An SVG is shown as a picture only. Scripts in it never run, and it can't load anything from the network or from other files.
+- Raticode on the desktop can't draw HEIC, HEIF and TIFF pictures or 3GP videos, such as photos from an iPhone. Each one keeps its place in the grid as a tile with its file type and size, such as **HEIC · 2.1 MB**. Clicking it says Raticode can't show that kind of picture here and offers **Open in its app** and **Open in editor**.
+- A file is listed under **No longer available** only when it's no longer on this computer. A file Raticode can't preview, or can't open for another reason, keeps its tile.
+- On the phone, JPEG, PNG, GIF, WebP, BMP, HEIC and HEIF pictures and MP4, M4V, WebM, 3GP, MKV and MOV videos show as thumbnails. Other pictures, such as TIFF and SVG, show as a tile with their file type.
+
+### Look through a message's pictures
+
+Click a picture to open it over the whole window.
+
+- When the message has more than one picture, arrows on the left and right, and the **Left** and **Right** arrow keys, go to the previous or next one. The bar shows where you are, such as **2 of 4**. After the last picture comes the first again. A message with one picture shows no arrows.
+- The set holds every picture in the message: in its text, the files Rem sent and the files it links. A picture that can't be shown is left out. Videos open on their own.
+- **Escape**, **Close** or a click anywhere outside the picture closes it. A click on the picture, an arrow or a button doesn't. Closing it leaves the chat where it was.
+- **Open in editor** and **Open in its app** act on the picture shown.
+- To zoom, use **Zoom in** and **Zoom out** in the bar, the **+** and **-** keys, or **Ctrl** with the mouse wheel, which zooms around the pointer. A double-click switches between fitting the window and 2.5×, around the point you clicked. The bar shows the zoom, where 100% fits the window, and goes up to 500%. **Fit to window** or the **0** key goes back. While zoomed, drag the picture or use the wheel to move it; a click on it never closes the viewer. Each picture opens fitted to the window, including the next one in the set. The same zoom works on pictures you attached and pictures Rem sends.
+- On the phone, a message's files are grouped the same way: the pictures and videos you attached, the ones it links and several pictures Rem sends show as a grid of equal tiles, other files as rows under it, and files that are gone in one line at the end. Tap a picture to open the message's pictures full screen, then swipe or tap the arrows to go through them, with **2 of 4** in the bar. The arrows go from the last picture back to the first; a swipe stops at the ends. Pinch or double-tap to zoom; while zoomed, a drag moves the picture instead of going to the next one. The bar's buttons act on the picture shown. A picture the phone hasn't downloaded yet opens once it arrives.
 
 ### Where workers save evidence
 
@@ -55,10 +88,34 @@ A worker whose shell runs in Claude Code's sandbox, such as one doing self-work 
 - Evidence files and your own attachments are the only parts of Raticode's data that get tiles. A file elsewhere in the scratch folder doesn't.
 - An evidence folder is kept for 30 days after its task's run ends, then removed. It goes sooner if the task and its work thread are deleted first.
 - A worker that doesn't run in Claude Code's sandbox, such as a Codex worker or one you're watching, has no scratch folder. Its evidence stays wherever it saved it.
+- The [reviewer](./home.md#how-work-is-checked) of the same run can read that evidence folder, such as a spec the worker saved there, but can't change it. A Claude Code reviewer still can't see any other run's scratch folder or the rest of Raticode's data folder. A Codex reviewer can read the whole data folder apart from the [credential folders](../advanced/security.md#credential-folders-no-agent-can-reach), other runs' scratch folders included, as every Codex turn can. Before, a Claude Code reviewer's shell couldn't open the evidence folder, so a reply that pointed to a spec there couldn't be checked against it. *New in 0.7.0.*
 
 ### What Rem won't attach
 
 Rem doesn't attach a file that may hold passwords, keys or sign-ins (such as `.env`, `auth.json` or anything under `~/.ssh`), or Raticode's own data, unless your message names its full path. A linked file under that rule keeps its link but gets no tile.
+
+## HTML pages and reports in the chat
+
+*New in Raticode 0.7.0 and Raticode Mobile 0.39.0. Earlier versions showed an HTML file's source when you clicked its tile.*
+
+Clicking the tile of an `.html` or `.htm` file you attached opens it as the page it draws, not its HTML source. **Open in editor** and **Open in its app** sit at the top, as for other files.
+
+Reports can also open right in the chat, so you can skim them without leaving it:
+
+- An HTML file that a Rem message links to, an HTML report a finished task saved (on its result card), or an HTML file Rem sent shows as one row under the message: its name or title, its size, **Preview** and **Open**.
+- **Preview** unfolds the page under that same row. Scroll inside it to skim. **Fold** closes it again.
+- Under an open page, **Large preview** opens it in the same viewer that clicking an attachment tile opens. **Open** opens the file in the editor, where its own pictures and styles from nearby files show too.
+- Every row starts folded, including after you reload the app or new messages arrive. A folded row doesn't read the file, and folding a page removes it, so a chat with many reports stays quick. Only the first 5 MB of a file is shown.
+- This applies to Rem's chat and to workers' replies in a task's work thread. HTML files you attach yourself stay tiles; clicking one opens the page in the viewer.
+
+Pages in the chat are locked down like [previewed project reports](../studio/browser.md#read-project-reports):
+
+- Scripts and event handlers in the page never run, and forms don't send.
+- Nothing comes from the network: remote pictures, fonts, stylesheets and frames don't load. Styles and pictures written into the file itself do.
+- Pictures in the page's own folder, or a folder inside it, show too, such as `shots/home.png` next to `report.html`. They can be PNG, JPEG, GIF, WebP, AVIF or BMP. A picture above the page's folder (`../logo.png`), at an absolute path, behind a link that leads out of the folder, or in SVG doesn't show. A page shows up to 60 of its pictures and 40 MB of them together; when more are left out, a line above the page says how many, and **Open** shows them. A page you picked in the composer and haven't sent yet shows only pictures written into it.
+- Links open only when you click them, never inside the page. A website opens in a Browser tab, a link to another file opens it in the editor, and a link to a heading on the same page scrolls to it.
+
+On the phone, tapping an HTML file you attached shows the page in the same locked-down viewer the [file viewer](../mobile/workspace.md#files) uses, where links don't open. The phone doesn't show pages inside the chat: a file Rem links to stays on the computer until you tap its tile.
 
 ## Text files in Rem's chat
 
@@ -84,7 +141,7 @@ Check the selected model's abilities before relying on a screenshot alone to des
 
 ## Images in Rem's chat
 
-Rem's own chat replies run without tools, so a screenshot helps only if it reaches the model. With Claude Code, Codex, Cursor, Copilot or OpenCode as the chat provider in **Settings > Rem**, each PNG, JPEG, GIF or WebP image goes to the model with your message.
+Rem's own chat replies run without tools, so a screenshot helps only if it reaches the model. With Claude Code, Codex, Cursor, Copilot or OpenCode as the chat provider in **Settings > Rem > Models and accounts**, each PNG, JPEG, GIF or WebP image goes to the model with your message.
 
 - This works with any model the provider offers, for example Sonnet 5.5, Haiku 5.5 and Opus 5.5 in Claude Code.
 - Images from earlier messages aren't sent again. Attach the screenshot again if a later question is about it.
@@ -154,7 +211,7 @@ In **Settings > Devices**:
 - **Dictation** chooses **Press to start and stop** or **Hold to talk**.
 - **Send after dictation** sends the text as soon as you stop.
 
-**Settings > Rem > Tidy voice messages** (off by default) sends the heard text to a fast model from your chosen provider. It fixes punctuation, filler words and misheard names before you see it. Sending the message uses your AI provider either way.
+**Settings > Rem > Chat and threads > Tidy voice messages** (off by default) sends the heard text to a fast model from your chosen provider. It fixes punctuation, filler words and misheard names before you see it. Sending the message uses your AI provider either way.
 
 With tidying on, the desktop tidies while you talk: at each pause, or every 15 words or so. Each round sends only the words said since the last round, and adds its text to the end of the message, so text that was already tidied stays as it is. A round often ends partway through a sentence, so its closing full stop waits for the next round: if your next words carry the sentence on, they join it, and if they start a new sentence, the full stop goes in and they start with a capital. When you stop, the last sentence gets its full stop.
 

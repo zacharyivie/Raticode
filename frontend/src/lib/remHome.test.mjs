@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changesActiveWork, checkGroups, dismissibleUpdates, conversationMessages, criteriaSummary, finishedRunNotifications, latestWorkMessageIds, describeSchedule, draftTitle, draftToRequest, formatClock, relativeWhen, groupTasks, messageStamp, messagesByDay, newTaskDraft, plainMarkdown, statusLine, taskActivity, taskMessages, taskRecap, taskToDraft, validateDraft, workStatus, prerequisites, afterChoices, afterEditable, startsWhen, runSleep, sleepBudget, canRetryPrerequisite, selfWorkReportItems, usdText, workflowDraftSummary, reviewNotes } from "./remHome.js";
+import { changesActiveWork, needsYouCount, needsYouText, checkGroups, dismissibleUpdates, criteriaSummary, finishedRunNotifications, latestWorkMessageIds, taskResultMessageIds, describeSchedule, draftTitle, draftToRequest, formatClock, relativeWhen, groupTasks, messageStamp, newTaskDraft, repliesLabel, replyGroups, replyRows, replySummary, rowsByDay, taskMessageId, plainMarkdown, taskActivity, taskMessages, taskRecap, taskToDraft, validateDraft, workStatus, prerequisites, afterChoices, afterEditable, startsWhen, runSleep, sleepBudget, canRetryPrerequisite, selfWorkReportItems, selfWorkReportStats, usdText, workflowDraftSummary, reviewNotes, workingCounts } from "./remHome.js";
 
 const NOW = new Date(2026, 9, 7, 10, 0); // Wednesday, 7 October 2026, 10:00 local
 const at = (days, hour, minute = 0) => new Date(2026, 9, 7 + days, hour, minute).toISOString();
@@ -74,21 +74,81 @@ test("tasks group by what they need, hiding deleted tasks and empty groups", () 
     { id: "f", deleted_at: at(0, 8), active_run: { state: "executing" } },
   ], NOW);
   assert.deepEqual(groups.map(group => [group.id, group.items.map(item => item.task.id)]), [["now", ["b", "a"]], ["attention", ["e"]], ["scheduled", ["d", "c"]]]);
-  assert.equal(statusLine([{ last_run: { state: "failed" } }, { active_run: { state: "executing" } }], NOW), "1 thing needs you");
-  assert.equal(statusLine([{ active_run: { state: "executing" } }, { active_run: { state: "queued" } }], NOW), "Working on 2 things");
-  assert.equal(statusLine([{ next_occurrence_at: at(1, 9) }], NOW), "All caught up");
-  assert.equal(statusLine([], NOW), "Here when you need me");
+  assert.equal(needsYouCount([{ last_run: { state: "failed" } }, { active_run: { state: "executing" } }], NOW), 1);
 });
 
+const dayIds = days => days.map(day => [day.key, day.label, day.rows.map(row => row.key)]);
+
 test("messages split by day in order", () => {
-  const days = messagesByDay([{ id: 1, created_at: at(-1, 9) }, { id: 2, created_at: at(0, 8) }, { id: 3, created_at: at(0, 9) }], NOW);
-  assert.deepEqual(days.map(day => [day.label, day.messages.map(message => message.id)]), [["Yesterday", [1]], ["Today", [2, 3]]]);
+  const days = rowsByDay(replyRows([{ id: "1", created_at: at(-1, 9) }, { id: "2", created_at: at(0, 8) }, { id: "3", created_at: at(0, 9) }]), NOW);
+  assert.deepEqual(days.map(day => [day.label, day.rows.map(row => row.message.id)]), [["Yesterday", ["1"]], ["Today", ["2", "3"]]]);
 });
 
 test("messages without a usable date stay with their neighbors", () => {
-  const days = messagesByDay([{ id: "a" }, { id: "b", created_at: "soon" }, { id: "c", created_at: at(0, 8) }, { id: "d", created_at: null }, { id: "e", created_at: at(0, 9) }, { id: "f", created_at: at(-1, 9) }, { id: "g", created_at: at(0, 10) }], NOW);
-  assert.deepEqual(days.map(day => [day.key, day.label, day.messages.map(message => message.id)]),
-    [["a", "Earlier", ["a", "b"]], ["c", "Today", ["c", "d", "e"]], ["f", "Yesterday", ["f"]], ["g", "Today", ["g"]]]);
+  const days = rowsByDay(replyRows([{ id: "a" }, { id: "b", created_at: "soon" }, { id: "c", created_at: at(0, 8) }, { id: "d", created_at: null }, { id: "e", created_at: at(0, 9) }, { id: "f", created_at: at(-1, 9) }, { id: "g", created_at: at(0, 10) }]), NOW);
+  assert.deepEqual(dayIds(days), [["a", "Earlier", ["a", "b"]], ["c", "Today", ["c", "d", "e"]], ["f", "Yesterday", ["f"]], ["g", "Today", ["g"]]]);
+});
+
+test("replies fold under their root, and the group stands where its newest message is", () => {
+  const messages = [
+    { id: "card", role: "rem", work: { task_id: "t1", run_id: "r1" }, created_at: at(-1, 9), replies: { count: 2, ids: ["done", "why"] } },
+    { id: "u1", role: "user", body: "Something else", created_at: at(-1, 10) },
+    { id: "reply-u1", role: "rem", body: "Sure", created_at: at(-1, 10) },
+    { id: "done", role: "rem", kind: "task_update", refers_to: "card", reply_root: "card", created_at: at(0, 8) },
+    { id: "plain", role: "rem", body: "Unrelated", created_at: at(0, 8) },
+    { id: "why", role: "user", refers_to: "done", reply_root: "card", created_at: at(0, 9) },
+  ];
+  const rows = replyRows(messages);
+  // The root left its place when it was answered: the whole group is one row, at the end.
+  assert.deepEqual(rows.map(row => row.root ? [row.root.id, row.replies.map(reply => reply.id)] : row.message.id), ["u1", "reply-u1", "plain", ["card", ["done", "why"]]]);
+  // Its day is the day of its newest message.
+  assert.deepEqual(dayIds(rowsByDay(rows, NOW)), [["u1", "Yesterday", ["u1", "reply-u1"]], ["plain", "Today", ["plain", "replies-card"]]]);
+  assert.equal(repliesLabel(1), "1 reply");
+  assert.equal(repliesLabel(2), "2 replies");
+});
+
+test("a group's root and older replies come from the extras, and an unsent reply joins its group", () => {
+  const extras = [
+    { id: "root", role: "rem", body: "Audit done", replies: { count: 2, ids: ["old", "reply-new"] } },
+    { id: "old", role: "user", refers_to: "root", reply_root: "root" },
+  ];
+  const messages = [
+    { id: "reply-new", role: "rem", reply_root: "root" },
+    { id: "plain", role: "user" },
+    // Sending: not on the desktop yet, so it has no reply_root of its own.
+    { id: "sending", role: "user", pending: true, refers_to: "old" },
+    // What it replies to is gone: it stays on its own.
+    { id: "orphan", role: "user", refers_to: "missing", reply_root: "missing" },
+  ];
+  const groups = replyGroups(messages, extras);
+  assert.equal(groups.groupOf.get("sending"), "root");
+  const rows = replyRows(messages, extras, groups);
+  assert.deepEqual(rows.map(row => row.root ? [row.root.id, row.replies.map(reply => reply.id)] : row.message.id), ["plain", ["root", ["old", "reply-new", "sending"]], "orphan"]);
+});
+
+test("self-work cards started together each show as their own message", () => {
+  const card = id => ({ id, role: "rem", work: { task_id: id, run_id: id, self_work: "ticket" }, self_work: { kind: "ticket", batch: "pass" } });
+  assert.deepEqual(replyRows([card("a"), card("b"), card("c")]).map(row => row.message.id), ["a", "b", "c"]);
+});
+
+test("a root sums up the other tasks its replies carry and their files", () => {
+  const root = {
+    id: "card", work: { task_id: "t1" },
+    replies: { tasks: [{ task_id: "t1", state: "succeeded" }, { task_id: "t2", state: "executing" }], files: [{ name: "a.png", path: "/a.png" }] },
+  };
+  assert.deepEqual(replySummary(root), { tasks: [{ task_id: "t2", state: "executing" }], files: [{ name: "a.png", path: "/a.png" }] });
+  assert.deepEqual(replySummary({ id: "x" }), { tasks: [], files: [] });
+});
+
+test("a task in the side pane leads to the message that started its newest run", () => {
+  const messages = [
+    { id: "first", work: { task_id: "t1" } },
+    { id: "update", kind: "task_update", work: { task_id: "t1" } },
+    { id: "second", work: { task_id: "t1" } },
+  ];
+  assert.equal(taskMessageId({ id: "t1", message_id: "from-desktop" }, messages), "from-desktop");
+  assert.equal(taskMessageId({ id: "t1" }, messages), "second");
+  assert.equal(taskMessageId({ id: "t9" }, messages), "");
 });
 
 test("each message has a time stamp, with the day on older messages", () => {
@@ -103,17 +163,48 @@ test("each message has a time stamp, with the day on older messages", () => {
   for (const value of [undefined, null, "", "not a date", "2026-13-45T99:00:00Z"]) assert.equal(messageStamp(value, NOW), null, String(value));
 });
 
+test("each Rem's picture counts only that Rem's own running and queued tasks", () => {
+  const tasks = [
+    { id: "a", active_run: { state: "executing", started_at: at(0, 9) } },
+    { id: "b", rem_id: "rem", active_run: { state: "queued" } },
+    { id: "c", rem_id: "cody-f70f", active_run: { state: "verifying", started_at: at(0, 9) } },
+    { id: "d", rem_id: "cody-f70f", next_occurrence_at: at(1, 9) },
+    { id: "e", rem_id: "cody-f70f", last_run: { state: "failed" } },
+    { id: "f", rem_id: "pax-1", deleted_at: at(0, 8), active_run: { state: "executing" } },
+    { id: "g", rem_id: "pax-1", last_run: { state: "succeeded", finished_at: at(0, 8) } },
+  ];
+  assert.deepEqual(workingCounts(tasks, NOW), { rem: 2, "cody-f70f": 1 });
+  assert.deepEqual(workingCounts([], NOW), {});
+});
+
 test("operational problems are updates, while essential questions need the user", () => {
   const problem = { id: "audit", last_run: { id: "run", state: "blocked", needs_user: false } };
   assert.equal(groupTasks([problem], NOW)[0].label, "Updates");
-  assert.doesNotMatch(statusLine([problem], NOW), /needs you/);
+  assert.equal(needsYouCount([problem], NOW), 0);
   assert.equal(taskActivity(problem, NOW).label, "Couldn't finish");
   assert.equal(workStatus({ task_id: "audit", run_id: "run" }, [problem]).label, "Couldn't finish");
   assert.equal(workStatus({ state: "blocked", needs_user: false }).label, "Couldn't finish");
   const question = { ...problem, last_run: { ...problem.last_run, needs_user: true } };
   assert.equal(groupTasks([question], NOW)[0].label, "Needs you");
-  assert.equal(statusLine([question], NOW), "1 thing needs you");
+  assert.equal(needsYouCount([question], NOW), 1);
   assert.equal(workStatus({ task_id: "audit", run_id: "run" }, [question]).label, "Needs you");
+});
+
+test("the rail and app icon count what needs you", () => {
+  const question = id => ({ id, last_run: { id: `run-${id}`, state: "blocked", needs_user: true } });
+  const tasks = [
+    question("a"),
+    question("b"),
+    { id: "update", last_run: { id: "u", state: "blocked", needs_user: false } },
+    { id: "dismissed", last_run: { id: "d", state: "failed", acknowledged: true } },
+    { id: "gone", deleted_at: at(0, 8), last_run: { id: "g", state: "failed" } },
+    { id: "held", dependency: { state: "held", reason: "An earlier task failed" } },
+    { id: "busy", active_run: { state: "executing" } },
+  ];
+  assert.equal(needsYouCount(tasks, NOW), 3);
+  assert.equal(needsYouText(1), "1 thing needs you");
+  assert.equal(needsYouText(2), "2 things need you");
+  assert.equal(needsYouCount([], NOW), 0);
 });
 
 test("task completion appends a recap without hiding or moving earlier messages", () => {
@@ -125,7 +216,7 @@ test("task completion appends a recap without hiding or moving earlier messages"
     message("finished-a", "a", "Reviewed the latest commits."),
     message("rerun", "c"),
   ];
-  const visible = conversationMessages(messages);
+  const visible = messages;
   assert.deepEqual(visible.map(m => m.id), ["user", "queued-a", "queued-b", "qa", "finished-a", "rerun"]);
   assert.equal(visible[4].work.thread_id, "thread-a");
   assert.equal(messages.length, 6);
@@ -191,6 +282,38 @@ test("only the newest message for a run shows live status", () => {
     { id: "finished-a", work: work("a") },
   ]);
   assert.deepEqual([...live].sort(), ["finished-a", "queued-b"]);
+});
+
+test("a task's start card leads to the update its run finished with", () => {
+  const work = (run, state) => ({ task_id: "t", run_id: run, ...(state ? { state } : {}) });
+  // No update yet: the start card has nowhere to go.
+  assert.deepEqual([...taskResultMessageIds([{ id: "queued-a", work: work("a", "queued") }])], []);
+  const results = taskResultMessageIds([
+    { id: "queued-a", role: "rem", work: work("a", "queued") },
+    // A later card for the same run (Rem's own reply about it) isn't the start.
+    { id: "ack-a", role: "rem", work: work("a", "executing") },
+    { id: "plain", role: "user", body: "Thanks" },
+    { id: "sw-b", role: "rem", self_work: { batch: "x" }, work: { ...work("b", "queued"), self_work: "ticket" } },
+    { id: "finished-a-1", role: "rem", kind: "task_update", refers_to: "queued-a", work: work("a", "blocked") },
+    // The same run fixed and finished later: the newest update is the result.
+    { id: "finished-a-2", role: "rem", kind: "task_update", refers_to: "queued-a", work: work("a", "succeeded") },
+    // Self-work's update, from before updates replied to their start (no refers_to).
+    { id: "finished-b-1", role: "rem", kind: "task_update", work: work("b", "failed") },
+    // An update whose run never had a card in this chat leads nowhere.
+    { id: "finished-c-1", role: "rem", kind: "task_update", work: work("c", "succeeded") },
+  ]);
+  assert.deepEqual(Object.fromEntries(results), { "queued-a": "finished-a-2", "sw-b": "finished-b-1" });
+  // An update that says the run is still going isn't a result.
+  assert.deepEqual([...taskResultMessageIds([{ id: "q", work: work("d") }, { id: "u", kind: "task_update", work: work("d", "repairing") }])], []);
+  // An update that replies to a later card of its own run also leads from that card, never from another run's.
+  const replied = taskResultMessageIds([
+    { id: "q-e", work: work("e") },
+    { id: "follow-e", work: work("e") },
+    { id: "q-f", work: work("f") },
+    { id: "done-e", kind: "task_update", refers_to: "follow-e", work: work("e", "succeeded") },
+    { id: "done-f", kind: "task_update", refers_to: "q-e", work: work("f", "succeeded") },
+  ]);
+  assert.deepEqual(Object.fromEntries(replied), { "q-e": "done-e", "follow-e": "done-e", "q-f": "done-f" });
 });
 
 test("check counts separate failures from checks that never ran", () => {
@@ -316,7 +439,7 @@ test("a task waiting for others reads as coming up, and a held one needs the use
   assert.equal(attention.kind, "attention");
   assert.equal(attention.held, true);
   assert.match(attention.label, /^On hold/);
-  assert.equal(statusLine([held], NOW), "1 thing needs you");
+  assert.equal(needsYouCount([held], NOW), 1);
   assert.deepEqual(groupTasks([held], NOW).map(group => group.label), ["Needs you"]);
   assert.equal(prerequisites(held)[0].label, "Needs you");
   assert.equal(prerequisites({ dependency: { prerequisites: [{ task_id: "x", title: "X", state: "held", reason: "“X” was deleted" }] } })[0].label, "“X” was deleted");
@@ -428,7 +551,7 @@ test("the When note lists every start condition Rem set", () => {
   assert.deepEqual(draftToRequest(taskToDraft(task), task), {});
 });
 
-test("a self-work report lists what each task did and opens the task, or its thread once the task is gone", () => {
+test("a self-work report lists each task with how it went and opens the task, or its thread once the task is gone", () => {
   const message = { id: "self-work-period-p1", role: "rem", kind: "self_work_report", body: "Done.", self_work_report: { period_id: "p1", items: [
     { task_id: "t1", run_id: "r1", thread_id: "th1", title: "Fix **export**", outcome: "finished" },
     { task_id: "t2", run_id: "r2", thread_id: "th2", title: "Audit", outcome: "blocked" },
@@ -442,6 +565,30 @@ test("a self-work report lists what each task did and opens the task, or its thr
   ]);
   assert.deepEqual(selfWorkReportItems({ ...message, kind: "task_update" }), []);
   assert.deepEqual(selfWorkReportItems({ ...message, self_work_report: undefined }), []);
+});
+
+test("a self-work report's numbers come as the desktop laid them out, projects apart, and older reports have none", () => {
+  const message = { id: "self-work-period-p2", role: "rem", kind: "self_work_report", body: "**Self-work report**: 9:00 AM to 11:00 AM\n- Ran for: 2 hours", self_work_report: {
+    headline: "Self-work report: 9:00 AM today (UTC) to 11:00 AM today (UTC)",
+    rows: [
+      { key: "ran_for", label: "Ran for", value: "2 hours" },
+      { key: "success", label: "Success rate", value: "75% (3 of 4)" },
+      { key: "project:/w/alpha", label: "alpha", value: "4 tasks · 2 hours", group: "projects" },
+      { key: "blank", label: "" },
+      null,
+    ],
+  } };
+  assert.deepEqual(selfWorkReportStats(message), {
+    title: "Self-work report",
+    span: "9:00 AM today (UTC) to 11:00 AM today (UTC)",
+    rows: [
+      { key: "ran_for", label: "Ran for", value: "2 hours", group: "" },
+      { key: "success", label: "Success rate", value: "75% (3 of 4)", group: "" },
+    ],
+    projects: [{ key: "project:/w/alpha", label: "alpha", value: "4 tasks · 2 hours", group: "projects" }],
+  });
+  assert.equal(selfWorkReportStats({ ...message, self_work_report: { items: [] } }), null);
+  assert.equal(selfWorkReportStats({ ...message, kind: "text" }), null);
 });
 
 test("a workflow draft card compares the task's average cost with the test run", () => {

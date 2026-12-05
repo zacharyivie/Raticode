@@ -1,5 +1,4 @@
-"""Use Raticode from a paired phone: Rem, organizations, swarms, workflows, source control,
-settings and usage.
+"""Use Raticode from a paired phone: Rem, workflows, source control, settings and usage.
 
 Nothing here runs unless the user turns on "Use Raticode from this phone" in
 Paired devices. It is off by default and requires thread sync. Every operation
@@ -7,11 +6,11 @@ calls the same desktop service the window uses, with that service's validation
 and approval policies, so the phone gains no authority the desktop UI lacks.
 
 The phone never sends paths. Projects are named by the IDs in the phone's
-catalog; Rem tasks, runs, threads, organizations, swarms and workflows by their
-desktop IDs. Workflows are viewed, run, stopped, resumed and run again (see
-``workflows.py``); their triggers can be turned on or off and all paused at once. The
-only workflow edit is Use this model after Try another model on its test set
-(``workflow_tests.py``), which writes a step's provider and model through the editor.
+catalog; Rem tasks, runs, threads and workflows by their desktop IDs. Workflows are
+viewed, run, stopped, resumed and run again (see ``workflows.py``); their triggers can be
+turned on or off and all paused at once. The only workflow edit is Use this model after
+Try another model on its test set (``workflow_tests.py``), which writes a step's
+provider and model through the editor.
 A run can take typed inputs from the phone's Run form; the desktop checks them
 against the workflow's input schema, and the phone guard screens them first like
 any other request text. Workflow secrets never go to the phone.
@@ -34,7 +33,7 @@ attachment ID (``rem.attachment``), so each device can show every attachment.
 Phones that opted in to Rem chat alerts poll ``rem.notices`` for Rem's replies and
 task updates to their own requests; the phone decides what an alert shows. A phone
 that turned on further alert switches names them in ``include``, and the desktop
-decides which tasks count, from Rem's chat, self-work and organizations.
+decides which tasks count, from Rem's chat and self-work.
 
 "Let this phone wake this computer" is a second opt-in on top of this one (``wake.py``).
 While it is on, ``overview`` adds this computer's network card hardware address as
@@ -47,9 +46,8 @@ done. Neither device stores the words; a failure answers with the heard text.
 
 Excluded on purpose: editing, renaming or deleting files, terminals, driving the
 browser (pages, input, Rem's browser tools and its profiles), pairing, provider
-credentials, skill and MCP server definitions, organization configuration and
-imports, workflow editing other than Use this model, workflow secrets, and settings
-that widen what agents may do.
+credentials, skill and MCP server definitions, workflow editing other than Use this model,
+workflow secrets, and settings that widen what agents may do.
 """
 
 from __future__ import annotations
@@ -74,14 +72,13 @@ from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from gofer.devices import app_log, organization_view
+from gofer.devices import app_log
 from gofer.devices.files import MAX_FILE
 from gofer.devices.registry import PairingError
 from gofer.devices.tailnet import is_tailnet_address
 from gofer.devices.wake import clean_address, hardware_address, private_ipv4
 from gofer.ui.file_mentions import file_mentions, link_paths, message_linked_files, path_names
-from gofer.ui.rem_ticket_activity import visible_comments
-from gofer.utils.images import sniff_image_type
+from gofer.ui.rem_self_work_stats import VALUE_MAX as REPORT_VALUE_MAX
 from gofer.utils.paths import get_data_dir
 
 # Result bodies are JSON text split into parts. Escaping can at most double a
@@ -245,40 +242,6 @@ def _verified_work_view(numbers: Any) -> dict[str, Any] | None:
     }
 
 
-def _comment_author(actor: Any, employees: dict[Any, Any]) -> str:
-    """Show organization comment authors as people, never raw actor IDs."""
-    actor = str(actor or "")
-    if actor == "user":
-        return "You"
-    if actor == "system":
-        return "Raticode"
-    if actor == "Rem" or actor.startswith("Rem:"):
-        return "Rem"
-    eid = actor.removeprefix("employee:")
-    return str((employees.get(eid) or {}).get("name") or eid or "Unknown")
-
-
-def _timestamp(value: Any) -> float:
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return 0.0
-
-
-def _organization_usage(runtime: dict[str, Any]) -> dict[str, Any]:
-    """This month's company totals: runs and reported tokens and dollars."""
-    month = time.strftime("%Y-%m", time.gmtime())
-    account = ((runtime.get("usage") or {}).get(month) or {}).get("company") or {}
-    turns = int(account.get("turns") or 0)
-    unknown = int(account.get("unknownCostTurns") or 0)
-    return {
-        "month": month,
-        "runs": turns,
-        "tokens": int(account.get("tokens") or 0),
-        "cost_usd": None if turns and unknown >= turns else float(account.get("costUsd") or 0),
-    }
-
-
 OUTSIDE = "Only files in an open desktop project or the Second Brain can go to this phone."
 SENSITIVE = (
     "This file may hold passwords, keys or sign-ins, so a link can't send it. "
@@ -287,6 +250,18 @@ SENSITIVE = (
 _CANONICAL_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Files on one Rem chat message, in either direction.
 REM_FILES = 8
+# The newest chat messages rem.home sends a phone.
+PHONE_WINDOW = 80
+# A group of replies: the replies named on its root, its tasks and its files, and how much
+# of one result its messages from outside the chat a phone holds may take.
+REPLY_IDS_MAX = 200
+REPLY_TASKS_MAX = 30
+REPLY_FILES_MAX = 40
+REPLY_EXTRAS_BUDGET = 300_000
+# The conversation threads a phone lists.
+REPLY_THREADS_MAX = 80
+# The most Rems one listed conversation thread names to a phone.
+REPLY_THREAD_REMS_MAX = 20
 # The longest Rem chat search a phone may send, in characters.
 REM_SEARCH_QUERY = 200
 # Full file paths found in one Rem message's text, sent so the phone can link them.
@@ -295,9 +270,10 @@ MENTIONS = 32
 REM_NOTICES = 8
 # The alert switches a phone can name in rem.notices; the desktop decides what counts.
 REM_NOTICE_FILTERS = ("needs_you", "finished", "proposals", "workflow")
-# Report position, organization event position or "-" with no organizations here, then
-# the workflow alert position. Marks from desktops before workflow alerts end after the
-# organization position; the workflow position then starts from now.
+# Report position, then "-" (the removed Organizations' place, or its old event position
+# in a saved mark, which is ignored), then the workflow alert position. Marks from desktops
+# before workflow alerts end after the middle place; the workflow position then starts
+# from now.
 _REM_NOTICE_MARK = re.compile(r"n1\.([0-9]{1,16})\.([0-9]{1,16}|-)(?:\.([0-9]{1,16}))?")
 # Rem run states that end a task; a cancelled one was stopped by the person being told.
 _REM_FINISHED = {"succeeded", "failed", "blocked", "outcome_unknown"}
@@ -307,11 +283,12 @@ _LOCAL_LINK = re.compile(r"\[([^\]]*)\]\(<?(?:file:|/|~/|[A-Za-z]:[\\/])[^)]*\)"
 _REQUEST_ROOTS: ContextVar[Callable[[], tuple[str, ...]] | None] = ContextVar(
     "_REQUEST_ROOTS", default=None
 )
-# Where a tapped file link came from: Rem's chat, a Rem task thread, a shared thread.
-LINK_SOURCES = frozenset({"rem", "rem_thread", "thread"})
+# Where a tapped file link came from: Rem's chat, a Rem task thread, a shared thread, or
+# a ticket's Evidence (``message_id`` is then the file's ID in it).
+LINK_SOURCES = frozenset({"rem", "rem_thread", "thread", "ticket"})
+# The most evidence files a phone's ticket timeline lists.
+PHONE_EVIDENCE_FILES = 60
 LINK_LIMIT = 2048
-# Message images the phone fetches through the desktop, identified by their bytes.
-IMAGE_LIMIT = 768 * 1024
 # Characters the phone strips from file names; an offer must already be clean.
 _HIDDEN = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
@@ -321,11 +298,10 @@ _ACTIVITIES = [
     ("files", "Files"),
     ("search", "Search"),
     ("source-control", "Source control"),
-    ("organizations", "Organizations"),
     ("second-brain", "Second Brain"),
 ]
-# Display and default choices only. Agent tools, browser permissions, swarm
-# access, execution mode, folders and keybindings stay desktop-only.
+# Display and default choices only. Agent tools, browser permissions, execution
+# mode, folders and keybindings stay desktop-only.
 SETTINGS: list[dict[str, Any]] = [
     {
         "key": "appearance.theme",
@@ -539,6 +515,19 @@ def _text(value: Any, limit: int) -> str:
     return str(value or "")[:limit]
 
 
+def _read_due(conversation: dict[str, Any]) -> dict[str, Any]:
+    """When Rem reads the unread messages it waits on, for the phone's countdown (rem_unread).
+
+    Empty and 0 unless Rem waits with a countdown; never while the user types.
+    """
+    due = conversation.get("read_due_at") if conversation.get("turn_state") == "waiting" else None
+    try:
+        left = datetime.fromisoformat(str(due)).timestamp() - time.time() if due else 0.0
+    except ValueError:
+        due, left = None, 0.0
+    return {"read_due_at": _text(due, 40), "read_in": max(0, math.ceil(left))}
+
+
 # The phone's weekly chart is about 300 points wide; more readings than this add nothing.
 _PHONE_BURNDOWN_POINTS = 120
 
@@ -602,7 +591,6 @@ def _draft_delta(
 
 
 _TICKET_ROLES = {"created", "worked", "updated"}
-_TICKET_SCOPES = {"rem", "organization"}
 
 
 def _ticket_key(value: Any) -> str:
@@ -622,8 +610,6 @@ def _ticket_refs(value: Any) -> list[dict[str, str]]:
                 "ticket_id": _text(ref.get("ticket_id"), 128),
                 "key": ref["key"],
                 "title": _text(ref.get("title"), 200),
-                "scope": ref.get("scope") if ref.get("scope") in _TICKET_SCOPES else "rem",
-                "organization_id": _text(ref.get("organization_id"), 100),
                 "role": ref.get("role") if ref.get("role") in _TICKET_ROLES else "updated",
             }
         )
@@ -641,8 +627,6 @@ def _ticket_index(index: Any, keys: set[str]) -> dict[str, dict[str, Any]]:
             "key": key,
             "title": _text(ticket.get("title"), 200),
             "status": _text(ticket.get("status"), 20),
-            "scope": ticket.get("scope") if ticket.get("scope") in _TICKET_SCOPES else "rem",
-            "organization_id": _text(ticket.get("organization_id"), 100),
             "proposed": ticket.get("proposed") is True,
         }
     return found
@@ -901,6 +885,103 @@ def _decision_evidence(value: Any) -> list[dict[str, str]]:
         for item in (value if isinstance(value, list) else [])[:5]
         if isinstance(item, dict)
     ]
+
+
+def _reference(referenced: dict[str, Any], identity: str) -> dict[str, Any]:
+    """A reply banner's preview of the message it replies to, as a phone shows it."""
+    if referenced.get("unavailable"):
+        return {"id": identity, "unavailable": True}
+    return {
+        "id": identity,
+        "role": _text(referenced.get("role"), 20),
+        "body": _text(referenced.get("body"), 300),
+        "created_at": _text(referenced.get("created_at"), 80),
+        "kind": _text(referenced.get("kind"), 40),
+        "title": _text(referenced.get("title"), 160),
+        "files": max(0, min(int(referenced.get("files") or 0), 99)),
+    }
+
+
+def _reply_summary(value: Any) -> dict[str, Any] | None:
+    """A root message's replies, as a phone shows them under it, or None.
+
+    count and ids (oldest first) name the replies; tasks are the newest card of each task
+    in the group with message_id, the card that started it; files are the files the group
+    links, sent with it or saved, once each, opened like a linked file (``files.link``).
+    """
+    if not isinstance(value, dict) or not isinstance(value.get("count"), int):
+        return None
+    ids = [_text(i, 128) for i in value.get("ids") or [] if isinstance(i, str)][:REPLY_IDS_MAX]
+    tasks = [
+        {
+            **{
+                key: _text(work.get(key), 160)
+                for key in ("task_id", "run_id", "thread_id", "title", "type", "state")
+            },
+            "message_id": _text(work.get("message_id"), 128),
+        }
+        for work in value.get("tasks") or []
+        if isinstance(work, dict)
+    ][:REPLY_TASKS_MAX]
+    files = []
+    for entry in value.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        href = str(entry.get("href") or entry.get("path") or "")
+        if not href or len(href) > LINK_LIMIT:
+            continue
+        size = entry.get("size")
+        files.append(
+            {
+                "name": _text(entry.get("name") or Path(href).name, 160),
+                "size": size if isinstance(size, int) and not isinstance(size, bool) else 0,
+                "href": href,
+            }
+        )
+    return {
+        "count": max(0, value["count"]),
+        "ids": ids,
+        "tasks": tasks,
+        "files": files[:REPLY_FILES_MAX],
+    }
+
+
+def _conversation_threads(value: Any) -> list[dict[str, Any]]:
+    """The conversation threads a phone lists (``rem_chat_replies.conversation_threads``)."""
+    listed = []
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        rems = item.get("rems")
+        listed.append(
+            {
+                "id": _text(item["id"], 128),
+                "title": _text(item.get("title"), 200),
+                "renamed": item.get("renamed") is True,
+                "pinned": item.get("pinned") is True,
+                "unread": item.get("unread") is True,
+                "running": item.get("running") is True,
+                "replies": item["replies"] if isinstance(item.get("replies"), int) else 0,
+                "updated_at": _text(item.get("updated_at"), 64),
+                # "user" or the ID of the Rem that wrote its first message, and every Rem
+                # that wrote in it.
+                "started_by": _text(item.get("started_by"), 64),
+                "rems": [
+                    _text(rem, 64)
+                    for rem in (rems if isinstance(rems, list) else [])[:REPLY_THREAD_REMS_MAX]
+                    if isinstance(rem, str) and rem
+                ],
+            }
+        )
+    # The desktop lists every pinned thread however old, so the unpinned ones go first.
+    pins = sum(1 for item in listed if item["pinned"])
+    room = REPLY_THREADS_MAX - min(pins, REPLY_THREADS_MAX)
+    kept = []
+    for item in listed:
+        if item["pinned"] or room > 0:
+            room -= 0 if item["pinned"] else 1
+            kept.append(item)
+    return kept[:REPLY_THREADS_MAX]
 
 
 def _decision_card(value: Any) -> dict[str, Any] | None:
@@ -1318,29 +1399,20 @@ def _newest(items: list[dict[str, Any]], budget: int = 600_000) -> list[dict[str
     return kept[::-1]
 
 
-def image_type(data: bytes) -> str | None:
-    return sniff_image_type(data)
-
-
 def fetch_image(url: str) -> dict[str, Any]:
     """A public web image for a phone message, fetched like a link preview.
 
-    The fetcher pins one validated public address and sends no cookies or
-    referrer, so a reply can't point the desktop at this computer or the LAN.
+    It is the desktop's own chat image fetch: one validated public address, no
+    cookies or referrer, so a reply can't point the desktop at this computer or the LAN.
     """
-    from gofer.ui.link_previews import fetch
+    from gofer.ui.link_previews import ImageTooLargeError, PreviewError, chat_image
 
-    if not 0 < len(url) <= 2048:
-        raise Refused("invalid", "Images need a web address of at most 2,048 characters.")
-    _, _, data, truncated = fetch(
-        url, "image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1", IMAGE_LIMIT
-    )
-    if truncated:
-        raise Refused("invalid", "This image is too large to show on the phone.")
-    mime = image_type(data)
-    if mime is None:
-        raise Refused("invalid", "This address isn't a JPEG, PNG, GIF or WebP image.")
-    return {"url": url, "mime": mime, "data": base64.b64encode(data).decode("ascii")}
+    try:
+        return chat_image(url)
+    except ImageTooLargeError as exc:
+        raise Refused("invalid", "This image is too large to show on the phone.") from exc
+    except PreviewError as exc:
+        raise Refused("invalid", str(exc)) from exc
 
 
 # A preview thumbnail larger than this is left out of the phone's answer.
@@ -1563,7 +1635,7 @@ def _base_roots() -> tuple[str, ...]:
 
 
 def _source_notice(alert: dict[str, Any]) -> dict[str, Any]:
-    """A self-work, organization, workflow or decision alert as a notice, none of them in chat."""
+    """A self-work, workflow or decision alert as a notice, none of them in chat."""
     reason = alert["reason"]
     if alert.get("source") == "decision":
         # A question of Rem's that waits for the user while no task is stopped for it (auto
@@ -1609,14 +1681,15 @@ def _source_notice(alert: dict[str, Any]) -> dict[str, Any]:
         title = "Self-work proposals"
     else:
         name = _alert_text(alert.get("title"), 160)
-        where = _alert_text(alert.get("organization"), 160)
         subject = f"“{name}”" if name else "A change"
         state = "needs you" if reason == "needs_you" else "finished"
-        body = f"{where + ': ' if where else ''}{subject} {state}."
-        title = name or where
+        body = f"{subject} {state}."
+        title = name
     return {
         "id": _text(alert["id"], 128),
-        "kind": "proposals" if reason == "proposals" else "organization",
+        # A self-work ticket that finished or got stuck. Phones before 0.35 read an unknown
+        # kind as a reply and still word it by its reason.
+        "kind": "proposals" if reason == "proposals" else "self_work",
         "body": body,
         "created_at": _text(alert.get("at"), 80),
         "title": title,
@@ -1697,6 +1770,121 @@ def _path_value(settings: dict[str, Any], key: str) -> Any:
     return value
 
 
+# At most this many Rems in a phone's view; the desktop allows the default Rem and 12.
+REMS_MAX = 13
+
+
+def _rem_people(raw: Any) -> list[dict[str, Any]]:
+    """Rems as a phone shows them: id, name and picture, the default Rem first."""
+    people = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict) and item.get("id"):
+            people.append(
+                {
+                    "id": _text(item["id"], 64),
+                    "name": _text(item.get("name") or "Rem", 40),
+                    "picture": _text(item.get("picture") or "rem", 20),
+                }
+            )
+    return people[:REMS_MAX]
+
+
+def _rems_home(snapshot: dict[str, Any], conversation: dict[str, Any]) -> dict[str, Any]:
+    """rem.home's several-Rems part: who there is and each added Rem's own reply."""
+    from gofer.ui.rem_home import cancellable_request
+
+    former = snapshot.get("rems_former")
+    lanes = conversation.get("lanes")
+    shown_lanes = {}
+    for identity, lane in lanes.items() if isinstance(lanes, dict) else []:
+        if not isinstance(lane, dict):
+            continue
+        replying = lane.get("turn_state") == "replying"
+        shown_lanes[_text(identity, 64)] = {
+            "turn_state": _text(lane.get("turn_state") or "idle", 40),
+            "turn_label": _text(lane.get("turn_label"), 120) if replying else "",
+            "draft_reply": _text(lane.get("draft_reply"), 4000) if replying else "",
+            # The request rem.reply.cancel with this rem_id stops now, or "".
+            "cancel_reply": cancellable_request(lane),
+        }
+    return {
+        "rems": _rem_people(snapshot.get("rems")),
+        "rems_former": {
+            _text(key, 64): {
+                "name": _text(value.get("name") or "Rem", 40),
+                "picture": _text(value.get("picture") or "slate", 20),
+            }
+            for key, value in list((former if isinstance(former, dict) else {}).items())[:50]
+            if isinstance(value, dict)
+        },
+        "lanes": dict(list(shown_lanes.items())[:REMS_MAX]),
+        # While Rem waits to read: the Rems the unread messages go to, for the waiting
+        # line's picture ("Cody is waiting for you to finish typing"); [] otherwise.
+        "waiting_for": [
+            _text(identity, 64)
+            for identity in (conversation.get("waiting_for") or [])[:REMS_MAX]
+            if isinstance(identity, str)
+        ]
+        if conversation.get("turn_state") == "waiting"
+        else [],
+    }
+
+
+def _rems_listing(listing: dict[str, Any], catalog: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """Settings › Rems for a phone: projects by catalog ID, never a folder path."""
+    known = {project["root"]: key for key, project in catalog.items()}
+    rems = []
+    for item in listing.get("rems") or []:
+        roots = [r for r in item.get("projects") or [] if isinstance(r, str)]
+        rems.append(
+            {
+                **{k: v for k, v in item.items() if k != "projects"},
+                "projects": [known[r] for r in roots if r in known],
+                "hidden_projects": sum(r not in known for r in roots),
+            }
+        )
+    defaults = listing.get("defaults")
+    return {
+        "revision": int(listing.get("revision") or 0),
+        # What "Same as Rem" runs: the default Rem's work and chat provider, model and effort.
+        "defaults": {
+            _text(key, 40): _text(value, 160)
+            for key, value in (defaults if isinstance(defaults, dict) else {}).items()
+        },
+        "rems": rems[:REMS_MAX],
+        "projects": [
+            {
+                "project_id": known[project["root"]],
+                # The name this phone knows the project by.
+                "name": _text(
+                    catalog[known[project["root"]]].get("name") or project.get("name"), 160
+                ),
+                "rems": [_text(name, 40) for name in project.get("rems") or []][:REMS_MAX],
+            }
+            for project in listing.get("projects") or []
+            if project.get("root") in known
+        ],
+        "pictures": [_text(p, 20) for p in listing.get("pictures") or []][:20],
+        "suggested_name": _text(listing.get("suggested_name"), 40),
+        "accounts": [
+            {
+                "provider": _text(row.get("provider"), 40),
+                "label": _text(row.get("label"), 80),
+                "accounts": [_text(a, 80) for a in row.get("accounts") or []][:20],
+            }
+            for row in listing.get("accounts") or []
+            if isinstance(row, dict)
+        ][:20],
+        "providers": [
+            {"id": _text(p.get("id"), 40), "label": _text(p.get("label"), 80)}
+            for p in listing.get("providers") or []
+            if isinstance(p, dict)
+        ][:20],
+        "former": listing.get("former") or {},
+        **({"added": listing["added"]} if listing.get("added") else {}),
+    }
+
+
 def _service_error(exc: BaseException) -> Refused:
     """Desktop service messages are written for the user and carry no secrets."""
     errors = getattr(exc, "errors", None)
@@ -1711,7 +1899,7 @@ def _service_error(exc: BaseException) -> Refused:
     name = type(exc).__name__
     if name in {"KanbanRefused", "ObjectiveRefused"}:
         return Refused(getattr(exc, "code", "invalid"), str(exc)[:1000])
-    if name in {"RemConflict", "OrganizationConflict"}:
+    if name == "RemConflict":
         return Refused("conflict", str(exc)[:1000] or "This changed on desktop. Refresh first.")
     if isinstance(exc, KeyError):
         return Refused("not_found", "This item no longer exists on desktop.")
@@ -1792,7 +1980,6 @@ class DesktopControl:
         self.rem: Any = None
         # Each phone's last task list summaries: (task list build, project catalog, list).
         self._phone_task_lists: dict[str, tuple[int, Any, list[dict[str, Any]]]] = {}
-        self.organizations: Any = None
         self.usage: Callable[[], dict[str, Any]] | None = None
         # gofer.core.computers.ComputerService: this computer and its paired desktops.
         self.computers: Any = None
@@ -1870,7 +2057,7 @@ class DesktopControl:
     ) -> dict[str, Any] | None:
         """Read the desktop services a phone view needs, without the device lock.
 
-        Rem, organizations, usage and Git keep their own locks and can be slow. Phones
+        Rem, usage and Git keep their own locks and can be slow. Phones
         poll their open screen, so holding the device lock here would stall the
         desktop window's own device calls. The caller checks authorization before
         and again after, under the lock. ``projects`` is the phone's open projects,
@@ -1928,20 +2115,19 @@ class DesktopControl:
         if op == "posts.list":
             return self.posts.gather()
         if op == "kanban.timeline":
-            scope = params.get("scope")
-            if scope not in {"rem", "organization"}:
+            # Phones before Organizations was removed also send scope rem and an empty
+            # organization_id; an organization ticket is refused before this
+            # (retired_organizations_request).
+            if params.get("scope", "rem") != "rem":
                 raise Refused("invalid", "Choose a ticket.")
             return {
                 "timeline": self._need(self.rem, "Rem").kanban.timeline(
-                    {
-                        "ticket_id": _text(params.get("ticket_id"), 128),
-                        "scope": scope,
-                        "organization_id": _text(params.get("organization_id"), 100),
-                    }
+                    {"ticket_id": _text(params.get("ticket_id"), 128), "scope": "rem"}
                 )
             }
         if op == "selfwork.read":
-            return {"view": self._need(self.rem, "Rem").self_work.view()}
+            # rem_id reads an added Rem's own self-work and objectives; none is Rem's.
+            return {"view": self._self_work_of(params).view()}
         if op == "computers.list":
             return {"view": self._need(self.computers, "Computers").read()}
         if op == "computers.placement":
@@ -1974,6 +2160,8 @@ class DesktopControl:
                 raise Refused(
                     "not_found", "That part of Rem's chat is no longer on your desktop."
                 ) from None
+            # Each group of replies the page touches comes whole (rem_chat_replies).
+            page["reply_extras"] = store.reply_extras(page["messages"])
             kanban = getattr(self.rem, "kanban", None)
             return {
                 "page": page,
@@ -1992,6 +2180,11 @@ class DesktopControl:
 
             # The newest window of the chat; the phone pages back with rem.history.
             conversation = store.conversation()
+            # Each group of replies the messages the phone gets touch comes whole: the
+            # phone gets the newest PHONE_WINDOW of them (_rem_home).
+            conversation["reply_extras"] = store.reply_extras(
+                [*conversation["messages"], *conversation.get("waiting", [])][-PHONE_WINDOW:]
+            )
             # The phone reads run summaries only, never traces or worker config. The list
             # is built again only after a write or a time-based wait comes due.
             tasks, token = self._listed_tasks()
@@ -2049,6 +2242,8 @@ class DesktopControl:
                 "tasks": tasks,
                 "tickets": kanban.resolve(task_ticket_keys(tasks)) if kanban is not None else {},
             }
+        if op == "rem.rems":
+            return {"rems": self._need(self.rem, "Rem").rems_listing()}
         if op == "rem.memories":
             return {"memories": self._need(self.rem, "Rem").memories()}
         if op == "rem.decisions":
@@ -2056,58 +2251,10 @@ class DesktopControl:
         if op == "rem.thread":
             store = self._need(self.rem, "Rem").store
             return {"thread": store.thread(_text(params.get("thread_id"), 128))}
-        if op == "organizations.list":
-            manager = self._organizations_manager()
-            return {"listed": manager.call("", "user", {"action": "list", "params": {}})}
         if op == "developer.log":
             return {
                 "log": app_log.read(self.app_log_path, params.get("after"), params.get("levels"))
             }
-        if op == "organizations.read":
-            identifier = _text(params.get("organization_id"), 100)
-            manager = self._organizations_manager()
-            org = manager.call(
-                "", "user", {"action": "read", "organizationId": identifier, "params": {}}
-            )
-            repository = None
-            if (org.get("config") or {}).get("sharedRepository"):
-                try:
-                    repository = manager.call(
-                        "",
-                        "user",
-                        {"action": "repository", "organizationId": identifier, "params": {}},
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    # The phone shows the organization without its repository summary.
-                    logger.info(
-                        "Phone organization view left out the shared repository: %s",
-                        type(exc).__name__,
-                    )
-            from gofer.ui.organization_accounts import provider_accounts
-
-            # The accounts a worker can run as, for the worker page's Account choice.
-            return {
-                "org": org,
-                "repository": repository,
-                "accounts": provider_accounts(manager.data_dir),
-            }
-        if op == "organizations.note":
-            identifier = _text(params.get("organization_id"), 100)
-            note_id = _text(params.get("note_id"), 100)
-            manager = self._organizations_manager()
-            org = manager.call(
-                "", "user", {"action": "read", "organizationId": identifier, "params": {}}
-            )
-            entry = manager.call(
-                "",
-                "user",
-                {
-                    "action": "knowledge_read",
-                    "organizationId": identifier,
-                    "params": {"id": note_id},
-                },
-            )
-            return {"org": org, "entry": entry}
         if op == "usage.overview":
             from gofer.core.usage_history import UsageRangeError
 
@@ -2353,8 +2500,8 @@ class DesktopControl:
                     for key, value in self.projects(peer).items()
                 ][:100],
                 "rem": self.rem is not None,
-                "organizations": bool(self.organizations and self.organizations.enabled),
-                "swarms": self.app.remote.swarms is not None,
+                # Organizations was removed; false keeps the tab hidden on older phones.
+                "organizations": False,
                 "settings": self._settings_state()[0] is not None,
                 "usage": self.usage is not None,
                 # Phones read computers.list and send computers.set only to desktops
@@ -2363,7 +2510,7 @@ class DesktopControl:
                 # Phones read computers.placement and send computers.place only to
                 # desktops that say so here.
                 "computer_placement": self.computers is not None,
-                # Waiting Rem runs and organization tickets carry a suggestion, and phones
+                # Waiting Rem runs carry a suggestion, and phones
                 # send computers.run_there (Run there), only with desktops that say so here.
                 "run_there": self.computers is not None,
                 "media": True,
@@ -2381,6 +2528,8 @@ class DesktopControl:
                 "thread_read": True,
                 # Phones send thread.manage delete_permanently only to desktops that say so.
                 "thread_purge": True,
+                # Phones send thread.edit and thread.fork only to desktops that say so.
+                "thread_edit_fork": True,
                 # Phones read provider.accounts and send an account with thread.create and
                 # thread.context.update only to desktops that say so here.
                 "thread_accounts": self.rem is not None,
@@ -2423,22 +2572,6 @@ class DesktopControl:
                 "voice_tidy": self._voice_tidy_on(),
                 # Phones read developer.log only from desktops that say so here.
                 "developer_log": True,
-                # Phones send organizations.note, .knowledge and .worker, and the task
-                # actions move and backlog create, only to desktops that say so here.
-                "organizations_v2": True,
-                # organizations.read carries the work schedule, and phones send
-                # organizations.schedule, only with desktops that say so here.
-                "organization_schedule": True,
-                # organizations.read says whether workers pull Backlog tickets, and phones
-                # send organizations.backlog_pull, only with desktops that say so here.
-                "organization_backlog_pull": True,
-                # organizations.read lists Rem's requests with their IDs, and phones send
-                # organizations.requests (approve, decline, approve all) only with desktops
-                # that say so here.
-                "organization_requests": True,
-                # organizations.read carries Auto mode, its stop reason and Rem's decisions,
-                # and phones send organizations.auto_mode, only with desktops that say so.
-                "organization_auto_mode": True,
                 # Phones read browser.tabs and send browser.open only to desktops that
                 # say so here.
                 "browser": True,
@@ -2452,6 +2585,9 @@ class DesktopControl:
                 # Phones send rem.run.pause and rem.run.resume, and show a run's paused
                 # state, only with desktops that say so here.
                 "run_pause": self.rem is not None,
+                # Phones read rem.rems and send rem.rems.change (several Rems) only to
+                # desktops that say so here.
+                "rems": self.rem is not None,
                 **self._wake_field(peer),
             }
         if op == "kanban.board":
@@ -2491,20 +2627,14 @@ class DesktopControl:
             return self._rem_notices(peer, data["after"], data["stored"], data["sources"])
         if op == "rem.task":
             return self._rem_task(peer, _text(params.get("task_id"), 128), data)
+        if op == "rem.rems":
+            return _rems_listing(data["rems"], self.projects(peer))
         if op == "rem.memories":
             return self._rem_memories(data)
         if op == "rem.decisions":
             return self._rem_decisions(data)
         if op == "rem.thread":
             return self._rem_thread(_text(params.get("thread_id"), 128), data)
-        if op == "organizations.list":
-            return self._organizations(peer, data)
-        if op == "organizations.read":
-            return self._organization(peer, _text(params.get("organization_id"), 100), data)
-        if op == "organizations.note":
-            if data["entry"].get("archived"):
-                raise Refused("not_found", "This note was archived on the desktop.")
-            return organization_view.note(data["org"], data["entry"])
         if op == "developer.log":
             log = data["log"]
             if not log.pop("available"):
@@ -2549,6 +2679,7 @@ class DesktopControl:
         return roots
 
     def _rem_home(self, peer: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        from gofer.ui.rem_home import cancellable_request
         from gofer.ui.rem_home_store import ran_at, retention
 
         data = data or self._services("rem.home", {})
@@ -2561,7 +2692,12 @@ class DesktopControl:
         ]
         # Decrypt the project catalog once, not once per task.
         catalog = self.projects(peer)
-        shown = _newest(self._phone_messages(peer, messages[-80:], data, catalog))
+        window, extras = self._reply_groups(
+            messages[-PHONE_WINDOW:], snapshot.get("reply_extras") or []
+        )
+        shown = _newest(self._phone_messages(peer, window, data, catalog))
+        # The roots and replies of the groups these touch, from outside them.
+        grouped = _newest(self._phone_messages(peer, extras, data, catalog), REPLY_EXTRAS_BUDGET)
         token = data.get("tasks_token")
         kept = self._phone_task_lists.get(peer)
         if token is not None and kept is not None and kept[:2] == (token, catalog):
@@ -2580,24 +2716,41 @@ class DesktopControl:
                 self._phone_task_lists[peer] = (token, catalog, listed)
         return {
             "turn_state": _text(conversation.get("turn_state") or "idle", 40),
-            # What Rem is doing while it replies, such as "Reading earlier messages".
+            # What Rem is doing while it replies, such as "Reading earlier messages", or
+            # why it hasn't read unread messages yet ("Waiting for you to finish typing").
             "turn_label": _text(conversation.get("turn_label"), 120)
-            if conversation.get("turn_state") == "replying"
+            if conversation.get("turn_state") in {"replying", "waiting"}
             else "",
             # Rem's reply as it is being written; the finished message replaces it.
             "draft_reply": _text(conversation.get("draft_reply"), 4000)
             if conversation.get("turn_state") == "replying"
             else "",
+            # When Rem reads the unread messages if nothing more is sent or typed, while it
+            # waits; "" while the user types or Rem isn't waiting. read_in is the seconds
+            # left as this desktop counts them, so a phone clock that is off doesn't matter.
+            **_read_due(conversation),
+            # The request whose reply Cancel stops now (rem.reply.cancel), or "" once Rem
+            # acts on its reply. Phones show Cancel only when a desktop sends one.
+            "cancel_reply": cancellable_request(conversation),
             "provider": _text(conversation.get("provider"), 80),
             "model": _text(conversation.get("model"), 160),
+            # Several Rems: every Rem's name and picture, removed Rems' kept ones, and each
+            # added Rem's own reply (its lane). rem.rems and rem.rems.change work.
+            **_rems_home(snapshot, conversation),
             # What the desktop didn't read for this snapshot, plus what didn't fit.
             "earlier": int(snapshot.get("earlier") or 0) + len(messages) - len(shown),
             "messages": shown,
+            # Replies group under their root message (reply_root on a reply, replies on
+            # its root); reply_extras are those groups' messages from outside these.
+            "reply_groups": True,
+            "reply_extras": grouped,
+            # The Conversations pane: each conversation thread, newest activity first.
+            "conversation_threads": _conversation_threads(snapshot.get("conversation_threads")),
             # Finished one-time tasks leave the list; the most recently run comes first.
             "tasks": listed,
             # Board tickets named in these messages and on these tasks, by key, as they
             # are now. Only these keys show as ticket pills; any other stays plain text.
-            "tickets": _ticket_index(data.get("tickets"), _shown_keys(shown, listed)),
+            "tickets": _ticket_index(data.get("tickets"), _shown_keys([*shown, *grouped], listed)),
             "files_thread": self.files_thread(peer),
             "media": True,
             "file_links": True,
@@ -2608,6 +2761,11 @@ class DesktopControl:
             "review_retry": True,
             # rem.run.pause and rem.run.resume work, and runs can be "paused".
             "run_pause": True,
+            # This desktop takes rem.typing: Rem waits while the user types on the phone.
+            "typing": True,
+            # This desktop takes rem.read_now: Read now ends Rem's wait to read the unread
+            # messages, and the chat shows read_due_at while it waits.
+            "read_now": True,
             # rem.run.acknowledge_all dismisses every task update at once (Dismiss all).
             "dismiss_all": True,
             "memories": True,
@@ -2625,6 +2783,13 @@ class DesktopControl:
             "screen_context": True,
             # rem.message accepts refers_to, and messages carry what they reply to.
             "replies": True,
+            # rem.message accepts replaces and attachments_from, and a cancelled reply's
+            # note says cancelled, so the phone offers Edit after Cancel.
+            "edit_cancelled": True,
+            # rem.message's replaces also names a message Rem hasn't read, which the edit
+            # takes the place of, and rem.take_back takes one back: the phone offers Edit
+            # and Take back under unread messages.
+            "edit_unread": True,
             "voice_tidy": self._voice_tidy_on(),
             # rem.search finds words in the whole saved chat, and rem.history pages back
             # through what the phone doesn't hold. Phones send them only when this is on.
@@ -2656,6 +2821,12 @@ class DesktopControl:
                 if decision and decision.get("id") and states:
                     # Its status now; empty once the user forgot it on the desktop.
                     decision["live_status"] = states["status"].get(decision["id"], "")
+            for work in (item.get("replies") or {}).get("tasks") or []:
+                # Each task a group of replies carries opens like a card does.
+                work.update(
+                    task_available=work["task_id"] in tasks,
+                    thread_available=work["thread_id"] in threads,
+                )
             attached = message.get("attachments") or []
             if message.get("role") == "user" and isinstance(attached, list) and attached:
                 item["attachments"] = [
@@ -2689,13 +2860,34 @@ class DesktopControl:
         reply, the messages nearest the phone's are kept and the rest counted in ``earlier``.
         """
         page = data["page"]
-        items = self._phone_messages(peer, page["messages"], data, self.projects(peer))
+        catalog = self.projects(peer)
+        window, extras = self._reply_groups(page["messages"], page.get("reply_extras") or [])
+        items = self._phone_messages(peer, window, data, catalog)
         shown = _newest(items)
+        grouped = _newest(self._phone_messages(peer, extras, data, catalog), REPLY_EXTRAS_BUDGET)
         return {
             "messages": shown,
+            "reply_extras": grouped,
             "earlier": int(page.get("earlier") or 0) + len(items) - len(shown),
-            "tickets": _ticket_index(data.get("tickets"), _shown_keys(shown, [])),
+            "tickets": _ticket_index(data.get("tickets"), _shown_keys([*shown, *grouped], [])),
         }
+
+    def _reply_groups(
+        self, messages: list[dict[str, Any]], extras: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """[messages] and [extras] with each root's ``replies`` summed up, as the desktop does.
+
+        The files a group shows are the ones its messages link, so they are read first.
+        """
+        from gofer.ui import rem_chat_replies
+        from gofer.ui.file_mentions import with_file_mentions
+
+        data_dir = getattr(self.rem, "data_dir", None)
+        folder = Path(data_dir) if data_dir else None
+        window = with_file_mentions(messages, folder)
+        more = with_file_mentions(extras, folder)
+        rem_chat_replies.summarize(window, more)
+        return window, more
 
     def _asked_by(self, peer: str, message: dict[str, Any]) -> bool:
         """Whether this Rem message answers a request this phone sent."""
@@ -2722,7 +2914,7 @@ class DesktopControl:
         include: list[str],
         positions: tuple[int, int | None, int | None] | None,
     ) -> dict[str, Any]:
-        """Self-work, organization and workflow alerts after ``positions``, and the next position.
+        """Self-work and workflow alerts after ``positions``, and the next position.
 
         Every source's position moves on whichever switches are on, so a switch turned on
         later starts from now instead of from when the first one went on. A phone with no
@@ -2730,32 +2922,21 @@ class DesktopControl:
         """
         from gofer.core.phone_alerts import PhoneAlertStore
 
-        report, organization, workflow = positions or (None, None, None)
+        report, _, workflow = positions or (None, None, None)
         reports = rem.self_work.alerts_after(report)
-        manager = self.organizations
-        organizations = (
-            None
-            if manager is None
-            else manager.alerts_after(None if not manager.enabled else organization)
-        )
         data_dir = getattr(rem, "data_dir", None)
         workflows: dict[str, Any] = (
             PhoneAlertStore(Path(data_dir)).after(workflow)
             if data_dir
             else {"last": 0, "more": False, "dropped": 0, "alerts": []}
         )
-        last = "-" if organizations is None else str(organizations["last"])
-        alerts = [
-            *reports["alerts"],
-            *(organizations["alerts"] if organizations else []),
-            *workflows["alerts"],
-        ]
+        alerts = [*reports["alerts"], *workflows["alerts"]]
         return {
             "include": include,
-            "mark": f"n1.{reports['last']}.{last}.{workflows['last']}",
-            "more": reports["more"]
-            or bool(organizations and organizations["more"])
-            or workflows["more"],
+            # The middle place held the removed Organizations' position; it stays "-" so
+            # marks keep their shape for phones that saved one.
+            "mark": f"n1.{reports['last']}.-.{workflows['last']}",
+            "more": reports["more"] or workflows["more"],
             # The position moves either way; only a phone with the switch on hears of gaps.
             "dropped": workflows.get("dropped", 0) if "workflow" in include else 0,
             "alerts": [a for a in alerts if a["reason"] in include],
@@ -2946,6 +3127,33 @@ class DesktopControl:
                 roots.append(str(folder))
         return roots
 
+    def _evidence_link(
+        self, peer: str, params: dict[str, Any], identity: str, href: str
+    ) -> tuple[str, list[str]]:
+        """A ticket's evidence file a phone tapped, as a one-link body, and where it may be.
+
+        The file must be one the ticket's workers linked (rem_ticket_evidence), named by
+        its ID with the same link. It opens from the open folders or the evidence folder
+        of the run that linked it.
+        """
+        if params.get("scope", "rem") != "rem":
+            raise Refused("invalid", "Choose a ticket.")
+        try:
+            found = self._need(self.rem, "Rem").kanban.evidence_file(
+                {"ticket_id": _text(params.get("ticket_id"), 128), "scope": "rem"},
+                identity,
+            )
+        except ValueError as exc:
+            raise _service_error(exc) from None
+        if found is None or found[0].get("href") != href:
+            raise Refused("not_found", "That file is no longer in this ticket's evidence.")
+        item, ticket_roots = found
+        roots = self._rem_roots(peer) + ticket_roots
+        thread = str(item.get("thread_id") or "")
+        if _CANONICAL_ID.fullmatch(thread):
+            roots += self._evidence_roots(thread)
+        return f"[{item.get('name') or 'file'}](<{href}>)", roots
+
     def _refuse_sensitive_link(self, peer: str, path: Path, roots: list[str] | None) -> None:
         """A tapped link never sends a credential store, a secret-looking file or
         Raticode's own data, even inside an open folder. The user can still ask Rem for
@@ -2980,13 +3188,16 @@ class DesktopControl:
             or not 0 < len(href.strip()) <= LINK_LIMIT
             or not isinstance(message_id, str)
             or not 0 < len(message_id) <= 200
-            or (source != "rem" and not _CANONICAL_ID.fullmatch(thread))
+            or (source not in {"rem", "ticket"} and not _CANONICAL_ID.fullmatch(thread))
         ):
             raise Refused("invalid", "This link can't be opened from the phone.")
         base: str | None = None
         context: dict[str, Any] | None = None
         roots: list[str] | None = None
-        if source == "thread":
+        body: str | None
+        if source == "ticket":
+            body, roots = self._evidence_link(peer, params, message_id, href)
+        elif source == "thread":
             context, body = self._shared_link_message(peer, thread, message_id)
             base = context["project_path"]
         elif source == "rem_thread":
@@ -3133,6 +3344,14 @@ class DesktopControl:
             "body": _text(message.get("body"), 6000),
             "created_at": _text(message.get("created_at"), 80),
         }
+        # Which Rem wrote it, and which Rems a message of yours went to (several Rems).
+        if message.get("rem_id"):
+            item["rem_id"] = _text(message["rem_id"], 64)
+        routed = message.get("routed_to")
+        if isinstance(routed, list):
+            item["routed_to"] = [_text(r, 64) for r in routed if isinstance(r, str)][:REMS_MAX]
+        if message.get("auto_routed") is True:
+            item["auto_routed"] = True
         work = message.get("work")
         if isinstance(work, dict):
             item["work"] = {
@@ -3198,6 +3417,21 @@ class DesktopControl:
                     if isinstance(entry, dict)
                 ][:30],
             }
+            if isinstance(report.get("rows"), list):
+                # The report's numbers as label and value rows, in the desktop's order; the
+                # phone shows them as they are (rem_self_work_stats.rows).
+                item["self_work_report"]["headline"] = _text(report.get("headline"), 200)
+                item["self_work_report"]["rows"] = [
+                    {
+                        "key": _text(row.get("key"), 200),
+                        "label": _text(row.get("label"), 80),
+                        "value": _text(row.get("value"), REPORT_VALUE_MAX),
+                        "group": _text(row.get("group"), 20),
+                        "card": bool(row.get("card")),
+                    }
+                    for row in report["rows"]
+                    if isinstance(row, dict) and row.get("label")
+                ][:50]
             verified = report.get("verified_work")
             if isinstance(verified, dict):
                 # "3 of 4 tickets passed review first time", a line for the card.
@@ -3220,19 +3454,35 @@ class DesktopControl:
         if isinstance(referenced, dict) and isinstance(message.get("refers_to"), str):
             # Only a preview of the message replied to: its files and cards stay with it.
             item["refers_to"] = _text(message["refers_to"], 128)
-            item["referenced"] = (
-                {"id": item["refers_to"], "unavailable": True}
-                if referenced.get("unavailable")
-                else {
-                    "id": item["refers_to"],
-                    "role": _text(referenced.get("role"), 20),
-                    "body": _text(referenced.get("body"), 300),
-                    "created_at": _text(referenced.get("created_at"), 80),
-                    "kind": _text(referenced.get("kind"), 40),
-                    "title": _text(referenced.get("title"), 160),
-                    "files": max(0, min(int(referenced.get("files") or 0), 99)),
-                }
-            )
+            item["referenced"] = _reference(referenced, item["refers_to"])
+            more = message.get("also_referenced")
+            if isinstance(more, list) and more:
+                # A reply to several messages Rem read together: a banner for each other one.
+                item["also_referenced"] = [
+                    _reference(other, _text(other.get("id"), 128))
+                    for other in more[:20]
+                    if isinstance(other, dict)
+                ]
+        if isinstance(message.get("reply_root"), str) and message["reply_root"]:
+            # The root of the group of replies this message is in (rem_chat_replies).
+            item["reply_root"] = _text(message["reply_root"], 128)
+        group = _reply_summary(message.get("replies"))
+        if group:
+            item["replies"] = group
+        if message.get("role") != "user" and message.get("cancelled") is True:
+            # Rem's note in place of a reply the user cancelled; Edit shows under their message.
+            item["cancelled"] = True
+        if message.get("role") == "user" and message.get("read_at"):
+            # Rem has read this message (rem_unread); the phone shows a read mark.
+            item["read"] = True
+        if (
+            message.get("role") == "user"
+            and message.get("state") == "waiting"
+            and message.get("source") in {None, "phone"}
+        ):
+            # One the user wrote that Rem hasn't read: Edit and Take back show under it
+            # (edit_unread). Raticode's own messages for the user aren't theirs to change.
+            item["can_edit"] = True
         item.update(_rich_message(message))
         from gofer.ui.rem_home_memory import phone_record
 
@@ -3299,6 +3549,8 @@ class DesktopControl:
         kept = retention(task)
         return {
             "task_id": _text(task.get("id"), 128),
+            # The Rem whose task it is, so the phone counts each Rem's own running work.
+            "rem_id": _text(task.get("rem_id"), 64) or "rem",
             "title": _text(task.get("title"), 160),
             "type": _text(task.get("type"), 20),
             "state": _text(task.get("state"), 20),
@@ -3377,156 +3629,6 @@ class DesktopControl:
             "running": thread.get("running") is True,
             "earlier": len(entries) - len(shown),
             "messages": shown,
-        }
-
-    def _organizations(self, peer: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
-        listed = (data or self._services("organizations.list", {}))["listed"]
-        catalog = self.projects(peer)
-        return {
-            "organizations": [
-                {
-                    "organization_id": _text(item.get("id"), 100),
-                    "name": _text(item.get("name"), 200),
-                    "state": _text(item.get("state"), 20),
-                    "pause_reason": _text(item.get("pauseReason"), 300),
-                    "employees": int(item.get("employees") or 0),
-                    "open_tasks": int(item.get("openTasks") or 0),
-                    "needs_you": int(item.get("needsYou") or 0),
-                    "archived": item.get("archived") is True,
-                    "projects": [
-                        self._project_name(peer, root, catalog)
-                        for root in item.get("projectRoots") or []
-                    ][:20],
-                }
-                for item in listed
-            ][:100]
-        }
-
-    def _organizations_manager(self) -> Any:
-        manager = self._need(self.organizations, "Organizations")
-        if not manager.enabled:
-            raise Refused(
-                "unavailable",
-                "Organizations is experimental and turned off on this desktop.",
-            )
-        return manager
-
-    def _organization(
-        self, peer: str, identifier: str, data: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        data = data or self._services("organizations.read", {"organization_id": identifier})
-        org = data["org"]
-        config = org.get("config") or {}
-        runtime = org.get("runtime") or {}
-        diagnostics = org.get("diagnostics") or {}
-        employees = {e.get("id"): e for e in config.get("employees") or []}
-        attention = set(diagnostics.get("attention") or [])
-        claims = organization_view.claims_by_task(runtime)
-        reads = organization_view.note_reads(runtime)
-        catalog = self.projects(peer)
-        tasks = []
-        for task in (runtime.get("tasks") or [])[-200:]:
-            conversation = visible_comments(task.get("comments") or [])
-            tasks.append(
-                {
-                    **organization_view.task_extras(task, diagnostics, claims, reads),
-                    "task_id": _text(task.get("id"), 100),
-                    "title": _text(task.get("title"), 500),
-                    "description": _text(task.get("description"), 4000),
-                    "status": _text(task.get("status"), 20),
-                    "priority": _text(task.get("priority"), 20),
-                    "assignee": _text(
-                        (employees.get(task.get("assignee")) or {}).get("name")
-                        or task.get("assignee"),
-                        150,
-                    ),
-                    "revision": int(task.get("revision") or 1),
-                    "running": bool(task.get("claim")),
-                    "needs_approval": bool(task.get("approvalRequired"))
-                    and task.get("approvedRevision") is None,
-                    "needs_review": task.get("status") == "in_review",
-                    "attention": task.get("id") in attention,
-                    "block_reason": _text(task.get("blockReason"), 600),
-                    # A paired desktop with room while it waits: Run there, or what to grant.
-                    "suggestion": _placement_suggestion(
-                        (runtime.get("placementSuggestions") or {}).get(task.get("id"))
-                        if runtime.get("state") == "running"
-                        else None
-                    ),
-                    "evidence": _text(task.get("evidence"), 1500),
-                    "due_at": _text(task.get("dueAt"), 80),
-                    # The conversation as people read it: a status entry is marked as one, and
-                    # a repeat of the comment above it is left out (rem_ticket_activity).
-                    "comments": [
-                        {
-                            "actor": _text(_comment_author(c.get("actor"), employees), 150),
-                            "at": _text(c.get("at"), 80),
-                            "body": _text(c.get("body"), 1500),
-                            "decision": _text(c.get("decision"), 20),
-                            **(
-                                {
-                                    "kind": "status",
-                                    "title": _text(c.get("title"), 200),
-                                    "from": _text(c.get("from"), 20),
-                                    "to": _text(c.get("to"), 20),
-                                }
-                                if c.get("kind") == "status"
-                                else {}
-                            ),
-                        }
-                        for c in conversation[-5:]
-                    ],
-                    "comment_count": len(conversation),
-                }
-            )
-        return {
-            "organization_id": identifier,
-            "name": _text(config.get("name"), 200),
-            "description": _text(config.get("description"), 1500),
-            "state": _text(runtime.get("state"), 20),
-            "pause_reason": _text(runtime.get("pauseReason"), 300),
-            # Why a running organization's next worker waits for a computer, or "".
-            "placement_wait": _text(runtime.get("placementWait"), 600)
-            if runtime.get("state") == "running"
-            else "",
-            "usage": _organization_usage(runtime),
-            "pending_requests": sum(
-                r.get("status") == "pending" and time.time() - _timestamp(r.get("at")) < 24 * 3600
-                for r in (runtime.get("consentRequests") or {}).values()
-            ),
-            "projects": [
-                self._project_name(peer, root) for root in config.get("projectRoots") or []
-            ][:20],
-            "employees": [
-                {
-                    "employee_id": _text(e.get("id"), 100),
-                    "name": _text(e.get("name"), 150),
-                    "title": _text(e.get("title") or e.get("role"), 150),
-                    "reports_to": _text(e.get("reportsTo"), 100),
-                    "provider": _text(e.get("provider"), 80),
-                    "model": _text(e.get("model"), 160),
-                    "paused": e.get("paused") is True,
-                    # "" is the provider's default sign-in.
-                    "account_id": _text(e.get("account"), 16),
-                }
-                for e in employees.values()
-            ][:100],
-            # Every provider's accounts; a worker can run as one of its provider's.
-            "accounts": [
-                {
-                    "provider": _text(a.get("provider"), 80),
-                    "account_id": _text(a.get("id"), 16),
-                    "name": _text(a.get("name"), 128),
-                }
-                for a in data.get("accounts") or []
-            ][:100],
-            "tasks": _newest(tasks),
-            "revision": int(org.get("revision") or 0),
-            **organization_view.extend(
-                org,
-                lambda root: self._project_name(peer, root, catalog),
-                data.get("repository"),
-            ),
         }
 
     def _usage(self, data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3689,37 +3791,21 @@ class DesktopControl:
             return self.posts.act(params)
         if op == "provider.account.sign_in":
             return self._account_sign_in(params)
-        if op == "organizations.control":
-            manager = self._organizations_manager()
-            if params.get("state") not in {"running", "paused"}:
-                raise Refused("invalid", "Choose running or paused.")
-            identifier = _text(params.get("organization_id"), 100)
-            # A phone with Use Raticode from this phone on is the user, so it may start an
-            # organization whose workers run without a sandbox, as the desktop can.
-            manager.call(
-                "",
-                "user",
-                {
-                    "action": "control",
-                    "organizationId": identifier,
-                    "params": {"state": params["state"]},
-                },
-            )
-            return self._organization(peer, identifier)
         if op == "kanban.participant":
             return self._kanban_participant(peer, params)
         if op == "kanban.ticket":
             return self._kanban_ticket(peer, params, request)
         if op == "selfwork.settings":
             catalog = self.projects(peer)
-            change = dict(params)
+            # rem_id changes an added Rem's own settings, such as its levels of effort.
+            change = {key: value for key, value in params.items() if key != "rem_id"}
             if "project_effort" in change:
                 # The phone names Rem's projects by ID; the desktop keeps them by folder.
                 change["project_effort"] = {
                     self._project_root(catalog, key): value
                     for key, value in dict(change["project_effort"] or {}).items()
                 }
-            view = self._need(self.rem, "Rem").self_work.update_settings(change)
+            view = self._self_work_of(params).update_settings(change)
             return self._self_work_view(view, catalog)
         if op == "selfwork.objectives":
             # The user's change to the self-work objectives, as the side pane makes it; a
@@ -3735,7 +3821,7 @@ class DesktopControl:
                 change["project"] = self._project_root(catalog, params["project_id"])
             elif params.get("global") is True:
                 change["project"] = ""
-            self_work = self._need(self.rem, "Rem").self_work
+            self_work = self._self_work_of(params)
             if change.get("action") == "ask":
                 # Ask Rem: Rem writes three to five objectives for the project in the
                 # background; the view's asking shows how it goes.
@@ -3779,39 +3865,6 @@ class DesktopControl:
                 self._need(self.rem, "Rem").self_work.change_stop(dict(params)),
                 self.projects(peer),
             )
-        if op == "organizations.task":
-            return self._organization_task(peer, params, request)
-        if op == "organizations.knowledge":
-            return self._organization_note(peer, params)
-        if op == "organizations.worker":
-            return self._organization_worker(peer, params)
-        if op == "organizations.schedule":
-            return self._organization_schedule(peer, params)
-        if op == "organizations.backlog_pull":
-            return self._organization_backlog_pull(peer, params)
-        if op == "organizations.requests":
-            return self._organization_requests(peer, params)
-        if op == "organizations.auto_mode":
-            return self._organization_auto_mode(peer, params)
-        if op == "swarms.start":
-            remote = self.app.remote
-            self._need(remote.swarms, "Swarms")
-            task = _text(params.get("task"), 4000).strip()
-            if not task:
-                raise Refused("invalid", "Describe the task for the swarm.")
-            root, identifier = remote._swarm(peer, _text(params.get("swarm_id"), 36))
-            # Starting from the phone is the user's own confirmation, as Start is on the
-            # desktop: a phone with Use Raticode from this phone on is the user.
-            _, grants = remote.projects(peer)
-            remote.swarms.start(
-                root,
-                identifier,
-                task,
-                workspace_grants=grants,
-                confirm_full_access=True,
-                confirmed_by="user",
-            )
-            return {"started": True}
         if op == "settings.update":
             return self._update_settings(params, request)
         raise Refused("invalid", "Unknown desktop action.")
@@ -3820,6 +3873,10 @@ class DesktopControl:
         if op == "rem.tidy":
             return self._tidy(peer, params, request)
         rem = self._need(self.rem, "Rem")
+        if op == "rem.typing":
+            # Keys pressed or dictation listening in Rem's message box on the phone. Rem
+            # waits to read unread messages until the user goes quiet (rem_unread).
+            return rem.note_typing(dictating=params.get("dictating") is True)
         if op == "rem.message":
             self.db.execute(
                 "INSERT OR IGNORE INTO device_rem_requests VALUES (?,?)", (peer, request)
@@ -3834,6 +3891,18 @@ class DesktopControl:
                 if not isinstance(refers_to, str) or not 0 < len(refers_to) <= 128:
                     raise Refused("invalid", "Reply to a message from this chat.")
                 message["refers_to"] = refers_to
+            replaces = params.get("replaces")
+            if replaces is not None:
+                # The user's message sent again edited: one Rem hasn't read, which the edit
+                # takes the place of, or the one whose reply they cancelled while it is still
+                # the last (replace_cancelled_request). One Rem read and answered meanwhile
+                # is refused; anything else goes as a new message.
+                if not isinstance(replaces, str) or not 0 < len(replaces) <= 128:
+                    raise Refused("invalid", "Edit a message from this chat.")
+                message["replaces"] = replaces
+            source = params.get("attachments_from")
+            if source is not None and (not isinstance(source, str) or not 0 < len(source) <= 128):
+                raise Refused("invalid", "Edit a message from this chat.")
             if params.get("screen") is not None:
                 # Text from the phone's screen for this reply only (rem_screen); never stored.
                 from gofer.ui.rem_screen import clean_screen
@@ -3851,18 +3920,69 @@ class DesktopControl:
                 raise Refused("invalid", f"Attach at most {REM_FILES} different files.")
             # A resent request Rem already holds, answered or still waiting, isn't stored twice.
             sent = rem.store.find_message(request, waiting=True) is not None
+            # Files of the user's own earlier message, put back in the phone's message box
+            # with Edit, are the desktop's stored copies; the phone gave its own copies up.
+            kept = self._kept_attachments(rem, source) if source and not sent else {}
+            uploaded: list[dict[str, Any]] = []
             if identifiers and not sent:
-                message["attachments"] = self._rem_attachments(peer, rem, identifiers)
+                uploaded = self._rem_attachments(
+                    peer, rem, [i for i in identifiers if str(i) not in kept]
+                )
+                fresh = iter(uploaded)
+                message["attachments"] = [
+                    dict(kept[str(i)]) if str(i) in kept else next(fresh) for i in identifiers
+                ]
             try:
                 if not sent:
                     rem.submit_message(message, source="phone")
             except Exception:
-                self._discard(rem, message.get("attachments") or [])
+                # Only this message's new copies: kept files still belong to the earlier one.
+                self._discard(rem, uploaded)
                 raise
             # The desktop keeps its own copy; free the phone channel's quota.
             for identifier in identifiers:
                 self.app.files.cancel(peer, self.files_thread(peer), str(identifier))
             return self._rem_home(peer)
+        if op == "rem.read_now":
+            # Read now beside "Waiting for more messages": Rem reads every unread message at
+            # once, together. While Rem replies nothing changes. The answer is the chat now.
+            rem.read_now()
+            return self._rem_home(peer)
+        if op == "rem.take_back":
+            # Take back under a message Rem hasn't read: it leaves the waiting list and the
+            # phone puts it back in its message box. Refused once Rem has read it.
+            identity = params.get("message_id")
+            if not isinstance(identity, str) or not 0 < len(identity) <= 128:
+                raise Refused("invalid", "Take back a message from this chat.")
+            rem.take_back(identity)
+            return self._rem_home(peer)
+        if op == "rem.conversation_thread":
+            # The Conversations pane: pin, rename or mark read one conversation thread,
+            # named by its first message. The answer is the chat now.
+            root = params.get("root_id")
+            if not isinstance(root, str) or not 0 < len(root) <= 128:
+                raise Refused("invalid", "Name a conversation thread from this chat.")
+            change = {k: params[k] for k in ("pinned", "title", "read") if k in params}
+            try:
+                rem.store.change_conversation_thread(root, change)
+            except KeyError:
+                raise Refused(
+                    "not_found", "That conversation thread is no longer in Rem's chat."
+                ) from None
+            except ValueError as exc:
+                raise Refused("invalid", str(exc)) from None
+            return self._rem_home(peer)
+        if op == "rem.reply.cancel":
+            # Cancel beside Rem's progress line. A reply that finished or started acting
+            # meanwhile is left alone; the answer is the chat as it is now either way.
+            # rem_id names an added Rem whose own reply to cancel; none is Rem's.
+            cancel: dict[str, Any] = {"message_id": _text(params.get("message_id"), 128) or None}
+            if params.get("rem_id"):
+                cancel["rem_id"] = _text(params.get("rem_id"), 64)
+            rem.cancel_reply(cancel)
+            return self._rem_home(peer)
+        if op == "rem.rems.change":
+            return self._rems_change(peer, params)
         if op == "rem.instruct":
             thread = _text(params.get("thread_id"), 128)
             rem.instruct(thread, {"request_id": request, "body": _text(params.get("body"), 20000)})
@@ -4218,6 +4338,21 @@ class DesktopControl:
         self.app._emit(peer, {"thread_id": thread, "request_id": str(uuid4())}, "file.offer", offer)
         return {"file_id": offer["file_id"], "name": offer["name"], "size": offer["size"]}
 
+    @staticmethod
+    def _kept_attachments(rem: Any, source: str) -> dict[str, dict[str, Any]]:
+        """The stored files of the user's message ``source``, by ID; none for any other message.
+
+        ``source`` may be a message the user took back before Rem read it (rem.take_back).
+        """
+        earlier = rem.store.find_message(source, waiting=True) or rem.taken_back_message(source)
+        if not isinstance(earlier, dict) or earlier.get("role") != "user":
+            return {}
+        return {
+            str(a["id"]): a
+            for a in earlier.get("attachments") or []
+            if isinstance(a, dict) and isinstance(a.get("id"), str) and a.get("storageName")
+        }
+
     def _rem_attachments(self, peer: str, rem: Any, identifiers: list[Any]) -> list[dict[str, Any]]:
         """Copy files the phone uploaded on its channel into Rem's chat attachments."""
         from gofer.ui.chat_media import store_chat_attachments
@@ -4270,23 +4405,14 @@ class DesktopControl:
     @staticmethod
     def _kanban_board(board: dict[str, Any], catalog: dict[str, dict[str, str]]) -> dict[str, Any]:
         """The global board for a phone: project IDs instead of folder paths."""
-        known = {project["root"]: key for key, project in catalog.items()}
+        known = DesktopControl._known_roots(catalog)
 
         def ids(roots: list[str]) -> list[str]:
             return [known[root] for root in roots if root in known]
 
         return {
             **board,
-            "tickets": [
-                {
-                    **{k: v for k, v in ticket.items() if k != "project_dir"},
-                    "priority": "urgent"
-                    if ticket["priority"] == "critical"
-                    else ticket["priority"],
-                    "project_id": known.get(ticket.get("project_dir") or "", ""),
-                }
-                for ticket in board["tickets"]
-            ],
+            "tickets": [DesktopControl._phone_ticket(ticket, known) for ticket in board["tickets"]],
             "participants": [
                 {
                     **participant,
@@ -4302,11 +4428,24 @@ class DesktopControl:
                     "project_id": known[project["root"]],
                     "name": project["name"],
                     "available": project["available"],
-                    "organization_name": project["organization_name"],
                 }
                 for project in board["projects"]
                 if project["root"] in known
             ],
+        }
+
+    @staticmethod
+    def _known_roots(catalog: dict[str, dict[str, str]]) -> dict[str, str]:
+        """Each project folder the phone's catalog has, to its catalog ID."""
+        return {project["root"]: key for key, project in catalog.items()}
+
+    @staticmethod
+    def _phone_ticket(ticket: dict[str, Any], known: dict[str, str]) -> dict[str, Any]:
+        """A board ticket for a phone: its project's catalog ID, never its folder."""
+        return {
+            **{k: v for k, v in ticket.items() if k != "project_dir"},
+            "priority": "urgent" if ticket["priority"] == "critical" else ticket["priority"],
+            "project_id": known.get(ticket.get("project_dir") or "", ""),
         }
 
     @staticmethod
@@ -4397,12 +4536,93 @@ class DesktopControl:
                 break
             kept.append(entry)
         earlier += len(comments) - len(kept)
+        # Its Evidence tiles: what a tile shows and the ID and link that open it. Older
+        # phones ignore the field; one with no list came from an older desktop.
+        files = [
+            {
+                "id": _text(item.get("id"), 40),
+                "name": _text(item.get("name"), 160),
+                "size": max(0, int(item.get("size") or 0)),
+                "href": item["href"],
+                "at": _text(item.get("at"), 40),
+                "author": _text(item.get("author"), 120),
+                "missing": bool(item.get("missing")),
+            }
+            for item in timeline.get("evidence_files") or []
+            if isinstance(item.get("href"), str) and 0 < len(item["href"]) <= LINK_LIMIT
+        ][:PHONE_EVIDENCE_FILES]
         return {
             "ticket": ticket,
             "comments": list(reversed(kept)),
             "earlier": earlier,
             "can_comment": bool(timeline.get("can_comment")),
+            "evidence_files": files,
         }
+
+    def _self_work_of(self, params: dict[str, Any]) -> Any:
+        """The self-work ``rem_id`` names: an added Rem's own, or Rem's without one."""
+        rem = self._need(self.rem, "Rem")
+        identity = _text(params.get("rem_id"), 64)
+        if not identity:
+            return rem.self_work
+        try:
+            return rem.self_work_for(identity)
+        except ValueError:
+            raise Refused("invalid", "That Rem was removed on the desktop.") from None
+
+    def _rems_change(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Add, change or remove a Rem from a phone, as the user; projects by catalog ID.
+
+        A Rem's projects this phone can't see are kept when it changes the list.
+        """
+        rem = self._need(self.rem, "Rem")
+        catalog = self.projects(peer)
+        action = _text(params.get("action"), 10)
+        if action not in {"add", "edit", "remove"}:
+            raise Refused("invalid", "Add, change or remove a Rem.")
+        identity = _text(params.get("rem_id"), 64) or None
+        if action != "add" and not identity:
+            raise Refused("invalid", "Choose a Rem.")
+        payload: dict[str, Any] = {
+            key: params[key]
+            for key in (
+                "name",
+                # The name Add a Rem showed in a blank Name box (rems.py).
+                "suggested_name",
+                "picture",
+                "instructions",
+                "max_threads",
+                "enabled",
+                "auto_pull_backlog",
+                "auto_approve_proposals",
+                # Turning auto-approval on needs it, as in Settings › Rem (rems.py).
+                "confirm_auto_approve",
+                "config",
+                "revision",
+            )
+            if key in params
+        }
+        if "projects" in params:
+            wanted = params.get("projects")
+            if not isinstance(wanted, list) or not all(isinstance(p, str) for p in wanted):
+                raise Refused("invalid", "Choose projects.")
+            if any(p not in catalog for p in wanted):
+                raise Refused("invalid", "That project is no longer open on desktop.")
+            visible = {project["root"] for project in catalog.values()}
+            current: dict[str, Any] = next(
+                (r for r in rem.rems_listing()["rems"] if r["id"] == identity), {"projects": []}
+            )
+            payload["projects"] = [
+                *(catalog[p]["root"] for p in wanted),
+                *(r for r in current["projects"] if r not in visible),
+            ]
+        try:
+            listing = rem.change_rems(action, payload, identity)
+        except ValueError as exc:
+            raise Refused(
+                "invalid", str(exc)[:1000] or "The desktop couldn't change that Rem."
+            ) from None
+        return _rems_listing(listing, catalog)
 
     def _kanban_participant(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
         """Set a participant's projects from a phone, keeping ones this phone can't see."""
@@ -4437,7 +4657,7 @@ class DesktopControl:
     def _kanban_ticket(self, peer: str, params: dict[str, Any], request: str) -> dict[str, Any]:
         """One board change from a phone; the desktop checks and applies it as the user's."""
         rem = self._need(self.rem, "Rem")
-        payload = {k: v for k, v in params.items() if k != "project_dir"}
+        payload = {k: v for k, v in params.items() if k not in {"project_dir", "only"}}
         project = payload.pop("project_id", None)
         if project:
             known = self.projects(peer).get(str(project))
@@ -4445,395 +4665,33 @@ class DesktopControl:
                 raise Refused("invalid", "That project is no longer open on desktop.")
             payload["project_dir"] = known["root"]
         rem.kanban.act("user", payload, request)
+        # A change the phone shows on the tap asks for that ticket alone (null once the board
+        # leaves it out), which costs the same on any board. Older phones get the whole board.
+        if params.get("only") == "ticket" and payload.get("action") != "create":
+            ticket = rem.kanban.ticket(str(payload.get("ticket_id")))
+            known_roots = self._known_roots(self.projects(peer))
+            return {"ticket": None if ticket is None else self._phone_ticket(ticket, known_roots)}
         return self._kanban_board(rem.kanban.board(), self.projects(peer))
 
-    def _organization_task(self, peer: str, params: dict[str, Any], request: str) -> Any:
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        action = params.get("action")
-        task = _text(params.get("task_id"), 100)
-        revision = params.get("expected_revision")
-        if action == "create":
-            status = params.get("status", "todo")
-            if status not in {"backlog", "todo"}:
-                raise Refused("invalid", "New tickets start in Backlog or To do.")
-            arguments: dict[str, Any] = {
-                "action": "task_create",
-                "params": {
-                    "title": _text(params.get("title"), 500),
-                    "description": _text(params.get("description"), 100000),
-                    "priority": params.get("priority", "medium"),
-                    "idempotencyKey": request,
-                    **({"status": status} if status != "todo" else {}),
-                    **({"assignee": params["assignee"]} if params.get("assignee") else {}),
-                    **({"epicId": _text(params["epic_id"], 100)} if params.get("epic_id") else {}),
-                    **(
-                        {"project": _text(params["project_id"], 100)}
-                        if params.get("project_id")
-                        else {}
-                    ),
-                },
-            }
-        elif action == "move":
-            return self._move_ticket(
-                peer, manager, identifier, task, revision, params.get("column")
-            )
-        elif action == "comment":
-            arguments = {
-                "action": "comment",
-                "params": {
-                    "taskId": task,
-                    "body": _text(params.get("body"), 100000),
-                    "idempotencyKey": request,
-                },
-            }
-        elif action in {"approve", "reopen"}:
-            arguments = {"action": action, "params": {"taskId": task, "expectedRevision": revision}}
-        elif action == "review":
-            arguments = {
-                "action": "review",
-                "params": {
-                    "taskId": task,
-                    "expectedRevision": revision,
-                    "decision": params.get("decision"),
-                    "body": _text(params.get("body"), 100000),
-                },
-            }
-        elif action == "cancel":
-            arguments = {
-                "action": "task_update",
-                "params": {
-                    "taskId": task,
-                    "expectedRevision": revision,
-                    "changes": {"status": "cancelled"},
-                },
-            }
-        elif action == "wake":
-            arguments = {
-                "action": "wake",
-                "params": {
-                    "employeeId": _text(params.get("employee_id"), 100),
-                    "message": _text(params.get("body"), 4000) or "Check in",
-                    "idempotencyKey": request,
-                },
-            }
-        else:
-            raise Refused("invalid", "Unknown organization task action.")
-        manager.call("", "user", {**arguments, "organizationId": identifier})
-        return self._organization(peer, identifier)
-
     def _run_there(self, peer: str, params: dict[str, Any], request: str) -> Any:
-        """Run there: the user's pick of the paired desktop a waiting run or ticket suggests.
+        """Run there: the user's pick of the paired desktop a waiting Rem run suggests.
 
-        ``run_id`` names a Rem run, or ``organization_id`` with ``task_id`` an organization
-        ticket. The desktop checks the pick against the suggestion it holds now: a Rem run
-        is pinned there, and a ticket only gets the owner's existing fleet target there.
+        The desktop checks the pick against the suggestion it holds now and pins the run
+        there.
         """
+        from gofer.ui.rem_home_models import RemConflict
+
         computer = _text(params.get("computer_id"), 64)
-        if not computer:
-            raise Refused("invalid", "Choose the computer the suggestion names.")
-        if params.get("run_id"):
-            from gofer.ui.rem_home_models import RemConflict
-
-            try:
-                self._need(self.rem, "Rem").run_there(
-                    _text(params.get("run_id"), 128),
-                    {"request_id": request, "computer_id": computer},
-                )
-            except RemConflict as exc:
-                raise Refused("conflict", str(exc)[:1000]) from None
-            return self._rem_home(peer)
-        identifier = _text(params.get("organization_id"), 100)
-        task = _text(params.get("task_id"), 100)
-        if not identifier or not task:
-            raise Refused("invalid", "Choose a waiting Rem task or organization ticket.")
-        self._organizations_manager().call(
-            "",
-            "user",
-            {
-                "action": "run_there",
-                "organizationId": identifier,
-                "params": {"taskId": task, "computerId": computer},
-            },
-        )
-        return self._organization(peer, identifier)
-
-    def _move_ticket(
-        self, peer: str, manager: Any, identifier: str, task_id: str, revision: Any, column: Any
-    ) -> Any:
-        """Moves a ticket between Backlog, To do and In progress, as the desktop board does."""
-        from gofer.ui.rem_kanban import move_organization_ticket
-
-        def call(organization: str, action: str, arguments: dict[str, Any]) -> Any:
-            return manager.call(
-                "", "user", {"action": action, "organizationId": organization, "params": arguments}
+        run = _text(params.get("run_id"), 128)
+        if not computer or not run:
+            raise Refused("invalid", "Choose a waiting Rem task and the computer it suggests.")
+        try:
+            self._need(self.rem, "Rem").run_there(
+                run, {"request_id": request, "computer_id": computer}
             )
-
-        move_organization_ticket(identifier, task_id, revision, column, call)
-        return self._organization(peer, identifier)
-
-    def _organization_note(self, peer: str, params: dict[str, Any]) -> Any:
-        """A new note in the organization's knowledge base. Edits stay on the desktop."""
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        if params.get("action") != "create":
-            raise Refused("invalid", "Unknown knowledge action.")
-        kind = params.get("kind", "note")
-        if kind not in organization_view.KINDS:
-            raise Refused("invalid", "Choose a decision, note, report, spec or finding.")
-        title = _text(params.get("title"), 300).strip()
-        if not title:
-            raise Refused("invalid", "Give the note a title.")
-        entry: dict[str, Any] = {
-            "kind": kind,
-            "title": title,
-            "topic": _text(params.get("topic"), 120).strip() or "General",
-            "summary": _text(params.get("summary"), 1000),
-            "body": _text(params.get("body"), 50000),
-        }
-        if params.get("project_id"):
-            entry["projectId"] = _text(params.get("project_id"), 100)
-        # A resent request is answered from the device inbox, so this runs once per request.
-        manager.call(
-            "",
-            "user",
-            {"action": "knowledge_save", "organizationId": identifier, "params": {"entry": entry}},
-        )
-        return self._organization(peer, identifier)
-
-    def _organization_worker(self, peer: str, params: dict[str, Any]) -> Any:
-        """Holds a worker or releases its hold, whatever its permissions, as the desktop can.
-
-        With account instead of paused, chooses the provider account the worker's turns
-        run as: one of its provider's account IDs, or "" for the default sign-in.
-        """
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        employee = _text(params.get("employee_id"), 100)
-        paused = params.get("paused")
-        account = params.get("account")
-        if "account" in params:
-            if "paused" in params or not isinstance(account, str) or len(account) > 16:
-                raise Refused("invalid", "Choose one of the worker's provider accounts.")
-            change: dict[str, Any] = {"account": account or None}
-        elif type(paused) is bool:
-            change = {"paused": paused}
-        else:
-            raise Refused("invalid", "Choose hold or release.")
-
-        current = manager.store.get("", identifier)
-        config = current["config"]
-        employees = config.get("employees") or []
-        found = next((e for e in employees if e.get("id") == employee), None)
-        if found is None:
-            raise Refused("not_found", "This worker is no longer in the organization.")
-        key, value = next(iter(change.items()))
-        if found.get(key) == value and (key != "paused" or found.get("paused") is value):
-            return self._organization(peer, identifier)
-        name = found.get("name") or employee
-        if key == "account":
-            reason = (
-                f"Chose an account for {name} from the phone"
-                if value
-                else f"{name} uses the default sign-in, chosen from the phone"
-            )
-        else:
-            reason = f"{'Held' if paused else 'Released'} {name} from the phone"
-        # An account that isn't one of the provider's is refused by configure.
-        manager.call(
-            "",
-            "user",
-            {
-                "action": "configure",
-                "organizationId": identifier,
-                "params": {
-                    "config": {
-                        **config,
-                        "employees": [
-                            {**e, **change} if e.get("id") == employee else e for e in employees
-                        ],
-                    },
-                    "expectedRevision": current["revision"],
-                    "reason": reason,
-                },
-            },
-        )
-        return self._organization(peer, identifier)
-
-    def _organization_schedule(self, peer: str, params: dict[str, Any]) -> Any:
-        """Saves the organization's work schedule, and its time zone, from the phone."""
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        revision = params.get("expected_revision")
-        blocks = params.get("blocks")
-        if type(revision) is not int:
-            raise Refused("invalid", "Refresh the organization, then save again.")
-        if not isinstance(blocks, list) or len(blocks) > 40:
-            raise Refused("invalid", "A work schedule has at most 40 blocks.")
-        fields = {
-            "block_id": "id",
-            "label": "label",
-            "focus": "focus",
-            "cadence": "cadence",
-            "start": "start",
-            "end": "end",
-            "days": "days",
-            "month_day": "monthDay",
-            "nth_week": "nthWeek",
-            "weekday": "weekday",
-            "quarter_month": "quarterMonth",
-            "keywords": "keywords",
-        }
-        converted = []
-        for block in blocks:
-            if not isinstance(block, dict):
-                raise Refused("invalid", "Each block needs a name, times and how often it repeats.")
-            converted.append(
-                {
-                    name: block[key]
-                    for key, name in fields.items()
-                    if key in block and block[key] is not None
-                }
-            )
-        current = manager.store.get("", identifier)
-        item: dict[str, Any] = {"workSchedule": {"blocks": converted}}
-        hours = current["config"].get("operatingHours") or {"mode": "always"}
-        zone = params.get("timezone")
-        if isinstance(zone, str) and zone and zone != hours.get("timezone", "UTC"):
-            # One time zone serves working hours and the schedule.
-            item["operatingHours"] = {**hours, "timezone": _text(zone, 80)}
-        manager.call(
-            "",
-            "user",
-            {
-                "action": "plan_save",
-                "organizationId": identifier,
-                "params": {
-                    "kind": "operations",
-                    "item": item,
-                    "expectedRevision": revision,
-                    "reason": "Changed the work schedule from the phone",
-                },
-            },
-        )
-        return self._organization(peer, identifier)
-
-    def _organization_requests(self, peer: str, params: dict[str, Any]) -> Any:
-        """Approves or declines Rem's requests the user confirmed on the phone.
-
-        ``request_ids`` is the exact list the phone showed; requests that arrived later
-        are never in it. Approving uses the desktop's Approve all order and checks
-        (organization_consent), and each result comes back in ``request_results``.
-        """
-        from gofer.ui.organization_consent import MAX_BATCH, approve_all
-        from gofer.ui.organizations import CONSENT_TTL
-
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        decision = params.get("decision")
-        ids = params.get("request_ids")
-        if decision not in {"approve", "decline"}:
-            raise Refused("invalid", "Choose approve or decline.")
-        if (
-            not isinstance(ids, list)
-            or not 0 < len(ids) <= MAX_BATCH
-            or not all(isinstance(i, str) and 0 < len(i) <= 100 for i in ids)
-            or len(set(ids)) != len(ids)
-        ):
-            raise Refused("invalid", "Refresh the organization, then choose the requests again.")
-        if decision == "decline":
-            results = []
-            for rid in ids:
-                try:
-                    manager.call(
-                        "",
-                        "user",
-                        {
-                            "action": "request_decide",
-                            "organizationId": identifier,
-                            "params": {"requestId": rid, "decision": "decline"},
-                        },
-                    )
-                    results.append({"requestId": rid, "status": "declined", "message": ""})
-                except ValueError as exc:
-                    results.append({"requestId": rid, "status": "failed", "message": str(exc)})
-        else:
-            results = approve_all(
-                manager,
-                "",
-                identifier,
-                ids,
-                ttl_seconds=CONSENT_TTL.total_seconds(),
-            )["results"]
-        return {
-            **self._organization(peer, identifier),
-            "request_results": [
-                {
-                    "request_id": _text(r.get("requestId"), 100),
-                    "summary": _text(r.get("summary"), 400),
-                    "status": _text(r.get("status"), 20),
-                    "message": _text(r.get("message"), 600),
-                }
-                for r in results
-            ],
-        }
-
-    def _organization_auto_mode(self, peer: str, params: dict[str, Any]) -> Any:
-        """Turns Auto mode on or off from the phone: the user's own switch.
-
-        Turning it on needs ``confirm`` true, which the phone sends only after showing what
-        Auto mode allows.
-        """
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        revision = params.get("expected_revision")
-        enabled = params.get("enabled")
-        if type(revision) is not int:
-            raise Refused("invalid", "Refresh the organization, then try again.")
-        if not isinstance(enabled, bool):
-            raise Refused("invalid", "Say whether Auto mode is on.")
-        if enabled and params.get("confirm") is not True:
-            raise Refused("invalid", "Confirm what Auto mode allows before turning it on.")
-        manager.call(
-            "",
-            "user",
-            {
-                "action": "auto_mode",
-                "organizationId": identifier,
-                "params": {"enabled": enabled, "confirm": enabled, "expectedRevision": revision},
-            },
-        )
-        return self._organization(peer, identifier)
-
-    def _organization_backlog_pull(self, peer: str, params: dict[str, Any]) -> Any:
-        """Turns workers pulling Backlog tickets into To do on or off, from the phone."""
-        manager = self._organizations_manager()
-        identifier = _text(params.get("organization_id"), 100)
-        revision = params.get("expected_revision")
-        enabled = params.get("enabled")
-        if type(revision) is not int:
-            raise Refused("invalid", "Refresh the organization, then save again.")
-        if not isinstance(enabled, bool):
-            raise Refused("invalid", "Say whether workers pull Backlog tickets.")
-        manager.call(
-            "",
-            "user",
-            {
-                "action": "plan_save",
-                "organizationId": identifier,
-                "params": {
-                    "kind": "operations",
-                    "item": {"pullBacklog": enabled},
-                    "expectedRevision": revision,
-                    "reason": (
-                        "Workers pull Backlog tickets when they need work, set from the phone"
-                        if enabled
-                        else "Workers leave Backlog tickets for you to move, set from the phone"
-                    ),
-                },
-            },
-        )
-        return self._organization(peer, identifier)
+        except RemConflict as exc:
+            raise Refused("conflict", str(exc)[:1000]) from None
+        return self._rem_home(peer)
 
     # Settings --------------------------------------------------------------
     # The window owns its settings. It publishes the allowed values here and

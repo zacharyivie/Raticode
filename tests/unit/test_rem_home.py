@@ -15,6 +15,7 @@ import pytest
 
 from gofer.core.command_slots import memory_hold as real_memory_hold
 from gofer.core.provider_capabilities import CLI_PROVIDERS
+from gofer.core.provider_groups import UNSANDBOXED_CLI_PROVIDERS
 from gofer.ui.chat import INCOMPLETE_JSON_RECORD
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
@@ -29,6 +30,7 @@ from gofer.ui.rem_home_models import (
 )
 from gofer.ui.rem_home_provider import MalformedDecision
 from gofer.ui.rem_home_store import RemHomeStore, encode
+from tests.helpers.git import git
 
 # Task card fields the conversation fills in from the run as it is now.
 LIVE_CARD = {"state", "needs_user", "step"}
@@ -121,6 +123,7 @@ def home(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
         authorize=lambda c, r: None,
         generate=lambda p, c, e: {"reply": "Hello.", "tasks": [], "memories": []},
         start=False,
+        quiet_seconds=0,
     )
     instance.configure(
         {"provider": "codex", "model": "cli-default", "command_slots": {"maxWorkers": 8}}
@@ -133,7 +136,9 @@ def home(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
     instance.steering.close()
 
 
-def wait_run(home: RemHome, task_id: str, states: set[str], timeout: float = 5) -> dict[str, Any]:
+# A deadline, not a wait: it returns as soon as the run gets there. 5 s failed under a full
+# parallel run on a busy computer (2026-12-01: the sandboxed project check, same on dev).
+def wait_run(home: RemHome, task_id: str, states: set[str], timeout: float = 30) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         home.tick()
@@ -479,7 +484,7 @@ def test_verification_treats_files_deleted_during_the_scan_as_absent(
         return walk
 
     # Listed by the walk, deleted before lstat: hashed as if it never existed.
-    monkeypatch.setattr(rem_home_module.os, "walk", walk_with("organizations.sqlite3-shm"))
+    monkeypatch.setattr(rem_home_module.os, "walk", walk_with("rem-home.sqlite3-shm"))
     assert subject_hash(tmp_path) == baseline
     # A folder deleted between listing and reading is skipped the same way.
     monkeypatch.setattr(rem_home_module.os, "walk", walk_with(vanished_dir=True))
@@ -553,7 +558,7 @@ def test_large_project_can_complete_review_but_reviewer_edits_still_block(
     source = project / "source.py"
     source.write_text("value = 1\n")
     task = home.create_task({"request_id": "large-project", **recipe(project)})["task"]
-    assert wait_run(home, task["id"], {"succeeded", "blocked"}, timeout=15)["state"] == "succeeded"
+    assert wait_run(home, task["id"], {"succeeded", "blocked"})["state"] == "succeeded"
     original = home.source
 
     changes = []
@@ -569,12 +574,14 @@ def test_large_project_can_complete_review_but_reviewer_edits_still_block(
     task = home.create_task({"request_id": "changed-project", **recipe(project)})["task"]
     # Files that keep changing (another task landing on the same checkout) wait and are
     # checked again later instead of blocking the run.
-    run = wait_run(home, task["id"], {"succeeded", "blocked", "queued"}, timeout=15)
-    deadline = time.monotonic() + 10
+    run = wait_run(home, task["id"], {"succeeded", "blocked", "queued"})
+    # Each review hashes the 600 MB file again, about 5 s apiece on a busy computer, so
+    # these use wait_run's default deadline (2026-12-02: 15 s failed in the project check).
+    deadline = time.monotonic() + 30
     while len(changes) < 3 and time.monotonic() < deadline:
-        run = wait_run(home, task["id"], {"succeeded", "blocked", "queued"}, timeout=15)
+        run = wait_run(home, task["id"], {"succeeded", "blocked", "queued"})
         time.sleep(0.01)
-    run = wait_run(home, task["id"], {"succeeded", "blocked", "queued"}, timeout=15)
+    run = wait_run(home, task["id"], {"succeeded", "blocked", "queued"})
     assert run["state"] == "queued" and len(changes) == 3
     with home.store.read() as db:
         stored = home.store.get(db, "runs", run["id"])
@@ -1675,6 +1682,55 @@ def test_restart_never_replays_uncertain_write_and_recovers_conversation(
     assert not any("resend" in m["body"] for m in home.store.conversation()["messages"])
 
 
+def test_recovery_inspection_without_safe_to_resume_ends_blocked(home: RemHome, tmp_path: Path):
+    """A recovered run resumes only when the reviewer says which actions completed."""
+    original = home.source
+    workers: list[dict[str, Any]] = []
+
+    async def source(**kwargs):
+        if "independent read-only reviewer" not in kwargs["agent_instructions"]:
+            workers.append(kwargs)
+            async for event in original(**kwargs):
+                yield event
+            return
+        yield {
+            "type": "thought",
+            "text": "Check",
+            "trace": {
+                "id": "inspect",
+                "category": "shell",
+                "phase": "result",
+                "status": "completed",
+                "exitCode": 0,
+                "output": "1 failed",
+            },
+        }
+        yield {
+            "type": "final",
+            "message": {
+                "body": json.dumps(
+                    {
+                        "criteria": [{"id": "check", "result": "fail", "evidence": "1 failed"}],
+                        "feedback": "The saved thread doesn't show the write finishing.",
+                    }
+                )
+            },
+        }
+
+    home.source = source
+    task = home.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
+    home._update(task["active_run"]["id"], state="executing")
+    home._recover()
+    assert home.store.tasks()[0]["last_run"]["recovery_inspection"]
+    run = wait_run(home, task["id"], {"blocked", "succeeded"})
+    assert run["state"] == "blocked", run
+    assert "couldn't establish which actions completed" in run["summary_short"]
+    # The uncertain write is never replayed: no worker turn runs and nothing is repaired.
+    assert not workers
+    assert run["repair_count"] == 0
+    assert run["recovery_inspection"]
+
+
 def test_conversation_is_durable_and_duplicate_delivery_does_not_launch_twice(home: RemHome):
     sent = {"request_id": "message", "body": "Hi"}
     receipt = home.submit_message(sent)
@@ -1749,10 +1805,14 @@ def test_all_providers_execute_and_verify_using_selected_model(
         "unattended": False,
         "networkAccess": False,
         **run_ref,
-        # Nobody watches a review, so Claude Code's shell runs in its OS sandbox.
+        # Nobody watches a review, so Claude Code's shell runs in its OS sandbox, and
+        # the providers without a sandbox may write only their own folders.
         **({"claudeSandbox": True} if provider == "claude_code" else {}),
+        **({"writeLimit": True} if provider in UNSANDBOXED_CLI_PROVIDERS else {}),
         # And Codex writes the data folder only where that sandbox could.
         "limitDataFolder": True,
+        # It reads the evidence its run's worker saved (chat._review_evidence).
+        "reviewsRunEvidence": True,
     }
     assert observed[1]["workflow"]["remResources"]["web"] is False
     if provider in {"grok", "antigravity"}:
@@ -1806,7 +1866,6 @@ def test_handed_over_task_runs_unattended_without_this_computers_brain(
     assert managed["claudeSandbox"] is True
     assert workflow["remBlockGitPush"] is True
     assert workflow["remUnattended"] is True
-    assert workflow["remSwarmAccess"]["enabled"] is False
     # This computer's notes never reach an answer that goes back to another computer.
     assert "remSecondBrain" not in workflow
     resources = workflow["remResources"]
@@ -1941,7 +2000,7 @@ def test_schedule_default_does_not_hide_invalid_explicit_schedules(tmp_path: Pat
 
 @pytest.mark.parametrize("provider", CLI_PROVIDERS)
 def test_all_providers_research_save_and_review(home: RemHome, tmp_path: Path, provider: str):
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     original = home.source
     observed = []
@@ -2024,6 +2083,7 @@ def test_only_one_controller_can_admit_work(home: RemHome):
         steering=home.steering,
         authorize=lambda c, r: None,
         start=False,
+        quiet_seconds=0,
     )
     assert not another._lease()
     another.close()
@@ -2275,6 +2335,69 @@ def test_same_project_workers_are_serialized(home: RemHome, tmp_path: Path):
     assert finished["waiting_reason"] is None
 
 
+def test_deferred_run_shows_provider_retry_wait(home: RemHome, tmp_path: Path):
+    task = home.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
+    run_id = task["active_run"]["id"]
+    later = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    home._update(run_id, not_before=later)
+    home.tick()
+    with home.store.read() as db:
+        run = home.store.get(db, "runs", run_id)
+    assert run["state"] == "queued"
+    assert not run.get("waiting_for")
+    assert run["waiting_reason"] == "Waiting to retry after a temporary provider problem"
+    assert run.get("suggestion") is None
+    assert run_id not in home.workers
+
+
+def test_busy_project_run_without_a_worktree_waits_for_the_checkout(
+    home: RemHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import gofer.ui.rem_home as rem_home_module
+
+    planned: list[str] = []
+
+    def no_worktree(data_dir: Path, run: dict[str, Any]) -> None:
+        planned.append(run["id"])
+        return None
+
+    monkeypatch.setattr(rem_home_module, "plan_worktree", no_worktree)
+    entered = threading.Event()
+    release = threading.Event()
+    original = home.source
+
+    async def source(**kwargs):
+        if "independent read-only reviewer" not in kwargs["agent_instructions"]:
+            entered.set()
+            while not release.is_set() and not kwargs["cancel_event"].is_set():
+                await asyncio.sleep(0.01)
+        async for event in original(**kwargs):
+            yield event
+
+    home.source = source
+    first = home.create_task({"request_id": "first", **recipe(tmp_path)})["task"]
+    second = home.create_task({"request_id": "second", **recipe(tmp_path)})["task"]
+    try:
+        home.tick()
+        assert entered.wait(2)
+        home.tick()
+        assert len(home.workers) == 1
+        with home.store.read() as db:
+            waiting = home.store.get(db, "runs", second["active_run"]["id"])
+        assert planned == [waiting["id"]]
+        assert waiting["state"] == "queued"
+        assert waiting["worktree_failed"] is True
+        assert waiting.get("worktree") is None
+        assert waiting["waiting_reason"] == "Waiting for another task in this project to finish"
+        # A failed plan is not tried again on every pass.
+        home.tick()
+        assert planned == [waiting["id"]]
+    finally:
+        release.set()
+    assert wait_run(home, first["id"], {"succeeded", "blocked"})["state"] == "succeeded"
+    assert wait_run(home, second["id"], {"succeeded", "blocked"})["state"] == "succeeded"
+
+
 def test_read_only_research_does_not_wait_for_same_project_work(home: RemHome, tmp_path: Path):
     entered: list[str] = []
     release = threading.Event()
@@ -2306,14 +2429,6 @@ def test_read_only_research_does_not_wait_for_same_project_work(home: RemHome, t
         release.set()
     for task in (writer, first, second):
         wait_run(home, task["id"], {"succeeded", "blocked"})
-
-
-def git(cwd: Path, *args: str) -> str:
-    import subprocess
-
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
 
 
 def test_concurrent_project_edits_use_a_temporary_worktree(
@@ -2520,7 +2635,7 @@ def test_rem_replies_attach_requested_files_from_open_folders(home: RemHome, tmp
 
 def test_research_output_service_proves_destination_and_hash(home: RemHome, tmp_path: Path):
     from gofer.ui.rem_home_artifacts import artifact_tools, validate_artifacts
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     task = home.create_task({"request_id": "create", **recipe(tmp_path, type="research")})["task"]
     run = task["active_run"]
@@ -2591,7 +2706,7 @@ def test_research_report_in_a_project_folder_ignores_evidence_and_says_so(
 ):
     from gofer.ui.rem_home_artifacts import artifact_tools
     from gofer.ui.report_outputs import CITATION_RULES
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     task = home.create_task({"request_id": "create", **recipe(tmp_path, type="research")})["task"]
     run = task["active_run"]
@@ -2746,7 +2861,7 @@ def save_through_rem_artifacts(
     kwargs: dict[str, Any], path: str, call_id: str
 ) -> list[dict[str, Any]]:
     """Call the granted save tool over MCP and return the provider traces it would show."""
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     artifact = next(
         s for s in kwargs["workflow"]["remResources"]["mcpServers"] if s["name"] == "rem_artifacts"
@@ -2779,7 +2894,7 @@ def save_through_rem_artifacts(
     ]
 
 
-def test_report_name_clash_is_explained_and_recovers_with_swarms_off(home: RemHome, tmp_path: Path):
+def test_report_name_clash_is_explained_and_recovers(home: RemHome, tmp_path: Path):
     """The work-machine incident: an earlier attempt's report blocked every save."""
     original = home.source
     outputs: list[str] = []
@@ -2801,13 +2916,12 @@ def test_report_name_clash_is_explained_and_recovers_with_swarms_off(home: RemHo
             yield event
 
     home.source = source
-    home.configure({"provider": "codex", "swarm_access": False})
+    home.configure({"provider": "codex"})
     task = home.create_task({"request_id": "research", **recipe(tmp_path, type="research")})["task"]
     run = wait_run(home, task["id"], {"succeeded", "blocked"})
     assert run["state"] == "succeeded", run
-    # Swarms are off for the thread, and the report tool is still granted.
-    assert observed[0]["workflow"]["remSwarmAccess"]["enabled"] is False
-    assert "Swarm" not in outputs[0] and "orchestrator" not in outputs[0]
+    # The report tool's answer names its own service.
+    assert "orchestrator" not in outputs[0]
     assert "already exists at findings.html" in outputs[0] and "findings-v2.html" in outputs[0]
     assert earlier.read_text() == "earlier attempt"
     assert [Path(a["path"]).name for a in run["artifacts"]] == ["findings-v2.html"]
@@ -2846,7 +2960,7 @@ def test_receipt_failure_after_writing_says_so_and_a_new_name_recovers(
     import sqlite3
 
     from gofer.ui.rem_home_artifacts import artifact_tools, validate_artifacts
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     task = home.create_task({"request_id": "create", **recipe(tmp_path, type="research")})["task"]
     run = task["active_run"]
@@ -2950,7 +3064,7 @@ def test_outcome_update_drops_promises_rem_cannot_keep():
 
 
 def test_research_missing_report_gets_a_repair_turn_before_review(home: RemHome, tmp_path: Path):
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     original = home.source
     workers: list[str] = []
@@ -2995,7 +3109,7 @@ def test_research_missing_report_gets_a_repair_turn_before_review(home: RemHome,
 
 
 def test_follow_up_keeps_the_report_saved_before_it(home: RemHome, tmp_path: Path):
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     original = home.source
     workers: list[str] = []
@@ -3122,14 +3236,14 @@ def test_rem_rebuilds_youtube_goal_and_passes_old_report_to_standalone_worker(ho
     def generate(prompt, config, cancel):
         calls.append(prompt)
         if len(calls) == 1:
-            assert "youtube-goal" in prompt and "6AM" in prompt
-            assert previous["thread_id"] in prompt
+            assert "6AM" in prompt
             assert "captions-service-v2" not in prompt
-            return {
-                "recall": {
-                    "threads": [{"thread_id": previous["thread_id"], "before_message_id": "old-6"}]
-                }
-            }
+            # The thread is listed under a short handle, which the read names.
+            records, _ = json.JSONDecoder().raw_decode(prompt, prompt.index('{"projects"'))
+            linked = records["recalled_context"]["linked_threads"]
+            thread = next(t["thread_id"] for t in linked if t["title"] == "YouTube research")
+            assert thread.startswith("H") and previous["thread_id"] not in prompt
+            return {"recall": {"threads": [{"thread_id": thread, "before_message_id": "old-6"}]}}
         assert "captions-service-v2" in prompt
         assert "No further recall" not in prompt
         assert not any(t["title"] == "Daily YouTube script" for t in home.store.tasks())
@@ -3668,6 +3782,7 @@ def test_closing_mid_reply_leaves_the_request_for_the_next_backend(home: RemHome
         authorize=lambda c, r: None,
         generate=lambda *args: {"reply": "Two tasks are running."},
         start=False,
+        quiet_seconds=0,
     )
     try:
         restarted._recover()
@@ -3680,7 +3795,7 @@ def test_closing_mid_reply_leaves_the_request_for_the_next_backend(home: RemHome
         restarted.close()
 
 
-def test_a_phone_message_sent_while_rem_replies_waits_and_is_answered_next(home: RemHome):
+def test_messages_sent_while_rem_replies_wait_and_are_read_together_next(home: RemHome):
     # The desktop window waits and resends by itself; a phone, an alert reply or voice
     # mode used to get "Rem is still replying; try again shortly" instead.
     prompts: list[str] = []
@@ -3717,15 +3832,25 @@ def test_a_phone_message_sent_while_rem_replies_waits_and_is_answered_next(home:
             home.conversation_worker.join(timeout=5)
     state = home.store.conversation()
     assert not state["waiting"]
+    # Both waiting messages were read together, in one model call, and answered once.
+    assert len(prompts) == 2
+    assert "what finished overnight" in prompts[1] and "From the desktop" in prompts[1]
     assert [(m["id"], m["body"]) for m in state["messages"]] == [
         ("first", "What is running?"),
         ("reply-first", "Answer 1."),
         ("second", "Also, what finished overnight?"),
-        ("reply-second", "Answer 2."),
         ("desk", "From the desktop"),
-        ("reply-desk", "Answer 3."),
+        ("reply-desk", "Answer 2."),
     ]
     assert state["messages"][2]["source"] == "phone"
+    # Read marks, and a reply banner for each message the reply answers.
+    assert all(m.get("read_at") for m in state["messages"] if m["role"] == "user")
+    reply = state["messages"][-1]
+    assert reply["refers_to"] == "second" and reply["also_refers_to"] == ["desk"]
+    assert [ref["id"] for ref in [reply["referenced"], *reply["also_referenced"]]] == [
+        "second",
+        "desk",
+    ]
     assert state["conversation"]["processed"] == "desk"
 
 
@@ -4024,6 +4149,78 @@ def test_restart_checks_uncertain_progress_read_only_before_repeating_actions(
     assert run["thread_id"] == task["active_run"]["thread_id"]
 
 
+def test_backend_restart_leaves_a_running_task_for_the_next_backend_to_continue(
+    home: RemHome, tmp_path: Path
+):
+    """A quit, or a Feature Preview change that restarts the backend, never blocks a task.
+
+    Turning a Feature Preview plugin off restarted the backend mid-turn and left the
+    running task blocked as "Work stopped"; the restarted backend's recovery skipped it.
+    """
+    entered = threading.Event()
+
+    async def source(**kwargs):
+        entered.set()
+        while not kwargs["cancel_event"].is_set():
+            await asyncio.sleep(0.01)
+        yield {"type": "stopped"}
+
+    home.source = source
+    task = home.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
+    home.tick()
+    assert entered.wait(2)
+    workers = [worker for worker, _ in home.workers.values()]
+    home.close()
+    for worker in workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    stopped = home.store.tasks()[0]["last_run"]
+    assert stopped["state"] == "executing", stopped
+    assert not stopped.get("finished_at")
+
+    restarted = RemHome(
+        home.data_dir,
+        source=home.source,
+        jobs=home.jobs,
+        steering=home.steering,
+        authorize=lambda c, r: None,
+        generate=home.generate,
+        start=False,
+        quiet_seconds=0,
+    )
+    try:
+        restarted._recover()
+    finally:
+        restarted.close()
+    recovered = next(t for t in home.store.tasks() if t["id"] == task["id"])["last_run"]
+    assert recovered["id"] == stopped["id"]
+    assert recovered["state"] == "queued"
+    assert recovered["recovery_inspection"]
+    assert recovered["thread_id"] == stopped["thread_id"]
+
+
+def test_user_stop_while_the_backend_closes_still_stops_the_task(home: RemHome, tmp_path: Path):
+    entered = threading.Event()
+
+    async def source(**kwargs):
+        entered.set()
+        while not kwargs["cancel_event"].is_set():
+            await asyncio.sleep(0.01)
+        yield {"type": "stopped"}
+
+    home.source = source
+    home.create_task({"request_id": "create", **recipe(tmp_path)})
+    home.tick()
+    assert entered.wait(2)
+    run = home.store.tasks()[0]["active_run"]
+    workers = [worker for worker, _ in home.workers.values()]
+    home.store.mutate_run(run["id"], {"request_id": "cancel"}, "cancel")
+    home.close()
+    for worker in workers:
+        worker.join(timeout=5)
+    assert home.store.tasks()[0]["last_run"]["state"] == "cancelled"
+
+
 def test_obsolete_project_change_block_recovers_review_once_without_repeating_work(
     home: RemHome, tmp_path: Path
 ):
@@ -4118,9 +4315,13 @@ def test_repeated_unfinished_task_proposal_reuses_existing_thread(home: RemHome,
     assert len(current) == 1
     assert current[0]["active_run"]["id"] == run["id"]
     assert "Use the new token" in current[0]["active_run"]["recipe"]["prompt"]
-    reply = home.store.conversation()["messages"][-1]
+    messages = {m["id"]: m for m in home.store.conversation()["messages"]}
+    reply = messages["reply-again"]
     assert reply["body"] == "I’ll continue in the existing thread."
     assert reply["work"]["thread_id"] == run["thread_id"]
+    # The task's own conversation thread says it started again.
+    [again] = [m for i, m in messages.items() if i.startswith(f"restarted-{run['id']}-")]
+    assert again["work"]["thread_id"] == run["thread_id"]
     finished = wait_run(home, task["id"], {"succeeded", "blocked"})
     assert finished["thread_id"] == run["thread_id"]
     with home.store.connect() as db:
@@ -4284,8 +4485,15 @@ def test_chat_follow_up_after_a_finished_run_shows_the_task_once(home: RemHome, 
     follow_up = home.store.tasks()[0]["active_run"]
     assert follow_up["id"] != first["id"]
     shown = cards(home, follow_up["id"])
-    assert [(m["id"], m["body"]) for m in shown] == [
-        ("reply-apk", "I’ll have the worker build a debug APK.")
+    # Rem's answer shows the card in the prompt's conversation thread, and the task's own
+    # thread says it started again: once in each.
+    assert [(m["id"], m["body"], m.get("reply_root")) for m in shown] == [
+        ("reply-apk", "I’ll have the worker build a debug APK.", "apk"),
+        (
+            f"restarted-{follow_up['id']}-{follow_up['epoch']}-apk",
+            "Started again with new instructions.",
+            f"queued-{first['id']}",
+        ),
     ]
     # The first run keeps its own card and updates; they're a different run.
     assert any(m["id"] == f"queued-{first['id']}" for m in cards(home, first["id"]))
@@ -4320,7 +4528,10 @@ def test_one_reply_following_up_two_finished_tasks_keeps_one_card_for_each(
     assert [m["body"] for m in cards(home, runs["Task A"]["id"])] == [
         "I’ll follow up and check the result."
     ]
-    assert [m["body"] for m in cards(home, runs["Task B"]["id"])] == ["I’ll follow up on both."]
+    assert [m["body"] for m in cards(home, runs["Task B"]["id"])] == [
+        "I’ll follow up on both.",
+        "Started again with new instructions.",
+    ]
 
 
 def test_follow_up_beside_a_new_task_keeps_one_card_for_each(home: RemHome, tmp_path: Path):
@@ -4811,6 +5022,22 @@ def test_a_reply_still_in_prose_after_asking_again_is_shown_as_its_answer(home: 
     assert conversation["conversation"]["processed"] == "split"
 
 
+def test_a_prose_reply_opening_with_a_link_is_shown_as_its_answer(home: RemHome):
+    answer = "[Self-work split](reports/split.html) shows 14 runs against 11 since 15:10."
+
+    def generate(prompt, config, cancel):
+        raise MalformedDecision(answer)
+
+    home.generate = generate
+    home.submit_message({"request_id": "link", "body": "Has self-work been 50/50?"})
+    home._reply()
+    reply = home.store.conversation()["messages"][-1]
+    assert reply["body"].startswith(answer)
+    assert reply["body"].endswith("I didn't start or change anything with this reply.")
+    assert "stopped part way through" not in reply["body"]
+    assert not home.store.tasks()
+
+
 def test_a_long_prose_reply_keeps_its_note_and_opens_the_rest_in_details(home: RemHome):
     answer = ("This sentence explains one part of the self-work split. " * 120).strip()
 
@@ -4965,6 +5192,7 @@ def test_outcome_commits_before_its_chat_summary_and_survives_restart(
         authorize=lambda c, r: None,
         generate=lambda p, c, e: {"summary": "Delivered after restart.", "needs_user": False},
         start=False,
+        quiet_seconds=0,
     )
     try:
         replacement.deliver_outcomes()
@@ -5306,15 +5534,15 @@ def test_proof_wait_requires_a_bounded_future_event(patch: dict[str, Any]):
     assert RemHome._proof_wait({}, valid) == (soon + timedelta(minutes=30), "the next run")
 
 
-def test_rem_starts_are_placed_counting_organization_workers(home: RemHome, tmp_path: Path):
+def test_rem_starts_are_placed_counting_other_workers(home: RemHome, tmp_path: Path):
     """Every Rem start asks the placement engine; workers of other consumers count."""
     from tests.unit.test_rem_placement import FakeComputers
 
     home.configure(
         {"provider": "codex", "model": "cli-default", "command_slots": {"maxWorkers": 2}}
     )
-    # One organization worker already runs here, so Rem has room for one more.
-    FakeComputers(organizations=1, limit=2).attach(home.placement)
+    # One phone turn already runs here, so Rem has room for one more.
+    FakeComputers(others=1, limit=2).attach(home.placement)
     entered = threading.Event()
     release = threading.Event()
     original = home.source
@@ -5345,7 +5573,7 @@ def test_rem_starts_are_placed_counting_organization_workers(home: RemHome, tmp_
         assert placement["consumer"] == "rem"
         assert tasks[second["id"]]["waiting_reason"] == (
             "Waiting for a free worker: Workstation is full "
-            "(2 of 2 running: 1 Rem task, 1 organization worker); "
+            "(2 of 2 running: 1 Rem task, 1 phone turn); "
             "Waiting for Desktop B to share its projects"
         )
     finally:
@@ -5393,14 +5621,13 @@ def test_a_run_placed_on_a_desktop_without_its_project_waits_and_runs_nowhere(
     here = repository_fingerprint.fingerprint(project)
     # Desktop B has a project called Raticode open, but it is another repository.
     other = {"id": "p-1", "name": "Raticode", "fingerprint": "b" * 64}
-    fake = FakeComputers(organizations=0, catalog=shared(other))
+    fake = FakeComputers(others=0, catalog=shared(other))
     placement_settings.save(
         home.data_dir,
         "rem",
         "manual",
         ["desk-b"],
         known_computers=fake.read()["computers"],
-        organizations=[],
     )
     home.placement.computers = fake
     started: list[Any] = []
@@ -5600,7 +5827,7 @@ def test_reply_keeps_details_follow_ups_and_timing(home: RemHome):
     home.submit_message({"request_id": "rich-reply", "body": "Which option?"})
     home._reply()
     # The request and its records are read before the model is asked.
-    assert seen[0]["turn_label"] == "Thinking about your message"
+    assert seen[0]["turn_label"] == "Responding to your message"
     assert seen[1]["turn_label"] == "Reading earlier messages"
     assert seen[2]["draft_reply"] == "Short ans"
     reply = next(m for m in home.store.conversation()["messages"] if m["id"] == "reply-rich-reply")
@@ -5709,7 +5936,7 @@ def test_turn_sources_need_web_use_and_skip_private_addresses():
 
 
 def test_draft_reply_reads_the_reply_string_as_it_arrives():
-    from gofer.ui.rem_home_provider import _RemClaude, draft_reply
+    from gofer.ui.rem_home_provider import PromptBlocks, _RemClaude, draft_reply
 
     assert draft_reply('{"reply":"Hel') == "Hel"
     assert draft_reply('{"reply": "Line\\nTwo \\"q\\" \\u00e9 \\') == 'Line\nTwo "q" é '
@@ -5717,7 +5944,7 @@ def test_draft_reply_reads_the_reply_string_as_it_arrives():
     assert draft_reply('{"recall":{"queries":["x"]}}') == ""
     assert draft_reply('{"reply":"half \\u00') == "half "
     seen: list[str] = []
-    claude = _RemClaude(seen.append)
+    claude = _RemClaude(seen.append, (), PromptBlocks(["Hello"]))
     delta = {
         "type": "stream_event",
         "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": '{"re'}},
@@ -6126,9 +6353,12 @@ def test_a_run_stopped_mid_turn_keeps_its_reason_instead_of_a_steering_error(
     messages = home.store.thread(run["thread_id"])["messages"]
     assert not any("no longer active" in str(m.get("body")) for m in messages), messages
     assert [m["body"] for m in messages if m.get("kind") in {"error", "stopped"}] == ["Stopped"]
-    # Rem's own errors only: a background thread another test left may log too.
+    # Rem's own errors only, from the home or its turn runner: a background thread
+    # another test left may log too.
     rem_errors = [
-        r for r in caplog.records if r.levelno >= logging.ERROR and r.name == "gofer.ui.rem_home"
+        r
+        for r in caplog.records
+        if r.levelno >= logging.ERROR and r.name in {"gofer.ui.rem_home", "gofer.ui.rem_home_turn"}
     ]
     assert not rem_errors, caplog.text
 
@@ -6493,6 +6723,179 @@ def test_a_sign_in_failure_is_shown_without_trying_again(
     assert len(calls) == 1
     body = home.store.conversation()["messages"][-1]["body"]
     assert "OAuth session expired" in body and "Trying again" not in body
+
+
+TIMED_OUT = "Process timed out after 180 seconds\n"
+
+
+@pytest.fixture
+def instant_chat_retries(monkeypatch: pytest.MonkeyPatch):
+    import gofer.ui.rem_home as rem_home_module
+
+    # raising=False so these tests fail on behavior, not setup, on code without the waits.
+    monkeypatch.setattr(rem_home_module, "CHAT_TIMEOUT_RETRY_SECONDS", (0, 0), raising=False)
+    monkeypatch.setattr(rem_home_module, "GENERATE_RETRY_SECONDS", (0, 0))
+    monkeypatch.setattr(rem_home_module, "PROVIDER_RETRY_SECONDS", 0)
+
+
+def chat_provider(home: RemHome, provider: str = "claude_code") -> None:
+    with home.store.connect() as db:
+        config = home.store.setting(db, "config")
+        config["provider"] = provider
+        home.store.set_setting(db, "config", config)
+
+
+def test_a_chat_reply_that_times_out_shows_a_retry_notice_and_tries_again(
+    home: RemHome, instant_chat_retries: None
+):
+    from gofer.devices.desktop_control import _draft_delta
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    chat_provider(home)
+    seen: list[dict[str, Any]] = []
+
+    def generate(prompt, config, cancel):
+        conversation = home.store.conversation()["conversation"]
+        seen.append(
+            {
+                "label": conversation.get("turn_label"),
+                # What a paired phone reads while Rem replies.
+                "phone": _draft_delta(conversation, 0)["turn_label"],
+            }
+        )
+        if len(seen) < 3:
+            raise ProviderFailure("claude_code", TIMED_OUT)
+        return {"reply": "Hi."}
+
+    home.generate = generate
+    home.submit_message({"request_id": "hi", "body": "hi"})
+    home._reply()
+    assert [s["label"] for s in seen] == [
+        "Responding to your message",
+        "Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)",
+        "Rem timed out waiting for Claude Code. Retrying (attempt 3 of 3)",
+    ]
+    assert [s["phone"] for s in seen] == [s["label"] for s in seen]
+    # The reply arrived: the notice was never a chat message and the turn label is gone.
+    snapshot = home.store.conversation()
+    assert [m["body"] for m in snapshot["messages"]] == ["hi", "Hi."]
+    assert snapshot["conversation"]["turn_label"] is None
+
+
+def test_a_chat_reply_that_keeps_timing_out_fails_only_after_its_retries(
+    home: RemHome, instant_chat_retries: None
+):
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    chat_provider(home)
+    calls: list[str] = []
+
+    def generate(prompt, config, cancel):
+        calls.append(prompt)
+        raise ProviderFailure("claude_code", TIMED_OUT)
+
+    home.generate = generate
+    home.submit_message({"request_id": "hi", "body": "hi"})
+    home._reply()
+    assert len(calls) == 3
+    snapshot = home.store.conversation()
+    assert [m["body"] for m in snapshot["messages"]] == [
+        "hi",
+        "I couldn’t finish that request, so I didn’t change anything. Claude Code stopped "
+        "with this error: Process timed out after 180 seconds. Trying again twice didn’t "
+        "help. Tap your request below to send it again.",
+    ]
+    assert snapshot["conversation"]["turn_label"] is None
+    assert snapshot["conversation"]["turn_state"] == "idle"
+
+
+def test_a_temporary_provider_problem_in_chat_shows_a_notice_before_the_retry(
+    home: RemHome, instant_chat_retries: None
+):
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    chat_provider(home, "codex")
+    labels: list[str | None] = []
+
+    def generate(prompt, config, cancel):
+        labels.append(home.store.conversation()["conversation"].get("turn_label"))
+        if len(labels) == 1:
+            raise ProviderFailure("codex", "503 Service Unavailable")
+        return {"reply": "Hi."}
+
+    home.generate = generate
+    home.submit_message({"request_id": "hi", "body": "hi"})
+    home._reply()
+    assert labels == [
+        "Responding to your message",
+        "Rem hit a temporary problem with Codex. Retrying (attempt 2 of 3)",
+    ]
+    assert home.store.conversation()["messages"][-1]["body"] == "Hi."
+
+
+def test_a_retried_reply_that_starts_writing_puts_the_turn_label_back(
+    home: RemHome, instant_chat_retries: None
+):
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    chat_provider(home)
+    seen: list[dict[str, Any]] = []
+
+    def generate(prompt, config, cancel):
+        if not seen:
+            home._draft_reply("Half a rep")
+            seen.append(home.store.conversation()["conversation"])
+            raise ProviderFailure("claude_code", TIMED_OUT)
+        # The failed call's half reply is gone while the notice shows.
+        seen.append(home.store.conversation()["conversation"])
+        home._draft_reply("Hi")
+        seen.append(home.store.conversation()["conversation"])
+        return {"reply": "Hi."}
+
+    home.generate = generate
+    home.submit_message({"request_id": "hi", "body": "hi"})
+    home._reply()
+    assert seen[0]["draft_reply"] == "Half a rep"
+    assert seen[1]["draft_reply"] is None
+    assert seen[1]["turn_label"].startswith("Rem timed out waiting for Claude Code.")
+    assert seen[1]["draft_attempt"] > seen[0]["draft_attempt"]
+    assert seen[2]["draft_reply"] == "Hi"
+    assert seen[2]["turn_label"] == "Responding to your message"
+
+
+def test_a_stopped_chat_reply_is_never_retried(home: RemHome, instant_chat_retries: None):
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    calls: list[str] = []
+
+    def generate(prompt, config, cancel):
+        calls.append(prompt)
+        cancel.set()
+        raise ProviderFailure("claude_code", TIMED_OUT)
+
+    home.generate = generate
+    home.submit_message({"request_id": "hi", "body": "hi"})
+    home._reply()
+    assert len(calls) == 1
+    assert "Retrying" not in str(home.store.conversation()["conversation"].get("turn_label"))
+
+
+def test_a_timeout_outside_the_chat_keeps_its_single_silent_retry(
+    home: RemHome, instant_chat_retries: None
+):
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    calls: list[str] = []
+
+    def generate(prompt, config, cancel):
+        calls.append(prompt)
+        raise ProviderFailure("claude_code", TIMED_OUT)
+
+    home.generate = generate
+    with pytest.raises(ProviderFailure) as raised:
+        home._generate("Check this", {}, threading.Event(), call="worker_answer")
+    assert len(calls) == 2
+    assert raised.value.retried == 1
 
 
 def test_usage_limit_waits_for_the_reset_then_continues(

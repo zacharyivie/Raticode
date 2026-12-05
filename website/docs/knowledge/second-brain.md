@@ -10,7 +10,7 @@ pageClass: docs-layout
 Second Brain is off by default. Turn it on in **Settings > Developer > Feature Preview** to show it in the sidebar.
 :::
 
-Open **Second Brain** below Organizations in the activity rail. Each brain is an ordinary local folder, separate from projects.
+Open **Second Brain** in the activity rail. Each brain is an ordinary local folder, separate from projects.
 
 - Open an existing knowledge folder or create one.
 - Switch between brains with the sidebar picker.
@@ -43,7 +43,7 @@ The search box reads this syntax. Rem's `search` tool and `Raticode brain search
 | `brain:` | A brain's ID or name, when several are selected |
 | `modified:2026-11..2026-11-14` | A date range on `modified`, `added`, `published`, `captured` or `generated`. A year or month covers all of it, and either end can be left open: `published:2025..` |
 
-Field names ignore case, and so do values. Quote a value with spaces (`tag:"hybrid search"`) and any text containing a colon (`"https://example.com"`), because `word:` starts a field. The Library marks a clause it can't use and leaves it out of the search. Rem and the CLI return an error naming the problem instead: an unknown field, a minus sign before a field, an impossible date or an unclosed quote. An unknown field's error lists the valid ones.
+Field names ignore case, and so do values. Quote a value with spaces (`tag:"hybrid search"`). Only the fields above start a clause: any other `word:` is plain text, so web addresses, `file://` paths and pasted log lines such as `main.js:1470:60` search as words. The Library marks a clause it can't use and leaves it out of the search. Rem and the CLI return an error naming the problem instead: a misspelt field such as `tpye:` or `tags:`, a minus sign before a field, an impossible date or an unclosed quote. A misspelt field's error lists the valid ones. The notes Rem reads with each chat message are found from your message's words alone, so pasted text never stops a reply.
 
 <AppScreenshot name="second-brain" caption="An exact search across a notes folder. Results list their matching passages; the reader opens the selected one with every match highlighted." />
 
@@ -60,12 +60,14 @@ Rem's `search` and `Raticode brain search` lift recent documents a little. New i
 Results open at their matching passage. The reader has three views:
 
 - **Reading:** the extracted text, split into passages under their section headings. In Markdown a `#` line starts a section; in HTML an `h1` to `h4` does. Very short HTML fragments, such as a lone number or status word, join the passage after them in the same section.
-- **Original:** the file as it looks. HTML originals run in a sandbox that blocks scripts and remote assets.
+- **Original:** the file as it looks. HTML originals run in a sandbox that blocks scripts and remote assets. Pictures in the document's own folder or a folder inside it (PNG, JPEG, GIF, WebP, AVIF or BMP, not SVG) show, up to 60 pictures and 40 MB per page; pictures elsewhere, and links leading out of the brain, don't. When some are left out, a line above the page says how many, and **Open original file** shows them (new in 0.7.0).
 - **Details:** metadata, versions and links.
 
 Every document has an origin: **User-authored**, **Imported**, **Saved by an agent** or **Generated**. Web captures, imported citations and files in a [conversation archive's](./archive.md) `attachments/` folder are **Imported**: text that came from outside. Search results show the origin of anything not user-authored, and **More filters > Origin** (or `origin:imported`) narrows to one. Attachments indexed by an earlier version are relabelled when Raticode next refreshes the brain.
 
 Scanned PDFs need OCR: install Tesseract and Poppler with the language data you need.
+
+A PDF that needs a password to open isn't read: unlock it first. One locked only against editing or printing is read like any other (new in 0.7.0). A PDF of more than 500 pages isn't read either.
 
 Each PDF's text is read in a separate process that gets 60 seconds and, on Linux and macOS, about 1 GB of memory. New in 0.6.0. The 60 seconds start once the reader has started, so a slow app start doesn't count against the file. A PDF that runs out of time or memory, or crashes the reader, doesn't hold up the rest of the brain. It's marked as failed with "This PDF took too long to read" and listed under extraction problems in **Library health**. Raticode doesn't read it again until the file changes; **Extract again** tries it once more. If the reader itself doesn't start within 3 minutes, that refresh leaves its PDFs unread and the next refresh tries them again.
 
@@ -86,7 +88,7 @@ Every row says which of these it used. You can rename a project, give it other n
 
 - who made it
 - written links, both ways
-- the reports, Rem threads and organization tickets that used it
+- the reports and Rem threads that used it
 - similar documents
 
 Evidence such as links, citations and observed reads is drawn with solid lines. Similar documents and topics are labelled **Suggested** and drawn dashed.
@@ -121,14 +123,22 @@ When an update changes how Raticode reads a format, such as the HTML section hea
 A private brain, one with **Allow cloud processing** off, stays private when its folder is also a project. Before every turn that uses a provider not on this computer, Raticode compares the turn's project folders with every registered brain folder:
 
 - A project that is a private brain, or sits inside one, is refused. Rem drops it from its open projects and says why, and a task or thread in it stops. The message names the brain and the two fixes: turn on **Allow cloud processing** for it, or use a provider on localhost.
-- A project that holds a private brain in one of its folders runs only in Claude Code's sandbox, which Raticode uses for self-work and reviews. The sandbox hides the brain's folder from shell commands and from Claude Code's Read, Edit, Grep and Glob tools. Any other turn in that project is refused with the same message, since nothing else can hide the folder.
-- A turn in Claude Code's sandbox hides every private brain on this computer, wherever its folder is, not only those inside its projects. The sandbox lets shell commands read the whole computer except the folders it hides, so a private brain in a folder such as `~/Notes/Private` is hidden from a self-work turn in an unrelated project too. [Workflow agent steps](../nodes/agent.md#sandbox-and-network) on Claude Code with the sandbox on hide them the same way, and a step whose `working-dir` or `extra-paths` entry is or sits inside a private brain is refused (`RATTISH_SANDBOX_PRIVATE_BRAIN`). Turns and steps without the sandbox don't hide brains outside their projects. Changed in 0.6.2: up to 0.6.1 the sandbox hid only private brains inside the turn's projects, and agent steps hid none.
+- A project that holds a private brain in one of its folders runs only where Raticode can hide the brain's folder from the turn:
+
+  | Turn | How the folder is hidden |
+  | --- | --- |
+  | Claude Code self-work and reviews, in Claude Code's sandbox | The sandbox hides it from shell commands, and deny rules from Claude Code's Read, Edit, Grep and Glob tools. Works on Linux, WSL2 and macOS. |
+  | Codex threads, tasks, self-work and reviews | On Linux with bubblewrap, Raticode's [permission profile](../advanced/security.md#credential-folders-no-agent-can-reach) denies the folder to Codex's commands, for reading and writing. |
+  | Claude Code turns you watch, Codex with full access or its older sandbox settings, Cursor, GitHub Copilot, OpenCode, Antigravity and Grok | On Linux with bubblewrap, the whole CLI starts inside bubblewrap, where the folder is empty and read-only to the CLI, its file tools and every command it runs. |
+
+  On macOS and Windows, and on Linux without bubblewrap, a turn outside Claude Code's sandbox is still refused in that project, since nothing there can hide the folder. The message names the brain, the reason and the two fixes. *Changed in 0.7.0:* before this, every turn outside Claude Code's sandbox was refused in such a project.
+- A turn that hides private brains, in any of the ways above, hides every private brain on this computer, wherever its folder is, not only those inside its projects. Its commands can read the whole computer except the folders hidden from them, so a private brain in a folder such as `~/Notes/Private` is hidden from a turn in an unrelated project too. [Workflow agent steps](../nodes/agent.md#sandbox-and-network) on Claude Code or Codex with the sandbox on hide them the same way, and a step whose `working-dir` or `extra-paths` entry is or sits inside a private brain is refused (`RATTISH_SANDBOX_PRIVATE_BRAIN`). A Codex step hides them on Linux with bubblewrap, through Raticode's permission profile, or through bubblewrap when its config keeps Codex's older sandbox settings. Other agent steps, and turns on macOS, Windows or Linux without bubblewrap outside Claude Code's sandbox, don't hide brains outside their projects. Changed in 0.6.2: up to 0.6.1 the sandbox hid only private brains inside the turn's projects, and agent steps hid none. *Changed in 0.7.0:* Codex turns, Codex agent steps and the CLIs that start inside bubblewrap hide them too; before, only Claude Code's sandbox did.
 
 A private brain can also sit inside another brain's folder. The outer brain leaves the private brain's folder out of its own index, so its notes never reach Rem or an agent token through the outer brain, even when the outer brain allows cloud processing. When you register a brain inside another one, or turn **Allow cloud processing** off for it, the outer brain drops those files at its next refresh, within a minute while Raticode is open. The **Settings > Memory** folder follows the same rule when it isn't a registered brain itself, as described below.
 
-Organizations, threads hosted for a paired phone or desktop, and Rem's tasks get the same check. It runs again at the start of every turn, so turning **Allow cloud processing** off stops a running thread at its next turn. The **Settings > Memory** folder, and the knowledge folder a turn was given, were approved when you chose them and never count as private here.
+Threads hosted for a paired phone or desktop and Rem's tasks get the same check. It runs again at the start of every turn, so turning **Allow cloud processing** off stops a running thread at its next turn. The **Settings > Memory** folder, and the knowledge folder a turn was given, were approved when you chose them and never count as private here.
 
-Turns that name only a folder use the brain registered at that folder, so they get the same search, passages and citations as a thread. This covers [Organizations](../advanced/organizations.md) workers, threads hosted for a paired phone or desktop, and Rem's quick note lookups in chat. The folder was approved when you chose it, so this needs no **Allow cloud processing**, and nothing is added to the organization's saved settings or asks for approval again. Once the Library serves the folder, Raticode deletes the folder's old `.raticode/second-brain.sqlite3` index.
+Turns that name only a folder use the brain registered at that folder, so they get the same search, passages and citations as a thread. This covers threads hosted for a paired phone or desktop and Rem's quick note lookups in chat. The folder was approved when you chose it, so this needs no **Allow cloud processing** and asks for no approval again. Once the Library serves the folder, Raticode deletes the folder's old `.raticode/second-brain.sqlite3` index.
 
 A folder that isn't a registered brain keeps a simple word index in `.raticode/second-brain.sqlite3` inside it. That index holds the text the Library would read: HTML without its markup, styles or scripts, and Markdown without front matter. A search for `color` doesn't match a page's CSS. It leaves out every registered brain inside the folder that has **Allow cloud processing** off: search skips that brain's folder, `read_note` refuses a path in it, and notes indexed before the brain was registered or made private drop out at the next turn. Turning **Allow cloud processing** on brings them back at the next turn.
 

@@ -380,3 +380,200 @@ def test_native_workspace_keeps_directory_and_clears_removed_mcp_servers(tmp_pat
         assert cwd == directory
         assert json.loads((cwd / ".agents/mcp_config.json").read_text()) == {"mcpServers": {}}
         assert args == ["--add-dir", str(tmp_path.resolve())]
+
+
+async def test_execute_closes_stream_when_reading_it_raises(monkeypatch, tmp_path):
+    class Broken:
+        closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise OSError("agy pipe broke")
+
+        async def aclose(self):
+            Broken.closed = True
+
+    monkeypatch.setattr(antigravity, "stream_antigravity", lambda prompt, **kwargs: Broken())
+    subscription = antigravity.AntigravitySubscription()
+    monkeypatch.setattr(subscription, "_build_command", lambda *a, **k: ["/fake/agy"])
+    with pytest.raises(OSError, match="agy pipe broke"):
+        await subscription.execute("Hi", tmp_path, [], [], {})
+    assert Broken.closed
+
+
+# `agy models` from agy 1.5.24 on 2026-12-04, as printed. Google's model docs give Neon's
+# Extra High level the same way: --model gemini-4-neon-xhigh or --effort xhigh.
+AGY_1_5_24_MODELS = (
+    "Fetching available models...\n"
+    "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+    "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+    "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+    "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+)
+
+
+def test_xhigh_variant_is_an_effort_of_its_model_not_a_model_of_its_own():
+    catalog = capabilities._antigravity_models_from_listing(AGY_1_5_24_MODELS)
+    assert [(m.id, m.display_name) for m in catalog] == [
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen")
+    ]
+    assert [(e.id, e.display_name) for e in catalog[0].efforts] == [
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("high", "High"),
+        ("xhigh", "Extra High"),
+    ]
+    provider = capabilities.ProviderCapability(
+        id="antigravity",
+        display_name="Antigravity",
+        available=True,
+        discovery_status="ready",
+        models=catalog,
+    )
+    capabilities._validate_capability_selection(provider, "gemini-4-hydrogen-high", "xhigh")
+    capabilities._validate_capability_selection(provider, "gemini-4-hydrogen-xhigh", None)
+    command = antigravity.antigravity_command(
+        "/bin/agy", model="gemini-4-hydrogen-high", effort="xhigh", permission_mode="cli-managed"
+    )
+    assert command[command.index("--model") + 1] == "gemini-4-hydrogen-xhigh"
+    assert "--effort" not in command
+    # Without a listed variant the effort goes as agy's own option, which takes xhigh and max.
+    for effort in ("xhigh", "max"):
+        command = antigravity.antigravity_command(
+            "/bin/agy", effort=effort, permission_mode="cli-managed"
+        )
+        assert command[command.index("--effort") + 1] == effort
+    with pytest.raises(ValueError, match="Unsupported Antigravity effort"):
+        antigravity.antigravity_command("/bin/agy", effort="ultra", permission_mode="cli-managed")
+
+
+def test_a_profile_may_save_extra_high_effort_for_antigravity():
+    from gofer.core.provider_profiles import ResolvedProviderSettings, validate_provider_settings
+
+    validate_provider_settings(
+        ResolvedProviderSettings(
+            subscription="antigravity", effort="xhigh", approval_mode="cli-managed"
+        )
+    )
+    with pytest.raises(ValueError, match="Unsupported Antigravity effort"):
+        validate_provider_settings(
+            ResolvedProviderSettings(subscription="antigravity", effort="ultra")
+        )
+
+
+@pytest.fixture
+def agy_with_history(tmp_path, monkeypatch):
+    """A fake agy that saves each turn as a conversation, like agy 1.5.24 does.
+
+    `agy conversations clean --yes ID` deletes one, and exits 1 for an unknown ID.
+    """
+    store = tmp_path / "agy-conversations"
+    store.mkdir()
+    script = tmp_path / "agy"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys, uuid\n"
+        f"store = pathlib.Path({str(store)!r})\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['conversations', 'clean']:\n"
+        "    assert args[2] == '--yes', args\n"
+        "    for name in args[3:]:\n"
+        "        path = store / name\n"
+        "        if not path.exists():\n"
+        "            sys.exit(1)\n"
+        "        path.unlink()\n"
+        "    sys.exit(0)\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "conversation = str(uuid.uuid4())\n"
+        "(store / conversation).write_text(request['message']['content'])\n"
+        "for record in [\n"
+        "    {'event': 'init', 'conversation_id': conversation},\n"
+        "    {'event': 'result', 'result': {'conversation_id': conversation,\n"
+        "        'status': 'SUCCESS', 'response': '{\"reply\": \"pong\"}'}},\n"
+        "]:\n"
+        "    print(json.dumps(record), flush=True)\n"
+    )
+    script.chmod(0o700)
+    monkeypatch.setattr(antigravity, "resolve_provider_executable", lambda p: str(script))
+    return store
+
+
+def test_rem_chat_on_antigravity_leaves_no_saved_conversation(agy_with_history, tmp_path):
+    """Rem's prompts carry its memories; agy keeps every turn unless told to delete it."""
+    import threading
+
+    from gofer.ui.rem_home_provider import generate_text
+
+    reply = generate_text(
+        "Remembered: the user's private note. Reply pong.",
+        {"provider": "antigravity"},
+        threading.Event(),
+        tmp_path / "data",
+        envelope=False,
+    )
+    assert reply == '{"reply": "pong"}'
+    assert list(agy_with_history.iterdir()) == []
+
+
+async def test_worker_turns_keep_their_conversation_to_resume_it(agy_with_history, tmp_path):
+    events = [
+        e
+        async for e in antigravity.stream_antigravity(
+            "Work on the ticket", cwd=tmp_path, permission_mode="cli-managed"
+        )
+    ]
+    assert events[-1]["type"] == "final"
+    saved = [path.name for path in agy_with_history.iterdir()]
+    assert saved == [events[-1]["sessionId"]]
+    with pytest.raises(ValueError, match="can't be deleted"):
+        async for _ in antigravity.stream_antigravity(
+            "More",
+            cwd=tmp_path,
+            permission_mode="cli-managed",
+            session_id=saved[0],
+            keep_conversation=False,
+        ):
+            pass
+
+
+async def test_forgetting_a_missing_conversation_is_only_logged(agy_with_history, tmp_path):
+    agy = antigravity.resolve_provider_executable("antigravity")
+    assert agy is not None
+    assert not await antigravity.forget_conversation(agy, "not-saved", cwd=tmp_path)
+    # An ID that could read as an option is never passed to agy.
+    assert not await antigravity.forget_conversation(agy, "--older-than", cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        # The stream dropped part way through a record.
+        '{"event":"init","conversation_id":"one"}\n{"event":"result","result":{"sta',
+        # A clean exit with no result record and nothing on stderr.
+        '{"event":"init","conversation_id":"one"}\n',
+    ],
+)
+async def test_a_cut_off_antigravity_stream_is_retried_like_any_provider(
+    monkeypatch, tmp_path, stdout
+):
+    from gofer.ui import rem_home, turn_failures
+
+    async def source(*args, **kwargs):
+        yield {"type": "chunk", "stream": "stdout", "text": stdout, "returncode": None}
+        yield {"type": "exit", "stream": None, "text": "", "returncode": 0}
+
+    monkeypatch.setattr(antigravity, "stream_subprocess", source)
+    events = [
+        e
+        async for e in antigravity.stream_antigravity(
+            "hello", cwd=tmp_path, executable="/bin/agy", permission_mode="cli-managed"
+        )
+    ]
+    error = events[-1]["error"]
+    assert (
+        events[-1]["type"] == "error" and events[-1]["errorKind"] in rem_home.PROVIDER_ERROR_KINDS
+    )
+    assert rem_home.transient(rem_home.ProviderTurnError(error)), error
+    assert turn_failures.failure_cause(error) == "provider_error"

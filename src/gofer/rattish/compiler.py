@@ -172,6 +172,139 @@ class _NodeDraft:
     guaranteed_sources: set[str] = dataclass_field(default_factory=set)
 
 
+# Graph passes. Each is a pure function of the drafts and their routes: it returns new sets
+# and never changes a draft.
+
+
+def _route_graph(drafts: Mapping[str, _NodeDraft]) -> dict[str, set[str]]:
+    """Map each node to the known nodes its routes target."""
+    return {
+        node_id: {
+            route["target"]["canonical"]
+            for route in draft.routes_ast
+            if route["target"]["canonical"] in drafts
+        }
+        for node_id, draft in drafts.items()
+    }
+
+
+def _incoming_routes(drafts: Mapping[str, _NodeDraft]) -> dict[str, set[str]]:
+    """Map each node to the nodes that route to it."""
+    incoming: dict[str, set[str]] = {node_id: set() for node_id in drafts}
+    for source in drafts.values():
+        for route in source.routes_ast:
+            target = route["target"]["canonical"]
+            if target in incoming:
+                incoming[target].add(source.node_id)
+    return incoming
+
+
+def _activation_contexts(
+    drafts: Mapping[str, _NodeDraft], route_graph: Mapping[str, set[str]]
+) -> dict[str, set[tuple[str, ...]]]:
+    """Return the loop lineages each node can run in.
+
+    A node without needs starts in the empty lineage. Routing out of a loop adds that loop
+    to the lineage, unless the lineage already holds it. Runs to a fixed point.
+    """
+    contexts: dict[str, set[tuple[str, ...]]] = {
+        node_id: ({()} if not draft.needs else set()) for node_id, draft in drafts.items()
+    }
+    changed = True
+    while changed:
+        changed = False
+        for source_id, targets in route_graph.items():
+            source_contexts = contexts[source_id]
+            if not source_contexts:
+                continue
+            is_loop = drafts[source_id].contract.node_type == "loop"
+            routed = {
+                (*lineage, source_id) if is_loop and source_id not in lineage else lineage
+                for lineage in source_contexts
+            }
+            for target in targets:
+                previous = len(contexts[target])
+                contexts[target].update(routed)
+                changed = changed or len(contexts[target]) != previous
+    return contexts
+
+
+def _route_dominators(
+    drafts: Mapping[str, _NodeDraft], incoming: Mapping[str, set[str]]
+) -> dict[str, set[str]]:
+    """Return, for each node, the nodes every route path from a start must pass through.
+
+    The iterative set-intersection method of Cooper, Harvey and Kennedy: workflow graphs
+    are small, so the simple data-flow form is fast enough. A node that nothing routes to
+    is dominated only by itself.
+    """
+    starts = {node_id for node_id, draft in drafts.items() if not draft.needs}
+    all_nodes = set(drafts)
+    dominators = {
+        node_id: ({node_id} if node_id in starts else set(all_nodes)) for node_id in drafts
+    }
+    changed = True
+    while changed:
+        changed = False
+        for node_id in sorted(all_nodes - starts):
+            common = set(all_nodes)
+            for predecessor in incoming[node_id]:
+                common &= dominators[predecessor]
+            updated = {node_id, *common} if incoming[node_id] else {node_id}
+            if updated != dominators[node_id]:
+                dominators[node_id] = updated
+                changed = True
+    return dominators
+
+
+def _need_closure(drafts: Mapping[str, _NodeDraft]) -> dict[str, set[str]]:
+    """Return each node's needs, their needs, and so on. Unknown names stay in the set."""
+    closure = {node_id: set(draft.needs) for node_id, draft in drafts.items()}
+    changed = True
+    while changed:
+        changed = False
+        for node_id in sorted(drafts):
+            expanded = set(closure[node_id])
+            for needed in closure[node_id]:
+                expanded.update(closure.get(needed, set()))
+            if expanded != closure[node_id]:
+                closure[node_id] = expanded
+                changed = True
+    return closure
+
+
+def _reachable_by_routes(route_graph: Mapping[str, set[str]], start: str) -> set[str]:
+    """Return the nodes reachable from start by following routes, start included."""
+    reachable = {start}
+    frontier = [start]
+    while frontier:
+        for target in route_graph[frontier.pop()] - reachable:
+            reachable.add(target)
+            frontier.append(target)
+    return reachable
+
+
+def _potentially_runnable(
+    drafts: Mapping[str, _NodeDraft], incoming: Mapping[str, set[str]]
+) -> set[str]:
+    """Return the nodes that could ever run.
+
+    A node without needs can run. A node with needs can run once all of them can run and
+    at least one node that can run routes to it. Runs to a fixed point.
+    """
+    runnable = {node_id for node_id, draft in drafts.items() if not draft.needs}
+    changed = True
+    while changed:
+        changed = False
+        for node_id, draft in drafts.items():
+            if node_id in runnable:
+                continue
+            if set(draft.needs) <= runnable and incoming[node_id] & runnable:
+                runnable.add(node_id)
+                changed = True
+    return runnable
+
+
 class RattishCompiler:
     """Compile Rattish 1 to schema-valid IR for implemented node contracts."""
 
@@ -1896,227 +2029,256 @@ class RattishCompiler:
         diagnostics: list[RattishDiagnostic],
     ) -> None:
         for draft in drafts.values():
-            start_declared = draft.common.get("start") is True
-            finish = draft.common.get("finish")
-            allow_fail = draft.common.get("allow-fail") is True
-            if start_declared and draft.needs:
-                field = self._find_field(draft.declaration, "start")
-                assert field is not None
+            self._check_node_fields(draft, drafts, context, diagnostics)
+            self._check_node_routes(draft, drafts, context, diagnostics)
+
+        incoming = _incoming_routes(drafts)
+        route_graph = _route_graph(drafts)
+        self._auto_start_route_target_warnings(drafts, incoming, route_graph, context, diagnostics)
+        self._serial_loop_body_warnings(drafts, route_graph, context, diagnostics)
+        for node_id, contexts in _activation_contexts(drafts, route_graph).items():
+            drafts[node_id].activation_contexts = contexts
+        self._activation_lineage_errors(drafts, context, diagnostics)
+
+        dominators = _route_dominators(drafts, incoming)
+        need_closure = _need_closure(drafts)
+        for node_id, draft in drafts.items():
+            draft.guaranteed_sources = (dominators[node_id] | need_closure[node_id]) - {node_id}
+        for draft in drafts.values():
+            if draft.contract.node_type != "break":
+                continue
+            loop_id = draft.configuration.get("loop")
+            if not isinstance(loop_id, str) or loop_id not in drafts:
+                continue
+            if draft.node_id not in _reachable_by_routes(route_graph, loop_id):
                 diagnostics.append(
                     self._diagnostic(
-                        "RATTISH_INVALID_START_ASSERTION",
+                        "RATTISH_UNREACHABLE_BREAK",
                         "semantic",
-                        f"Node {draft.node_id!r} cannot declare start: true with needs.",
-                        field["value"]["span"],
+                        f"Break node {draft.node_id!r} is not reachable from loop {loop_id!r}.",
+                        draft.declaration["span"],
+                        context,
+                        details={"node": draft.node_id, "loop": loop_id},
+                    )
+                )
+        potentially_runnable = _potentially_runnable(drafts, incoming)
+        for draft in drafts.values():
+            for needed in draft.needs:
+                if needed in drafts and needed not in potentially_runnable:
+                    diagnostics.append(
+                        self._diagnostic(
+                            "RATTISH_UNREACHABLE_REQUIREMENT",
+                            "semantic",
+                            f"Requirement {needed!r} cannot become runnable in this workflow.",
+                            draft.declaration["span"],
+                            context,
+                            details={"node": draft.node_id, "target": needed},
+                        )
+                    )
+
+    def _check_node_fields(
+        self,
+        draft: _NodeDraft,
+        drafts: Mapping[str, _NodeDraft],
+        context: CompileContext,
+        diagnostics: list[RattishDiagnostic],
+    ) -> None:
+        """Check one node's start, finish, break and needs fields."""
+        start_declared = draft.common.get("start") is True
+        finish = draft.common.get("finish")
+        allow_fail = draft.common.get("allow-fail") is True
+        if start_declared and draft.needs:
+            field = self._find_field(draft.declaration, "start")
+            assert field is not None
+            diagnostics.append(
+                self._diagnostic(
+                    "RATTISH_INVALID_START_ASSERTION",
+                    "semantic",
+                    f"Node {draft.node_id!r} cannot declare start: true with needs.",
+                    field["value"]["span"],
+                    context,
+                    details={"node": draft.node_id},
+                )
+            )
+        if finish in {"pass", "fail"} and draft.routes_ast:
+            field = self._find_field(draft.declaration, "finish")
+            assert field is not None
+            diagnostics.append(
+                self._diagnostic(
+                    "RATTISH_INVALID_TERMINAL",
+                    "semantic",
+                    f"Terminal node {draft.node_id!r} cannot declare to.",
+                    field["value"]["span"],
+                    context,
+                    details={"node": draft.node_id, "finish": finish},
+                )
+            )
+        if finish == "fail" and allow_fail:
+            field = self._find_field(draft.declaration, "allow-fail")
+            assert field is not None
+            diagnostics.append(
+                self._diagnostic(
+                    "RATTISH_INVALID_TERMINAL",
+                    "semantic",
+                    f"Node {draft.node_id!r} cannot combine finish: fail with allow-fail: true.",
+                    field["value"]["span"],
+                    context,
+                    details={"node": draft.node_id, "finish": "fail"},
+                )
+            )
+
+        if draft.contract.node_type == "break":
+            if draft.routes_ast:
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_INVALID_BREAK_ROUTE",
+                        "semantic",
+                        f"Break node {draft.node_id!r} cannot declare to.",
+                        draft.declaration["span"],
                         context,
                         details={"node": draft.node_id},
                     )
                 )
-            if finish in {"pass", "fail"} and draft.routes_ast:
-                field = self._find_field(draft.declaration, "finish")
-                assert field is not None
+            loop_id = draft.configuration.get("loop")
+            target_draft = drafts.get(loop_id) if isinstance(loop_id, str) else None
+            if target_draft is None or target_draft.contract.node_type != "loop":
                 diagnostics.append(
                     self._diagnostic(
-                        "RATTISH_INVALID_TERMINAL",
+                        "RATTISH_INVALID_BREAK_TARGET",
                         "semantic",
-                        f"Terminal node {draft.node_id!r} cannot declare to.",
-                        field["value"]["span"],
+                        f"Break node {draft.node_id!r} must name a loop node.",
+                        draft.declaration["span"],
                         context,
-                        details={"node": draft.node_id, "finish": finish},
-                    )
-                )
-            if finish == "fail" and allow_fail:
-                field = self._find_field(draft.declaration, "allow-fail")
-                assert field is not None
-                diagnostics.append(
-                    self._diagnostic(
-                        "RATTISH_INVALID_TERMINAL",
-                        "semantic",
-                        f"Node {draft.node_id!r} cannot combine finish: fail "
-                        "with allow-fail: true.",
-                        field["value"]["span"],
-                        context,
-                        details={"node": draft.node_id, "finish": "fail"},
+                        details={"node": draft.node_id, "target": loop_id},
                     )
                 )
 
-            if draft.contract.node_type == "break":
-                if draft.routes_ast:
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_INVALID_BREAK_ROUTE",
-                            "semantic",
-                            f"Break node {draft.node_id!r} cannot declare to.",
-                            draft.declaration["span"],
-                            context,
-                            details={"node": draft.node_id},
-                        )
+        seen_needs: set[str] = set()
+        for needed in draft.needs:
+            if needed in seen_needs:
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_DUPLICATE_REQUIREMENT",
+                        "semantic",
+                        f"Node {draft.node_id!r} repeats requirement {needed!r}.",
+                        draft.declaration["span"],
+                        context,
+                        details={"node": draft.node_id, "target": needed},
                     )
-                loop_id = draft.configuration.get("loop")
-                target_draft = drafts.get(loop_id) if isinstance(loop_id, str) else None
-                if target_draft is None or target_draft.contract.node_type != "loop":
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_INVALID_BREAK_TARGET",
-                            "semantic",
-                            f"Break node {draft.node_id!r} must name a loop node.",
-                            draft.declaration["span"],
-                            context,
-                            details={"node": draft.node_id, "target": loop_id},
-                        )
-                    )
-
-            seen_needs: set[str] = set()
-            for needed in draft.needs:
-                if needed in seen_needs:
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_DUPLICATE_REQUIREMENT",
-                            "semantic",
-                            f"Node {draft.node_id!r} repeats requirement {needed!r}.",
-                            draft.declaration["span"],
-                            context,
-                        )
-                    )
-                seen_needs.add(needed)
-                if needed not in drafts:
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_UNRESOLVED_NODE",
-                            "semantic",
-                            f"Requirement {needed!r} does not name a Node.",
-                            self._needs_item_span(draft.declaration, needed),
-                            context,
-                            details={"node": draft.node_id, "target": needed},
-                            suggestions=did_you_mean(needed, drafts),
-                            misspelled=(needed, drafts),
-                        )
-                    )
-            seen_routes: set[str] = set()
-            route_modes: dict[str, set[str]] = {}
-            for route in draft.routes_ast:
-                target = route["target"]["canonical"]
-                if target not in drafts:
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_UNRESOLVED_NODE",
-                            "semantic",
-                            f"Route target {target!r} does not name a Node.",
-                            route["target"]["span"],
-                            context,
-                            details={"source_node": draft.node_id, "target": target},
-                            suggestions=did_you_mean(target, drafts),
-                            misspelled=(target, drafts),
-                        )
-                    )
-                signature = json.dumps(
-                    self._semantic_value(route), sort_keys=True, separators=(",", ":")
                 )
-                if signature in seen_routes:
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_DUPLICATE_ROUTE",
-                            "semantic",
-                            f"Node {draft.node_id!r} repeats the same route to {target!r}.",
-                            route["span"],
-                            context,
-                            details={"source_node": draft.node_id, "target": target},
-                        )
+            seen_needs.add(needed)
+            if needed not in drafts:
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_UNRESOLVED_NODE",
+                        "semantic",
+                        f"Requirement {needed!r} does not name a Node.",
+                        self._needs_item_span(draft.declaration, needed),
+                        context,
+                        details={"node": draft.node_id, "target": needed},
+                        suggestions=did_you_mean(needed, drafts),
+                        misspelled=(needed, drafts),
                     )
-                seen_routes.add(signature)
-                route_modes.setdefault(target, set()).add(route["mode"])
-                if (
-                    route["mode"] == "when"
-                    and self._predicate_can_match_failure(route["predicate"])
-                    and not allow_fail
-                ):
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_UNREACHABLE_FAILURE_ROUTE",
-                            "semantic",
-                            f"Failure route from {draft.node_id!r} requires allow-fail: true.",
-                            route["span"],
-                            context,
-                            details={"source_node": draft.node_id, "target": target},
-                        )
+                )
+
+    def _check_node_routes(
+        self,
+        draft: _NodeDraft,
+        drafts: Mapping[str, _NodeDraft],
+        context: CompileContext,
+        diagnostics: list[RattishDiagnostic],
+    ) -> None:
+        """Check one node's routes: targets, repeats, failure routes and predicates."""
+        allow_fail = draft.common.get("allow-fail") is True
+        seen_routes: set[str] = set()
+        route_modes: dict[str, set[str]] = {}
+        for route in draft.routes_ast:
+            target = route["target"]["canonical"]
+            if target not in drafts:
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_UNRESOLVED_NODE",
+                        "semantic",
+                        f"Route target {target!r} does not name a Node.",
+                        route["target"]["span"],
+                        context,
+                        details={"source_node": draft.node_id, "target": target},
+                        suggestions=did_you_mean(target, drafts),
+                        misspelled=(target, drafts),
                     )
-                if route["mode"] == "when":
-                    for reference in self._predicate_references(route["predicate"]):
-                        if reference["root"]["canonical"] == "secret":
-                            diagnostics.append(
-                                self._diagnostic(
-                                    "RATTISH_WRONG_REFERENCE_KIND",
-                                    "semantic",
-                                    "Secret references cannot appear in route predicates.",
-                                    reference["span"],
-                                    context,
-                                    details={"source_node": draft.node_id},
-                                )
+                )
+            signature = json.dumps(
+                self._semantic_value(route), sort_keys=True, separators=(",", ":")
+            )
+            if signature in seen_routes:
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_DUPLICATE_ROUTE",
+                        "semantic",
+                        f"Node {draft.node_id!r} repeats the same route to {target!r}.",
+                        route["span"],
+                        context,
+                        details={"source_node": draft.node_id, "target": target},
+                    )
+                )
+            seen_routes.add(signature)
+            route_modes.setdefault(target, set()).add(route["mode"])
+            if (
+                route["mode"] == "when"
+                and self._predicate_can_match_failure(route["predicate"])
+                and not allow_fail
+            ):
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_UNREACHABLE_FAILURE_ROUTE",
+                        "semantic",
+                        f"Failure route from {draft.node_id!r} requires allow-fail: true.",
+                        route["span"],
+                        context,
+                        details={"source_node": draft.node_id, "target": target},
+                    )
+                )
+            if route["mode"] == "when":
+                for reference in self._predicate_references(route["predicate"]):
+                    if reference["root"]["canonical"] == "secret":
+                        diagnostics.append(
+                            self._diagnostic(
+                                "RATTISH_WRONG_REFERENCE_KIND",
+                                "semantic",
+                                "Secret references cannot appear in route predicates.",
+                                reference["span"],
+                                context,
+                                details={"source_node": draft.node_id},
                             )
-                        else:
-                            self._validate_reference(reference, draft, drafts, context, diagnostics)
-            for target, modes in route_modes.items():
-                if {"unconditional", "otherwise"} <= modes:
-                    route = next(
-                        item
-                        for item in draft.routes_ast
-                        if item["target"]["canonical"] == target and item["mode"] == "otherwise"
-                    )
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_CONTRADICTORY_ROUTE",
-                            "semantic",
-                            f"Node {draft.node_id!r} has unconditional and otherwise "
-                            f"routes to {target!r}.",
-                            route["span"],
-                            context,
-                            details={"source_node": draft.node_id, "target": target},
                         )
-                    )
-
-        incoming: dict[str, set[str]] = {node_id: set() for node_id in drafts}
-        for source in drafts.values():
-            for route in source.routes_ast:
-                target = route["target"]["canonical"]
-                if target in incoming:
-                    incoming[target].add(source.node_id)
-
-        route_graph = {
-            node_id: {
-                route["target"]["canonical"]
-                for route in draft.routes_ast
-                if route["target"]["canonical"] in drafts
-            }
-            for node_id, draft in drafts.items()
-        }
-        self._auto_start_route_target_warnings(drafts, incoming, route_graph, context, diagnostics)
-        self._serial_loop_body_warnings(drafts, route_graph, context, diagnostics)
-        activation_contexts: dict[str, set[tuple[str, ...]]] = {
-            node_id: ({()} if not draft.needs else set()) for node_id, draft in drafts.items()
-        }
-        changed = True
-        while changed:
-            changed = False
-            for source_id, targets in route_graph.items():
-                source_contexts = activation_contexts[source_id]
-                if not source_contexts:
-                    continue
-                routed_contexts = set()
-                for activation_context in source_contexts:
-                    if (
-                        drafts[source_id].contract.node_type == "loop"
-                        and source_id not in activation_context
-                    ):
-                        routed_contexts.add((*activation_context, source_id))
                     else:
-                        routed_contexts.add(activation_context)
-                for target in targets:
-                    previous = len(activation_contexts[target])
-                    activation_contexts[target].update(routed_contexts)
-                    changed = changed or len(activation_contexts[target]) != previous
-        for node_id, contexts in activation_contexts.items():
-            drafts[node_id].activation_contexts = contexts
+                        self._validate_reference(reference, draft, drafts, context, diagnostics)
+        for target, modes in route_modes.items():
+            if {"unconditional", "otherwise"} <= modes:
+                route = next(
+                    item
+                    for item in draft.routes_ast
+                    if item["target"]["canonical"] == target and item["mode"] == "otherwise"
+                )
+                diagnostics.append(
+                    self._diagnostic(
+                        "RATTISH_CONTRADICTORY_ROUTE",
+                        "semantic",
+                        f"Node {draft.node_id!r} has unconditional and otherwise "
+                        f"routes to {target!r}.",
+                        route["span"],
+                        context,
+                        details={"source_node": draft.node_id, "target": target},
+                    )
+                )
 
+    def _activation_lineage_errors(
+        self,
+        drafts: Mapping[str, _NodeDraft],
+        context: CompileContext,
+        diagnostics: list[RattishDiagnostic],
+    ) -> None:
+        """Reject needs whose producer never runs in a lineage the consumer runs in."""
         for draft in drafts.values():
             for needed in draft.needs:
                 producer = drafts.get(needed)
@@ -2157,94 +2319,6 @@ class RattishCompiler:
                     )
                 )
 
-        predecessors: dict[str, set[str]] = {node_id: set() for node_id in drafts}
-        for source_id, targets in route_graph.items():
-            for target in targets:
-                predecessors[target].add(source_id)
-        starts = {node_id for node_id, draft in drafts.items() if not draft.needs}
-        all_nodes = set(drafts)
-        dominators = {
-            node_id: ({node_id} if node_id in starts else set(all_nodes)) for node_id in drafts
-        }
-        changed = True
-        while changed:
-            changed = False
-            for node_id in sorted(all_nodes - starts):
-                incoming_nodes = predecessors[node_id]
-                if not incoming_nodes:
-                    updated = {node_id}
-                else:
-                    common = set(all_nodes)
-                    for predecessor in incoming_nodes:
-                        common &= dominators[predecessor]
-                    updated = {node_id, *common}
-                if updated != dominators[node_id]:
-                    dominators[node_id] = updated
-                    changed = True
-        need_closure = {node_id: set(draft.needs) for node_id, draft in drafts.items()}
-        changed = True
-        while changed:
-            changed = False
-            for node_id in sorted(drafts):
-                expanded = set(need_closure[node_id])
-                for needed in list(expanded):
-                    expanded.update(need_closure.get(needed, set()))
-                if expanded != need_closure[node_id]:
-                    need_closure[node_id] = expanded
-                    changed = True
-        for node_id, draft in drafts.items():
-            draft.guaranteed_sources = (dominators[node_id] | need_closure[node_id]) - {node_id}
-        for draft in drafts.values():
-            if draft.contract.node_type != "break":
-                continue
-            loop_id = draft.configuration.get("loop")
-            if not isinstance(loop_id, str) or loop_id not in drafts:
-                continue
-            reachable = {loop_id}
-            frontier = [loop_id]
-            while frontier:
-                current = frontier.pop()
-                for target in route_graph[current] - reachable:
-                    reachable.add(target)
-                    frontier.append(target)
-            if draft.node_id not in reachable:
-                diagnostics.append(
-                    self._diagnostic(
-                        "RATTISH_UNREACHABLE_BREAK",
-                        "semantic",
-                        f"Break node {draft.node_id!r} is not reachable from loop {loop_id!r}.",
-                        draft.declaration["span"],
-                        context,
-                        details={"node": draft.node_id, "loop": loop_id},
-                    )
-                )
-        potentially_runnable = {node_id for node_id, draft in drafts.items() if not draft.needs}
-        changed = True
-        while changed:
-            changed = False
-            for node_id, draft in drafts.items():
-                if node_id in potentially_runnable:
-                    continue
-                if (
-                    set(draft.needs) <= potentially_runnable
-                    and incoming[node_id] & potentially_runnable
-                ):
-                    potentially_runnable.add(node_id)
-                    changed = True
-        for draft in drafts.values():
-            for needed in draft.needs:
-                if needed in drafts and needed not in potentially_runnable:
-                    diagnostics.append(
-                        self._diagnostic(
-                            "RATTISH_UNREACHABLE_REQUIREMENT",
-                            "semantic",
-                            f"Requirement {needed!r} cannot become runnable in this workflow.",
-                            draft.declaration["span"],
-                            context,
-                            details={"node": draft.node_id, "target": needed},
-                        )
-                    )
-
     def _lower(
         self,
         source: str,
@@ -2254,12 +2328,7 @@ class RattishCompiler:
         context: CompileContext,
         diagnostics: list[RattishDiagnostic],
     ) -> dict[str, Any]:
-        incoming: dict[str, set[str]] = {node_id: set() for node_id in drafts}
-        for draft in drafts.values():
-            for route in draft.routes_ast:
-                target = route["target"]["canonical"]
-                if target in incoming:
-                    incoming[target].add(draft.node_id)
+        incoming = _incoming_routes(drafts)
 
         dependencies = [
             {

@@ -222,7 +222,7 @@ function UsageRangePicker({ range, onChange }) {
 function TokenActivity({ activity, series, trackingStartedAt, cost }) {
   const providers = activity.providers || [];
   return <>
-    {!activity.calls ? <div className="usage-empty"><h3>No usage recorded in this period</h3><p>Usage appears here as you work with Rem, workflows, and swarms on this device.</p></div> : <>
+    {!activity.calls ? <div className="usage-empty"><h3>No usage recorded in this period</h3><p>Usage appears here as you work with Rem and workflows on this device.</p></div> : <>
       <div className="usage-total"><span>Reported tokens</span><strong>{formatUsageNumber(activity.total_tokens)}</strong><p>{formatUsageNumber(activity.reported_calls)} of {formatUsageNumber(activity.calls)} calls reported tokens. {formatUsageNumber(activity.unknown_calls)} without token data.</p></div>
       {series ? <TokenUsageChart series={series} /> : null}
       {activity.partial_calls > 0 ? <p className="usage-note">{formatUsageNumber(activity.partial_calls)} {activity.partial_calls === 1 ? "call reported only part of its" : "calls reported only part of their"} token usage.</p> : null}

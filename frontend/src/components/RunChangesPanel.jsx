@@ -73,13 +73,13 @@ export default function RunChangesPanel({ worktree, workflowId = "", theme = "li
     {decide ? <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Decide on the run's changes">
       {confirming === "land"
         ? <><span role="status">Land {current.branch} in {current.baseBranch}? Nothing is pushed.</span>
-          <button type="button" className={`${BUTTON} border-brand bg-brand text-white`} disabled={busy} onClick={() => act("land")}><GitMerge aria-hidden="true" size={13} />Land it</button>
+          <button type="button" className={`${BUTTON} border-brand-solid bg-brand-solid text-on-brand`} disabled={busy} onClick={() => act("land")}><GitMerge aria-hidden="true" size={13} />Land it</button>
           <button type="button" className={`${BUTTON} border-line`} onClick={() => setConfirming("")}>Keep as is</button></>
         : confirming === "discard"
           ? <><span role="status">Discard these changes? Raticode removes the worktree and branch {current.branch}.</span>
             <button type="button" className={`${BUTTON} border-red-600 bg-red-600 text-white`} disabled={busy} onClick={() => act("discard")}><Trash2 aria-hidden="true" size={13} />Discard them</button>
             <button type="button" className={`${BUTTON} border-line`} onClick={() => setConfirming("")}>Keep as is</button></>
-          : <><button type="button" className={`${BUTTON} border-brand bg-brand text-white`} disabled={busy || !patch || !status.canLand} title={!current.baseBranch ? "The project wasn't on a branch when the run started" : ""} onClick={() => setConfirming("land")}><GitMerge aria-hidden="true" size={13} />{current.baseBranch ? `Land in ${current.baseBranch}` : "Land"}</button>
+          : <><button type="button" className={`${BUTTON} border-brand-solid bg-brand-solid text-on-brand`} disabled={busy || !patch || !status.canLand} title={!current.baseBranch ? "The project wasn't on a branch when the run started" : ""} onClick={() => setConfirming("land")}><GitMerge aria-hidden="true" size={13} />{current.baseBranch ? `Land in ${current.baseBranch}` : "Land"}</button>
             <button type="button" className={`${BUTTON} border-line text-red-700`} disabled={busy} onClick={() => setConfirming("discard")}><Trash2 aria-hidden="true" size={13} />Discard</button></>}
     </div> : null}
     {decide && !patch && !error ? <p role="status" className="m-0 text-muted">Reading the changes…</p> : null}

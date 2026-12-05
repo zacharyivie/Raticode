@@ -8,9 +8,15 @@ import androidx.annotation.RequiresApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -30,6 +36,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,6 +54,7 @@ import dev.raticode.mobile.live.MediaKind
 import dev.raticode.mobile.live.MediaPreview
 import dev.raticode.mobile.live.RemFile
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * A picture or video Rem sent: it downloads over the paired link by itself, shows inline, and opens full
@@ -159,7 +168,7 @@ internal fun MediaImageViewer(bitmap: ImageBitmap?, label: String, loading: Bool
                 contentScale = ContentScale.Fit)
             if (loading) CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), color = Color.White, strokeWidth = 2.dp)
             note?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = Color.White, textAlign = TextAlign.Center) }
-            ViewerBar(label, onClose, actions)
+            ViewerBar(label, onClose, actions = actions)
         }
     }
 }
@@ -167,13 +176,146 @@ internal fun MediaImageViewer(bitmap: ImageBitmap?, label: String, loading: Bool
 /** Buttons on the full-screen viewers' dark bar, readable on black. */
 internal val ViewerButton @Composable get() = ButtonDefaults.textButtonColors(contentColor = Color.White)
 
+/** The viewers' top bar: Close, the file's name, [position] ("2 of 4") when stepping through pictures, and [actions]. */
 @Composable
-internal fun BoxScope.ViewerBar(label: String, onClose: () -> Unit, actions: @Composable RowScope.() -> Unit) {
+internal fun BoxScope.ViewerBar(label: String, onClose: () -> Unit, position: String = "", actions: @Composable RowScope.() -> Unit) {
     Row(Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color.Black.copy(alpha = .5f)).statusBarsPadding()
         .padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onClose) { Icon(ThreadIcons.Close, "Close", tint = Color.White) }
         Text(label, Modifier.weight(1f), color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (position.isNotEmpty()) Text(position, Modifier.padding(horizontal = 6.dp).testTag("galleryPosition").semantics { liveRegion = LiveRegionMode.Polite },
+            color = Color.White.copy(alpha = .8f), style = MaterialTheme.typography.labelMedium)
         CompositionLocalProvider(LocalContentColor provides Color.White) { actions() }
+    }
+}
+
+/**
+ * Several pictures Rem sent with one message: a grid of equal tiles with their names. Tapping one opens them all
+ * full screen at that picture, to swipe or step through.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@RequiresApi(29)
+@Composable
+internal fun RemPictureGrid(client: LiveClient, files: List<RemFile>, onSave: (String, String) -> Unit, onOpen: (String, String) -> Unit) {
+    var viewing by remember(files) { mutableStateOf<Int?>(null) }
+    FlowRow(Modifier.testTag("remPictureGrid"), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        files.forEachIndexed { index, file -> RemPictureTile(client, file) { viewing = index } }
+    }
+    viewing?.let { start ->
+        PictureGalleryViewer(files.map { it.name }, start, onClose = { viewing = null },
+            ready = { index -> client.files.firstOrNull { it.id == files[index].id }?.state == "available" },
+            poster = { index -> (client.mediaPreviews[files[index].id] as? MediaPreview.Ready)?.poster },
+            load = { index, done -> client.openImage(files[index].id, done) }) { index ->
+            TextButton(onClick = { onSave(files[index].id, files[index].name) }, colors = ViewerButton) { Text("Save") }
+            TextButton(onClick = { viewing = null; onOpen(files[index].id, files[index].name) }, colors = ViewerButton) { Text("Open") }
+        }
+    }
+}
+
+/** One picture in [RemPictureGrid]: it downloads by itself and shows cropped to the grid's tile, with its name under it. */
+@RequiresApi(29)
+@Composable
+private fun RemPictureTile(client: LiveClient, file: RemFile, onView: () -> Unit) {
+    val local = client.files.firstOrNull { it.id == file.id }
+    val state = local?.state
+    val preview = client.mediaPreviews[file.id]
+    LaunchedEffect(file.id, state, client.connected) { if (state == "offered" && client.connected) client.autoDownload(file.id) }
+    LaunchedEffect(file.id, state, preview == null) { if (state == "available" && preview == null) client.requestMediaPreview(file.id) }
+    val poster = remember(preview) { (preview as? MediaPreview.Ready)?.poster?.asImageBitmap() }
+    val percent = if (local != null && local.size > 0) (local.bytes * 100 / local.size).toInt() else 0
+    val note = tileNote(MediaKind.IMAGE, state, percent, client.connected, preview)
+    Column(Modifier.width(PictureTileWidth).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
+        .then(if (poster != null) Modifier.clickable(onClickLabel = "View full size", role = Role.Button, onClick = onView) else Modifier)
+        .semantics { contentDescription = if (poster != null) "Picture: ${file.name}" else "${file.name}, $note" }.testTag("remPictureTile")) {
+        Box(Modifier.fillMaxWidth().height(96.dp), contentAlignment = Alignment.Center) {
+            when {
+                poster != null -> Image(poster, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                preview == MediaPreview.Failed -> Icon(ThreadIcons.Image, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                else -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+        }
+        Text(file.name, Modifier.padding(horizontal = 8.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** Files Rem sent that are no longer available, in one quiet line after the message's other files. */
+@Composable
+internal fun GoneFilesLine(names: List<String>) {
+    // Faint in whatever it sits on, such as your own message's bubble.
+    val muted = LocalContentColor.current.copy(alpha = .7f)
+    Text("No longer available: ${names.joinToString(", ")}", Modifier.semantics { contentDescription = "No longer available: ${names.joinToString(", ")}" }
+        .testTag("remGoneFiles"), style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+}
+
+/**
+ * Pictures full screen, one page each: swipe or tap the arrows to step through them, wrapping at the ends, with
+ * "2 of 4" in the bar. Pinch or double-tap zooms; while zoomed, a drag moves the picture instead of turning the page.
+ * [ready] says whether a picture is on this phone yet, [poster] its preview until the full picture is read.
+ */
+@Composable
+internal fun PictureGalleryViewer(names: List<String>, start: Int, onClose: () -> Unit, ready: (Int) -> Boolean, poster: (Int) -> android.graphics.Bitmap?,
+                                  load: (Int, (android.graphics.Bitmap?) -> Unit) -> Unit, actions: @Composable RowScope.(Int) -> Unit = {}) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val pager = rememberPagerState(initialPage = start.coerceIn(0, (names.size - 1).coerceAtLeast(0))) { names.size }
+        val scope = rememberCoroutineScope()
+        Box(Modifier.fillMaxSize().background(Color.Black).testTag("mediaViewer")) {
+            HorizontalPager(pager, Modifier.fillMaxSize().testTag("pictureGallery"), beyondViewportPageCount = 1, key = { it }) { page ->
+                GalleryPicture(names[page], ready(page), poster(page)) { done -> load(page, done) }
+            }
+            val index = pager.currentPage
+            ViewerBar(names[index], onClose, ChatMedia.position(index, names.size)) { actions(index) }
+            if (names.size > 1) {
+                // Next from the last picture jumps to the first rather than sliding past all the others.
+                val go = { delta: Int ->
+                    val target = ChatMedia.step(index, names.size, delta)
+                    scope.launch { if (kotlin.math.abs(target - index) == 1) pager.animateScrollToPage(target) else pager.scrollToPage(target) }
+                }
+                StepButton(ThreadIcons.PageBack, "Previous picture", Modifier.align(Alignment.CenterStart)) { go(-1) }
+                StepButton(ThreadIcons.PageForward, "Next picture", Modifier.align(Alignment.CenterEnd)) { go(1) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, modifier: Modifier, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = modifier.padding(horizontal = 6.dp).size(44.dp).background(Color.Black.copy(alpha = .55f), CircleShape)
+        .testTag(if (label.startsWith("Next")) "galleryNext" else "galleryPrevious")) {
+        Icon(icon, label, Modifier.size(22.dp), tint = Color.White)
+    }
+}
+
+/** One page of [PictureGalleryViewer]: the picture read in full, its preview until then, zoomable on its own. */
+@Composable
+private fun GalleryPicture(label: String, ready: Boolean, poster: android.graphics.Bitmap?, load: ((android.graphics.Bitmap?) -> Unit) -> Unit) {
+    var full by remember { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(ready) { if (ready && full == null) load { bitmap -> if (bitmap == null) failed = true else full = bitmap.asImageBitmap() } }
+    val shown = full ?: remember(poster) { poster?.asImageBitmap() }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        if (shown != null) Image(shown, label, Modifier.fillMaxSize()
+            // Two fingers zoom; one finger moves a zoomed picture. At normal size a one-finger drag is left to the pager.
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.size > 1 || scale > 1f) {
+                            scale = (scale * event.calculateZoom()).coerceIn(1f, 5f)
+                            offset = if (scale == 1f) Offset.Zero else offset + event.calculatePan()
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f }) }
+            .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
+            contentScale = ContentScale.Fit)
+        if (full == null && !failed) CircularProgressIndicator(Modifier.size(28.dp), color = Color.White, strokeWidth = 2.dp)
+        if (failed && shown == null) Text("This picture couldn't be read on this phone.", Modifier.padding(24.dp), color = Color.White, textAlign = TextAlign.Center)
     }
 }
 

@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import dev.raticode.mobile.R
 import dev.raticode.mobile.applock.AppLockRuntime
 import dev.raticode.mobile.childlock.ChildLockRuntime
@@ -143,7 +144,7 @@ object AppUpdates {
         try {
             if (!online(app)) throw UpdateFailure("You're offline, so Raticode couldn't check for updates. It tries again when you're back online.")
             val installed = installedVersion(app) ?: throw UpdateFailure("Raticode couldn't read its own version.")
-            val found = withContext(Dispatchers.IO) { latestRelease(app, installed) }
+            val found = withContext(Dispatchers.IO) { feed(app).latestRelease(installed) }
             available = found
             checkError = null
             checkedAt = System.currentTimeMillis()
@@ -176,49 +177,27 @@ object AppUpdates {
         checkedAt = prefs.getLong("checked_at", 0)
     }
 
-    private fun latestRelease(app: Context, installed: Version): AppUpdateRules.Release? {
-        val tags = cachedGet(app, AppUpdateRules.TAGS_URL, "tags") ?: return null
-        for (version in AppUpdateRules.newerTags(tags, installed).take(AppUpdateRules.MAX_RELEASE_LOOKUPS)) {
-            // A tag whose release is still a draft answers 404: it isn't out yet.
-            val json = cachedGet(app, AppUpdateRules.releaseUrl(version), "release_json:$version") ?: continue
-            AppUpdateRules.release(json, version)?.let { return it }
-        }
-        return null
-    }
-
-    /**
-     * GET with GitHub's ETag: an unchanged answer comes back as 304 with no body. Without an account GitHub still
-     * counts it against the 60 requests an hour per address, so the backoff and retryAt handle a rate limit.
-     * Returns null for 404.
-     */
-    private fun cachedGet(app: Context, url: String, key: String): String? {
-        val prefs = prefs(app)
+    /** GitHub's answers through [open], cached with their ETags in this app's update preferences. */
+    private fun feed(app: Context) = ReleaseFeed({ url, headers ->
         val connection = open(url, app)
         try {
-            prefs.getString("etag:$key", null)?.takeIf { prefs.contains(key) }?.let { connection.setRequestProperty("If-None-Match", it) }
-            connection.setRequestProperty("Accept", "application/vnd.github+json")
-            connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
             val status = connection.responseCode
-            return when (status) {
-                304 -> prefs.getString(key, null)
-                200 -> {
-                    val body = connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-                    prefs.edit().putString(key, body).putString("etag:$key", connection.getHeaderField("ETag")).apply()
-                    body
-                }
-                404 -> null
-                else -> {
-                    val now = System.currentTimeMillis()
-                    val retryAt = AppUpdateRules.retryAt(status, connection.getHeaderField("X-RateLimit-Remaining"),
-                        connection.getHeaderField("X-RateLimit-Reset"), connection.getHeaderField("Retry-After"), now)
-                    throw UpdateFailure(AppUpdateRules.httpProblem(status, retryAt, now), retryAt)
-                }
-            }
-        } catch (error: java.io.IOException) {
-            throw UpdateFailure("Couldn't reach GitHub to check for updates. Check your internet connection.")
-        } finally {
+            val body = if (status in 200..299) connection.inputStream else (connection.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0)))
+            val answer = feedHeaders.mapNotNull { name -> connection.getHeaderField(name)?.let { name to it } }.toMap()
+            ReleaseFeed.Response(status, answer, body, connection.url.toString(), connection::disconnect)
+        } catch (error: Throwable) {
             connection.disconnect()
+            throw error
         }
+    }, PrefsStore(prefs(app)))
+
+    /** The headers [ReleaseFeed] reads from GitHub's answers. */
+    private val feedHeaders = listOf("ETag", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After")
+
+    private class PrefsStore(private val prefs: android.content.SharedPreferences) : ReleaseFeed.Store {
+        override fun get(key: String): String? = prefs.getString(key, null)
+        override fun put(values: Map<String, String?>) = prefs.edit { values.forEach { (key, value) -> putString(key, value) } }
     }
 
     private fun open(url: String, app: Context, from: Long = 0): HttpsURLConnection {
@@ -294,7 +273,7 @@ object AppUpdates {
     }
 
     private fun download(app: Context, release: AppUpdateRules.Release): Pair<File, AppUpdateRules.ApkPromise> {
-        val promise = AppUpdateRules.apkPromise(smallGet(app, release.checksUrl), release)
+        val promise = AppUpdateRules.apkPromise(feed(app).releaseChecks(release.checksUrl), release)
         val installed = installedCertificates(app)
         // Checked before 175 MB is spent: a development build or another key can't be updated by this APK.
         if (!AppUpdateRules.sameKey(installed, promise))
@@ -319,30 +298,6 @@ object AppUpdates {
         val problem = AppUpdateRules.apkProblem(archiveFacts(app, apk), app.packageName, installedCode(app), installed, promise)
         if (problem != null) { apk.delete(); throw UpdateFailure(problem) }
         return apk to promise
-    }
-
-    private fun smallGet(app: Context, url: String): String {
-        val connection = open(url, app)
-        try {
-            val status = connection.responseCode
-            if (status != 200) throw UpdateFailure("GitHub returned HTTP $status for the release checks. Try again later.")
-            if (!connection.url.toString().startsWith("https://")) throw UpdateFailure("GitHub sent the release checks somewhere other than HTTPS.")
-            return connection.inputStream.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buffer = ByteArray(8 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    out.write(buffer, 0, read)
-                    if (out.size() > 256 * 1024) throw UpdateFailure("The release checks are larger than expected, so Raticode stopped.")
-                }
-                out.toString(Charsets.UTF_8.name())
-            }
-        } catch (error: java.io.IOException) {
-            throw UpdateFailure("Couldn't reach GitHub to download the update. Check your internet connection.")
-        } finally {
-            connection.disconnect()
-        }
     }
 
     /** Streams the verified file into an installer session, hashing it again on the way so what Android gets is what was checked. */

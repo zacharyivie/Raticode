@@ -1,0 +1,35 @@
+{
+  "comment": "Workflow shortcut bindings with the backend's verdict. tests/unit/test_workflow_shortcuts.py runs them through clean_binding and binding_identity; frontend/src/lib/workflowShortcuts.test.mjs through bindingProblem and the key comparison shortcutClash uses. A binding is ok with its stored form, or refused with a reason: empty, sequence, unknown_modifier, key or needs_modifier. A pair says whether two bindings are the same key on linux and on darwin.",
+  "bindings": [
+    { "binding": "Ctrl+Alt+KeyR", "ok": "Ctrl+Alt+KeyR" },
+    { "binding": "Alt+Ctrl+KeyR", "ok": "Ctrl+Alt+KeyR" },
+    { "binding": "Mod+Shift+Digit5", "ok": "Mod+Shift+Digit5" },
+    { "binding": "Meta+Shift+Backspace", "ok": "Shift+Meta+Backspace" },
+    { "binding": "Ctrl+Numpad5", "ok": "Ctrl+Numpad5" },
+    { "binding": "Ctrl+Space", "ok": "Ctrl+Space" },
+    { "binding": "F5", "ok": "F5" },
+    { "binding": "Shift+F12", "ok": "Shift+F12" },
+    { "binding": "", "refused": "empty" },
+    { "binding": "   ", "refused": "empty" },
+    { "binding": "+", "refused": "empty" },
+    { "binding": "Ctrl+K Ctrl+S", "refused": "sequence" },
+    { "binding": "Hyper+KeyA", "refused": "unknown_modifier" },
+    { "binding": "Super+Digit1", "refused": "unknown_modifier" },
+    { "binding": "Command+KeyA", "refused": "unknown_modifier" },
+    { "binding": "Control+KeyA", "refused": "unknown_modifier" },
+    { "binding": "Ctrl+F25", "refused": "key" },
+    { "binding": "Ctrl+NumpadAdd", "refused": "key" },
+    { "binding": "Ctrl+MediaPlay", "refused": "key" },
+    { "binding": "KeyA", "refused": "needs_modifier" },
+    { "binding": "Shift+KeyA", "refused": "needs_modifier" },
+    { "binding": "Shift+Shift+Digit1", "refused": "needs_modifier" }
+  ],
+  "pairs": [
+    { "left": "Ctrl+Backspace", "right": "Ctrl+Delete", "linux": false, "darwin": false },
+    { "left": "Mod+KeyK", "right": "Ctrl+KeyK", "linux": true, "darwin": false },
+    { "left": "Mod+KeyK", "right": "Meta+KeyK", "linux": false, "darwin": true },
+    { "left": "Mod+Alt+KeyR", "right": "Alt+Ctrl+KeyR", "linux": true, "darwin": false },
+    { "left": "Shift+Ctrl+KeyA", "right": "Ctrl+Shift+KeyA", "linux": true, "darwin": true },
+    { "left": "Ctrl+KeyA", "right": "Ctrl+Shift+KeyA", "linux": false, "darwin": false }
+  ]
+}

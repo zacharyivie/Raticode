@@ -413,8 +413,18 @@ async def test_worker_sessions_keep_claude_codes_own_cache_lifetime(
         ("```\nRoughly yes.\n```", "Roughly yes."),
         # Cut-off JSON shows its reply so far, never the raw object.
         ('{"reply": "Roughly yes, 14 against', "Roughly yes, 14 against"),
-        ('Here it is: {"reply": "Roughly yes.", "tasks": [', "Roughly yes."),
+        ('{"reply": "Half', "Half"),
+        ('```json\n{ "reply": "Half', "Half"),
+        ('[{"reply": "Half', "Half"),
         ('{"tasks": [{"title": "Fix', ""),
+        ("{}", ""),
+        # Prose that opens with a bracket or brace is the answer, not cut-off JSON.
+        ("[Report](reports/split.html) shows 14 runs against 11.",) * 2,
+        ("[1] Self-work finished 14 runs for one project and 11 for the other.",) * 2,
+        ("{name} in the template is filled in from the task title.",) * 2,
+        # Prose that quotes the reply key isn't cut down to the quoted value.
+        ('The model sent "reply": "hi" and nothing else.',) * 2,
+        ('Here it is: {"reply": "Roughly yes.", "tasks": [',) * 2,
         ("   ", ""),
         ("", ""),
     ],

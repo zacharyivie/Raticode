@@ -10,17 +10,6 @@
       "consumer": "rem",
       "kind": "rem",
       "name": "Rem",
-      "strategy": "balanced",
-      "saved": true,
-      "computers": [],
-      "shared": [],
-      "missing_computers": [],
-      "notice": ""
-    },
-    {
-      "consumer": "org:00000000-0000-4000-8000-0000000000a1",
-      "kind": "organization",
-      "name": "Acme",
       "strategy": "manual",
       "saved": true,
       "computers": [
@@ -33,18 +22,7 @@
       "missing_computers": [
         "00000000-0000-4000-8000-000000000006"
       ],
-      "notice": "Organization workers start only on this computer for now, so with only Laptop picked, its tickets wait unless they run through a fleet execution target there."
-    },
-    {
-      "consumer": "org:00000000-0000-4000-8000-0000000000a2",
-      "kind": "organization",
-      "name": "Beta",
-      "strategy": "overflow",
-      "saved": false,
-      "computers": [],
-      "shared": [],
-      "missing_computers": [],
-      "notice": ""
+      "notice": "Rem's tasks start only on this computer for now, so with only Laptop picked, they wait until you pick Run there."
     }
   ],
   "order": [

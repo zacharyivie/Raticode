@@ -8,13 +8,25 @@ const { createBrowserStore, historyKey } = require("../browser-store.cjs");
 
 const DAY = 24 * 60 * 60 * 1000;
 
-function storeAt(time = { value: 10 * DAY }) {
+// Opens stores in a new temp folder. When the test ends, every store it opened writes
+// its pending saves first, so a late save can't recreate the folder after it is removed.
+function storeAt(t, time = { value: 10 * DAY }) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "browser-store-"));
-  return { directory, time, store: createBrowserStore(directory, { now: () => time.value, writeDelayMs: 5 }) };
+  const stores = [];
+  const open = (options) => {
+    const store = createBrowserStore(directory, options);
+    stores.push(store);
+    return store;
+  };
+  t.after(() => {
+    for (const store of stores) store.flush();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  return { directory, time, open, store: open({ now: () => time.value, writeDelayMs: 5 }) };
 }
 
-test("history keeps one row per page and ranks suggestions by use", () => {
-  const { store, time } = storeAt();
+test("history keeps one row per page and ranks suggestions by use", (t) => {
+  const { store, time } = storeAt(t);
   store.recordVisit({ url: "https://github.com/raticode#readme", title: "Raticode" });
   store.recordVisit({ url: "https://github.com/raticode", title: "Raticode repo", typed: true });
   store.recordVisit({ url: "https://gitlab.com/", title: "GitLab" });
@@ -42,8 +54,8 @@ test("history keeps one row per page and ranks suggestions by use", () => {
   assert.equal(store.searchHistory("").length, 0);
 });
 
-test("bookmarks are unique web pages and appear in suggestions", () => {
-  const { store } = storeAt();
+test("bookmarks are unique web pages and appear in suggestions", (t) => {
+  const { store } = storeAt(t);
   assert.throws(() => store.addBookmark({ url: "file:///tmp/x.html" }), /web pages/);
   const first = store.addBookmark({ url: "https://docs.example.com/guide#intro", title: "Guide" });
   assert.equal(store.addBookmark({ url: "https://docs.example.com/guide" }).id, first.id);
@@ -56,8 +68,8 @@ test("bookmarks are unique web pages and appear in suggestions", () => {
   assert.equal(store.listBookmarks().length, 0);
 });
 
-test("site settings drop empty values", () => {
-  const { store } = storeAt();
+test("site settings drop empty values", (t) => {
+  const { store } = storeAt(t);
   store.setPermission("https://meet.example.com", "camera", "allow");
   store.updateSite("https://meet.example.com", { zoom: 1.25 });
   assert.deepEqual(store.site("https://meet.example.com").permissions, { camera: "allow" });
@@ -70,21 +82,21 @@ test("site settings drop empty values", () => {
   assert.equal(store.listSites().length, 0);
 });
 
-test("files are written privately and reload, with stale downloads interrupted", async () => {
-  const { store, directory } = storeAt();
+test("files are written privately and reload, with stale downloads interrupted", async (t) => {
+  const { store, directory, open } = storeAt(t);
   store.recordVisit({ url: "https://example.com/", title: "Example" });
   store.upsertDownload({ id: "d1", state: "progressing", filename: "a.zip" });
   store.upsertDownload({ id: "d2", state: "completed", filename: "b.zip" });
   store.flush();
   if (process.platform !== "win32") assert.equal(fs.statSync(path.join(directory, "history.json")).mode & 0o777, 0o600);
-  const reloaded = createBrowserStore(directory);
+  const reloaded = open();
   assert.equal(reloaded.searchHistory("example").length, 1);
   assert.deepEqual(reloaded.listDownloads().map((item) => [item.id, item.state]), [["d2", "completed"], ["d1", "interrupted"]]);
   reloaded.clearDownloads();
   assert.equal(reloaded.listDownloads().length, 0);
   // Corrupt files start empty instead of breaking the browser.
   fs.writeFileSync(path.join(directory, "bookmarks.json"), "{nope");
-  assert.deepEqual(createBrowserStore(directory).listBookmarks(), []);
+  assert.deepEqual(open().listBookmarks(), []);
 });
 
 test("history keys strip fragments and reject other schemes", () => {
@@ -110,17 +122,17 @@ test("damaged browser data is kept aside, reported, and not overwritten by the n
   assert.ok(!warnings.some((message) => /history\.json/.test(message)));
 });
 
-test("local files allowed to load remote content are remembered by full path", () => {
-  const { store, directory } = storeAt();
+test("local files allowed to load remote content are remembered by full path", (t) => {
+  const { store, directory, open } = storeAt(t);
   const file = path.join(directory, "project", "report.html");
   assert.equal(store.previewRemoteAllowed(file), false);
   assert.equal(store.setPreviewRemote(file, true), true);
   assert.equal(store.setPreviewRemote("report.html", true), false, "a relative path is refused");
   store.flush();
-  const reloaded = createBrowserStore(directory);
+  const reloaded = open();
   assert.equal(reloaded.previewRemoteAllowed(file), true);
   assert.equal(reloaded.previewRemoteAllowed(path.join(directory, "project", "other.html")), false);
   assert.equal(reloaded.setPreviewRemote(file, false), false);
   reloaded.flush();
-  assert.equal(createBrowserStore(directory).previewRemoteAllowed(file), false);
+  assert.equal(open().previewRemoteAllowed(file), false);
 });

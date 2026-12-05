@@ -29,6 +29,9 @@ async function run() {
   await import('../main.js');
   const window = await created;
   await new Promise(resolve => window.webContents.once('did-finish-load', resolve));
+  // The window can shrink to half of a 1280×960 screen for side-by-side snapping.
+  const [minWidth, minHeight] = window.getMinimumSize();
+  assert.ok(minWidth > 0 && minWidth <= 640 && minHeight > 0 && minHeight <= 480, `the main window's minimum size is ${minWidth}×${minHeight}, not 640×480 or less`);
   const contentsId = window.webContents.id;
   let quitting = false;
   app.on('before-quit', () => { quitting = true; });

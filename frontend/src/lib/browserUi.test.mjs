@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   addressWithCompletion,
   downloadStatus,
-  formatBytes,
   formatZoom,
   historyMenuEntries,
   pendingRemApprovals,
@@ -12,17 +11,13 @@ import {
 } from "./browserUi.js";
 import { browserChromeShortcutAction } from "./browserShortcuts.js";
 
-test("sizes and zoom levels read naturally", () => {
-  assert.equal(formatBytes(512), "512 B");
-  assert.equal(formatBytes(1536), "1.5 KB");
-  assert.equal(formatBytes(25 * 1024 * 1024), "25 MB");
-  assert.equal(formatBytes(-1), "");
+test("zoom levels read naturally", () => {
   assert.equal(formatZoom(1.25), "125%");
   assert.equal(formatZoom(undefined), "100%");
 });
 
 test("download status explains each state", () => {
-  assert.deepEqual(downloadStatus({ state: "progressing", receivedBytes: 512, totalBytes: 1024 }), { percent: 50, label: "512 B of 1.0 KB" });
+  assert.deepEqual(downloadStatus({ state: "progressing", receivedBytes: 512, totalBytes: 1024 }), { percent: 50, label: "512 bytes of 1 KB" });
   assert.match(downloadStatus({ state: "progressing", paused: true, receivedBytes: 1 }).label, /^Paused/);
   assert.match(downloadStatus({ state: "quarantined" }).label, /harm your computer/);
   assert.equal(downloadStatus({ state: "interrupted" }).label, "Failed — interrupted");

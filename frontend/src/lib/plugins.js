@@ -11,11 +11,9 @@ export const SIDEBAR_PLUGINS = Object.freeze([
   { id: "browser", label: "Browser", description: "Web tabs from Raticode (chromium), Raticode (gecko), Firefox, Chrome, and Edge in one tab bar.", pane: false },
   { id: "search", label: "Search", description: "Find and replace text across the project." },
   { id: "source-control", label: "Source control", description: "Changes, branches, worktrees, and history." },
-  { id: "kanban", label: "Kanban", description: "Tickets from Rem and every organization in one board." },
+  { id: "kanban", label: "Kanban", description: "Rem's tickets in one board." },
   // `badge` marks a plugin as experimental wherever it is shown, not only in Feature Preview.
   { id: "posts", label: "Posts", description: "Review, approve and schedule social posts that Rem, tasks and workflows propose. Untested, and it may change.", experimental: true, pane: false, badge: "Experimental" },
-  { id: "swarms", label: "Swarms", description: "Agent teams working in the current project.", experimental: true },
-  { id: "organizations", label: "Organizations", description: "Rem workers, teams, and their work queues.", experimental: true },
   { id: "second-brain", label: "Second Brain", description: "Notes, reports, and knowledge collections.", experimental: true },
 ].map(Object.freeze));
 
@@ -140,7 +138,7 @@ export const EDITOR_CONTENT = "editor";
 export const BROWSER_CONTENT = "browser";
 // Every workflow's runs in one list. It belongs to no plugin, so it is always available.
 export const WORKFLOW_RUNS_CONTENT = "workflow-runs";
-const WORKSPACE_PLUGIN_IDS = ["rem", "second-brain", "swarms", "organizations", "kanban", "posts", BROWSER_CONTENT];
+const WORKSPACE_PLUGIN_IDS = ["rem", "second-brain", "kanban", "posts", BROWSER_CONTENT];
 // Plugins whose home fills the main area. Clicking one in the activity rail
 // opens it, and clicking File explorer shows the editor's tabs; every other
 // plugin changes only the sidebar.

@@ -5,12 +5,31 @@ const { Readable } = require("node:stream");
 
 const MEDIA_TYPES = {
   ".avif": "image/avif", ".bmp": "image/bmp", ".gif": "image/gif", ".ico": "image/x-icon",
-  ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+  ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp",
   ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
   ".ogv": "video/ogg", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
   ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".wav": "audio/wav",
   ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".aif": "audio/aiff", ".aiff": "audio/aiff",
 };
+
+// Pictures and videos people send that Chromium can't decode. A chat shows them as their
+// file type with Open in its app, so asking to preview one is an answer, not an error.
+const UNDRAWABLE_MEDIA = new Set([".heic", ".heif", ".tif", ".tiff", ".3gp"]);
+
+// An SVG is drawn in an <img>, which never runs its scripts. This header keeps it inert
+// however else the URL is loaded: no scripts, no requests, a sandboxed document.
+const SVG_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+function isUndrawableMedia(targetPath) {
+  return UNDRAWABLE_MEDIA.has(path.extname(String(targetPath || "")).toLowerCase());
+}
+
+// Whether the window can show the file as a picture, video or sound. Anything else, such
+// as a .tap test log another tool calls image/vnd.tencent.tap, keeps its file-type tile.
+function hasMediaPreview(targetPath) {
+  const extension = path.extname(String(targetPath || "")).toLowerCase();
+  return Object.hasOwn(MEDIA_TYPES, extension) && !UNDRAWABLE_MEDIA.has(extension);
+}
 
 function byteRange(value, size) {
   if (!value) return null;
@@ -51,6 +70,7 @@ function createMediaPreviews() {
         const stat = await handle.stat();
         if (!stat.isFile() || stat.dev !== preview.dev || stat.ino !== preview.ino) throw new Error("Media file changed.");
         const headers = { "Content-Type": preview.mimeType, "Accept-Ranges": "bytes", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+        if (preview.mimeType === "image/svg+xml") headers["Content-Security-Policy"] = SVG_POLICY;
         let range;
         try { range = byteRange(request.headers.get("range"), stat.size); }
         catch {
@@ -75,4 +95,4 @@ function createMediaPreviews() {
   };
 }
 
-module.exports = { byteRange, createMediaPreviews, MEDIA_TYPES };
+module.exports = { byteRange, createMediaPreviews, hasMediaPreview, isUndrawableMedia, MEDIA_TYPES };

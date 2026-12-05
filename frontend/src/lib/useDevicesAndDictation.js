@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { controlledEngine, webBrowserEngine } from "./browserEngines.js";
-import { deletePhoneThread } from "./chatThreads.js";
+import { archiveThreadFromStorage, deletePhoneThread } from "./chatThreads.js";
 import { applyPhoneSettings } from "./deviceMessages.js";
 import { pluginEnabled } from "./plugins.js";
 import { mergeRecentProjects } from "./projects.js";
@@ -17,7 +17,7 @@ export function useDevicesAndDictation({ settings, setSettings, recentProjectRoo
     let stop = null;
     let closed = false;
     import("../lib/deviceWorkspaceSync.js").then(({ startDeviceWorkspaceSync }) => {
-      if (!closed) stop = startDeviceWorkspaceSync({ getContext: () => deviceSyncContext.current, deleteThread: deletePhoneThread });
+      if (!closed) stop = startDeviceWorkspaceSync({ getContext: () => deviceSyncContext.current, deleteThread: deletePhoneThread, archiveThread: archiveThreadFromStorage });
     });
     return () => { closed = true; stop?.(); };
   }, []);

@@ -27,7 +27,7 @@ import { usePopupMenu } from "./PopupMenu.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
 
 const BUTTON = "rounded-md border border-line bg-white px-2.5 py-1 text-xs font-medium text-ink hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand disabled:opacity-40";
-const PRIMARY = "rounded-md bg-brand px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand";
+const PRIMARY = "rounded-md bg-brand-solid px-2.5 py-1 text-xs font-semibold text-on-brand hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand";
 
 // ---------------------------------------------------------------------------
 // Menus

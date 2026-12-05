@@ -6,7 +6,8 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast, overload
@@ -89,12 +90,6 @@ from gofer.rattish.workspaces import (
     list_registered_workflows,
     update_registered_workflow_name,
 )
-from gofer.subscriptions.acp_providers import AcpSubscription
-from gofer.subscriptions.antigravity import AntigravitySubscription
-from gofer.subscriptions.claude_code import ClaudeCodeSubscription
-from gofer.subscriptions.cli_providers import CliSubscription
-from gofer.subscriptions.codex import CodexSubscription
-from gofer.subscriptions.direct_api import AnthropicApiSubscription, OpenAiApiSubscription
 from gofer.ui.chat import delete_workflow_chat_prompt, workflow_chat_prompt_path
 from gofer.ui.workflow_runs import run_error_message, workflow_run_summaries
 from gofer.utils.atomic_output import atomic_binary_output
@@ -148,17 +143,47 @@ class WorkflowBundleError(ValueError):
     pass
 
 
-_subscriptions = {
-    "claude_code": ClaudeCodeSubscription(),
-    "codex": CodexSubscription(),
-    **{provider: CliSubscription(provider) for provider in ("cursor", "copilot", "opencode")},
-    "antigravity": AntigravitySubscription(),
-    "grok": AcpSubscription("grok"),
-    "openai_api": OpenAiApiSubscription(),
-    "anthropic_api": AnthropicApiSubscription(),
-}
 _active_run_lock = threading.Lock()
 _active_rattish_runs: dict[tuple[str, str, str], threading.Event] = {}
+# What a run, resume, rerun or run from a node raises for a run that can't start or
+# finish; a foreground start reports each as a WorkflowRunError.
+_RATTISH_RUN_ERRORS: tuple[type[Exception], ...] = (
+    RattishResumeRefused,
+    RattishArtifactError,
+    RattishError,
+    RattishRunArtifactError,
+    OSError,
+)
+
+
+def _register_run(
+    key: tuple[str, str, str], cancel_event: threading.Event, cap: int | None = None
+) -> None:
+    """Add a run so Stop and shutdown can reach it; refuse it at ``cap`` active runs.
+
+    This and ``_release_run`` are the only writers of ``_active_rattish_runs``.
+    """
+    with _active_run_lock:
+        if cap is not None and len(_active_rattish_runs) >= cap:
+            raise WorkflowRunError("Too many active workflow runs. Wait for a run to finish.")
+        _active_rattish_runs[key] = cancel_event
+
+
+def _release_run(key: tuple[str, str, str]) -> None:
+    with _active_run_lock:
+        _active_rattish_runs.pop(key, None)
+
+
+@contextmanager
+def _active_run(key: tuple[str, str, str], cancel_event: threading.Event) -> Iterator[None]:
+    """Keep a foreground run in ``_active_rattish_runs`` while it runs."""
+    _register_run(key, cancel_event)
+    try:
+        yield
+    finally:
+        _release_run(key)
+
+
 CHAT_THREAD_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 INDEX_VERSION = 1
 
@@ -855,24 +880,20 @@ async def run_workflow_payload(
     run_id = new_run_id()
     cancel_event = threading.Event()
     active_key = (*_run_key(base, workflow_id), run_id)
-    with _active_run_lock:
-        _active_rattish_runs[active_key] = cancel_event
     try:
-        rattish_result = await run_rattish_file(
-            registered.entrypoint,
-            workflow_inputs=supplied_inputs,
-            trigger_events=([trigger_context] if trigger_context else None),
-            data_dir=base,
-            run_id=run_id,
-            cancel_event=cancel_event,
-            expected_revision=expected_revision,
-            started_by=started_by,
-        )
-    except (RattishArtifactError, RattishError, RattishRunArtifactError, OSError) as exc:
+        with _active_run(active_key, cancel_event):
+            rattish_result = await run_rattish_file(
+                registered.entrypoint,
+                workflow_inputs=supplied_inputs,
+                trigger_events=([trigger_context] if trigger_context else None),
+                data_dir=base,
+                run_id=run_id,
+                cancel_event=cancel_event,
+                expected_revision=expected_revision,
+                started_by=started_by,
+            )
+    except _RATTISH_RUN_ERRORS as exc:
         raise WorkflowRunError(str(exc)) from exc
-    finally:
-        with _active_run_lock:
-            _active_rattish_runs.pop(active_key, None)
     return _rattish_run_payload(rattish_result, include_log_text=False)
 
 
@@ -916,31 +937,21 @@ async def _run_rattish_from_node(
     run_id = new_run_id()
     cancel_event = threading.Event()
     active_key = (*_run_key(base, workflow_id), run_id)
-    with _active_run_lock:
-        _active_rattish_runs[active_key] = cancel_event
     try:
-        result = await run_rattish_file(
-            source,
-            data_dir=base,
-            run_id=run_id,
-            cancel_event=cancel_event,
-            expected_revision=expected_revision,
-            started_by=started_by,
-            from_node=from_node,
-            reuse_run_id=reuse_run_id,
-            resume_inputs=password_inputs or None,
-        )
-    except (
-        RattishResumeRefused,
-        RattishArtifactError,
-        RattishError,
-        RattishRunArtifactError,
-        OSError,
-    ) as exc:
+        with _active_run(active_key, cancel_event):
+            result = await run_rattish_file(
+                source,
+                data_dir=base,
+                run_id=run_id,
+                cancel_event=cancel_event,
+                expected_revision=expected_revision,
+                started_by=started_by,
+                from_node=from_node,
+                reuse_run_id=reuse_run_id,
+                resume_inputs=password_inputs or None,
+            )
+    except _RATTISH_RUN_ERRORS as exc:
         raise WorkflowRunError(str(exc)) from exc
-    finally:
-        with _active_run_lock:
-            _active_rattish_runs.pop(active_key, None)
     return _rattish_run_payload(result, include_log_text=False)
 
 
@@ -994,30 +1005,20 @@ async def resume_workflow_payload(
     cancel_event = threading.Event()
     resumed_id = new_run_id()
     active_key = (*_run_key(base, workflow_id), resumed_id)
-    with _active_run_lock:
-        _active_rattish_runs[active_key] = cancel_event
     try:
-        result = await resume_rattish_run(
-            registered.entrypoint,
-            document,
-            data_dir=base,
-            run_id=resumed_id,
-            cancel_event=cancel_event,
-            expected_revision=expected_revision,
-            started_by=started_by,
-            resume_inputs=inputs or None,
-        )
-    except (
-        RattishResumeRefused,
-        RattishArtifactError,
-        RattishError,
-        RattishRunArtifactError,
-        OSError,
-    ) as exc:
+        with _active_run(active_key, cancel_event):
+            result = await resume_rattish_run(
+                registered.entrypoint,
+                document,
+                data_dir=base,
+                run_id=resumed_id,
+                cancel_event=cancel_event,
+                expected_revision=expected_revision,
+                started_by=started_by,
+                resume_inputs=inputs or None,
+            )
+    except _RATTISH_RUN_ERRORS as exc:
         raise WorkflowRunError(str(exc)) from exc
-    finally:
-        with _active_run_lock:
-            _active_rattish_runs.pop(active_key, None)
     return _rattish_run_payload(result, include_log_text=False)
 
 
@@ -1188,29 +1189,19 @@ async def rerun_workflow_payload(
     new_id = new_run_id()
     cancel_event = threading.Event()
     active_key = (*_run_key(base, workflow_id), new_id)
-    with _active_run_lock:
-        _active_rattish_runs[active_key] = cancel_event
     try:
-        result = await rerun_rattish_run(
-            registered.entrypoint,
-            document,
-            data_dir=base,
-            inputs=inputs,
-            run_id=new_id,
-            cancel_event=cancel_event,
-            started_by=started_by or "manual",
-        )
-    except (
-        RattishResumeRefused,
-        RattishArtifactError,
-        RattishError,
-        RattishRunArtifactError,
-        OSError,
-    ) as exc:
+        with _active_run(active_key, cancel_event):
+            result = await rerun_rattish_run(
+                registered.entrypoint,
+                document,
+                data_dir=base,
+                inputs=inputs,
+                run_id=new_id,
+                cancel_event=cancel_event,
+                started_by=started_by or "manual",
+            )
+    except _RATTISH_RUN_ERRORS as exc:
         raise WorkflowRunError(str(exc)) from exc
-    finally:
-        with _active_run_lock:
-            _active_rattish_runs.pop(active_key, None)
     return _rattish_run_payload(result, include_log_text=False)
 
 
@@ -1258,10 +1249,7 @@ async def _start_rattish_background_run(
     acknowledged = threading.Event()
     result: dict[str, Any] = {}
     active_key = (*_run_key(base, workflow_id), run_id)
-    with _active_run_lock:
-        if len(_active_rattish_runs) >= 32:
-            raise WorkflowRunError("Too many active workflow runs. Wait for a run to finish.")
-        _active_rattish_runs[active_key] = cancel_event
+    _register_run(active_key, cancel_event, cap=32)
 
     def started(run: RattishRunResult) -> None:
         result["run"] = _rattish_run_payload(run)
@@ -1325,8 +1313,7 @@ async def _start_rattish_background_run(
                 log.exception("Workflow run %s failed after it started", run_id)
             result["error"] = str(exc)
         finally:
-            with _active_run_lock:
-                _active_rattish_runs.pop(active_key, None)
+            _release_run(active_key)
             acknowledged.set()
 
     thread = threading.Thread(
@@ -1349,21 +1336,14 @@ async def _start_rattish_background_run(
     except BaseException:
         cancel_event.set()
         if not thread.is_alive():
-            with _active_run_lock:
-                _active_rattish_runs.pop(active_key, None)
+            _release_run(active_key)
         raise
 
 
 def run_triggered_rattish(run: TriggerRun) -> RattishRunResult:
     """Run a trigger's workflow so the app's Stop button can reach it."""
-    active_key = (*_run_key(run.data_dir, run.workflow_id), run.run_id)
-    with _active_run_lock:
-        _active_rattish_runs[active_key] = run.cancel_event
-    try:
+    with _active_run((*_run_key(run.data_dir, run.workflow_id), run.run_id), run.cancel_event):
         return run_in_process(run)
-    finally:
-        with _active_run_lock:
-            _active_rattish_runs.pop(active_key, None)
 
 
 def stop_rattish_runs_for_shutdown(data_dir: Path | None = None) -> None:
@@ -1749,7 +1729,7 @@ def _rattish_run_summary(
         "durationSeconds": float(document.get("duration_ms", 0)) / 1000,
         "error": run_error_message(document),
         "triggerType": "manual",
-        "startedBy": rattish_run_started_by(document),
+        "startedBy": run_started_by(document),
         "hasTriggerReplay": False,
         "resumedFrom": (document.get("resumed_from") or {}).get("run_id"),
         "rerunOf": document.get("rerun_of"),
@@ -1782,11 +1762,6 @@ def rattish_rerun_state(document: Mapping[str, Any]) -> dict[str, Any]:
         "reason": reason or "",
         "needsInputs": withheld_input_names(document) if reason is None else [],
     }
-
-
-def rattish_run_started_by(document: Mapping[str, Any]) -> str:
-    """How a run started. Runs saved before this was recorded count trigger events."""
-    return run_started_by(document)
 
 
 def _rattish_run_usage(document: Mapping[str, Any], *, nodes: bool = True) -> Any:
@@ -1991,9 +1966,6 @@ def workflow_run_log_payload(
     run_id: str,
     data_dir: Path | None = None,
     *,
-    offset: int | None = None,
-    limit: int | None = None,
-    tail_bytes: int | None = None,
     include_details: bool = True,
 ) -> dict[str, Any]:
     base = _data_dir(data_dir)

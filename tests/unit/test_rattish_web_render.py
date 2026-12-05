@@ -273,6 +273,126 @@ def test_proxy_tunnels_connect_only_to_checked_hosts(site: Site, secret_site: Si
         assert "rebind.test" in proxy.refused
 
 
+def site_proxy(*, deadline: float = 10) -> web_render.GuardProxy:
+    """A proxy that allows only site.test, which resolves to loopback."""
+    return web_render.GuardProxy(
+        allowlist=["site.test"],
+        resolver=resolver_for({"site.test": "127.0.0.1"}),
+        deadline=time.monotonic() + deadline,
+    )
+
+
+def read_until_closed(sock: socket.socket) -> bytes:
+    data = b""
+    try:
+        while chunk := sock.recv(65536):
+            data += chunk
+    except ConnectionResetError:
+        pass
+    return data
+
+
+CANT_READ_REQUEST = b"The proxy couldn't read the request."
+CANT_READ_ADDRESS = b"The proxy couldn't read the address."
+ONLY_HTTP = b"The proxy only forwards http:// requests."
+
+
+@pytest.mark.parametrize(
+    ("request_text", "message"),
+    [
+        pytest.param("GET http://site.test:{port}/", CANT_READ_REQUEST, id="no-version"),
+        pytest.param(
+            "GET http://site.test:{port}/ HTTP/1.1\r\nNoColonHere",
+            CANT_READ_REQUEST,
+            id="header-without-colon",
+        ),
+        pytest.param("GET https://site.test:{port}/ HTTP/1.1", ONLY_HTTP, id="https-get"),
+        pytest.param("GET http://site.test:0/ HTTP/1.1", CANT_READ_ADDRESS, id="get-port-0"),
+        pytest.param("GET http://site.test:99999/ HTTP/1.1", CANT_READ_ADDRESS, id="get-99999"),
+        pytest.param("GET http://site.test:70000/ HTTP/1.1", CANT_READ_ADDRESS, id="get-70000"),
+        pytest.param("CONNECT site.test:99999 HTTP/1.1", CANT_READ_ADDRESS, id="connect-99999"),
+        pytest.param("CONNECT site.test:70000 HTTP/1.1", CANT_READ_ADDRESS, id="connect-70000"),
+        pytest.param("CONNECT site.test:https HTTP/1.1", CANT_READ_ADDRESS, id="connect-word"),
+        pytest.param("CONNECT [::1:443 HTTP/1.1", CANT_READ_ADDRESS, id="connect-unclosed"),
+    ],
+)
+def test_proxy_answers_malformed_requests_with_400(
+    site: Site, request_text: str, message: bytes
+) -> None:
+    site.routes["/"] = ("text/plain", "should not be reached")
+    with site_proxy() as proxy:
+        reply = proxy_exchange(
+            proxy.port, (request_text.format(port=site.port) + "\r\n\r\n").encode()
+        )
+    assert reply.startswith(b"HTTP/1.1 400 Bad Request\r\n")
+    assert reply.endswith(message)
+    assert site.seen == []
+    assert proxy.refused == []
+
+
+def test_proxy_answers_502_when_an_allowed_host_has_nothing_listening() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        closed_port = listener.getsockname()[1]
+    with site_proxy() as proxy:
+        for request in (
+            f"GET http://site.test:{closed_port}/ HTTP/1.1\r\n\r\n",
+            f"CONNECT site.test:{closed_port} HTTP/1.1\r\n\r\n",
+        ):
+            reply = proxy_exchange(proxy.port, request.encode())
+            assert reply.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"), request
+            assert reply.endswith(b"site.test did not answer.")
+
+
+def test_proxy_closes_a_head_over_the_limit_without_forwarding(site: Site) -> None:
+    site.routes["/"] = ("text/plain", "should not be reached")
+    padding = b"X-Pad: " + b"a" * web_render.MAX_HEAD_BYTES + b"\r\n"
+    with site_proxy() as proxy:
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as sock:
+            sock.sendall(f"GET http://site.test:{site.port}/ HTTP/1.1\r\n".encode() + padding)
+            assert read_until_closed(sock) == b""
+    assert site.seen == []
+
+
+def test_proxy_connect_forwards_bytes_sent_with_the_request(site: Site) -> None:
+    site.routes["/early"] = ("text/plain", "sent with the CONNECT")
+    with site_proxy() as proxy:
+        reply = proxy_exchange(
+            proxy.port,
+            f"CONNECT site.test:{site.port} HTTP/1.1\r\n\r\n"
+            "GET /early HTTP/1.0\r\nHost: site.test\r\n\r\n".encode(),
+        )
+    assert reply.startswith(b"HTTP/1.1 200 Connection Established\r\n\r\nHTTP/1.1 200 OK")
+    assert reply.endswith(b"sent with the CONNECT")
+    assert [path for path, _headers in site.seen] == ["/early"]
+
+
+def test_proxy_closes_an_idle_tunnel_at_the_deadline(site: Site) -> None:
+    with site_proxy(deadline=1.5) as proxy:
+        deadline = proxy.state.deadline
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as sock:
+            sock.sendall(f"CONNECT site.test:{site.port} HTTP/1.1\r\n\r\n".encode())
+            reply = read_until_closed(sock)
+            closed_at = time.monotonic()
+    assert reply == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    assert deadline <= closed_at < deadline + 3
+
+
+def test_proxy_cuts_off_a_response_over_the_byte_budget(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web_render, "MAX_PROXY_BYTES", 4096)
+    body = "x" * 50_000
+    site.routes["/big"] = ("text/plain", body)
+    with site_proxy() as proxy:
+        reply = proxy_exchange(
+            proxy.port, f"GET http://site.test:{site.port}/big HTTP/1.1\r\n\r\n".encode()
+        )
+        assert proxy.state.used_bytes > 4096
+    assert [path for path, _headers in site.seen] == ["/big"]
+    assert len(reply) <= 4096
+    assert not reply.endswith(body.encode())
+
+
 def test_proxy_stops_accepting_when_closed() -> None:
     proxy = web_render.GuardProxy(
         allowlist=[], resolver=resolver_for({}), deadline=time.monotonic() + 10

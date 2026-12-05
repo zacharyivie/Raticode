@@ -1,0 +1,4 @@
+{
+  "description": "Link the main checkout's Python environment and installed npm packages into each new worktree, so its checks run without installing anything.",
+  "link": [".venv", "frontend/node_modules", "website/node_modules"]
+}

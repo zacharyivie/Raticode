@@ -108,6 +108,28 @@ test("A run prints how many entries its tests left behind, and nothing when they
   assert.deepEqual(runsIn(base), []);
 });
 
+// Run on their own, these files print nothing about leftovers only if every test removes
+// the folders it makes; otherwise they would stay in the system temp folder.
+test("The browser store, Open with and agent browser tests remove their temp folders", linuxOnly, (t) => {
+  const base = fixture(t);
+  // Without this, a child of a `node --test` file reports to its parent's runner instead of printing.
+  const env = childEnv(base);
+  delete env.NODE_TEST_CONTEXT;
+  const runFiles = (names, args = []) => {
+    const files = names.map((name) => path.join(__dirname, `${name}.test.cjs`));
+    const result = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...args, ...files], { env, encoding: "utf8" });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 0, output);
+    assert.match(output, /^# pass [1-9]/m);
+    assert.match(output, /^# fail 0$/m);
+    assert.doesNotMatch(output, /temp_left_behind/);
+  };
+  runFiles(["browser-store", "open-with"]);
+  // The rest of the agent browser file takes about 20 s, so only the tests that make folders run.
+  runFiles(["agent-browser"], ["--test-name-pattern=^(the legacy connection file is removed|uploads are limited to the task's folders)$"]);
+  assert.deepEqual(runsIn(base), []);
+});
+
 test("npm test's totals print the count once, even when it is 0", linuxOnly, (t) => {
   const base = fixture(t);
   const report = `const { reportLeftBehind } = require(${JSON.stringify(HELPER)});`;
