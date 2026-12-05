@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DatabaseZap } from "lucide-react";
 import { apiJson } from "../lib/api";
+import { formatBytes } from "../lib/sizeText.js";
 
 const SMALL_BUTTON_CLASS =
   "inline-flex h-7 items-center gap-1 rounded-md border border-line bg-white px-2 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50";
@@ -12,13 +13,6 @@ const resultCacheApi = {
   load: (workflowId) => request(workflowId),
   clear: (workflowId) => request(workflowId, { method: "DELETE" }),
 };
-
-function formatCacheSize(bytes) {
-  const value = Number(bytes) || 0;
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 // Workflow settings > Result cache: saved answers of common-llm-task and jev nodes
 // that set cache: DURATION. Clearing makes those nodes call their model again.
@@ -83,7 +77,7 @@ export function WorkflowResultCacheSection({ active = true, workflowId }) {
           <DatabaseZap aria-hidden="true" className="shrink-0 text-muted" size={12} />
           {data === null && !error
             ? "Loading…"
-            : `${entries} saved ${entries === 1 ? "answer" : "answers"}, ${formatCacheSize(data?.bytes)} of ${formatCacheSize(data?.maxBytes)}`}
+            : `${entries} saved ${entries === 1 ? "answer" : "answers"}, ${formatBytes(data?.bytes, "0 bytes")} of ${formatBytes(data?.maxBytes, "0 bytes")}`}
         </span>
         <button
           className={SMALL_BUTTON_CLASS}

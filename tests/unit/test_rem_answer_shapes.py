@@ -99,6 +99,11 @@ def shape_problems(
 # Fields Decision accepts that the chat shape leaves out because only some turns add them:
 # reply_turn_rules adds phone_actions:[] for a message from the phone.
 CHAT_CONDITIONAL = {"phone_actions"}
+# reply_turn_rules adds answers:[] for several messages Rem read together (rem_unread).
+READ_TOGETHER_CONDITIONAL = {"answers"}
+# The task update shape leaves out files: task_update_turn_rules adds files:[] for a run
+# that answers the user's request for a file.
+UPDATE_CONDITIONAL = {"files"}
 
 
 def complete(model: type, conditional: AbstractSet[str] = frozenset()) -> set[str]:
@@ -107,8 +112,16 @@ def complete(model: type, conditional: AbstractSet[str] = frozenset()) -> set[st
 
 
 CASES = {
-    "chat reply": (REPLY_RULES, model_fields(Decision), complete(Decision, CHAT_CONDITIONAL)),
-    "task update": (TASK_UPDATE_RULES, model_fields(TaskUpdate), complete(TaskUpdate)),
+    "chat reply": (
+        REPLY_RULES,
+        model_fields(Decision),
+        complete(Decision, CHAT_CONDITIONAL | READ_TOGETHER_CONDITIONAL),
+    ),
+    "task update": (
+        TASK_UPDATE_RULES,
+        model_fields(TaskUpdate),
+        complete(TaskUpdate, UPDATE_CONDITIONAL),
+    ),
     "worker answer": (WORKER_ANSWER_RULES, model_fields(WorkerReply), complete(WorkerReply)),
     "conversation": (
         CONVERSATION_RULES,
@@ -139,11 +152,46 @@ def test_conditional_chat_fields_are_real_and_added_by_their_turn():
         assert name + ":[]" in phone and name not in REPLY_RULES
 
 
+def test_answers_are_asked_for_only_when_rem_reads_several_messages_together():
+    assert READ_TOGETHER_CONDITIONAL <= set(Decision.model_fields)
+    flags = {
+        "from_phone": False,
+        "from_workflow": False,
+        "workflow_acts": False,
+        "outside_input": False,
+        "auto_on": False,
+    }
+    together = rem_home_module.reply_turn_rules({"messages": [{}, {}]}, **flags)
+    alone = rem_home_module.reply_turn_rules({"body": "Hi"}, **flags)
+    for name in READ_TOGETHER_CONDITIONAL:
+        field = re.compile(rf"(?<![\w]){name}:\[\]")
+        assert field.search(together) and not field.search(REPLY_RULES)
+        assert not field.search(alone)
+
+
+def test_the_task_update_rules_name_every_field_task_update_accepts():
+    # A field the model is never told about is one it leaves out or names differently,
+    # which costs a repair re-ask (the 28 Nov audit's 9.4%).
+    names, closed = shapes(TASK_UPDATE_RULES)[0]
+    assert closed
+    assert "decision_request" in names
+    delivering = rem_home_module.task_update_turn_rules(tickets=True, deliver=True, link=False)
+    for name in TaskUpdate.model_fields:
+        assert name in names or name + ":[]" in delivering, name
+    assert UPDATE_CONDITIONAL <= set(TaskUpdate.model_fields)
+    for name in UPDATE_CONDITIONAL:
+        assert name not in names
+        assert name + ":[]" not in rem_home_module.task_update_turn_rules(
+            tickets=True, deliver=False, link=False
+        )
+
+
 def test_the_chat_shape_lists_the_decision_fields_and_closes():
     names, closed = shapes(REPLY_RULES)[0]
     assert closed
     assert {"decision_requests", "decision_answers", "decision_edits"} <= set(names)
-    assert {"org_approvals", "tickets", "memory_changes", "self_work"} <= set(names)
+    assert {"setup_approvals", "tickets", "memory_changes", "self_work"} <= set(names)
+    assert "org_approvals" not in names
 
 
 def test_review_reads_the_keys_the_reviewer_is_told_to_return():
@@ -168,7 +216,7 @@ def _rejoin(match: re.Match[str]) -> str:
 
 
 @pytest.mark.parametrize(
-    "field", ["decision_edits:[]", "decision_requests:[]", "org_approvals:[]", "tickets:[]"]
+    "field", ["decision_edits:[]", "decision_requests:[]", "setup_approvals:[]", "tickets:[]"]
 )
 def test_an_asked_field_dropped_from_the_closed_chat_shape_is_caught(field: str):
     name = field.split(":")[0]

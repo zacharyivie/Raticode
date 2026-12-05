@@ -76,7 +76,7 @@ async function cleanupPlan(root, options) {
   const defaults = new Set(['main', 'master', ...lines(await git('for-each-ref', '--format=%(symref:lstrip=3)', 'refs/remotes/'))]);
   const keepPatterns = await readKeepPatterns(git);
   const isProtected = name => defaults.has(name) || [...keepPatterns.project, ...keepPatterns.user].some(p => matchesPattern(name, p));
-  // Raticode's own task worktrees (Rem, swarms, organizations) are removed by their task.
+  // Raticode's own task worktrees (Rem's) are removed by their task.
   const managed = (options.managedFolders || []).filter(Boolean).map(realPath);
   const busy = await busyFolders();
   const remove = [], kept = [];

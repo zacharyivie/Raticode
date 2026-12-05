@@ -1,6 +1,9 @@
 package dev.raticode.mobile
 
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -39,7 +42,7 @@ class TicketDetailUiTest {
 
     private fun ticket(id: String, key: String, title: String, status: String, waits: List<TicketWait> = emptyList(), autoApproved: Boolean = false,
                        reason: String = "", proposed: Boolean = false, doneWhen: String = "") =
-        KanbanTicket(id, Kanban.SCOPE_REM, "", "", key, title, "Let the phone start a Grok device sign-in.", status, "high", Kanban.REM, "Rem", proposed,
+        KanbanTicket(id, key, title, "Let the phone start a Grok device sign-in.", status, "high", Kanban.REM, "Rem", proposed,
             reason, "", "Rem", "", "", 3, false, "", kind = "develop", project = "Raticode", autoApproved = autoApproved, waitsFor = waits, doneWhen = doneWhen)
 
     private val grok = ticket("t202", "REM-202", "Sign a Grok account in from the phone", "done",
@@ -47,7 +50,7 @@ class TicketDetailUiTest {
     private val codex = ticket("t196", "REM-196", "Sign a Codex account in from the phone", "done")
     private val later = ticket("t210", "REM-210", "Sign every provider in from the phone", "todo",
         waits = listOf(TicketWait("t202", "REM-202", "Sign a Grok account in from the phone", "done")))
-    private val board = KanbanBoard(listOf(grok, codex, later), emptyList(), 0)
+    private val board = KanbanBoard(listOf(grok, codex, later), 0)
 
     private fun show(t: KanbanTicket, sent: MutableList<JSONObject> = mutableListOf(), opened: MutableList<String> = mutableListOf()) = compose.setContent {
         RaticodeTheme(darkTheme = true) { Surface { TicketDetailView(t, board, null, historySupported = true, connected = true, busy = false,
@@ -142,6 +145,46 @@ class TicketDetailUiTest {
         assertEquals("Codex signs in\nGrok signs in", edit.optString("done_when"))
         assertTrue("an unchanged description stays out", !edit.has("description"))
         compose.onAllNodesWithTag("kanbanEditSheet").assertCountEquals(0)
+    }
+
+    @Test fun aTitleChangedSomewhereElseWhileEditingIsNamedAndSaveStaysOnTheOldRevision() {
+        val sent = mutableListOf<JSONObject>()
+        var shown by mutableStateOf(later)
+        compose.setContent {
+            RaticodeTheme(darkTheme = true) { Surface { TicketDetailView(shown, board, null, historySupported = true, connected = true, busy = false,
+                onAction = { sent += it }, onOpenTicket = {}) } }
+        }
+        compose.onNodeWithTag("kanbanEdit").performClick()
+        compose.onNodeWithTag("kanbanEditTitle").performTextReplacement("Sign every provider in from the phone, one at a time")
+        compose.onAllNodesWithTag("kanbanEditConflict").assertCountEquals(0)
+        // The computer renames it too, at a newer revision.
+        compose.runOnIdle { shown = later.copy(title = "Sign every provider in", revision = 4) }
+        compose.onNodeWithTag("kanbanEditConflict").assertTextEquals("The title changed somewhere else while you were editing, so Save would undo that. " +
+            "Copy what you typed, then Cancel to see the new version.")
+        compose.onNodeWithTag("kanbanEditChanged-title", useUnmergedTree = true).assertTextEquals("Now: Sign every provider in")
+        // What was typed stays, and Save goes at the revision the sheet opened with, so the computer refuses it as stale.
+        compose.onNodeWithTag("kanbanEditTitle").assertTextContains("Sign every provider in from the phone, one at a time")
+        screenshot("ticket-detail-edit-conflict.png")
+        compose.onNodeWithTag("kanbanEditSave").performScrollTo().performClick()
+        assertEquals(3L, sent.single().optLong("expected_revision"))
+        assertEquals("Sign every provider in from the phone, one at a time", sent.single().optString("title"))
+    }
+
+    @Test fun aChangeSomewhereElseToAnUntouchedFieldIsCarriedAlong() {
+        val sent = mutableListOf<JSONObject>()
+        var shown by mutableStateOf(later)
+        compose.setContent {
+            RaticodeTheme(darkTheme = true) { Surface { TicketDetailView(shown, board, null, historySupported = true, connected = true, busy = false,
+                onAction = { sent += it }, onOpenTicket = {}) } }
+        }
+        compose.onNodeWithTag("kanbanEdit").performClick()
+        compose.onNodeWithTag("kanbanEditTitle").performTextReplacement("Sign every provider in from the phone, one at a time")
+        compose.runOnIdle { shown = later.copy(priority = "critical", revision = 4) }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("kanbanEditConflict").assertCountEquals(0)
+        compose.onNodeWithTag("kanbanEditSave").performScrollTo().performClick()
+        assertEquals(4L, sent.single().optLong("expected_revision"))
+        assertTrue("the other change stays out", !sent.single().has("priority"))
     }
 
     @Test fun aRunningRemTicketHasNoEdit() {

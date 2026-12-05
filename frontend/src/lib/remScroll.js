@@ -27,6 +27,11 @@ export function followsAfterScroll(following, { top, gap }, last) {
   return following;
 }
 
+// How long the new-messages button keeps the chat at its end after jumping there, while
+// the rows it jumped past and the newest ones lay out at their real height. A wheel turn,
+// touch, key or click in the chat ends it sooner.
+export const JUMP_HOLD_MS = 1500;
+
 // A wheel turn upward over the chat stops following before the chat starts to move,
 // unless something inside the message (a scrolling code block, say) takes the turn,
 // or the chat can't move up at all.

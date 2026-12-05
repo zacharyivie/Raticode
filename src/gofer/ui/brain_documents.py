@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
+from collections.abc import Iterable
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
@@ -336,6 +337,94 @@ def preview_html(content: str) -> str:
     parser = Preview()
     parser.feed(content)
     return "".join(parser.parts)
+
+
+# Pictures an HTML document's Original view draws from the document's own folder, as the
+# app's htmlPreview.js does for chat previews: these types only (never SVG), the first 60
+# different pictures, 40 MB of them together.
+NEARBY_PICTURE_SUFFIXES = frozenset({".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"})
+NEARBY_PICTURE_COUNT = 60
+NEARBY_PICTURE_BYTES = 40 * 1024 * 1024
+
+
+def nearby_picture_path(src: str) -> str:
+    """Where an <img src> points inside the page's folder ("shots/a.png"), or ""."""
+    from urllib.parse import unquote
+
+    value = src.strip()
+    if not value or re.match(r"[a-z][a-z\d+.-]*:", value, re.I) or value[0] in "/\\":
+        return ""
+    value = re.sub(r"[?#].*", "", value, flags=re.S)
+    if re.search(r"%(?![0-9a-fA-F]{2})", value):
+        return ""
+    value = unquote(value, errors="strict")
+    if not value or re.search(r"[\0:]", value) or value[0] in "/\\":
+        return ""
+    parts: list[str] = []
+    for part in re.split(r"[\\/]", value):
+        if part in {"", "."}:
+            continue
+        if part != "..":
+            parts.append(part)
+        elif parts:
+            parts.pop()
+        else:
+            return ""
+    name = parts[-1] if parts else ""
+    suffix = PurePosixPath(name).suffix.lower()
+    return "/".join(parts) if suffix in NEARBY_PICTURE_SUFFIXES and name != suffix else ""
+
+
+def nearby_pictures(
+    root: Path, relative: str, content: str, hidden: Iterable[Path] = ()
+) -> tuple[list[dict[str, str]], list[str]]:
+    """The pictures an HTML document in a brain names from its own folder or below it.
+
+    Returns ([{path, data}], left out): `path` is relative to the brain, `data` is base64.
+    Each is read without following links and must stay inside the brain. A picture inside
+    one of the `hidden` folders (resolved), such as a private brain's, is skipped. Pictures
+    past the count or byte limit are left out by path; missing or unreadable ones are skipped.
+    """
+    import base64
+
+    class Images(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.wanted: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag != "img":
+                return
+            src = next((value for key, value in attrs if key == "src"), None)
+            try:
+                picture = nearby_picture_path(src or "")
+            except UnicodeDecodeError:
+                return
+            if picture and picture not in self.wanted:
+                self.wanted.append(picture)
+
+    images = Images()
+    images.feed(content)
+    folder = PurePosixPath(safe_relative(relative)).parent
+    pictures: list[dict[str, str]] = []
+    left = [(folder / picture).as_posix() for picture in images.wanted[NEARBY_PICTURE_COUNT:]]
+    budget = NEARBY_PICTURE_BYTES
+    hidden = tuple(hidden)
+    for picture in images.wanted[:NEARBY_PICTURE_COUNT]:
+        path = (folder / picture).as_posix()
+        if any((root / path).resolve().is_relative_to(private) for private in hidden):
+            continue
+        try:
+            data = read_source(root, path, min(MAX_FILE, budget))
+        except ValueError as error:
+            if "size limit" in str(error):
+                left.append(path)
+            continue
+        except OSError:
+            continue
+        budget -= len(data)
+        pictures.append({"path": path, "data": base64.b64encode(data).decode()})
+    return pictures, left
 
 
 # Bump when HTML passages come out differently, so stored HTML documents are read again

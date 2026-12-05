@@ -49,7 +49,7 @@ import {
 import { usePopupMenu } from "./PopupMenu.jsx";
 import { askRemPageText } from "../lib/browserAskRem.js";
 import { createTabRecovery, hangAction, HANG_GRACE_MS } from "../lib/browserRecovery.js";
-import { browserChromeShortcutAction } from "../lib/browserShortcuts.js";
+import { browserChromeShortcutAction, markBrowserShown } from "../lib/browserShortcuts.js";
 import { attachFirefoxView } from "../lib/firefoxStreamView.js";
 import { attachBrowserView } from "../lib/browserViewSlot.js";
 import { engineLabel, streamsIntoView, withArticle } from "../lib/browserEngines.js";
@@ -509,7 +509,11 @@ export default function IntegratedBrowser({
       void Promise.resolve(calls[action]?.()).catch(() => {});
     }
     hostWindow.addEventListener("keydown", handleBrowserChromeShortcut, true);
-    return () => hostWindow.removeEventListener("keydown", handleBrowserChromeShortcut, true);
+    const unmarkShown = markBrowserShown(hostWindow);
+    return () => {
+      unmarkShown();
+      hostWindow.removeEventListener("keydown", handleBrowserChromeShortcut, true);
+    };
   }, [active, bridge, hostWindow, state.loading, state.ready]);
 
   useEffect(() => {
@@ -848,7 +852,7 @@ export default function IntegratedBrowser({
           />
         ) : null}
         <BrowserButton label={activeDownloads ? `Downloads (${activeDownloads} need attention or in progress)` : "Downloads"} onClick={() => setLibraryView((view) => (view === "downloads" ? "" : "downloads"))}>
-          <span key={downloadArrivals} className={`relative ${downloadArrivals ? "browser-download-arrived" : ""}`}><Download size={14} />{activeDownloads ? <span className="absolute -right-1.5 -top-1.5 grid h-3 min-w-3 place-items-center rounded-full bg-brand px-0.5 text-[8px] font-bold text-white">{activeDownloads}</span> : null}</span>
+          <span key={downloadArrivals} className={`relative ${downloadArrivals ? "browser-download-arrived" : ""}`}><Download size={14} />{activeDownloads ? <span className="absolute -right-1.5 -top-1.5 grid h-3.5 min-w-3.5 place-items-center rounded-full bg-brand-solid px-0.5 text-[10px] font-bold leading-none text-on-brand">{activeDownloads}</span> : null}</span>
         </BrowserButton>
         <BrowserButton
           disabled={!state.canOpenExternal}
@@ -977,7 +981,7 @@ function FirefoxSignInBar({ onSignIn, name = "Firefox" }) {
     <div className="flex shrink-0 items-center gap-2 border-b border-line bg-amber-50 px-3 py-1.5 text-xs text-ink" role="region" aria-label={`Sign in in ${withArticle(name)} window`}>
       <LogIn aria-hidden="true" className="shrink-0 text-amber-800" size={13} />
       <span className="min-w-0 flex-1">{status || `Google won’t sign in while Raticode controls ${name}. Sign in in a regular ${name} window that uses this same ${name}; your tabs here come back signed in when you close it.`}</span>
-      <button className="h-6 shrink-0 rounded-md bg-brand px-2 text-[11px] font-semibold text-white disabled:opacity-50" disabled={status === opening} type="button" onClick={() => void open()}>{`Sign in in ${withArticle(name)} window`}</button>
+      <button className="h-6 shrink-0 rounded-md bg-brand-solid px-2 text-[11px] font-semibold text-on-brand disabled:opacity-50" disabled={status === opening} type="button" onClick={() => void open()}>{`Sign in in ${withArticle(name)} window`}</button>
     </div>
   );
 }
@@ -998,7 +1002,7 @@ function FirefoxAddonBar({ bridge, slug }) {
     <div className="flex shrink-0 items-center gap-2 border-b border-line bg-slate-50 px-3 py-1.5 text-xs text-ink" role="region" aria-label="Add this extension">
       <Puzzle aria-hidden="true" className="shrink-0 text-muted" size={13} />
       <span className="min-w-0 flex-1">{status || "Firefox's Add to Firefox button can't open its prompt here. Add this extension with Raticode instead."}</span>
-      <button className="h-6 shrink-0 rounded-md bg-brand px-2 text-[11px] font-semibold text-white disabled:opacity-50" disabled={status === "Adding…"} type="button" onClick={() => void add()}>Add to Raticode’s Firefox</button>
+      <button className="h-6 shrink-0 rounded-md bg-brand-solid px-2 text-[11px] font-semibold text-on-brand disabled:opacity-50" disabled={status === "Adding…"} type="button" onClick={() => void add()}>Add to Raticode’s Firefox</button>
     </div>
   );
 }

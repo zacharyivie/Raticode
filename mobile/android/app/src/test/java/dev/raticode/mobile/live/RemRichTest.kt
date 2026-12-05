@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,6 +35,62 @@ class RemRichTest {
         assertEquals(listOf(false, true), home.messages.map { RemRich.waiting(it) })
         // Rem's own messages never wait.
         assertEquals(false, RemRich.waiting(RemMessage("c", "rem", "Hi", "", null, "waiting")))
+    }
+
+    @Test fun yourMessagesShowWhetherRemHasReadThem() {
+        val home = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting").put("messages", JSONArray()
+            .put(JSONObject().put("id", "a").put("role", "user").put("body", "Check the build").put("created_at", "t").put("read", true))
+            .put(JSONObject().put("id", "r").put("role", "rem").put("body", "On it.").put("created_at", "t").put("read", true))
+            .put(JSONObject().put("id", "b").put("role", "user").put("body", "And the docs").put("created_at", "t").put("state", "waiting")))) as RemHome
+        // Read by Rem, Rem's own (never marked), and sent but not read yet.
+        assertEquals(listOf(true, false, false), home.messages.map { it.read })
+        assertEquals(listOf(false, false, true), home.messages.map { RemRich.waiting(it) })
+        // An older desktop sends no read flag: nothing is marked read.
+        val older = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "a").put("role", "user").put("body", "Hi")))) as RemHome
+        assertFalse(older.messages.single().read)
+        assertEquals("Read by Rem", RemRich.READ_NOTE)
+        assertEquals("Sent, not read yet", RemRich.WAITING_NOTE)
+    }
+
+    @Test fun whileRemWaitsForYouItSaysWhyWithoutCancel() {
+        val typing = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting")
+            .put("turn_label", "Waiting for you to finish typing").put("cancel_reply", "")) as RemHome
+        assertTrue(typing.busy)
+        assertEquals("Waiting for you to finish typing…", RemRich.progressLine(typing))
+        assertEquals("", typing.cancelReply)
+        // Without a label, still not "replying".
+        val bare = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting")) as RemHome
+        assertEquals("Waiting for more messages…", RemRich.progressLine(bare))
+        val replying = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "replying")
+            .put("turn_label", "Reading your messages")) as RemHome
+        assertTrue(replying.busy)
+        assertEquals("Reading your messages…", RemRich.progressLine(replying))
+        assertFalse((DesktopViews.parse("rem.home", JSONObject()) as RemHome).busy)
+    }
+
+    @Test fun oneReplyCanAnswerSeveralMessages() {
+        fun preview(id: String, body: String) = JSONObject().put("id", id).put("role", "user").put("body", body).put("created_at", "t")
+            .put("kind", "").put("title", "").put("files", 0)
+        val also = JSONArray().put(preview("b", "And the docs")).put(JSONObject().put("id", "gone").put("unavailable", true))
+            // The first message again, a preview without an ID and a repeat are dropped.
+            .put(preview("a", "Check the build")).put(preview("", "Nobody")).put(preview("b", "And the docs"))
+        val home = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "r").put("role", "rem").put("body", "Both done.").put("refers_to", "a")
+                .put("referenced", preview("a", "Check the build")).put("also_referenced", also)))) as RemHome
+        val reply = home.messages.single()
+        assertEquals("a", reply.referenced!!.id)
+        assertEquals(listOf("b", "gone"), reply.alsoReferenced.map { it.id })
+        assertEquals("And the docs", reply.alsoReferenced[0].body)
+        assertTrue(reply.alsoReferenced[1].unavailable)
+        // At most 20, however many the desktop sends.
+        val many = JSONArray().apply { (1..30).forEach { put(preview("m$it", "Message $it")) } }
+        val capped = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "r").put("role", "rem").put("body", "x").put("also_referenced", many)))) as RemHome
+        assertEquals(RemMessage.MAX_ALSO_REFERENCED, capped.messages.single().alsoReferenced.size)
+        // An older desktop sends one reference at most.
+        assertTrue((DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "r").put("role", "rem").put("body", "x")))) as RemHome).messages.single().alsoReferenced.isEmpty())
     }
 
     @Test fun stepsFollowTheRunAndSayTheirStateInWords() {
@@ -124,12 +181,147 @@ class RemRichTest {
         assertEquals(false, RemRich.messageParams("What's this?", current, "Chrome" to "page").has("screen"))
     }
 
-    @Test fun presenceNamesWhatRemIsDoing() {
-        val home = RemHome("replying", "", "", 0, emptyList(), emptyList(), turnLabel = "Reading earlier messages")
-        assertEquals(RemRich.Presence.THINKING to "Reading earlier messages…", RemRich.presence(true, home, "Thinking…"))
-        assertEquals(RemRich.Presence.OFFLINE, RemRich.presence(false, home, "").first)
-        assertEquals(RemRich.Presence.ATTENTION, RemRich.presence(true, home.copy(turnState = "idle"), "1 thing needs you").first)
-        assertEquals(RemRich.Presence.IDLE, RemRich.presence(true, home.copy(turnState = "idle"), "All caught up").first)
+    @Test fun aTasksStartCardLeadsToTheUpdateItsRunFinishedWith() {
+        fun card(id: String, run: String, state: String = "", update: Boolean = false, refersTo: String = "") =
+            RemMessage(id, "rem", "", "", RemWork("t", run, "", "Task", state = state), "", kind = if (update) "task_update" else "", refersTo = refersTo)
+        // No update yet: the start card has nowhere to go.
+        assertEquals(emptyMap<String, String>(), RemRich.taskResults(listOf(card("queued-a", "a", "queued"))))
+        val results = RemRich.taskResults(listOf(
+            card("queued-a", "a", "queued"),
+            // A later card for the same run (Rem's own reply about it) isn't the start.
+            card("ack-a", "a", "executing"),
+            RemMessage("plain", "user", "Thanks", "", null, ""),
+            card("sw-b", "b", "queued"),
+            card("finished-a-1", "a", "blocked", update = true, refersTo = "queued-a"),
+            // The same run fixed and finished later: the newest update is the result.
+            card("finished-a-2", "a", "succeeded", update = true, refersTo = "queued-a"),
+            // Self-work's update from before updates replied to their start (no refers_to).
+            card("finished-b-1", "b", "failed", update = true),
+            // An update whose run never had a card in this chat leads nowhere.
+            card("finished-c-1", "c", "succeeded", update = true),
+        ))
+        assertEquals(mapOf("queued-a" to "finished-a-2", "sw-b" to "finished-b-1"), results)
+        // While the run is active again, as when it fixes what its review found, its update isn't a result.
+        assertEquals(emptyMap<String, String>(), RemRich.taskResults(listOf(card("q", "d"), card("u", "d", "repairing", update = true))))
+        for (active in RemRich.ACTIVE_RUN) assertEquals(emptyMap<String, String>(), RemRich.taskResults(listOf(card("q", "d"), card("u", "d", active, update = true))))
+        // An update replying to a later card of its own run also leads from that card, never from another run's.
+        val replied = RemRich.taskResults(listOf(
+            card("q-e", "e"), card("follow-e", "e"), card("q-f", "f"),
+            card("done-e", "e", "succeeded", update = true, refersTo = "follow-e"),
+            card("done-f", "f", "succeeded", update = true, refersTo = "q-e"),
+        ))
+        assertEquals(mapOf("q-e" to "done-e", "follow-e" to "done-e", "q-f" to "done-f"), replied)
+        // The run's state comes from the desktop's card.
+        val parsed = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "q").put("role", "rem").put("body", "").put("work", JSONObject().put("task_id", "t").put("run_id", "r").put("state", "queued")))
+            .put(JSONObject().put("id", "u").put("role", "rem").put("body", "Done.").put("kind", "task_update")
+                .put("work", JSONObject().put("task_id", "t").put("run_id", "r").put("state", "succeeded"))))) as RemHome
+        assertEquals(mapOf("q" to "u"), RemRich.taskResults(parsed.messages))
+    }
+
+    @Test fun afterCancelOnlyTheLastCancelledRequestOffersEdit() {
+        val home = RemHome("idle", "", "", 0, emptyList(), emptyList(), editCancelled = true)
+        val asked = RemMessage("ask", "user", "Summarize the repo", "", null, "")
+        val cancelled = RemMessage("reply-ask", "rem", "Cancelled.", "", null, "", cancelled = true)
+        assertEquals("ask", RemRich.editableCancelledRequest(listOf(asked, cancelled), home))
+        // Task updates after it don't change that: it is still the user's last message.
+        assertEquals("ask", RemRich.editableCancelledRequest(listOf(asked, cancelled, RemMessage("finished-r-0", "rem", "", "", null, "", kind = "task_update")), home))
+        // Answered, not cancelled.
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, RemMessage("reply-ask", "rem", "Done.", "", null, "")), home))
+        // Still waiting for its reply, or Rem is replying.
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked), home))
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, cancelled), home.copy(turnState = "replying")))
+        // A message sent after it, even one Rem hasn't read or one that failed, makes it no longer the last.
+        val next = RemMessage("next", "user", "Hi", "", null, "")
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, cancelled, next), home))
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, cancelled, next.copy(state = RemRich.WAITING)), home))
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, cancelled, next.copy(state = "failed")), home))
+        // An earlier cancelled request isn't offered once a later one was answered.
+        val later = RemMessage("later", "user", "Again", "", null, "")
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, cancelled, later, RemMessage("reply-later", "rem", "Ok.", "", null, "")), home))
+        assertEquals("", RemRich.editableCancelledRequest(emptyList(), home))
+        // A desktop that can't take the edit offers none.
+        assertEquals("", RemRich.editableCancelledRequest(listOf(asked, cancelled), home.copy(editCancelled = false)))
+        // The note's mark comes from the desktop, and only on Rem's messages.
+        val parsed = DesktopViews.parse("rem.home", JSONObject().put("edit_cancelled", true).put("messages", JSONArray()
+            .put(JSONObject().put("id", "ask").put("role", "user").put("body", "Hi").put("cancelled", true))
+            .put(JSONObject().put("id", "reply-ask").put("role", "rem").put("body", "Cancelled.").put("cancelled", true)))) as RemHome
+        assertEquals(listOf(false, true), parsed.messages.map { it.cancelled })
+        assertEquals("ask", RemRich.editableCancelledRequest(parsed.messages, parsed))
+    }
+
+    @Test fun anEditReplacesItsMessageOnlyOnADesktopThatTakesIt() {
+        fun sent(params: JSONObject) = params.keys().asSequence().sorted().associateWith { params.get(it).toString() }
+        val photo = RemFile("photo-1", "photo.png", 10)
+        val edit = RemRich.Edit("ask", listOf(photo))
+        val old = RemHome("idle", "", "", 0, emptyList(), emptyList())
+        assertEquals(mapOf("body" to "Better"), sent(RemRich.messageParams("Better", old, edit = edit)))
+        val home = old.copy(editCancelled = true)
+        assertEquals(mapOf("body" to "Better", "replaces" to "ask", "attachments_from" to "ask", "attachment_ids" to """["photo-1"]"""),
+            sent(RemRich.messageParams("Better", home, edit = edit)))
+        // × stops editing: the words and files go as a new message, still with the desktop's copies of the files.
+        val stopped = edit.without(stopEditing = true)!!
+        assertEquals(mapOf("body" to "Better", "attachments_from" to "ask", "attachment_ids" to """["photo-1"]"""),
+            sent(RemRich.messageParams("Better", home, edit = stopped)))
+        assertNull(stopped.without(photo))
+        assertEquals(mapOf("body" to "Better", "replaces" to "ask"), sent(RemRich.messageParams("Better", home, edit = edit.without(photo))))
+        assertEquals(mapOf("body" to "Better"), sent(RemRich.messageParams("Better", home, edit = RemRich.Edit("x".repeat(129)))))
+        // New uploads go after the kept files.
+        assertEquals("""["photo-1","new-1"]""", RemRich.withFiles(RemRich.messageParams("Better", home, edit = edit), listOf("new-1", "photo-1")).get("attachment_ids").toString())
+        assertEquals("""["new-1"]""", RemRich.withFiles(JSONObject(), listOf("new-1")).get("attachment_ids").toString())
+        // An edit waiting for uploads keeps its files and whether it replaces.
+        assertEquals(edit, RemRich.Edit.of(edit.json()))
+        assertEquals(stopped, RemRich.Edit.of(JSONObject(stopped.json().toString())))
+        assertNull(RemRich.Edit.of(null))
+    }
+
+    @Test fun editAndTakeBackShowUnderAnUnreadMessageAndNeitherUnderARead() {
+        // As the desktop sends the chat: one message Rem read, one it hasn't (yours), and one Raticode queued for you.
+        val home = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting").put("edit_unread", true).put("edit_cancelled", true)
+            .put("messages", JSONArray()
+                .put(JSONObject().put("id", "read").put("role", "user").put("body", "Rem read this").put("read", true))
+                .put(JSONObject().put("id", "ask").put("role", "user").put("body", "Fix the login page").put("state", "waiting").put("can_edit", true)
+                    .put("attachments", JSONArray().put(JSONObject().put("file_id", "photo-1").put("name", "photo.png").put("size", 10)))
+                    .put("refers_to", "read").put("referenced", JSONObject().put("id", "read").put("role", "user").put("body", "Rem read this")))
+                .put(JSONObject().put("id", "after-r1").put("role", "user").put("body", "Queued").put("state", "waiting")))) as RemHome
+        assertTrue(home.editUnread)
+        val (read, ask, queued) = home.messages
+        // One check: Edit and Take back. Two checks, or Raticode's own message for you: neither.
+        assertTrue(RemRich.unreadActions(ask, home))
+        assertFalse(RemRich.unreadActions(read, home))
+        assertFalse(RemRich.unreadActions(queued, home))
+        assertNull(RemRich.takeBackRequest(read, home))
+        // An older desktop can't take either, so the phone offers neither.
+        assertFalse(RemRich.unreadActions(ask, home.copy(editUnread = false)))
+        // Take back is a desktop action answered with the chat, the same as the protocol fixture:
+        // src/gofer/devices/protocol/v2/fixtures/desktop.action.rem-take-back.json
+        val (op, params) = RemRich.takeBackRequest(ask, home)!!
+        assertEquals("rem.take_back", op)
+        assertEquals("""{"message_id":"ask"}""", params.toString())
+        assertTrue(RemHome.TAKE_BACK in DesktopViews.ACTIONS && RemHome.TAKE_BACK !in DesktopViews.READS)
+        assertEquals("rem.home", DesktopViews.key(op, params))
+        // Edit: sending replaces it with its kept files, and the box says what sending does.
+        val edit = RemRich.editUnread(ask)
+        assertEquals(RemRich.EditNotice("Editing a message Rem hasn't read. Sending replaces it.", true), RemRich.editNotice(edit, home))
+        val sent = RemRich.messageParams("Fix the logout page", home, edit = edit)
+        assertEquals("ask", sent.getString("replaces"))
+        assertEquals("ask", sent.getString("attachments_from"))
+        assertEquals("""["photo-1"]""", sent.get("attachment_ids").toString())
+        assertEquals(edit, RemRich.Edit.of(JSONObject(edit.json().toString())))
+        // Rem read it meanwhile: the box says so and Send waits for × or Cancel.
+        val readNow = home.copy(messages = listOf(read, ask.copy(state = "", read = true, canEdit = false), queued))
+        assertEquals(RemRich.EditNotice("Rem has already read this message. Cancel the reply to change it.", false), RemRich.editNotice(edit, readNow))
+        assertFalse(RemRich.unreadActions(readNow.messages[1], readNow))
+        // A desktop without edit_unread gets the edit as a new message, not a replacement it can't make.
+        assertEquals("""{"body":"Fix the logout page"}""", RemRich.messageParams("Fix the logout page", home.copy(editUnread = false), edit = edit).toString())
+        assertNull(RemRich.editNotice(edit, home.copy(editUnread = false)))
+        // Taken back, its files come back as the desktop's kept copies, sent as a new message.
+        val back = RemRich.takenBackFiles(ask)!!
+        assertFalse(back.replacing)
+        assertEquals(mapOf("attachments_from" to "ask", "attachment_ids" to """["photo-1"]"""),
+            RemRich.messageParams("Again", home, edit = back).let { p -> listOf("attachments_from", "attachment_ids").associateWith { p.get(it).toString() } })
+        assertFalse(RemRich.messageParams("Again", home, edit = back).has("replaces"))
+        assertNull(RemRich.takenBackFiles(ask.copy(attachments = emptyList())))
     }
 
     @Test fun followUpsBelongToTheNewestRemMessage() {
@@ -194,6 +386,78 @@ class RemRichTest {
         assertNull(old.messages.single().result)
         assertTrue(!old.richResults && old.turnLabel.isEmpty())
         assertEquals("media.preview:https://x.test", DesktopViews.key("media.preview", JSONObject().put("url", "https://x.test")))
+    }
+
+    @Test fun theWaitingLineCountsDownAndReadNowSendsTheDesktopAction() {
+        val waiting = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting").put("turn_label", "Waiting for more messages")
+            .put("read_now", true).put("read_due_at", "2026-12-03T10:00:10+00:00").put("read_in", 7)) as RemHome
+        assertTrue(waiting.readNow)
+        assertEquals(7, waiting.readIn)
+        // Counted from the seconds the desktop sent, so the phone's clock doesn't matter.
+        assertEquals(7, RemRich.readSecondsLeft(waiting, 0))
+        assertEquals(6, RemRich.readSecondsLeft(waiting, 1_000))
+        assertEquals(0, RemRich.readSecondsLeft(waiting, 60_000))
+        assertEquals("Waiting for more messages · reading in 7 s", RemRich.progressLine(waiting, 7))
+        assertEquals("Waiting for more messages · reading now", RemRich.progressLine(waiting, 0))
+        // Read now is a desktop action answered with the chat, the same as the protocol fixture:
+        // src/gofer/devices/protocol/v2/fixtures/desktop.action.rem-read-now.json
+        val (op, params) = RemRich.readNowRequest(waiting)!!
+        assertEquals("rem.read_now", op)
+        assertEquals("{}", params.toString())
+        assertTrue(RemHome.READ_NOW in DesktopViews.ACTIONS && RemHome.READ_NOW !in DesktopViews.READS)
+        assertEquals("rem.home", DesktopViews.key(op, params))
+        // While you type: no countdown, and still Read now.
+        val typing = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting")
+            .put("turn_label", "Waiting for you to finish typing").put("read_now", true).put("read_due_at", "").put("read_in", 0)) as RemHome
+        assertNull(RemRich.readSecondsLeft(typing, 0))
+        assertEquals("Waiting for you to finish typing…", RemRich.progressLine(typing, null))
+        assertNotNull(RemRich.readNowRequest(typing))
+        // Replying: nothing to read now. An older desktop that can't take it: no Read now and no countdown.
+        assertNull(RemRich.readNowRequest(waiting.copy(turnState = "replying")))
+        val older = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting").put("turn_label", "Waiting for more messages")) as RemHome
+        assertNull(RemRich.readNowRequest(older))
+        assertNull(RemRich.readSecondsLeft(older, 0))
+        assertEquals("Waiting for more messages…", RemRich.progressLine(older))
+    }
+
+    @Test fun readNowShowsRemReadingTheUnreadMessagesBeforeTheDesktopAnswers() {
+        val unread = { id: String -> JSONObject().put("id", id).put("role", "user").put("body", id).put("state", "waiting").put("can_edit", true) }
+        val waiting = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "waiting").put("turn_label", "Waiting for more messages")
+            .put("read_now", true).put("read_due_at", "2026-12-03T10:00:10+00:00").put("read_in", 7)
+            .put("messages", JSONArray().put(JSONObject().put("id", "old").put("role", "user").put("body", "Earlier").put("read", true))
+                .put(unread("one")).put(unread("two")))) as RemHome
+        val shown = RemRich.readingNow(waiting)
+        // Rem reads both at once: no countdown, no Read now, and nothing to cancel until the desktop has the read.
+        assertEquals("replying", shown.turnState)
+        assertEquals("Reading your messages…", RemRich.progressLine(shown))
+        assertNull(RemRich.readSecondsLeft(shown, 0))
+        assertNull(RemRich.readNowRequest(shown))
+        assertEquals("", shown.cancelReply)
+        assertEquals(listOf(true, true, true), shown.messages.map { it.read })
+        assertTrue(shown.messages.none { RemRich.waiting(it) || it.canEdit })
+        // Once Rem isn't waiting, the desktop's chat stands as it is.
+        val replying = waiting.copy(turnState = "replying")
+        assertEquals(replying, RemRich.readingNow(replying))
+        // One message reads as one; a message Raticode sent for you is read alone.
+        assertEquals("Reading your message…", RemRich.progressLine(RemRich.readingNow(waiting.copy(messages = waiting.messages.take(2)))))
+        val queued = waiting.copy(messages = listOf(waiting.messages[1].copy(canEdit = false), waiting.messages[2]))
+        assertEquals(listOf(true, false), RemRich.readingNow(queued).messages.map { it.read })
+        // At most as many as Rem reads together; the rest wait for the next read.
+        val many = waiting.copy(messages = (1..RemRich.MAX_READ_TOGETHER + 2).map { waiting.messages[1].copy(id = "m$it") })
+        assertEquals(RemRich.MAX_READ_TOGETHER, RemRich.readingNow(many).messages.count { it.read })
+    }
+
+    @Test fun cancelShowsOnlyForTheMessageTheDesktopCanStillStop() {
+        val thinking = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "replying")
+            .put("turn_label", "Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)").put("cancel_reply", "rem-msg-1")) as RemHome
+        assertEquals("rem-msg-1", thinking.cancelReply)
+        // Cancel goes to the desktop as an action and refreshes the chat.
+        assertTrue(RemHome.CANCEL_REPLY in DesktopViews.ACTIONS)
+        assertEquals("rem.home", DesktopViews.key(RemHome.CANCEL_REPLY, JSONObject().put("message_id", "rem-msg-1")))
+        // Acting on its reply, or an older desktop that can't cancel: nothing to offer.
+        val acting = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "replying").put("turn_label", "Starting a task").put("cancel_reply", "")) as RemHome
+        assertEquals("", acting.cancelReply)
+        assertEquals("", (DesktopViews.parse("rem.home", JSONObject().put("turn_state", "replying")) as RemHome).cancelReply)
     }
 
     private fun task(active: RemRun? = null, last: RemRun? = null, state: String = "enabled") =
@@ -283,11 +547,43 @@ class RemRichTest {
         assertEquals(listOf("Fix login", "Research caching", "Triage"), parsed.items.map { it.title })
         assertEquals(listOf("REM-12"), parsed.items[0].tickets.map { it.key })
         assertEquals("th2", parsed.items[1].threadId); assertEquals("", parsed.items[1].taskId)
-        assertEquals(listOf("Finished", "Still running", "Needs you"), parsed.items.map { dev.raticode.mobile.ui.RemTaskStatus.selfWorkOutcome(it.outcome).second.label })
+        assertEquals(listOf("Finished", "Still running", "Blocked"), parsed.items.map { dev.raticode.mobile.ui.RemTaskStatus.selfWorkOutcome(it.outcome).second.label })
         assertTrue(parsed.items.none { dev.raticode.mobile.ui.RemTaskStatus.selfWorkOutcome(it.outcome).second.spinning })
         // An older desktop sends no report, and only Rem's messages carry one.
         assertNull(home.messages[1].selfWorkReport)
         assertNull(home.messages[2].selfWorkReport)
+    }
+
+    @Test fun aSelfWorkReportCarriesItsNumbersInTheDesktopsOrderAndOlderDesktopsSendNone() {
+        val report = JSONObject("""{"period_id":"p2","ended_by":"user","headline":"Self-work report: 9:00 AM today (UTC) to 11:00 AM today (UTC)",
+            "rows":[{"key":"ran_for","label":"Ran for","value":"2 hours","group":"","card":false},
+                    {"key":"commits","label":"Commits landed","value":"4 from 2 tasks"},
+                    {"key":"blank","label":"","value":"x"},
+                    {"key":"verified","label":"Passed review first time","value":"3 of 4 tickets (75%)","card":true},
+                    {"key":"project:/w/alpha","label":"alpha","value":"2 tasks · 2 hours · 1,255 tokens · 4 commits","group":"projects"}],
+            "items":[{"task_id":"t1","title":"Fix login","outcome":"finished"}]}""")
+        val home = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "m").put("role", "rem").put("kind", "self_work_report").put("body", "- Ran for: 2 hours").put("self_work_report", report))
+            .put(JSONObject().put("id", "old").put("role", "rem").put("kind", "self_work_report").put("body", "Old")
+                .put("self_work_report", JSONObject().put("items", JSONArray()))))) as RemHome
+        val parsed = home.messages[0].selfWorkReport!!
+        assertEquals("Self-work report: 9:00 AM today (UTC) to 11:00 AM today (UTC)", parsed.headline)
+        assertEquals(listOf("Ran for" to "2 hours", "Commits landed" to "4 from 2 tasks", "Passed review first time" to "3 of 4 tickets (75%)",
+            "alpha" to "2 tasks · 2 hours · 1,255 tokens · 4 commits"), parsed.stats.map { it.label to it.value })
+        assertEquals(listOf(false, false, false, true), parsed.stats.map { it.project })
+        // From an older desktop there are no numbers, and the phone shows the report's text.
+        assertTrue(home.messages[1].selfWorkReport!!.stats.isEmpty())
+        assertEquals("", home.messages[1].selfWorkReport!!.headline)
+    }
+
+    @Test fun aSelfWorkReportRowKeepsAValueAsLongAsTheDesktopSends() {
+        // Several accounts, each with its daily cap: as long as the desktop's 400-character value, and no longer.
+        val allowance = (1..12).joinToString("; ") { "3% of account$it's weekly allowance (daily cap 10%)" }.take(400)
+        val rows = JSONArray().put(JSONObject().put("key", "allowance").put("label", "Allowance used today").put("value", allowance + "-overflow"))
+        val home = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray().put(JSONObject().put("id", "m").put("role", "rem")
+            .put("kind", "self_work_report").put("body", "").put("self_work_report", JSONObject().put("rows", rows))))) as RemHome
+        assertEquals(400, allowance.length)
+        assertEquals(allowance, home.messages.single().selfWorkReport!!.stats.single().value)
     }
 
     @Test fun aSelfWorkReportKeepsAtMostThirtyItems() {

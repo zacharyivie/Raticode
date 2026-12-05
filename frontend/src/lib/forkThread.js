@@ -21,21 +21,25 @@ export async function copyForkAttachments(sourceThreadId, threadId, messages, fe
   }
 }
 
+// A fork's copy of a message: not running, and its file changes can't be undone there.
+export function forkedCopy(original) {
+  const message = structuredClone(original);
+  message.running = false;
+  if (message.changes) {
+    message.changes.undoable = false;
+    message.changes.changing = false;
+    message.changes.undoUnavailableReason = "These changes belong to the original thread.";
+  }
+  return message;
+}
+
 export function forkThreadHistory(parent, history, throughId, newId, now = new Date().toISOString()) {
   const boundary = history.findIndex(message => message.id === throughId);
   if (boundary < 0) throw new Error("This message is no longer available to fork.");
   if (!isForkableMessage(history[boundary])) {
     throw new Error("Fork from a user message or a final reply.");
   }
-  const messages = structuredClone(history.slice(0, boundary + 1));
-  for (const message of messages) {
-    message.running = false;
-    if (message.changes) {
-      message.changes.undoable = false;
-      message.changes.changing = false;
-      message.changes.undoUnavailableReason = "These changes belong to the original thread.";
-    }
-  }
+  const messages = history.slice(0, boundary + 1).map(forkedCopy);
   const thread = {
     id: newId, title: `${parent.title || "Thread"} (fork)`, createdAt: now, updatedAt: now,
     forkedFromThreadId: parent.id, forkedFromMessageId: throughId,

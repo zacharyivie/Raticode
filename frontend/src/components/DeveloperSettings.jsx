@@ -65,7 +65,7 @@ export function RemMemorySettings({ value, onChange, providerState, audioInputDe
       {value.archiveFolder ? <button type="button" className={`${buttonClass} ml-2`} disabled={busy} onClick={() => void commit("archiveFolder", "")}>Stop archiving</button> : null}
       <label className="mt-3 block text-xs font-semibold" htmlFor="rem-archive-purge">Purge archive copies</label>
       <p id="rem-archive-purge-help" className="mt-1 text-[11px] text-muted">Remove the snapshot, journal and unshared attachments of a deleted thread from the archive this long after it was deleted. Never keeps everything. {ARCHIVE_GIT_LIMIT}</p>
-      <select id="rem-archive-purge" aria-describedby="rem-archive-purge-help" className="mt-2 rounded border border-line bg-white px-2 py-1 text-xs disabled:opacity-40"
+      <select id="rem-archive-purge" aria-label="Purge archive copies" aria-describedby="rem-archive-purge-help" className="mt-2 rounded border border-line bg-white px-2 py-1 text-xs disabled:opacity-40"
         value={value.archivePurgeDays || "never"} disabled={!bridge || busy || !value.archiveFolder} onChange={(event) => void choosePurge(event.target.value)}>
         {ARCHIVE_PURGE_OPTIONS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select>
@@ -73,7 +73,7 @@ export function RemMemorySettings({ value, onChange, providerState, audioInputDe
     <div className="border-t border-line pt-3"><h3 className="text-xs font-semibold">Second Brain</h3><p className="mt-1 text-[11px] text-muted">Give Rem tools to search your knowledge, read notes, and save reports in this folder. The tools work independently of shell access.</p>
       <p className="my-2 break-all text-xs text-muted">{value.secondBrainRoot || "Choose a knowledge folder"}</p>
       <button type="button" className={buttonClass} disabled={!bridge || busy} onClick={() => void choose("secondBrainRoot")}>Choose Second Brain folder</button>
-      <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={value.secondBrainEnabled} disabled={!bridge || busy || !value.secondBrainRoot} onChange={(event) => void commit("secondBrainEnabled", event.target.checked)} />Enable Second Brain</label>
+      <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" aria-label="Enable Second Brain" checked={value.secondBrainEnabled} disabled={!bridge || busy || !value.secondBrainRoot} onChange={(event) => void commit("secondBrainEnabled", event.target.checked)} />Enable Second Brain</label>
     </div>
     <ReportThemeSettings audioInputDeviceId={audioInputDeviceId} value={value} onChange={onChange} providerState={providerState} />
     {error ? <p role="alert" className="text-xs text-red-700">{error}</p> : null}

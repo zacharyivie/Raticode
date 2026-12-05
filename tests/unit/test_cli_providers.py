@@ -170,8 +170,20 @@ def test_cursor_effort_reaches_rem_and_subscription_commands(effort):
         assert "--yolo" not in command and "--force" not in command
 
 
-def swarm_resources(url: str = "http://localhost:1234/tool", **kwargs: Any) -> AgentResources:
-    return AgentResources.model_validate({"mcpServers": [{"name": "swarm", "url": url}], **kwargs})
+def http_resources(url: str = "http://localhost:1234/tool", **kwargs: Any) -> AgentResources:
+    return AgentResources.model_validate({"mcpServers": [{"name": "tools", "url": url}], **kwargs})
+
+
+# The Second Brain server is granted its four tools by name, never "*".
+BRAIN_CLI = "/opt/raticode/Raticode"
+BRAIN_TOOLS = ["rules", "search", "read_note", "save_note"]
+
+
+def brain_resources(**kwargs: Any) -> AgentResources:
+    server = {"name": "second_brain", "type": "stdio", "command": BRAIN_CLI}
+    return AgentResources.model_validate(
+        {"mcpServers": [{**server, "args": ["ui", "second-brain"]}], **kwargs}
+    )
 
 
 @pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode"])
@@ -208,32 +220,31 @@ def test_subagents_switch_reaches_native_task_tools(provider, agents):
 
 
 @pytest.mark.parametrize("provider", ["copilot", "opencode"])
-def test_trusted_endpoint_mismatch_rejects_before_spawn(provider):
+def test_untrusted_second_brain_executable_rejects_before_spawn(provider):
     with pytest.raises(ValueError, match="trusted"):
         with cli_invocation(
-            provider, [provider], swarm_resources(), trusted_swarm_url="http://localhost:9876/other"
+            provider, [provider], brain_resources(), second_brain_cli_path=Path("/elsewhere/gof")
         ):
-            pytest.fail("Untrusted endpoint was granted")
+            pytest.fail("Untrusted executable was granted")
 
 
 def test_copilot_concurrent_configs_cleanup_and_denials():
     first_url, second_url = "http://localhost:1234/first", "http://localhost:1234/second"
-    with cli_invocation(
-        "copilot", ["copilot"], swarm_resources(first_url, shell=False), trusted_swarm_url=first_url
-    ) as (first, _):
+    with cli_invocation("copilot", ["copilot"], http_resources(first_url, shell=False)) as (
+        first,
+        _,
+    ):
         path1 = Path(first[first.index("--additional-mcp-config") + 1][1:])
         first_config = json.loads(path1.read_text())
         alias1 = next(iter(first_config["mcpServers"]))
         assert first_config["mcpServers"][alias1] == {
             "url": first_url,
             "type": "http",
-            "tools": ["swarm_action"],
+            "tools": ["*"],
         }
-        assert f"{alias1}(swarm_action)" in first
+        assert first[first.index(alias1) - 1] == "--allow-tool"
         assert "shell" in [first[i + 1] for i, value in enumerate(first) if value == "--deny-tool"]
-        with cli_invocation(
-            "copilot", ["copilot"], swarm_resources(second_url), trusted_swarm_url=second_url
-        ) as (second, _):
+        with cli_invocation("copilot", ["copilot"], http_resources(second_url)) as (second, _):
             path2 = Path(second[second.index("--additional-mcp-config") + 1][1:])
             assert path2 != path1 and path2.exists()
             assert alias1 not in json.loads(path2.read_text())["mcpServers"]
@@ -243,12 +254,11 @@ def test_copilot_concurrent_configs_cleanup_and_denials():
 
 @pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode"])
 def test_explicit_read_only_allows_web_and_mcp_but_denies_native_commands_and_edits(provider):
-    url = "http://localhost:1234/research"
     with cli_invocation(
         provider,
         [provider],
-        swarm_resources(url, shell=True, web=True),
-        trusted_swarm_url=url,
+        brain_resources(shell=True, web=True),
+        second_brain_cli_path=Path(BRAIN_CLI),
         read_only=True,
     ) as (command, env):
         if provider == "cursor":
@@ -267,7 +277,7 @@ def test_explicit_read_only_allows_web_and_mcp_but_denies_native_commands_and_ed
             deny = [command[i + 1] for i, arg in enumerate(command) if arg == "--deny-tool"]
             assert {"read", "url"}.issubset(allow)
             assert {"write", "shell"}.issubset(deny)
-            assert any(tool.endswith("(swarm_action)") for tool in allow)
+            assert any(tool.endswith("(search)") for tool in allow)
         else:
             permission = json.loads(env["OPENCODE_PERMISSION"])
             assert permission["edit"] == permission["bash"] == "deny"
@@ -275,37 +285,40 @@ def test_explicit_read_only_allows_web_and_mcp_but_denies_native_commands_and_ed
                 permission["read"] == permission["websearch"] == permission["webfetch"] == "allow"
             )
             assert any(
-                key.endswith("_swarm_action") and value == "allow"
-                for key, value in permission.items()
+                key.endswith("_search") and value == "allow" for key, value in permission.items()
             )
 
 
 def test_opencode_config_preserves_auth_environment_and_exact_tool_grants(monkeypatch):
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"theme": "custom"}))
     monkeypatch.setenv("EXAMPLE_AUTH_TOKEN", "test-value")
-    url = "http://localhost:1234/turn"
     with cli_invocation(
         "opencode",
         ["opencode"],
-        swarm_resources(url, shell=False, web=False),
-        trusted_swarm_url=url,
+        brain_resources(shell=False, web=False),
+        second_brain_cli_path=Path(BRAIN_CLI),
     ) as (_, env):
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         assert config["theme"] == "custom"
         assert "EXAMPLE_AUTH_TOKEN" not in env  # process utility inherits original environment
         alias = next(iter(config["mcp"]))
-        assert config["mcp"][alias] == {"type": "remote", "url": url, "oauth": False}
+        assert config["mcp"][alias] == {
+            "type": "local",
+            "command": [BRAIN_CLI, "ui", "second-brain"],
+        }
         permissions = json.loads(env["OPENCODE_PERMISSION"])
         assert permissions["*"] == permissions["bash"] == permissions["webfetch"] == "deny"
-        assert permissions[alias + "_swarm_action"] == "allow"
+        assert all(permissions[f"{alias}_{tool}"] == "allow" for tool in BRAIN_TOOLS)
         assert alias + "_*" not in permissions
 
 
 def test_cursor_plugin_contains_only_owned_config_and_cleans_on_failure():
-    url = "http://localhost:1234/turn"
     with pytest.raises(RuntimeError):
         with cli_invocation(
-            "cursor", ["cursor-agent"], swarm_resources(url, web=True), trusted_swarm_url=url
+            "cursor",
+            ["cursor-agent"],
+            brain_resources(web=True),
+            second_brain_cli_path=Path(BRAIN_CLI),
         ) as (command, _):
             path = Path(command[command.index("--plugin-dir") + 1])
             manifest = json.loads((path / ".cursor-plugin/plugin.json").read_text())
@@ -316,8 +329,9 @@ def test_cursor_plugin_contains_only_owned_config_and_cleans_on_failure():
             assert path.parent.name.startswith("raticode-provider-")
             assert path.name == manifest["name"]
             assert next(iter(config["mcpServers"].values())) == {
-                "url": url,
-                "enabledTools": ["swarm_action"],
+                "command": BRAIN_CLI,
+                "args": ["ui", "second-brain"],
+                "enabledTools": BRAIN_TOOLS,
             }
             raise RuntimeError("spawn failed")
     assert not path.parent.exists()
@@ -504,34 +518,6 @@ async def test_rattish_compile_preflight_runtime_selects_actual_adapter(
         "gofer.subscriptions.cli_providers.resolve_provider_executable", lambda p: None
     )
     assert not run_preflight(ir, subscriptions=subscriptions, data_dir=tmp_path / "data").ready
-
-
-@pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode"])
-def test_swarm_roster_persists_provider_and_model(provider, tmp_path):
-    from gofer.ui.swarms import SwarmManager
-
-    manager = SwarmManager(tmp_path / "data", start_runtime=False)
-    try:
-        swarm = manager.create(
-            tmp_path,
-            {
-                "name": "Provider team",
-                "agents": [
-                    {
-                        "id": "lead",
-                        "name": "Lead",
-                        "role": "Coordinate",
-                        "provider": provider,
-                        "model": "vendor/custom",
-                        "isOrchestrator": True,
-                    }
-                ],
-            },
-        )
-        assert swarm["agents"][0]["provider"] == provider
-        assert swarm["agents"][0]["model"] == "vendor/custom"
-    finally:
-        manager.close()
 
 
 @pytest.mark.asyncio
@@ -889,3 +875,27 @@ async def test_cli_prompt_reaches_real_child_stdin(provider, tmp_path):
     ]
     assert events[-1]["type"] == "final", events[-1]
     assert events[-1]["message"]["body"] == str(len(prompt))
+
+
+@pytest.mark.asyncio
+async def test_execute_fails_with_stop_text_when_run_limit_stopped_the_call(monkeypatch, tmp_path):
+    class Stopped:
+        observer = None
+        stopped = True
+
+        def __init__(self, provider, model, cancel_event):
+            self.cancel_event = cancel_event
+
+        def stop_message(self):
+            return "This run reached its token limit."
+
+    async def fake(*args, **kwargs):
+        yield {"type": "chunk", "stream": "stdout", "text": "answer"}
+        yield {"type": "exit", "stream": None, "returncode": 0}
+
+    monkeypatch.setattr("gofer.subscriptions.cli_providers.LiveCall", Stopped)
+    monkeypatch.setattr("gofer.subscriptions.cli_providers.stream_subprocess", fake)
+    result = await CliSubscription("copilot").execute("real prompt", tmp_path, [], [], {})
+    assert not result.success
+    assert result.output == result.message == "This run reached its token limit."
+    assert result.exit_code == 0

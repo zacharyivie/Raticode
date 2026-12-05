@@ -71,8 +71,6 @@ internal object LiveNavigation {
     val destinations = listOf(
         Destination("Rem", "Rem", "Rem"),
         Destination("Threads", "Threads", "Threads"),
-        Destination("Organizations", "Orgs", "Organizations"),
-        Destination("Swarms", "Swarms", "Swarms"),
         Destination("Voice", "Voice", "Voice assistant"),
         Destination("Workflows", "Workflows", "Workflows"),
         Destination("Approvals", "Approvals", "Approvals"),
@@ -87,7 +85,7 @@ internal object LiveNavigation {
     )
     private val byPage = destinations.associateBy { it.page }
     /** The bar before the user changes it, and after a saved choice turns out unreadable. */
-    val DEFAULT = listOf("Rem", "Threads", "Organizations", "Swarms")
+    val DEFAULT = listOf("Rem", "Threads")
 
     fun destination(page: String) = byPage[page]
     /** Page name to bar label, left to right, ending with More. */
@@ -146,9 +144,10 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                externalLink: String? = null, consumeExternalLink: () -> Unit = {}) {
     val context = LocalContext.current
     // The user's bottom bar; the app opens to its first destination unless a caller names one.
-    var bar by remember { mutableStateOf(NavBarPrefs.load(context)) }
-    val home = startPage ?: bar.first()
+    var savedBar by remember { mutableStateOf(NavBarPrefs.load(context)) }
     val client = liveClient ?: remember { LiveRuntime.client(context.applicationContext as android.app.Application) }
+    val bar = savedBar
+    val home = startPage ?: bar.first()
     val shortScreen = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 480
     val typing = WindowInsets.isImeVisible
     val compactTyping = typing &&
@@ -196,8 +195,6 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
     var workflowRunToOpen by remember { mutableStateOf(RemAlertRules.parseWorkflowTarget(initialThread)) }
     // A decision a tapped question asked to open, taken up by the Rem page's Decisions screen.
     var decisionToOpen by remember { mutableStateOf(RemAlertRules.parseDecisionTarget(initialThread)) }
-    // An organization the board asked to open, taken up by the Organizations page.
-    var organizationToOpen by remember { mutableStateOf<String?>(null) }
     // A ticket a pill in Rem's chat asked to open, taken up by the global board.
     var ticketToOpen by remember { mutableStateOf<String?>(null) }
     // Where Rem self-work goes back to: the page that opened it.
@@ -449,11 +446,9 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                     }
                 } else if (page == "Posts") {
                     PostsPage(client, backFrom("Posts"))
-                } else if (page == "Organizations") {
-                    OrganizationsPage(client, backFrom("Organizations"), organizationToOpen) { organizationToOpen = null }
                 } else if (page == "Kanban") {
                     KanbanPage(client, kanbanTab, { kanbanTab = it }, backFrom("Kanban"), openTicket = ticketToOpen, onTicketOpened = { ticketToOpen = null },
-                        onSelfWorkSettings = { openSelfWork("Kanban") }) { organizationToOpen = it; page = "Organizations" }
+                        onSelfWorkSettings = { openSelfWork("Kanban") })
                 } else if (page == LiveNavigation.SELF_WORK) {
                     SelfWorkPage(client, { page = selfWorkBack }, onProjects = { kanbanTab = KanbanTabs.PEOPLE; page = "Kanban" }) { uid ->
                         ticketToOpen = uid; kanbanTab = KanbanTabs.BOARD; page = "Kanban" }
@@ -466,7 +461,7 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                 } else if (page == LiveNavigation.PEOPLE) {
                     PeoplePage { page = LiveNavigation.MORE }
                 } else if (page == LiveNavigation.NAV_BAR) {
-                    NavBarSettingsPage(bar, onChange = { bar = it; NavBarPrefs.save(context, it) }) { page = LiveNavigation.MORE }
+                    NavBarSettingsPage(bar, onChange = { savedBar = it; NavBarPrefs.save(context, savedBar) }) { page = LiveNavigation.MORE }
                 } else if (page == "Settings") {
                     DesktopSettingsPage(client, backFrom("Settings")) { openSelfWork("Settings") }
                 } else if (page == "Usage") {
@@ -490,8 +485,6 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                     homeState.SaveableStateProvider("explorer") { FileExplorerPage(client, backFrom("Explorer"), ::askRem) }
                 } else if (page == "Browser") {
                     BrowserPage(client, backFrom("Browser"), browserReveal, ::askRem)
-                } else if (page == "Swarms") {
-                    SwarmsPage(client, onBack = backFrom("Swarms"), onApprovals = { page = "Approvals" })
                 } else if (page == "Chat" && selected != null && client.threads.any { it.first == selected }) {
                     val current = selected!!
                     val currentInfo = client.threadContexts[current]
@@ -526,6 +519,12 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                     val chatItems = remember(messages) { buildChatItems(messages) }
                     var highlightedMessage by remember(current) { mutableStateOf<String?>(null) }
                     var accountWarning by remember(current) { mutableStateOf<String?>(null) }
+                    var editing by remember(current) { mutableStateOf<LiveClient.LiveMessage?>(null) }
+                    editing?.let { message ->
+                        MessageEditSheet(message, onDismiss = { editing = null }) { text, kept ->
+                            client.editMessage(current, message.sourceId, text, kept); editing = null
+                        }
+                    }
                     LaunchedEffect(current, client.threadAccountsSync, client.connected) { if (client.threadAccountsSync) client.readThreadAccounts(current) }
                     val history = rememberLazyListState()
                     var followLatest by remember(current) { mutableStateOf(searchTarget == null) }
@@ -563,8 +562,12 @@ fun LiveScreen(onBack: () -> Unit = {}, initialThread: String? = null, liveClien
                                 }
                             }
                             val newestReply = newestReplyId(chatItems)
+                            val threadInfo = client.threadContexts[current]
+                            val working = threadInfo?.running == true || messages.any { it.state in setOf("Queued on phone", "Accepted by desktop", "accepted", "running", "awaiting_approval") }
+                            val actions = rowActions(chatItems, client.threadEditFork && client.connected && threadInfo?.canManage == true && threadInfo.deletePending != true, working)
                             items(chatItems, key = { it.id }) { item ->
-                                ChatHistoryItem(item, highlightedMessage, newest = item.id == newestReply)
+                                ChatHistoryItem(item, highlightedMessage, newest = item.id == newestReply, actions = actions[item.id] ?: RowActions(),
+                                    onEdit = { editing = it }, onFork = { client.forkThread(current, it.sourceId, yours = it.state != "Rem") })
                             }
                         }
                     }

@@ -1,4 +1,4 @@
-"""Rem task and organization routine cron schedules read weekdays the crontab way.
+"""Rem task cron schedules read weekdays the crontab way.
 
 New saves store day names. Schedules saved before that, which ran with APScheduler's
 Monday = 0 numbering, are rewritten as names on load and keep their days.
@@ -6,8 +6,6 @@ Monday = 0 numbering, are rewritten as names on load and keep their days.
 
 from __future__ import annotations
 
-import json
-import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,13 +15,9 @@ import pytest
 from pydantic import ValidationError
 
 from gofer.rattish.triggers import cron_with_day_names, saved_cron_day_names
-from gofer.ui.organization_operations import Routine, next_occurrence
-from gofer.ui.organization_store import OrganizationStore
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import Schedule
 from gofer.ui.rem_home_store import RemHomeStore
-from tests.unit.test_organizations import call, company
-from tests.unit.test_organizations import manager as manager
 from tests.unit.test_rem_home import home as home
 from tests.unit.test_rem_home import recipe
 
@@ -88,27 +82,6 @@ def test_new_rem_task_reads_crontab_weekdays_and_stores_day_names(
             Schedule.model_validate({"kind": "cron", "cron": cron})
 
 
-def test_new_organization_routine_fires_monday_to_friday(manager: Any, tmp_path: Path) -> None:
-    org = company(manager, tmp_path)
-    routine = call(
-        manager,
-        org,
-        "routine_save",
-        routine={"name": "Standup", "task": {"title": "Standup"}, "cron": "0 9 * * 1-5"},
-    )
-    assert routine["cron"] == "0 9 * * mon-fri"
-    seen: set[int] = set()
-    at = datetime.now(UTC)
-    for _ in range(15):
-        upcoming = next_occurrence(routine, at)
-        assert upcoming is not None
-        at = datetime.fromisoformat(upcoming)
-        seen.add(at.weekday())
-    assert seen == {0, 1, 2, 3, 4}
-    with pytest.raises(ValidationError, match="not both"):
-        Routine.model_validate({"name": "x", "task": {"title": "x"}, "cron": "0 9 1 * 1"})
-
-
 def test_rem_task_saved_with_numbered_weekday_keeps_its_day_after_loading(
     home: RemHome, tmp_path: Path
 ) -> None:
@@ -159,35 +132,6 @@ def test_saved_day_of_month_and_weekday_keeps_running_but_new_saves_refuse_it(
         )
 
 
-def test_routine_saved_with_numbered_weekdays_keeps_its_days_after_loading(
-    manager: Any, tmp_path: Path
-) -> None:
-    org = company(manager, tmp_path)
-    routine = call(
-        manager,
-        org,
-        "routine_save",
-        routine={"name": "Standup", "task": {"title": "Standup"}, "cron": "0 9 * * mon-fri"},
-    )
-    path = manager.store.path
-    manager.close()
-    with sqlite3.connect(path) as db:
-        db.execute(
-            "UPDATE organization_records SET body=? WHERE kind='routines' AND id=?",
-            (json.dumps({**routine, "cron": "0 9 * * 0-4"}), routine["id"]),
-        )
-    OrganizationStore(path.parent)
-    OrganizationStore(path.parent)  # Safe to run more than once.
-    with sqlite3.connect(path) as db:
-        body = db.execute(
-            "SELECT body FROM organization_records WHERE kind='routines' AND id=?",
-            (routine["id"],),
-        ).fetchone()[0]
-    loaded = json.loads(body)
-    assert loaded["cron"] == "0 9 * * mon-fri"
-    assert loaded["revision"] == routine["revision"] + 1
-
-
 def test_legacy_conversion_reads_apscheduler_numbers_and_leaves_names() -> None:
     assert saved_cron_day_names("0 9 * * 5-6") == "0 9 * * sun,sat"
     assert saved_cron_day_names("0 9 * * */2") == "0 9 * * sun,mon,wed,fri"
@@ -211,41 +155,6 @@ def test_rem_task_saved_with_a_range_ending_on_sunday_keeps_its_days(
     RemHomeStore(home.store.path.parent)
     with home.store.read() as db:
         assert home.store.get(db, "tasks", task["id"]) == loaded
-
-
-def test_routine_saved_with_a_range_ending_on_sunday_still_fires(
-    manager: Any, tmp_path: Path
-) -> None:
-    org = company(manager, tmp_path)
-    routine = call(
-        manager,
-        org,
-        "routine_save",
-        routine={"name": "Weekend", "task": {"title": "Weekend"}, "cron": "0 9 * * fri"},
-    )
-    path = manager.store.path
-    manager.close()
-    with sqlite3.connect(path) as db:
-        db.execute(
-            "UPDATE organization_records SET body=? WHERE kind='routines' AND id=?",
-            (json.dumps({**routine, "cron": "0 9 * * fri-sun"}), routine["id"]),
-        )
-    OrganizationStore(path.parent)
-    with sqlite3.connect(path) as db:
-        body = db.execute(
-            "SELECT body FROM organization_records WHERE kind='routines' AND id=?",
-            (routine["id"],),
-        ).fetchone()[0]
-    loaded = json.loads(body)
-    assert loaded["cron"] == "0 9 * * sun,fri,sat"
-    seen: set[int] = set()
-    at = datetime.now(UTC)
-    for _ in range(9):
-        upcoming = next_occurrence(loaded, at)
-        assert upcoming is not None
-        at = datetime.fromisoformat(upcoming)
-        seen.add(at.weekday())
-    assert seen == {4, 5, 6}
 
 
 def test_a_schedule_that_cant_be_read_stops_only_its_own_task(
@@ -279,8 +188,6 @@ def test_a_schedule_that_cant_be_read_stops_only_its_own_task(
         assert moved and datetime.fromisoformat(moved) > datetime.now(UTC)
         ran = db.execute("SELECT task FROM runs WHERE task IN (?, ?)", (broken["id"], daily["id"]))
         assert {row[0] for row in ran} == {daily["id"]}
-    routine = {"id": "r", "cron": "0 25 * * *", "timezone": "UTC"}
-    assert next_occurrence(routine, datetime.now(UTC)) is None
 
 
 def test_legacy_conversion_reads_name_ranges_ending_on_sunday() -> None:

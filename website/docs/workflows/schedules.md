@@ -41,4 +41,4 @@ Scheduled runs usually fail for one of these reasons:
 
 Saving a schedule doesn't install dependencies or wake the computer.
 
-See the [CLI reference](../reference/cli.md) and [Validation and preflight](./validation.md). Organization routines are a separate experimental feature, described in [Organizations](../advanced/organizations.md).
+See the [CLI reference](../reference/cli.md) and [Validation and preflight](./validation.md).

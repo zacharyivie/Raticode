@@ -6,6 +6,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveJournalTest {
+    @Test fun anEditShowsItsNewTextAtOnceWithTheFilesItKeeps() {
+        val files = JSONArray("""[{"id":"keep","name":"a.png","size":3},{"id":"drop","name":"b.png","size":3}]""")
+        val state = JSONObject().put("messages", JSONArray().put(message("ask-2", "Completed").put("attachments", files)))
+        val payload = JSONObject().put("expected_revision", 3).put("message_id", "ask-2").put("text", "Close the newest")
+            .put("attachment_ids", JSONArray().put("keep"))
+        val (next, event) = LiveJournal.prepare(state, "thread.edit", "thread", payload)
+        assertEquals("thread.edit", event.getString("type"))
+        val shown = next.getJSONArray("messages").getJSONObject(1)
+        assertEquals(event.getString("request_id"), shown.getString("id"))
+        assertEquals("Close the newest", shown.getString("text"))
+        assertEquals("Queued on phone", shown.getString("state"))
+        assertEquals(listOf("keep"), (0 until shown.getJSONArray("attachments").length()).map { shown.getJSONArray("attachments").getJSONObject(it).getString("id") })
+        // A fork changes nothing in this thread until the desktop answers.
+        val (forked, _) = LiveJournal.prepare(state, "thread.fork", "thread", JSONObject().put("message_id", "ask-2"))
+        assertEquals(1, forked.getJSONArray("messages").length())
+    }
+
     private fun message(id: String, state: String, thread: String = "thread") =
         JSONObject().put("id", id).put("thread", thread).put("text", "private body").put("state", state)
     private fun pending(id: String, payload: JSONObject = JSONObject()) =

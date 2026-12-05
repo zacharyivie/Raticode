@@ -295,6 +295,37 @@ def test_the_user_asks_in_chat_sees_ok_cancel_and_ok_rewrites_the_record_file(
     assert settled["decision_edits"][0]["status"] == "applied"
 
 
+def test_a_second_chat_edit_marks_the_first_card_replaced(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+):
+    # Two ordinary replies, one message each, both ask to change the same decision: the
+    # first reply's card then says a newer one replaced it, whatever Rem read together.
+    root = repo(tmp_path)
+    decide(home, root, "branch.integration", "dev")
+    item = record(home, root)
+
+    def asking(answer: str) -> Any:
+        def generate(prompt: str, config: Any, cancel: Any) -> Any:
+            return {
+                "reply": "Here's the change for you to check.",
+                "decision_edits": [
+                    {"id": item["id"], "answer": answer, "said": f"use {answer} instead"}
+                ],
+            }
+
+        return generate
+
+    home.generate = asking("Postgres")
+    first = chat(home, "edit-one", f"Please change {item['id']}: use Postgres instead")
+    assert first["decision_edits"][0]["status"] == "waiting"
+    home.generate = asking("MySQL")
+    second = chat(home, "edit-two", f"Actually change {item['id']}: use MySQL instead")
+    assert second["decision_edits"][0]["status"] == "waiting"
+    messages = {m["id"]: m for m in home.store.conversation()["messages"]}
+    assert messages["reply-edit-one"]["decision_edits"][0]["status"] == "replaced"
+
+
 def test_a_workflow_prompt_never_brings_a_card(
     home: RemHome,  # noqa: F811
     tmp_path: Path,

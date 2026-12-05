@@ -7,8 +7,8 @@ import org.junit.Test
 
 class LiveNavigationTest {
     @Test fun barStartsWithRemThenThreads() {
-        assertEquals(listOf("Rem", "Threads", "Organizations", "Swarms", "More"), LiveNavigation.tabs().map { it.first })
-        assertEquals(listOf("Rem", "Threads", "Orgs", "Swarms", "More"), LiveNavigation.tabs().map { it.second })
+        assertEquals(listOf("Rem", "Threads", "More"), LiveNavigation.tabs().map { it.first })
+        assertEquals(listOf("Rem", "Threads", "More"), LiveNavigation.tabs().map { it.second })
     }
 
     @Test fun plainLaunchOpensRemAndLinksKeepTheirPage() {
@@ -34,14 +34,20 @@ class LiveNavigationTest {
 
     @Test fun backReturnsToRemAndThenLeaves() {
         assertNull(LiveNavigation.back("Rem", "Rem"))
-        assertEquals("Rem", LiveNavigation.back("Swarms", "Swarms"))
         assertEquals("Rem", LiveNavigation.back("Threads", "Threads"))
-        assertEquals("Rem", LiveNavigation.back("Organizations", "Organizations"))
+        assertEquals("Rem", LiveNavigation.back("Kanban", "Kanban", bar = listOf("Rem", "Kanban")))
         assertEquals("Rem", LiveNavigation.back("More", "More"))
         assertEquals("Threads", LiveNavigation.back("Chat", "Threads"))
         assertEquals("Chat", LiveNavigation.back("Files", "Threads"))
         assertEquals("More", LiveNavigation.back("Approvals", "More"))
         assertEquals("Threads", LiveNavigation.back("Desktop", "Threads"))
+    }
+
+    @Test fun aSavedBarWithTheRemovedOrganizationsPageKeepsTheRest() {
+        // Organizations was removed: a bar saved with it drops it, and one with nothing else falls back to the default.
+        assertEquals(listOf("Rem", "Kanban"), LiveNavigation.parse("Rem,Organizations,Kanban"))
+        assertEquals(LiveNavigation.DEFAULT, LiveNavigation.parse("Organizations"))
+        assertTrue(LiveNavigation.destinations.none { it.page == "Organizations" })
     }
 
     @Test fun browserIsAPageMoreListsAndTheBarCanHold() {
@@ -70,19 +76,16 @@ class LiveNavigationTest {
         assertEquals(bar, LiveNavigation.parse(LiveNavigation.encode(bar)))
     }
 
-    @Test fun replacingOrgsAndSwarmsWithSourceControlAndWorkflows() {
-        var bar = LiveNavigation.DEFAULT
-        // The bar is full, so a fifth destination waits until one leaves.
-        assertEquals(bar, LiveNavigation.toggle(bar, "SourceControl"))
-        bar = LiveNavigation.toggle(bar, "Organizations")
-        bar = LiveNavigation.toggle(bar, "Swarms")
-        bar = LiveNavigation.toggle(bar, "SourceControl")
+    @Test fun addingSourceControlAndWorkflowsFillsTheBar() {
+        var bar = LiveNavigation.toggle(LiveNavigation.DEFAULT, "SourceControl")
         bar = LiveNavigation.toggle(bar, "Workflows")
+        // The bar is full, so a fifth destination waits until one leaves.
+        assertEquals(bar, LiveNavigation.toggle(bar, "Kanban"))
         assertEquals(listOf("Rem", "Threads", "SourceControl", "Workflows"), bar)
         assertEquals(listOf("Rem", "Threads", "Source", "Workflows", "More"), LiveNavigation.tabs(bar).map { it.second })
-        // Orgs and Swarms are still listed in More, with every other destination left off the bar.
+        // Every other destination is listed in More.
         val omitted = LiveNavigation.omitted(bar).map { it.page }
-        assertTrue("Organizations" in omitted && "Swarms" in omitted)
+        assertTrue("Kanban" in omitted)
         assertEquals(LiveNavigation.destinations.size, omitted.size + bar.size)
     }
 
@@ -111,9 +114,9 @@ class LiveNavigationTest {
         // The first destination is home: back there leaves the app.
         assertNull(LiveNavigation.back("SourceControl", "SourceControl", home = "SourceControl", bar = bar))
         assertEquals("SourceControl", LiveNavigation.back("Rem", "Rem", home = "SourceControl", bar = bar))
-        // Orgs and Swarms, opened from More, return to it.
-        assertEquals("More", LiveNavigation.back("Organizations", "More", home = "SourceControl", bar = bar))
-        assertEquals("More", LiveNavigation.back("Swarms", "More", home = "SourceControl", bar = bar))
+        // The board and Workflows, opened from More, return to it.
+        assertEquals("More", LiveNavigation.back("Kanban", "More", home = "SourceControl", bar = bar))
+        assertEquals("More", LiveNavigation.back("Workflows", "More", home = "SourceControl", bar = bar))
         assertEquals("More", LiveNavigation.back(LiveNavigation.NAV_BAR, "More", home = "SourceControl", bar = bar))
         // A notification link to Approvals goes back to home when nothing else was open.
         assertEquals("SourceControl", LiveNavigation.back("Approvals", "SourceControl", home = "SourceControl", bar = bar))

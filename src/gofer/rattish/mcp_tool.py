@@ -60,7 +60,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from gofer.core import credential_mask
+from gofer.core.command_slots import scoped_launch
 from gofer.rattish import agent_sandbox, mcp_cache
+from gofer.utils.size_text import size_text
 
 PROTOCOL_VERSION = "2025-06-18"
 CLIENT_INFO = {"name": "raticode-workflow", "version": "1"}
@@ -441,10 +444,6 @@ def sandbox_problem(
     return (probe or _bwrap_probe)()
 
 
-# The system bus answers any program that can reach its socket: systemd-resolved's
-# ResolveHostname there looks up names (carrying data out of a sandbox without network),
-# and NetworkManager or systemd may act on the computer for a local session's programs.
-SYSTEM_BUS_FOLDERS = ("/run/dbus",)
 # Sockets that look names up for a program: systemd-resolved, Avahi (mDNS on the local
 # network) and nscd. Hidden unless the sandbox allows every host.
 RESOLVER_FOLDERS = ("/run/systemd/resolve", "/run/avahi-daemon", "/run/nscd")
@@ -484,13 +483,11 @@ def bwrap_command(
     if settings.network != agent_sandbox.ANY_HOST:
         argv.append("--unshare-net")
     argv += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    # A read-only mount still lets a program connect to the sockets in it. The user's
-    # runtime folder holds the session bus (systemd can start a unit outside the sandbox
-    # through it, and the keyring answers on it), the SSH agent and the display; the
-    # resolver's socket answers name lookups, which carry data out of a sandbox with no
-    # network or only some hosts.
-    runtime = [Path(f"/run/user/{os.getuid()}")] if hasattr(os, "getuid") else []
-    runtime.extend(Path(item) for item in SYSTEM_BUS_FOLDERS)
+    # A read-only mount still lets a program connect to the sockets in it: the session
+    # and system buses, the agents and the display (the same list write-limited turns
+    # cover); the resolver's socket answers name lookups, which carry data out of a
+    # sandbox with no network or only some hosts.
+    runtime = credential_mask.session_socket_folders()
     if settings.network != agent_sandbox.ANY_HOST:
         runtime.extend(Path(item) for item in RESOLVER_FOLDERS)
     for path in runtime:
@@ -523,6 +520,11 @@ def bwrap_command(
         for path in writable:
             if any(path != h and path.is_relative_to(h) for h in rehidden):
                 argv += ["--bind", str(path), str(path)]
+    # A session socket directly in the home folder or /tmp, whose folder can't be
+    # emptied, gets an empty file of its own, after the writable folders so none shows
+    # it again (as write-limited turns do).
+    for path in credential_mask.session_socket_files():
+        argv += ["--ro-bind", "/dev/null", str(path)]
     if cache is not None and cache_overlay:
         lower = str(cache.resolve())
         argv += ["--overlay-src", lower, "--tmp-overlay", lower]
@@ -883,10 +885,6 @@ def call_cache_mode(data_dir: Path, platform: str | None = None) -> str:
     return CACHE_COPY
 
 
-def _megabytes(size: int) -> str:
-    return f"{size / (1024 * 1024):.0f} MB"
-
-
 def call_cache_problem(
     server: Mapping[str, Any], data_dir: Path, platform: str | None = None
 ) -> str | None:
@@ -911,7 +909,7 @@ def call_cache_problem(
     if overlay is None:
         return None
     return (
-        f"{overlay}, and the cache holds more than the {_megabytes(COPY_LIMIT_BYTES)} "
+        f"{overlay}, and the cache holds more than the {size_text(COPY_LIMIT_BYTES)} "
         "a tool call copies instead"
     )
 
@@ -1114,13 +1112,16 @@ class StdioSession(_Session):
         self._stderr = b""
         self._next_id = 0
         self._write_lock = threading.Lock()
+        # A step's MCP server runs in Raticode's memory-limited slice. systemd-run gets the
+        # bus variables the server's short environment leaves out; the server doesn't.
+        argv, env = scoped_launch(launch.argv, launch.env)
         try:
             self._process = subprocess.Popen(
-                launch.argv,
+                argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=launch.env,
+                env=env,
                 cwd=str(launch.cwd) if launch.cwd is not None else None,
                 start_new_session=sys.platform != "win32",
             )
@@ -1131,8 +1132,12 @@ class StdioSession(_Session):
                 "RATTISH_MCP_SERVER_START_FAILED",
                 f"The MCP server couldn't start: {exc}",
             ) from exc
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
+        self._readers = [
+            threading.Thread(target=self._read_stdout, daemon=True),
+            threading.Thread(target=self._read_stderr, daemon=True),
+        ]
+        for reader in self._readers:
+            reader.start()
 
     def _read_stdout(self) -> None:
         stream = self._process.stdout
@@ -1156,6 +1161,9 @@ class StdioSession(_Session):
                     self._messages.put(message)
         except (OSError, ValueError):
             pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
         self._messages.put(None)
 
     def _read_stderr(self) -> None:
@@ -1166,6 +1174,9 @@ class StdioSession(_Session):
                 self._stderr = (self._stderr + chunk)[-STDERR_TAIL_BYTES:]
         except (OSError, ValueError):
             pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
 
     def stderr_tail(self) -> str:
         return self._stderr.decode("utf-8", "replace").strip()
@@ -1261,6 +1272,17 @@ class StdioSession(_Session):
                 except subprocess.TimeoutExpired:
                     self._signal_group(kill=True)
                     self._process.wait(timeout=5)
+            # Each reader closes its pipe when the pipe ends, which the server's exit
+            # brings. One still running means something else holds the pipe; closing it
+            # under a blocked read would wait for that read.
+            for reader in self._readers:
+                reader.join(timeout=2)
+            for reader, stream in zip(
+                self._readers, (self._process.stdout, self._process.stderr), strict=True
+            ):
+                if stream is not None and not reader.is_alive():
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
         finally:
             self._launch.close()
 

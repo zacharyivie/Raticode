@@ -34,7 +34,11 @@ class DesktopScreensTest {
         assertEquals("Working", workStatus(work, task(active = run("executing"))))
         assertTrue(workStatus(work, task(last = done))!!.matches(Regex("Done [^·]+")))
         assertEquals("This one-time task finished, so it's no longer in the task list. The chat keeps its link.", cleanupText(""))
-        assertTrue(cleanupText("2026-11-30T10:00:00+00:00").endsWith("Your desktop removes it on ${whenText("2026-11-30T10:00:00+00:00")}."))
+        // A fixed time far from now: within an hour of the clock, whenText says "in N min".
+        // The old 2026-11-30T10:00 date failed every run in the hour before it.
+        assertTrue(cleanupText("2099-11-30T10:00:00+00:00").endsWith("Your desktop removes it on ${whenText("2099-11-30T10:00:00+00:00")}."))
+        val soon = java.time.OffsetDateTime.now(java.time.ZoneOffset.UTC).plusMinutes(30).toString()
+        assertTrue(cleanupText(soon).matches(Regex(".* Your desktop removes it in (29|30) min\\.")))
     }
 
     @Test fun dayLabelsMatchTheDesktop() {
@@ -61,21 +65,13 @@ class DesktopScreensTest {
         for (value in listOf("", "not a date", "2026-13-45T99:00:00Z")) assertEquals(null, messageDate(value, zone))
     }
 
-    @Test fun cardsOneSelfWorkPassStartedShowAsOneRow() {
+    @Test fun remRowsStartANewRunWithPictureAndNameWheneverTheSenderChanges() {
         val now = java.time.OffsetDateTime.now().withHour(9).withMinute(0).toString()
-        fun card(id: String, batch: String, kind: String = "") = dev.raticode.mobile.live.RemMessage(id, "rem", id, now,
-            dev.raticode.mobile.live.RemWork("t-$id", "r-$id", "w", id, selfWork = "ticket"), "", kind = kind,
-            selfWork = dev.raticode.mobile.live.RemSelfWork("ticket", batch))
-        val rows = remRows(listOf(dev.raticode.mobile.live.RemMessage("u", "user", "hi", now, null, ""),
-            card("a", "p1"), card("b", "p1"), card("c", "p1"), card("d", "p2"), card("e", "p1", kind = "task_update"), card("f", "p3")))
-        assertEquals(listOf("day", "u", "a+b+c", "d", "e", "f"), rows.map {
-            when (it) { is DayRow -> "day"; is BatchRow -> it.messages.joinToString("+") { m -> m.id }; else -> (it as MessageRow).message.id }
-        })
-        val batch = rows.filterIsInstance<BatchRow>().single()
-        assertTrue(batch.first)
-        // A reply's quote can still scroll to a card inside the batch.
-        assertEquals(rows.indexOf(batch) + 1, rowIndex(rows, "b"))
-        assertEquals(rows.size, rows.map { it.key }.toSet().size)
+        fun message(id: String, remId: String = "") = dev.raticode.mobile.live.RemMessage(id, "rem", id, now, null, "", remId = remId)
+        // Rem, Rem, Rem, Pax, Rem: Rem's first three share one header; Pax and the last Rem get their own.
+        val rows = remRows(listOf(message("r1"), message("r2"), message("r3"), message("p1", "pax-9f00"), message("r4")))
+        val firsts = rows.filterIsInstance<MessageRow>().associate { it.message.id to it.first }
+        assertEquals(mapOf("r1" to true, "r2" to false, "r3" to false, "p1" to true, "r4" to true), firsts)
     }
 
     @Test fun remRowsKeepUndatedMessagesWithTheirNeighborsAndDivideRemReplies() {

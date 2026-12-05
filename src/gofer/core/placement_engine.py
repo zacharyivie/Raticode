@@ -1,11 +1,11 @@
 """Which computer a new start of work goes to: the placement engine.
 
 Every start of Rem work (a task, self-work, a run started from chat) asks ``place``
-for a computer, and organization starts can ask it the same way. The answer is a
+for a computer. The answer is a
 computer, or "wait" with the reason in words. Nothing here reads files or the clock,
 so the same inputs always give the same answer.
 
-A consumer (Rem, or one organization) has a strategy and the computers assigned to
+A consumer (Rem) has a strategy and the computers assigned to
 it. The computers come in the user's order, each with its worker limit
 (``max_threads``) and the workers running on it from every consumer that shares it.
 
@@ -111,7 +111,7 @@ class Computer:
 
 @dataclass(frozen=True)
 class Consumer:
-    """Rem or one organization: its strategy and the computers assigned to it."""
+    """A consumer such as Rem: its strategy and the computers assigned to it."""
 
     id: str
     strategy: str = DEFAULT_STRATEGY
@@ -151,7 +151,7 @@ class Placement:
         return entry
 
 
-def _candidates(consumer: Consumer, computers: Sequence[Computer]) -> list[Computer]:
+def candidates(consumer: Consumer, computers: Sequence[Computer]) -> list[Computer]:
     """The computers this consumer's strategy may use, in the order it tries them."""
     assigned = set(consumer.computers)
     mine = [c for c in computers if c.id in assigned]
@@ -161,11 +161,6 @@ def _candidates(consumer: Consumer, computers: Sequence[Computer]) -> list[Compu
         return mine or list(computers)
     # Overflow: its own computers first, then the others, each in the user's order.
     return mine + [c for c in computers if c.id not in assigned]
-
-
-def candidates(consumer: Consumer, computers: Sequence[Computer]) -> list[Computer]:
-    """The computers this consumer's strategy may use, in the order it tries them."""
-    return _candidates(consumer, computers)
 
 
 def _choose(strategy: str, candidates: Sequence[Computer]) -> Computer | None:
@@ -233,10 +228,10 @@ def place(
     ids = [c.id for c in computers]
     if len(set(ids)) != len(ids):
         raise PlacementEngineError("Each computer may appear only once")
-    candidates = _candidates(consumer, computers)
-    allowed = {c.id for c in candidates}
+    tried = candidates(consumer, computers)
+    allowed = {c.id for c in tried}
     missing = [cid for cid in consumer.computers if cid not in ids]
-    skipped = tuple((c.id, c.state()) for c in candidates if c.room() <= 0)
+    skipped = tuple((c.id, c.state()) for c in tried if c.room() <= 0)
 
     def answer(chosen: Computer | None, reason: str, moved: str | None = None) -> Placement:
         return Placement(
@@ -279,9 +274,9 @@ def place(
         else:
             moved = before.state()
 
-    chosen = _choose(consumer.strategy, candidates)
+    chosen = _choose(consumer.strategy, tried)
     if chosen is None:
-        reason = _wait_reason(consumer, candidates, missing)
+        reason = _wait_reason(consumer, tried, missing)
         if moved:
             reason = f"{moved}, so it needs another computer. {reason}"
         return answer(None, reason, moved)
@@ -303,7 +298,7 @@ def room_for(consumer: Consumer, computers: Sequence[Computer]) -> int:
     """How many new workers this consumer could start now, over every computer its
     strategy may use: the sum of each one's room, so several starts in a row never ask
     for more than ``place`` would give them."""
-    return sum(c.room() for c in _candidates(consumer, computers))
+    return sum(c.room() for c in candidates(consumer, computers))
 
 
 def full_reason(consumer: Consumer, computers: Sequence[Computer]) -> str:
@@ -312,7 +307,7 @@ def full_reason(consumer: Consumer, computers: Sequence[Computer]) -> str:
     For example "Computers full: Workstation 4 of 4 running". With none it may use at
     all (offline, unusable or not listed) it is ``place``'s wait reason instead.
     """
-    usable = [c for c in _candidates(consumer, computers) if c.usable()]
+    usable = [c for c in candidates(consumer, computers) if c.usable()]
     if not usable:
         return place(consumer, computers).reason
     if memory := _memory_wait(usable):

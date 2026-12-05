@@ -8,8 +8,6 @@ isolated data only.
 """
 
 import json
-import os
-import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,25 +16,13 @@ from gofer.ui import rem_design_depth as design_depth
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_kanban import new_ticket, put_ticket, read_tickets
 from gofer.ui.rem_self_work import DEPTH_ANGLE, RESEARCH_ANGLES
+from tests.helpers.git import git
 from tests.unit.test_rem_kanban import BASE, add, at, project_of, set_options, tick, wait_for
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_self_work_fill import activity, quiet
 from tests.unit.test_self_work_research_start import research
 
 DEPTH = "Research design and module depth in project"
-
-
-def git(project: Path, *args: str, when: datetime | None = None) -> str:
-    env = dict(os.environ)
-    if when is not None:
-        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = when.isoformat()
-    return subprocess.run(
-        ["git", "-C", str(project), "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-    ).stdout.strip()
 
 
 def change(project: Path, path: str, lines: int, when: datetime, salt: str) -> None:

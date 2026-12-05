@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, Check, ExternalLink, MessageSquare, X } from "lucide-react";
-import { checksLine, entryHeadline, entryTone, readTimeline, sendComment, STATUS_LABELS, visibleEntries } from "../lib/remKanban.js";
+import { ArrowRight, Check, ExternalLink, MessageSquare, Paperclip, X } from "lucide-react";
+import { AttachmentTile } from "./AttachmentTiles.jsx";
+import { checksLine, entryHeadline, entryTone, evidenceLine, readTimeline, sendComment, STATUS_LABELS, visibleEntries } from "../lib/remKanban.js";
 import { dateTime, timeAgo } from "../lib/timeText.js";
 import { openRemThread } from "../lib/remHomeStore.js";
 import { startPolling } from "../lib/refresh.js";
@@ -13,7 +14,7 @@ export default function TicketTimeline({ ticket, interval = 5000 }) {
   const [expanded, setExpanded] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
-  const address = `${ticket.scope}:${ticket.organization_id || ""}:${ticket.ticket_id}`;
+  const address = `${ticket.scope}:${ticket.ticket_id}`;
   const ticketRef = useRef(ticket);
   ticketRef.current = ticket;
   const refresh = useCallback(async () => {
@@ -49,7 +50,9 @@ export default function TicketTimeline({ ticket, interval = 5000 }) {
   const entries = view?.comments || [];
   const { shown, hidden } = visibleEntries(entries, expanded);
   const older = (view?.earlier || 0) + hidden;
-  return <section className="kb-section kb-timeline" aria-label="History and comments">
+  return <>
+    {view ? <TicketEvidence files={view.evidence_files} /> : null}
+    <section className="kb-section kb-timeline" aria-label="History and comments">
     <h3>History and comments</h3>
     {error ? <p className="kb-timeline-error" role="status">{error}</p> : null}
     {!view && !error ? <p className="oh-muted" role="status">Loading its history…</p> : null}
@@ -66,6 +69,26 @@ export default function TicketTimeline({ ticket, interval = 5000 }) {
         onKeyDown={event => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) submit(event); }} />
       <button className="oh-btn small" type="submit" disabled={sending || !draft.trim()}><MessageSquare size={13} />Comment</button>
     </form> : null}
+  </section>
+  </>;
+}
+
+// The files the ticket's workers linked in their replies, newest first, as the same tiles
+// those replies show. Raticode gathers them itself; a file deleted since says so. An older
+// desktop sends no list, so the section stays hidden.
+function TicketEvidence({ files }) {
+  if (!Array.isArray(files)) return null;
+  return <section className="kb-section kb-evidence" aria-label="Evidence">
+    <h3><Paperclip size={12} aria-hidden="true" />Evidence{files.length ? <span className="kb-evidence-count">{files.length}</span> : null}</h3>
+    {files.length ? <ul className="kb-evidence-list">
+      {files.map(file => <li key={file.id || file.path} className="kb-evidence-item">
+        <AttachmentTile attachment={file} />
+        <span className="kb-evidence-meta">
+          <span title={file.at ? dateTime(file.at) : undefined}>{evidenceLine(file, timeAgo(file.at) || dateTime(file.at))}</span>
+          {file.thread_id ? <button type="button" className="kb-evidence-thread" onClick={() => openRemThread(file.thread_id)}>Open its thread</button> : null}
+        </span>
+      </li>)}
+    </ul> : <p className="oh-muted">Files its workers link in their replies show up here.</p>}
   </section>;
 }
 

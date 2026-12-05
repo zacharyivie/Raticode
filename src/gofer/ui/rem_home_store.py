@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager
@@ -15,6 +16,9 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from gofer.core.sqlite_busy import BUSY_TIMEOUT, LOCK_WAIT, SLOW_WRITE, begin, log_long_write
+from gofer.core.sqlite_busy import database_busy as database_busy
+from gofer.ui import rem_chat_replies, rems
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui.rem_home_models import (
     ACTIVE,
@@ -29,9 +33,15 @@ from gofer.ui.rem_home_models import (
 )
 from gofer.ui.rem_self_work_windows import SCHEDULE_KEY as WINDOW_SCHEDULE_KEY
 from gofer.ui.rem_ticket_activity import SCHEMA as TICKET_TIMELINE_SCHEMA
+from gofer.ui.rem_ticket_evidence import SCHEMA as TICKET_EVIDENCE_SCHEMA
+from gofer.ui.rem_ticket_evidence import collect_replies
 from gofer.utils.instants import stored_instant
 
 logger = logging.getLogger(__name__)
+
+# The board ticket a self-work run was started for, as the run_self_work_ticket index keeps
+# it. SQLite uses the index only for this exact expression, so queries use this constant.
+RUN_TICKET_ID = "CASE WHEN json_valid(body) THEN json_extract(body, '$.self_work.ticket_id') END"
 
 
 def _change_triggers() -> str:
@@ -58,6 +68,14 @@ def _change_triggers() -> str:
             f"CREATE TRIGGER IF NOT EXISTS window_schedule_{operation.lower()}_counted "
             f"AFTER {operation} ON settings WHEN {row}.key='{WINDOW_SCHEDULE_KEY}' BEGIN "
             "UPDATE changes SET counter=counter+1 WHERE name='tasks'; END;"
+        )
+        # Each added Rem's own schedule (self_work_schedule@<id>, rems.scoped). A trigger of
+        # its own, so data folders made before Rems kept their own schedules get it too.
+        sql.append(
+            f"CREATE TRIGGER IF NOT EXISTS rem_window_schedule_{operation.lower()}_counted "
+            f"AFTER {operation} ON settings "
+            f"WHEN substr({row}.key, 1, {len(WINDOW_SCHEDULE_KEY) + 1})='{WINDOW_SCHEDULE_KEY}@' "
+            "BEGIN UPDATE changes SET counter=counter+1 WHERE name='tasks'; END;"
         )
     return "\n".join(sql)
 
@@ -211,6 +229,41 @@ def duplicate_notices(messages: list[dict[str, Any]]) -> set[str]:
     return duplicates
 
 
+def hidden_messages(messages: list[dict[str, Any]]) -> set[str]:
+    """Stored messages the chat leaves out: legacy duplicate notices, and a request the user
+    edited and sent again after cancelling Rem's reply, with that reply's cancelled note
+    (both carry ``replaced_by``)."""
+    return duplicate_notices(messages) | {
+        str(m["id"]) for m in messages if isinstance(m.get("replaced_by"), str)
+    }
+
+
+def task_start_message(db: sqlite3.Connection, run: dict[str, Any]) -> str | None:
+    """The chat message that started ``run``, which its finished update replies to.
+
+    That is the first message carrying the run's task card that isn't itself an update:
+    the ``queued-`` card Rem wrote when the run started, self-work's start notice, or a
+    follow-up's own message. A run whose card was never written replies to the request
+    it was delegated from, when that is still in the chat. ``None`` when neither is.
+    """
+    rows = db.execute(
+        "SELECT body FROM messages WHERE json_extract(body, '$.work.run_id')=? "
+        "ORDER BY seq LIMIT 50",
+        (run["id"],),
+    ).fetchall()
+    messages = [json.loads(row[0]) for row in rows]
+    hidden = hidden_messages(messages)
+    for message in messages:
+        if message.get("kind") != "task_update" and message["id"] not in hidden:
+            return str(message["id"])
+    source = ((run.get("recipe") or {}).get("delegation_context") or {}).get("source_message_id")
+    if isinstance(source, str) and source:
+        row = db.execute("SELECT body FROM messages WHERE id=?", (source,)).fetchone()
+        if row and not json.loads(row[0]).get("replaced_by"):
+            return source
+    return None
+
+
 # A phone's page of earlier chat history: at most this many messages, and this many
 # before a search result it opens at.
 MAX_PAGE = 400
@@ -225,11 +278,7 @@ def referenced_messages(
 ) -> dict[str, dict[str, Any]]:
     """``messages`` by ID, plus each message a reply among them refers to, read by ID."""
     known = {m["id"]: m for m in messages}
-    wanted = {
-        m["refers_to"]
-        for m in messages
-        if isinstance(m.get("refers_to"), str) and m["refers_to"] not in known
-    }
+    wanted = {identity for m in messages for identity in referred(m) if identity not in known}
     for identity in sorted(wanted):
         row = db.execute("SELECT body FROM messages WHERE id=?", (identity,)).fetchone()
         if row:
@@ -271,16 +320,35 @@ def reference_preview(message: dict[str, Any] | None, identity: str) -> dict[str
     return preview
 
 
+def referred(message: dict[str, Any]) -> list[str]:
+    """The IDs of the messages [message] replies to: ``refers_to``, then ``also_refers_to``.
+
+    Rem's reply to several messages it read together refers to each (rem_unread).
+    """
+    first = message.get("refers_to")
+    if not isinstance(first, str):
+        return []
+    more = message.get("also_refers_to")
+    return [first, *(i for i in more if isinstance(i, str))] if isinstance(more, list) else [first]
+
+
 def with_references(
     messages: list[dict[str, Any]], known: dict[str, dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Add each reply's ``referenced`` preview, looked up among ``known`` messages by ID."""
-    return [
-        {**m, "referenced": reference_preview(known.get(m["refers_to"]), m["refers_to"])}
-        if isinstance(m.get("refers_to"), str)
-        else m
-        for m in messages
-    ]
+    """Add each reply's ``referenced`` preview, looked up among ``known`` messages by ID.
+
+    A reply to several messages also gets ``also_referenced``, one preview for each other.
+    """
+    shown = []
+    for m in messages:
+        ids = referred(m)
+        if not ids:
+            shown.append(m)
+            continue
+        previews = [reference_preview(known.get(i), i) for i in ids]
+        extra = {"also_referenced": previews[1:]} if len(previews) > 1 else {}
+        shown.append({**m, "referenced": previews[0], **extra})
+    return shown
 
 
 def progress_step(run: dict[str, Any]) -> str:
@@ -376,6 +444,22 @@ def ran_at(task: dict[str, Any]) -> str:
     return max(times).astimezone(UTC).isoformat()
 
 
+# The latest stretches each run spent stopped, kept so held thread time can leave them out.
+GAPS_KEPT = 20
+
+
+def note_gap(run: dict[str, Any], since: Any) -> None:
+    """Record that ``run`` held no thread from ``since`` (when it stopped) until now.
+
+    Called as a paused, blocked or finished run starts again in the same run, so
+    self-work's record of thread time held per project (rem_self_work_effort.held_minutes)
+    leaves the stopped stretch out.
+    """
+    if isinstance(since, str) and since:
+        kept = list(run.get("gaps") or [])[-(GAPS_KEPT - 1) :]
+        run["gaps"] = [*kept, {"from": since, "to": now()}]
+
+
 def begin_cycle(
     run: dict[str, Any],
     kind: Literal["work", "review", "recover"],
@@ -393,11 +477,14 @@ def begin_cycle(
     if config is not None:
         for key in ("projects", "brain"):
             run["config"][key] = config.get(key, [] if key == "projects" else {})
+    # A finished, blocked or stopped run starting again held no thread since it ended.
+    note_gap(run, run.get("finished_at"))
     run.update(
         state="queued",
         epoch=run["epoch"] + int(bump_epoch),
         finished_at=None,
         summary_short="",
+        finish_recap="",
         acknowledged=False,
         needs_user=False,
         user_question="",
@@ -478,6 +565,12 @@ class RemHomeStore:
                 CREATE INDEX IF NOT EXISTS thread_message_thread ON thread_messages(thread, seq);
                 CREATE INDEX IF NOT EXISTS message_work_run
                     ON messages(json_extract(body, '$.work.run_id'));
+                CREATE INDEX IF NOT EXISTS message_reply_root
+                    ON messages(json_extract(body, '$.reply_root'));
+                -- A task's first message, found for every task message written
+                -- (rem_chat_replies.task_origin), so writes never scan the chat.
+                CREATE INDEX IF NOT EXISTS message_work_task
+                    ON messages(json_extract(body, '$.work.task_id'));
                 CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,
                     fingerprint TEXT, body TEXT);
                 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -493,13 +586,30 @@ class RemHomeStore:
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
                 PRAGMA user_version=1;
             """)
+            # The board's usage per ticket finds a ticket's runs here instead of parsing every
+            # run's body. A run whose body isn't JSON is left out rather than failing writes.
+            db.execute(
+                f"CREATE INDEX IF NOT EXISTS run_self_work_ticket ON runs({RUN_TICKET_ID}) "
+                f"WHERE {RUN_TICKET_ID} IS NOT NULL"
+            )
             # Each board ticket's timeline of status changes and comments.
             db.executescript(TICKET_TIMELINE_SCHEMA)
+            # The files each ticket's workers linked in their replies.
+            db.executescript(TICKET_EVIDENCE_SCHEMA)
             db.executescript(_change_triggers())
             if not self.setting(db, "conversation"):
                 self.set_setting(db, "conversation", {"id": str(uuid4()), "turn_state": "idle"})
             self.restore_completed_threads(db)
             self.name_cron_weekdays(db)
+            if not self.setting(db, rem_chat_replies.STAMPED_SETTING):
+                # Messages from before replies were grouped join their groups once.
+                rem_chat_replies.stamp_existing(db)
+                self.set_setting(db, rem_chat_replies.STAMPED_SETTING, {"done": True})
+            if not self.setting(db, rem_chat_replies.THREADS_SETTING):
+                # Conversation threads start read: only later activity shows as unread.
+                self.set_setting(
+                    db, rem_chat_replies.THREADS_SETTING, rem_chat_replies.start_threads(db)
+                )
 
     def name_cron_weekdays(self, db: sqlite3.Connection) -> None:
         """Store day names in cron schedules saved with numbered weekdays, on the same days."""
@@ -515,19 +625,42 @@ class RemHomeStore:
                     (task["id"], task["revision"], encode(task)),
                 )
 
+    # How long SQLite waits for another writer on each try, and how long a write waits in
+    # all before "database is locked" reaches its caller (see gofer.core.sqlite_busy).
+    busy_timeout = BUSY_TIMEOUT
+    lock_wait = LOCK_WAIT
+    # A write holding the lock longer than this is logged, naming its code.
+    slow_write = SLOW_WRITE
+
     @contextmanager
     def connect(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=15)
+        db = sqlite3.connect(self.path, timeout=self.busy_timeout)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
             # Writers reserve the database up front so read-modify-write stays
             # atomic. Pure reads use a deferred snapshot and never block writers.
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            with db:
-                yield db
+            self._begin(db, "BEGIN IMMEDIATE" if write else "BEGIN")
+            began = time.monotonic()
+            try:
+                with db:
+                    yield db
+            finally:
+                if write:
+                    log_long_write(
+                        time.monotonic() - began,
+                        limit=self.slow_write,
+                        name="Rem's database",
+                        store_file=__file__,
+                        store_functions={"connect", "read"},
+                        log=logger,
+                    )
         finally:
             db.close()
+
+    def _begin(self, db: sqlite3.Connection, statement: str) -> None:
+        """Start a transaction, waiting out another write that holds the lock."""
+        begin(db, statement, lock_wait=self.lock_wait, name="Rem's database", log=logger)
 
     def read(self) -> AbstractContextManager[sqlite3.Connection]:
         """A read-only snapshot. Never write through it; use ``connect`` instead."""
@@ -613,8 +746,14 @@ class RemHomeStore:
         *,
         identity: str | None = None,
         role: str = "rem",
+        request: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
+        """Store one chat message; [request] names the user request a Rem message answers.
+
+        Without it, the request is read from the ID (``rem_chat_replies.answered_request``).
+        The message joins the replies of the message it answers, if any (``reply_root``).
+        """
         item = {
             "id": identity or str(uuid4()),
             "role": role,
@@ -622,6 +761,21 @@ class RemHomeStore:
             "created_at": now(),
             **extra,
         }
+        if role != "user" and "rem_id" not in item:
+            # A task's card or update names the Rem whose task it is; any other reply or
+            # line the Rem this thread acts for (rems.current).
+            work = item.get("work")
+            owner = work.get("rem_id") if isinstance(work, dict) else None
+            item.update(rems.tag(str(owner)) if owner else rems.tag())
+        if item.get("rem_id") == rems.DEFAULT_ID:
+            item.pop("rem_id")
+        if "reply_root" not in item:
+            root = rem_chat_replies.root_for_new(db, item, identity, request)
+            if root:
+                item["reply_root"] = root
+        if item.get("rem_id") and str(item["id"]).startswith(("reply-", "files-")) and identity:
+            # Two Rems can answer the same message; each reply keeps its own ID.
+            item["id"] = f"{item['id']}@{item['rem_id']}"
         inserted = db.execute(
             "INSERT OR IGNORE INTO messages(id,body) VALUES(?,?)", (item["id"], encode(item))
         )
@@ -643,6 +797,11 @@ class RemHomeStore:
         }
         if context:
             task["delegation_context"] = context
+        # The Rem that made the task owns it and its runs (rems.current). An added Rem
+        # works only in its own projects: a task it makes elsewhere goes to a Rem that has
+        # the project, or to the default Rem.
+        if "rem_id" not in task:
+            task.update(rems.tag(rems.owner_for(db, self, rems.current(), task.get("project_dir"))))
         clock = datetime.now(UTC)
         task["next_occurrence_at"] = recipe.schedule.next(clock, initial=True)
         if recipe.after:
@@ -709,7 +868,12 @@ class RemHomeStore:
                 saved = json.loads(previous[0])
                 if saved["recipe"].get("project_dir") == task.get("project_dir"):
                     thread_id = saved["thread_id"]
+        owner = rems.of(task)
+        if owner != rems.DEFAULT_ID:
+            # An added Rem's task works with that Rem's own models and accounts.
+            config = rems.config_for(config, self.setting(db, rems.scoped("config", owner)))
         run = {
+            **rems.tag(owner),
             "id": str(uuid4()),
             "task_id": task["id"],
             "occurrence": occurrence,
@@ -731,6 +895,7 @@ class RemHomeStore:
                 db,
                 acknowledgement or f"Started {task['title']}.",
                 identity=f"queued-{run['id']}",
+                rem_id=owner,
                 work=self.work(run),
                 **(message_extra or {}),
             )
@@ -794,6 +959,7 @@ class RemHomeStore:
     def work(run: dict[str, Any]) -> dict[str, Any]:
         """A message's task card. It keeps the run's tickets so history outlives the task."""
         card = {
+            **rems.tag(rems.of(run)),
             "task_id": run["task_id"],
             "run_id": run["id"],
             "thread_id": run["thread_id"],
@@ -902,6 +1068,12 @@ class RemHomeStore:
             "last_run": runs[0] if runs else None,
             "recent_runs": runs,
         }
+        if runs:
+            # The chat message that started its newest run: a click on the task in the side
+            # pane scrolls the chat there.
+            start = task_start_message(db, runs[0])
+            if start:
+                view["message_id"] = start
         if after_tasks.pending(task) and not task.get("deleted_at"):
             # Waiting for other tasks: why, and where each of them stands.
             view["dependency"] = after_tasks.evaluate(db, task)
@@ -936,24 +1108,84 @@ class RemHomeStore:
                 # A failed reply's diagnostic (the decision that failed) stays in this
                 # database for tracing; the apps and Rem's own prompts never need it.
                 message.pop("diagnostic", None)
-            hidden = duplicate_notices(messages)
+            hidden = hidden_messages(messages)
             conversation = self.setting(db, "conversation")
             waiting = [
                 {**item, "role": "user", "request_id": item["id"], "waiting": True}
                 for item in conversation.get("waiting") or []
             ]
+            for item in waiting:
+                # A reply Rem hasn't read yet already shows with the replies it joins.
+                root = rem_chat_replies.root_for_new(db, item, None, None)
+                if root:
+                    item["reply_root"] = root
             known = referenced_messages(db, [*messages, *waiting])
             # After duplicate_notices: it matches cards by their stored text, not state.
             current_cards(db, messages)
+            lanes = {
+                str(item["id"]): {
+                    key: lane.get(key)
+                    for key in (
+                        "turn_state",
+                        "turn_label",
+                        "pending",
+                        "processed",
+                        "acting_on",
+                        "draft_reply",
+                        "draft_attempt",
+                    )
+                }
+                for item in rems.added(db, self)
+                if (lane := self.setting(db, rems.scoped("conversation", str(item["id"]))))
+            }
             return {
                 # Waiting messages are listed below, once.
-                "conversation": {k: v for k, v in conversation.items() if k != "waiting"},
+                # read_due_at only counts down while Rem waits to read (rem_unread).
+                "conversation": {
+                    **{
+                        k: v
+                        for k, v in conversation.items()
+                        if k != "waiting"
+                        and (k != "read_due_at" or conversation.get("turn_state") == "waiting")
+                    },
+                    # Each added Rem's own reply, beside the default Rem's (rem_routing).
+                    "lanes": lanes,
+                },
                 "messages": with_references([m for m in messages if m["id"] not in hidden], known),
                 "earlier": earlier,
+                # Every Rem's name and picture, and removed Rems' kept ones.
+                "rems": rems.everyone(db, self),
+                "rems_former": rems.former(db, self),
                 # Messages sent while Rem was replying. They join messages when Rem
                 # starts on them, so Rem's history never holds one it hasn't reached.
                 "waiting": with_references(waiting, known),
+                # The groups of replies, newest activity first (rem_chat_replies).
+                "conversation_threads": rem_chat_replies.conversation_threads(
+                    db,
+                    self.setting(db, rem_chat_replies.THREADS_SETTING)
+                    or rem_chat_replies.start_threads(db),
+                ),
             }
+
+    def change_conversation_thread(self, root: str, change: dict[str, Any]) -> dict[str, Any]:
+        """Pin, rename or mark read one conversation thread (``rem_chat_replies.change_thread``).
+
+        Returns the thread as the side pane lists it. Raises ``KeyError`` when [root] starts
+        no thread, ``ValueError`` for a change it can't make.
+        """
+        if not isinstance(root, str) or not 0 < len(root) <= 128:
+            raise ValueError("Name a conversation thread by its first message's ID")
+        with self.connect() as db:
+            saved = self.setting(db, rem_chat_replies.THREADS_SETTING) or (
+                rem_chat_replies.start_threads(db)
+            )
+            changed = rem_chat_replies.change_thread(db, saved, root, change)
+            self.set_setting(db, rem_chat_replies.THREADS_SETTING, changed)
+            listed = rem_chat_replies.conversation_threads(db, changed)
+        return next(
+            (item for item in listed if item["id"] == root),
+            {"id": root, **(changed["threads"].get(root) or {})},
+        )
 
     def find_message(self, identity: str, *, waiting: bool = False) -> dict[str, Any] | None:
         """One chat message by ID, as stored, or ``None``.
@@ -993,7 +1225,7 @@ class RemHomeStore:
         messages = [json.loads(row[0]) for row in reversed(rows)]
         for message in messages:
             message.pop("diagnostic", None)
-        hidden = duplicate_notices(messages)
+        hidden = hidden_messages(messages)
         return [m for m in messages if m["id"] not in hidden]
 
     def latest_card_task(self, tasks: AbstractSet[str]) -> str | None:
@@ -1033,7 +1265,7 @@ class RemHomeStore:
             ).fetchone()
             messages = [{**json.loads(body), "seq": int(seq)} for seq, body in rows]
             last = messages[-1]["seq"] if messages else after
-            hidden = duplicate_notices(messages)
+            hidden = hidden_messages(messages)
             messages = [m for m in messages if m["id"] not in hidden]
             sources: dict[str, str | None] = {}
             for message in messages:
@@ -1097,11 +1329,25 @@ class RemHomeStore:
             current_cards(db, messages)
         for message in messages:
             message.pop("diagnostic", None)
-        hidden = duplicate_notices(messages)
+        hidden = hidden_messages(messages)
         return {
             "messages": with_references([m for m in messages if m["id"] not in hidden], known),
             "earlier": earlier,
         }
+
+    def reply_extras(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The roots and replies of the groups [messages] touch, from outside them.
+
+        Sent with the chat window and each earlier page (``rem_chat_replies.extras``), as
+        the chat shows them: current task cards and reply previews.
+        """
+        with self.read() as db:
+            found = rem_chat_replies.extras(db, messages, hidden_messages)
+            if not found:
+                return []
+            known = referenced_messages(db, found)
+            current_cards(db, found)
+        return with_references(found, known)
 
     def transcript(self, identity: str, limit: int = 600) -> list[dict[str, Any]]:
         """A task thread's latest transcript entries, oldest first."""
@@ -1175,14 +1421,29 @@ class RemHomeStore:
         The task, its revisions, runs, work threads, transcripts, receipts and
         events go. Conversation messages keep their links to the task and thread.
         Runs or threads a worker still holds, and results not yet delivered, wait.
+
+        Finding those tasks reads every task's recent runs, so it uses a read snapshot
+        that never makes writes wait. Each task found is checked again and removed in a
+        short write of its own.
         """
+
+        def expired(db: sqlite3.Connection, task: dict[str, Any], *, summary: bool) -> bool:
+            kept = retention(self.task_view(db, task, summary=summary))
+            due = stored_instant(kept["cleanup_at"])
+            return not kept["listed"] and due is not None and due <= clock
+
+        with self.read() as db:
+            # Summaries keep every field retention reads and leave the large ones out.
+            tasks = [json.loads(row[0]) for row in db.execute("SELECT body FROM tasks").fetchall()]
+            found = [task["id"] for task in tasks if expired(db, task, summary=True)]
         removed: list[str] = []
-        with self.connect() as db:
-            for row in db.execute("SELECT body FROM tasks").fetchall():
+        for task_id in found:
+            with self.connect() as db:
+                row = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if row is None:
+                    continue
                 task = json.loads(row[0])
-                kept = retention(self.task_view(db, task))
-                due = stored_instant(kept["cleanup_at"])
-                if kept["listed"] or due is None or due > clock:
+                if not expired(db, task, summary=False):
                     continue
                 runs = [
                     json.loads(r[0])
@@ -1575,6 +1836,7 @@ class RemHomeStore:
         if task.get("deleted_at"):
             raise RemConflict("This task was deleted")
         paused = run.pop("paused", None) or {}
+        note_gap(run, paused.get("at"))
         how = paused.get("resume") or "continue"
         feedback = str(run.get("review_feedback") or "").strip()
         if how == "queue":
@@ -1596,9 +1858,30 @@ class RemHomeStore:
         return run
 
     def due(self, clock: datetime) -> None:
+        """Start the tasks that are due and the waiting tasks whose prerequisites are met.
+
+        Rem's loop calls this four times a second and almost always nothing is due, so
+        the tasks are read on a snapshot and the write lock is taken only when one is
+        due or waiting. Those are read again inside the write before anything starts.
+        """
+
+        def starts(task: dict[str, Any]) -> bool:
+            if after_tasks.pending(task):
+                return True
+            at = task.get("next_occurrence_at")
+            return bool(task["enabled"] and at and datetime.fromisoformat(at) <= clock)
+
+        with self.read() as db:
+            rows = db.execute("SELECT id, body FROM tasks").fetchall()
+        found = [row[0] for row in rows if starts(json.loads(row[1]))]
+        if not found:
+            return
         with self.connect() as db:
             config = self.setting(db, "config")
-            for row in db.execute("SELECT body FROM tasks").fetchall():
+            for task_id in found:
+                row = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if row is None:
+                    continue
                 task = json.loads(row[0])
                 if after_tasks.pending(task):
                     self.start_after(db, task, clock, config)
@@ -1741,6 +2024,11 @@ class RemHomeStore:
                 "ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                 [(identity, message["id"], encode(message)) for message in messages],
             )
+            # Files a worker's reply links go on its ticket's Evidence while they exist.
+            try:
+                collect_replies(db, identity, messages, self.path.parent)
+            except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
+                logger.exception("TICKET_EVIDENCE_FAILED thread=%s", identity)
 
     @staticmethod
     def enqueue_outcome(db: sqlite3.Connection, run: dict[str, Any], **outcome: Any) -> str:

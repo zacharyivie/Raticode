@@ -6,7 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.util.UUID
 
-/** Long background sync, resource toggles, approvals and the swarm console. */
+/** Long background sync, resource toggles and approvals. */
 class BackgroundParityTest {
     private fun event(type: String, payload: JSONObject, thread: String? = null) =
         JSONObject().put("type", type).put("request_id", UUID.randomUUID().toString())
@@ -56,7 +56,7 @@ class BackgroundParityTest {
         assertThrows(IllegalArgumentException::class.java) { IncomingValidation.validate(event("thread.history.snapshot", history, UUID.randomUUID().toString())) }
 
         val approval = JSONObject().put("approval_id", UUID.randomUUID().toString()).put("action_digest", "a".repeat(64))
-            .put("source", "swarm").put("title", "Previews").put("summary", "Merge?").put("requested_at", "now").put("instruction_required", true)
+            .put("source", "workflow").put("title", "Previews").put("summary", "Merge?").put("requested_at", "now").put("instruction_required", true)
         val approvals = JSONObject().put("remote_allowed", true).put("approvals", JSONArray().put(approval))
         IncomingValidation.validate(event("approval.snapshot", approvals))
         approval.put("action_digest", "not-a-digest")
@@ -81,15 +81,18 @@ class BackgroundParityTest {
                 IncomingValidation.validate(event("approval.snapshot", JSONObject().put("remote_allowed", true).put("approvals", JSONArray().put(copy))))
             }
         }
+    }
 
-        val swarm = JSONObject().put("swarm_id", UUID.randomUUID().toString()).put("title", "Previews").put("status", "paused")
-            .put("detail", "Add previews").put("progress", 40)
-            .put("messages", JSONArray().put(JSONObject().put("sender", "Lead").put("body", "Started").put("created_at", "now")))
-        val swarms = JSONObject().put("revision", 1).put("remote_allowed", true).put("swarms", JSONArray().put(swarm))
-        IncomingValidation.validate(event("swarm.snapshot", swarms))
-        swarm.put("progress", 101)
-        assertThrows(IllegalArgumentException::class.java) { IncomingValidation.validate(event("swarm.snapshot", swarms)) }
-        swarm.put("progress", 40).put("status", "exploded")
-        assertThrows(IllegalArgumentException::class.java) { IncomingValidation.validate(event("swarm.snapshot", swarms)) }
+    @Test fun approvalsOfKindsThisPhoneDoesNotShowAreLeftOutNotFatal() {
+        // An older desktop also lists requests from a feature this phone no longer has; the workflow approval still shows.
+        fun approval(source: String, digest: Char) = JSONObject().put("approval_id", UUID.randomUUID().toString()).put("action_digest", digest.toString().repeat(64))
+            .put("source", source).put("title", "Deploy").put("summary", "Ship it?").put("requested_at", "now").put("instruction_required", false)
+        val list = JSONArray().put(approval("legacy", 'c')).put(approval("workflow", 'd'))
+        IncomingValidation.validate(event("approval.snapshot", JSONObject().put("remote_allowed", true).put("approvals", list)))
+        val shown = parseApprovals(list)
+        assertEquals(listOf("d".repeat(64)), shown.map { it.digest })
+        // The source is still bounded.
+        list.put(approval("x".repeat(11), 'e'))
+        assertThrows(IllegalArgumentException::class.java) { IncomingValidation.validate(event("approval.snapshot", JSONObject().put("remote_allowed", true).put("approvals", list))) }
     }
 }

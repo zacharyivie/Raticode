@@ -337,7 +337,6 @@ def headless_serve(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "start_leftover_reclaimer", lambda: lambda: None)
     monkeypatch.setattr(ui, "start_temp_cleanup", lambda data_dir: lambda: None)
     monkeypatch.setattr(ui, "_install_shutdown_handlers", lambda server: None)
-    monkeypatch.setenv("RATICODE_EXPERIMENTAL_ORGANIZATIONS", "1")
     captured = _Captured()
     real_create = ui.create_server
 
@@ -558,6 +557,13 @@ def test_agent_tokens_are_hashed_and_limited(tmp_path, headless_serve, monkeypat
     owner = (data_dir / "headless" / "owner-token").read_text(encoding="utf-8").strip()
 
     assert _request(server, "GET", "/api/workflows", agent)[0] == 200
+    assert _request(server, "GET", "/api/social", agent)[0] == 200  # a dispatcher's read
+    # A path under a readable Mount that no route matches gets the Mount's answer, as
+    # before; a path nothing answers is refused, because reads are an allow-list too.
+    assert _request(server, "GET", "/api/rem/no-such-endpoint", agent)[0] == 404
+    assert _request(server, "GET", "/api/rem/no-such-endpoint", owner)[0] == 404
+    status, payload = _request(server, "GET", "/api/no-such-endpoint", agent)
+    assert status == 403 and payload["code"] == "agent_token_forbidden"
     for method, path, body in (
         ("GET", "/api/provider/accounts", None),
         ("POST", "/api/rem/context", {}),
@@ -567,15 +573,12 @@ def test_agent_tokens_are_hashed_and_limited(tmp_path, headless_serve, monkeypat
         ("GET", "/api/devices", None),
         ("POST", "/api/desktop/path-grants", {}),
         ("POST", "/api/workflows/x/approvals/run/node/approve", {}),
-        # Rewrite-then-run, triggers, swarms and Second Brain changes (audit H3).
+        # Rewrite-then-run, triggers and Second Brain changes (audit H3).
         ("PUT", "/api/workflows/x", {"source": "Rattish: 1\n"}),
         ("POST", "/api/workflows/x/document/save", {"source": "Rattish: 1\n"}),
         ("POST", "/api/workflows/x/run", {}),
         ("DELETE", "/api/workflows/x", None),
         ("POST", "/api/rattish/triggers", {}),
-        ("POST", "/api/swarms", {"projectRoot": str(data_dir)}),
-        ("POST", "/api/swarms/s1/start", {"projectRoot": str(data_dir)}),
-        ("POST", "/api/swarms/s1/control", {"projectRoot": str(data_dir), "action": "resume"}),
         ("POST", "/api/queue/q/cancel", {}),
         ("POST", "/api/second-brains", {"action": "mutate", "params": {}}),
         ("POST", "/api/second-brains", {"action": "remove", "params": {"id": "b"}}),
@@ -588,74 +591,6 @@ def test_agent_tokens_are_hashed_and_limited(tmp_path, headless_serve, monkeypat
         server, "POST", "/api/second-brains", agent, {"action": "snapshot", "params": {}}
     )
     assert status == 200, payload
-
-    # The owner creates a company; the agent can't start it or approve its own request.
-    status, created_org = _request(
-        server,
-        "POST",
-        "/api/organizations",
-        owner,
-        {"projectRoot": str(data_dir), "action": "create", "params": {"config": {"name": "Acme"}}},
-    )
-    assert status == 200, created_org
-    org_id = created_org["result"]["id"]
-    status, asked = _request(
-        server,
-        "POST",
-        "/api/organizations",
-        agent,
-        {
-            "projectRoot": str(data_dir),
-            "organizationId": org_id,
-            "action": "control",
-            "params": {"state": "running"},
-        },
-    )
-    assert status == 200, asked
-    request_id = asked["result"]["requestId"]
-    status, refused = _request(
-        server,
-        "POST",
-        "/api/organizations",
-        agent,
-        {
-            "projectRoot": str(data_dir),
-            "organizationId": org_id,
-            "action": "request_decide",
-            "params": {"requestId": request_id, "decision": "approve"},
-        },
-    )
-    assert status == 400 and "Only the user" in refused["error"]
-    org = server.organizations.store.get(str(data_dir), org_id)
-    assert org["runtime"]["state"] == "paused"
-
-    # Folders inside Raticode's data need no desktop grant, but only for the owner: an
-    # agent token can't hand them to an organization (security review B-O7).
-    inside = data_dir / "agent-root"
-    inside.mkdir()
-    for body in (
-        {
-            "action": "create",
-            "params": {"config": {"name": "Inside", "projectRoots": [str(inside)]}},
-        },
-        {
-            "action": "configure",
-            "organizationId": org_id,
-            "params": {
-                "config": {**org["config"], "projectRoots": [str(inside)]},
-                "expectedRevision": org["revision"],
-                "reason": "Move it",
-            },
-        },
-    ):
-        status, payload = _request(
-            server, "POST", "/api/organizations", agent, {"projectRoot": str(data_dir), **body}
-        )
-        assert status == 403, payload
-        assert payload["code"] == "agent_token_forbidden"
-    assert [o["config"]["name"] for o in server.organizations.store.list_organizations()] == [
-        "Acme"
-    ]
 
     revoked = _invoke("tokens", "revoke", "ci", "--data-dir", str(data_dir))
     assert revoked.exit_code == 0, revoked.output

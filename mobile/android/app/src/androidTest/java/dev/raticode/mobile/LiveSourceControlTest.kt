@@ -72,7 +72,7 @@ class LiveSourceControlTest {
         try {
             waitFor("desktop control", client, 30000) { client.connected && client.desktopControl && client.sourceControl == true }
             // The bar starts as it always was, and the app opens to its first destination.
-            assertEquals(listOf("Rem", "Threads", "Organizations", "Swarms", "More"), barItems())
+            assertEquals(listOf("Rem", "Threads", "More"), barItems())
             compose.onNode(hasContentDescription("Rem") and bar).assertIsSelected()
 
             // Source control from More: a back arrow, both projects, and each one's state.
@@ -109,9 +109,9 @@ class LiveSourceControlTest {
             back(); back()
             compose.onNodeWithTag("moreList").assertIsDisplayed()
 
-            // Replace Orgs and Swarms with Source control and Workflows; the choice is saved as it is made.
+            // Add Source control and Workflows; the choice is saved as it is made.
             compose.onNodeWithText("Bottom bar", substring = false).performScrollTo().performClick()
-            listOf("Organizations", "Swarms", "Source control", "Workflows").forEach {
+            listOf("Source control", "Workflows").forEach {
                 compose.onNode(hasText(it, substring = false) and hasAnyAncestor(hasTestTag("navBarSettings"))).performScrollTo().performClick()
             }
             assertEquals(listOf("Rem", "Threads", "SourceControl", "Workflows"), NavBarPrefs.load(app))
@@ -122,13 +122,6 @@ class LiveSourceControlTest {
             screenshot("bar-settings.png")
             compose.onNodeWithContentDescription("Back").performClick()
             assertEquals(listOf("Rem", "Source control", "Threads", "Workflows", "More"), barItems())
-
-            // Orgs and Swarms stay in More, and open with a way back to it.
-            compose.onNodeWithText("Swarms", substring = false).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("Organizations", substring = false).performScrollTo().performClick()
-            compose.onNodeWithText("AI teams that run on your desktop").assertIsDisplayed()
-            compose.onNodeWithContentDescription("Back").performClick()
-            compose.onNodeWithTag("moreList").assertIsDisplayed()
 
             // On the bar, Source control is a top-level page without a back arrow.
             compose.onNode(hasContentDescription("Source control") and bar).performClick()
@@ -258,6 +251,10 @@ class LiveSourceControlTest {
             compose.onNodeWithText("History", substring = false).performClick()
             waitFor("history", client) { client.desktopViews.values.any { it is SourceHistory } }
             compose.onNodeWithText("Drag the graph sideways", substring = true).assertIsDisplayed()
+            // The fixture's worker branch points at a commit still in its turn's own objects folder: the graph shows the rest and names it.
+            compose.onNodeWithTag("historyUnavailable").assertIsDisplayed()
+                .assertTextEquals("1 branch isn't shown yet: agent/task. Its newest commit is still with a worker.")
+            assertTrue(compose.onAllNodesWithText("Worker's unfinished turn", substring = true).fetchSemanticsNodes().isEmpty())
             screenshot("pane-history.png")
             // Each row shows its added and removed lines right after its ID, without opening it, and clear of the graph.
             val ids = compose.onAllNodesWithTag("commitId", useUnmergedTree = true).fetchSemanticsNodes()
@@ -294,6 +291,8 @@ class LiveSourceControlTest {
             compose.onNodeWithTag("sourceHistory").performScrollToIndex(0)
             // One branch, then a search, as the desktop's filters do.
             compose.onNodeWithContentDescription("History branches: All branches and tags").performClick()
+            compose.onNode(hasText("agent/task", substring = false)).assertIsNotEnabled()
+            compose.onNodeWithText("Its newest commit is still with a worker.", useUnmergedTree = true).assertExists()
             compose.onNodeWithText("feature/wip", substring = false).performClick()
             waitFor("one branch", client) { client.desktopViews.values.filterIsInstance<SourceHistory>().any { h -> h.commits.none { it.subject.startsWith("Try idea") } } }
             compose.onNodeWithText("Sketch the phone layout").assertIsDisplayed()

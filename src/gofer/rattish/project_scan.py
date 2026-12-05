@@ -44,6 +44,7 @@ SKIPPED_DIRECTORY_NAMES = frozenset(
         *(name.lower() for name in LEGACY_WORKSPACE_DIRECTORIES),
         ".worktrees",
         "rem-worktrees",
+        # The retired Organizations feature's worktrees and repositories.
         "organization-worktrees",
         "organization-shared-worktrees",
         "organization-repositories",

@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
-import { apiUrl } from "./api.js";
 import brandCompat from "./brandCompat.js";
 import { reportArchiveError } from "./chatThreads.js";
-import { pluginAvailable, withPluginPreview } from "./plugins.js";
 import { normalizeReportThemes } from "./reportThemes.js";
 import { followRenamedAccount, loadAppSettings, matchesKeybinding, reducedMotionEnabled, resolvedTheme, saveAppSettings, updateSetting } from "./settings.js";
 import { clamp as clampNumber } from "./terminalWorkspace.js";
@@ -35,18 +33,14 @@ export function useAppSettings() {
     // Firefox and Chrome tabs open Settings > Browser for that browser's settings.
     // A tab's menu names its browser, so Settings shows that browser's section.
     const openBrowser = (event) => { setSettingsCategory("browser"); setSettingsBrowserSection(typeof event?.detail?.engine === "string" ? event.detail.engine : ""); setSettingsOpen(true); };
-    // Self-work's settings are in Settings > Rem, reachable with the Kanban board off.
-    const openRem = () => { setSettingsCategory("assistant"); setSettingsOpen(true); };
     window.addEventListener("raticode:open-provider-settings", openProviders);
     window.addEventListener("raticode:open-browser-settings", openBrowser);
-    window.addEventListener("raticode:open-rem-settings", openRem);
     const openDevices = () => { setSettingsCategory("devices"); setSettingsOpen(true); };
     window.addEventListener("raticode:open-device-settings", openDevices);
     return () => {
       window.removeEventListener("raticode:open-device-settings", openDevices);
       window.removeEventListener("raticode:open-provider-settings", openProviders);
       window.removeEventListener("raticode:open-browser-settings", openBrowser);
-      window.removeEventListener("raticode:open-rem-settings", openRem);
     };
   }, []);
   const [systemDark, setSystemDark] = useState(
@@ -64,19 +58,6 @@ export function useAppSettings() {
     window.addEventListener("raticode:provider-account-renamed", follow);
     return () => window.removeEventListener("raticode:provider-account-renamed", follow);
   }, []);
-
-  // Organizations also has a backend switch. When the backend has it off, the
-  // plugin's preview turns off so the feature appears only in Feature Preview.
-  const organizationsShown = pluginAvailable(settings.plugins, "organizations");
-  useEffect(() => {
-    if (!organizationsShown) return undefined;
-    let cancelled = false;
-    fetch(apiUrl("/organizations?projectRoot=&action=availability")).then((response) => response.json()).then((payload) => {
-      if (cancelled || payload?.result?.enabled !== false) return;
-      setSettings((current) => updateSetting(current, "plugins.preview", withPluginPreview(current.plugins, "organizations", false)));
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [organizationsShown]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => saveAppSettings(settings), 120);
@@ -154,14 +135,24 @@ export function useAppSettings() {
     };
     applyMotion();
     motionQuery?.addEventListener?.("change", applyMotion);
+    return () => motionQuery?.removeEventListener?.("change", applyMotion);
+  }, [settings]);
+
+  // Before paint, so the app's first frame is already in the theme. The stored value
+  // is what public/startup-theme.js reads to paint the next start's startup screen.
+  useLayoutEffect(() => {
     document.documentElement.classList?.toggle?.("dark", theme === "dark");
     try {
       window.localStorage?.setItem("gofer-ui-theme", theme);
     } catch {
       // The selected theme still applies for this session.
     }
-    return () => motionQuery?.removeEventListener?.("change", applyMotion);
-  }, [settings, theme]);
+  }, [theme]);
+
+  // The desktop app paints its windows' backgrounds in the theme, now and at the next start.
+  useEffect(() => {
+    void Promise.resolve(window.goferDesktop?.appearance?.setTheme?.(theme)).catch(() => {});
+  }, [theme]);
   return { settings, setSettings, textZoom, setTextZoom, settingsOpen, setSettingsOpen, settingsCategory, setSettingsCategory, settingsBrowserSection, setSettingsBrowserSection, settingsReveal, setSettingsReveal, changeSetting, theme };
 }
 

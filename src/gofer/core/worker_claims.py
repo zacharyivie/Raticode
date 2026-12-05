@@ -1,7 +1,7 @@
 """Every worker that starts on this computer holds a claim, taken under one lock.
 
-Rem tasks, phone turns, organization workers and swarm turns share each computer's
-worker limit. Placement (gofer.core.placement_engine) picks a computer from counts
+Rem tasks and phone turns share each computer's worker
+limit. Placement (gofer.core.placement_engine) picks a computer from counts
 read a moment earlier, so two starts on different threads could both see the last
 free worker. A claim closes that gap: ``claim`` counts the live claims and adds the
 new one under one lock, and returns None when the computer has no room, so only one
@@ -9,10 +9,8 @@ of them gets it.
 
 A claim belongs to the thread that runs the worker. ``Claim.wrap`` binds it to that
 thread when it starts and releases it in a ``finally`` block when it ends. Until then
-it belongs to the thread that took it (Rem's tick, organization dispatch, the phone
-bridge or the swarm runtime, which all keep running). Swarm turns run as tasks on
-the swarm runtime's thread, so their claims stay with it and each turn releases its
-own when it ends. A claim whose thread is no longer alive is dropped the next time
+it belongs to the thread that took it (Rem's tick or the phone
+bridge, which both keep running). A claim whose thread is no longer alive is dropped the next time
 anything reads the claims, so a crash can't leak a worker.
 
 The claims are the exact count of workers running here: the computer registry's
@@ -24,7 +22,7 @@ so every claim is for this computer.
 
 The user's own Rem runs go first. While a run the user started waits for a worker on
 a computer, Rem's tick records it with ``wait`` and the claims refuse every other
-start there (organization workers, swarm turns and self-work) until it has its worker: only a
+start there (self-work) until it has its worker: only a
 claim with ``first`` (a user start) passes. Rem's tick drops a wait when the run
 starts or stops waiting (``drop_wait``, ``keep_waits``), and a wait nobody has
 renewed for ``WAIT_SECONDS`` lapses on its own, so a stopped tick can't hold the
@@ -34,15 +32,14 @@ Every start also waits while the computer is short of memory: under
 ``WORKER_MEMORY_FLOOR`` of free memory or with swap at ``SWAP_USED_LIMIT``
 (gofer.core.command_slots.memory_hold), ``claim`` refuses once a worker already runs
 there, so the first worker on a computer always starts. ``held_back`` says why, the
-same words for Rem tasks, self-work, organization workers, swarm turns and work from
+same words for Rem tasks, self-work and work from
 another desktop. Phone turns and your own remote-thread turns (``own_only`` and
 ``record``) are never held, the user's own start (``first``) only by this.
 
-Each claim carries a short label saying what its worker is: the Rem task's title, the
-organization and worker name, the swarm's name, "phone turn" or "work from <desktop>".
-``running_work`` lists them for Settings › Computers; ``breakdown`` puts the counts by
-kind in words, such as "2 organization workers, 1 Rem task, 1 swarm turn", for the
-computer rows and the placement engine's reasons.
+Each claim carries a short label saying what its worker is: the Rem task's title,
+"phone turn" or "work from <desktop>". ``running_work`` lists them for Settings ›
+Computers; ``breakdown`` puts the counts by kind in words, such as "2 Rem tasks, 1 phone
+turn", for the computer rows and the placement engine's reasons.
 """
 
 from __future__ import annotations
@@ -60,10 +57,8 @@ __all__ = [
     "CONSUMERS",
     "KIND_WORDS",
     "LABEL_CHARS",
-    "ORGANIZATIONS",
     "PHONE",
     "REM",
-    "SWARMS",
     "RUNNING_WORK_LIMIT",
     "THIS_COMPUTER",
     "WAIT_SECONDS",
@@ -77,12 +72,8 @@ __all__ = [
 
 REM = "rem"
 PHONE = "phone"
-ORGANIZATIONS = "organizations"
-# Swarm turns outside an organization's run, including those Rem starts with swarm_action.
-# A turn of an organization's swarm run counts as ORGANIZATIONS.
-SWARMS = "swarms"
 # The consumers that start workers here, as the registry counts them by kind.
-CONSUMERS = (REM, PHONE, ORGANIZATIONS, SWARMS)
+CONSUMERS = (REM, PHONE)
 # This computer's ID while the computer registry isn't set (tests, early startup).
 THIS_COMPUTER = "this"
 # How long a user start's wait holds other starts back after Rem's tick last renewed it.
@@ -94,8 +85,6 @@ RUNNING_WORK_LIMIT = 20
 KIND_WORDS = {
     REM: ("Rem task", "Rem tasks"),
     PHONE: ("phone turn", "phone turns"),
-    ORGANIZATIONS: ("organization worker", "organization workers"),
-    SWARMS: ("swarm turn", "swarm turns"),
 }
 
 
@@ -109,7 +98,7 @@ def clean_label(value: object, fallback: str = "") -> str:
 
 
 def breakdown(counts: Mapping[str, int] | None) -> str:
-    """Running workers by kind in words, most first: "2 organization workers, 1 Rem task".
+    """Running workers by kind in words, most first: "2 Rem tasks, 1 phone turn".
 
     Kinds with none, and kinds it has no words for, are left out; "" when none is left.
     """
@@ -168,7 +157,7 @@ class Claim:
         self.released = False
 
     def describe(self, label: object) -> None:
-        """Name the worker once its work is known, e.g. after an organization picks a ticket."""
+        """Name the worker once its work is known, e.g. once a run knows its task."""
         with self.owner.lock:
             self.label = clean_label(label, self.label)
 

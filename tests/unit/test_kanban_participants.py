@@ -1,26 +1,15 @@
-"""Participants on the global Kanban and the project boundaries of self-work."""
+"""Participants on the Kanban board and the project boundaries of self-work."""
 
 import shutil
-import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from gofer.ui.organization_store import Task
-from gofer.ui.organizations import CHECKIN_OPENING, HEARTBEAT_TITLE, OrganizationManager
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_kanban import KanbanRefused
-from tests.helpers.organizations import act, company
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_desktop_control import phone as phone
-from tests.unit.test_organization_hours_heartbeats import (
-    checkins,
-    due_now,
-    read,
-    settle,
-    start,
-)
 from tests.unit.test_rem_kanban import (
     add,
     at,
@@ -35,7 +24,6 @@ from tests.unit.test_rem_kanban import (
 from tests.unit.test_rem_kanban import api_server as api_server
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_rem_kanban import linked as linked
-from tests.unit.test_rem_kanban import org as org
 from tests.unit.test_rem_kanban import (
     settle as settle_tickets,
 )
@@ -45,7 +33,7 @@ def participant(home: RemHome, identity: str = "rem") -> Any:
     return next(p for p in home.kanban.board()["participants"] if p["participant_id"] == identity)
 
 
-# Not the organization assign: gives a kanban participant its projects.
+# Gives a kanban participant its projects.
 def assign(home: RemHome, *roots: Any, identity: str = "rem") -> None:
     home.kanban.set_participant_projects(
         "user",
@@ -84,75 +72,14 @@ def worker_titles(fake: Any) -> list[str]:
 # Who is on the board --------------------------------------------------------------
 
 
-def test_the_board_lists_rem_and_every_organization_agent_as_participants(board, org):
+def test_only_the_user_can_change_assignments(board):
     home, _, project = board
-    manager, oid = org
-    view = home.kanban.board()
-    people = {p["participant_id"]: p for p in view["participants"]}
-    assert set(people) == {"rem", f"agent:{oid}:lead"}
-    assert people["rem"]["kind"] == "rem" and people["rem"]["projects"] == [str(project)]
-    agent = people[f"agent:{oid}:lead"]
-    assert agent["kind"] == "agent" and agent["title"] == "CTO"
-    assert agent["organization_name"] == "Eng" and agent["projects"] == []
-    assert agent["assignable"] == manager.store.get("", oid)["config"]["projectRoots"]
-    catalog = {p["root"]: p for p in view["projects"]}
-    assert catalog[str(project)]["available"] is True
-    assert catalog[str(project)]["organization_name"] == "Eng"
-
-
-def test_an_agent_can_only_get_its_own_organizations_projects(board, org, tmp_path):
-    home, _, project = board
-    _, oid = org
-    identity = f"agent:{oid}:lead"
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    with pytest.raises(ValueError, match="this organization's projects"):
-        assign(home, elsewhere, identity=identity)
-    assert participant(home, identity)["projects"] == []
-    assign(home, project, identity=identity)
-    assert participant(home, identity)["projects"] == [str(project)]
-
-
-def test_workspace_grants_limit_what_an_agent_can_get(tmp_path: Path):
-    manager = start(tmp_path)
-    grants = tmp_path / "granted"
-    grants.mkdir()
-    made = company(
-        manager,
-        tmp_path,
-        employees=[{"id": "lead", "name": "Avery", "workspacePaths": [str(grants)]}],
-    )
-    with pytest.raises(ValueError, match="workspace access"):
-        act(
-            manager,
-            made,
-            "self_work_projects",
-            employeeId="lead",
-            projects=[made["projectRoot"]],
-            expectedRevision=0,
-        )
-    manager.close()
-
-
-def test_only_the_user_can_change_assignments(board, org):
-    home, _, project = board
-    manager, oid = org
     with pytest.raises(KanbanRefused) as refused:
         home.kanban.set_participant_projects(
             "rem", {"participant_id": "rem", "projects": [], "expected_revision": 1}
         )
     assert refused.value.code == "unauthorized"
     assert participant(home)["projects"] == [str(project)]
-    with pytest.raises(ValueError, match="Only the user"):
-        manager.call(
-            "",
-            "Rem:kanban",
-            {
-                "action": "self_work_projects",
-                "organizationId": oid,
-                "params": {"employeeId": "lead", "projects": [], "expectedRevision": 0},
-            },
-        )
 
 
 def test_assignments_check_their_revision_and_only_accept_open_projects(board, tmp_path):
@@ -180,6 +107,7 @@ def test_assignments_survive_a_restart_and_clearing_history(board):
         authorize=lambda c, r: None,
         generate=home.generate,
         start=False,
+        quiet_seconds=0,
     )
     assert participant(other)["projects"] == [str(project)]
     conversation = home.store.conversation()["conversation"]
@@ -429,729 +357,6 @@ def test_explicit_requests_work_without_an_assignment(board):
     assert ticket(home, "Do this now")["status"] == "done"
 
 
-# Organization agents ------------------------------------------------------------------
-
-
-def lead_org(manager: OrganizationManager, tmp_path: Path) -> Any:
-    return company(
-        manager, tmp_path, employees=[{"id": "lead", "name": "Avery", "heartbeatSeconds": 900}]
-    )
-
-
-def give_lead(manager: OrganizationManager, made: dict[str, Any], revision: int = 0) -> None:
-    act(
-        manager,
-        made,
-        "self_work_projects",
-        employeeId="lead",
-        projects=[made["projectRoot"]],
-        expectedRevision=revision,
-    )
-
-
-def test_an_unassigned_agent_gets_no_check_ins(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    manager.dispatch()
-    settle(manager)
-    assert checkins(manager, made) == []
-    manager.close()
-
-
-def test_an_assigned_agents_check_in_runs_in_its_project(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    give_lead(manager, made)
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    manager.dispatch()
-    settle(manager)
-    state = read(manager, made)
-    assert checkins(manager, made) == ["done"]
-    checkin = next(t for t in state["runtime"]["tasks"] if t["heartbeat"])
-    assert checkin["workspacePath"] == made["projectRoot"]
-    assert "Work only in these assigned projects" in checkin["description"]
-    manager.close()
-
-
-def test_losing_the_last_project_closes_a_waiting_check_in(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    give_lead(manager, made)
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    manager.dispatch()
-    settle(manager)
-    act(
-        manager,
-        made,
-        "self_work_projects",
-        employeeId="lead",
-        projects=[],
-        expectedRevision=1,
-    )
-    due_now(manager, made)
-    manager.dispatch()
-    settle(manager)
-    assert checkins(manager, made) == ["done"]
-    manager.close()
-
-
-def self_run(manager: OrganizationManager, made: dict[str, Any], **task: Any) -> str:
-    """A running check-in for the lead, without starting a provider."""
-
-    def seed(current: dict[str, Any]) -> dict[str, Any]:
-        current["runtime"]["state"] = "running"
-        current["runtime"]["tasks"].append(
-            Task(
-                title="Check-in",
-                assignee="lead",
-                heartbeat=True,
-                status="in_progress",
-                claim="run-1",
-                workspacePath=made["projectRoot"],
-                **task,
-            ).model_dump()
-        )
-        return {"seeded": True}
-
-    manager.store.mutate("", made["id"], "system", "test", seed)
-    return "run-1"
-
-
-def as_lead(
-    manager: OrganizationManager, made: dict[str, Any], action: str, run: str, **params: Any
-) -> Any:
-    state = manager.store.get("", made["id"])
-    return manager.call(
-        made["projectRoot"],
-        "employee:lead",
-        {"organizationId": made["id"], "action": action, "params": params},
-        employee_id="lead",
-        bound_org=made["id"],
-        generation=state["runtime"]["generation"],
-        run_id=run,
-    )
-
-
-def test_a_check_in_can_only_propose_inside_assigned_projects(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    run = self_run(manager, made)
-    with pytest.raises(ValueError, match="aren't assigned"):
-        as_lead(manager, made, "task_create", run, title="Idea", status="backlog")
-    give_lead(manager, made)
-    created = as_lead(manager, made, "task_create", run, title="Idea", status="backlog")
-    saved = next(t for t in read(manager, made)["runtime"]["tasks"] if t["id"] == created["id"])
-    assert saved["selfWork"] is True and saved["workspacePath"] == made["projectRoot"]
-    manager.close()
-
-
-def test_a_check_in_cannot_pull_a_ticket_outside_its_projects(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    open_ticket = act(manager, made, "task_create", title="Unowned", status="backlog")
-    run = self_run(manager, made)
-    with pytest.raises(ValueError, match="aren't assigned"):
-        as_lead(
-            manager,
-            made,
-            "task_update",
-            run,
-            taskId=open_ticket["id"],
-            expectedRevision=open_ticket["revision"],
-            changes={"assignee": "lead", "status": "in_progress"},
-        )
-    manager.close()
-
-
-def test_explicitly_assigned_work_is_not_bound_by_assignments(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    explicit = act(manager, made, "task_create", title="Requested", assignee="lead")
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    settle(manager)
-    state = next(t for t in read(manager, made)["runtime"]["tasks"] if t["id"] == explicit["id"])
-    assert state["status"] != "todo" and state["status"] != "blocked"
-    manager.close()
-
-
-def test_a_worker_made_ticket_outside_the_assignees_projects_is_blocked(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-
-    def seed(current: dict[str, Any]) -> dict[str, Any]:
-        current["runtime"]["tasks"].append(
-            Task(title="Planned on its own", assignee="lead", selfWork=True).model_dump()
-        )
-        return {"seeded": True}
-
-    manager.store.mutate("", made["id"], "system", "test", seed)
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    planned = next(
-        t for t in read(manager, made)["runtime"]["tasks"] if t["title"] == "Planned on its own"
-    )
-    assert planned["status"] == "blocked" and "isn't assigned" in planned["blockReason"]
-    manager.close()
-
-
-def two_root_org(manager: OrganizationManager, tmp_path: Path) -> tuple[Any, str]:
-    """An organization with two projects, its lead assigned only to the first."""
-    outside = tmp_path / "unassigned"
-    outside.mkdir()
-    made = company(
-        manager,
-        tmp_path,
-        employees=[{"id": "lead", "name": "Avery"}],
-        projectRoots=[str(tmp_path), str(outside)],
-        projects=[{"id": "far", "name": "Far", "workspacePath": str(outside)}],
-    )
-    give_lead(manager, made)
-    return made, str(outside.resolve())
-
-
-@pytest.mark.parametrize("repoint", ["workspace", "initiative"])
-def test_a_check_in_cannot_repoint_a_ticket_outside_its_projects(tmp_path: Path, repoint: str):
-    """Regression: only a ticket's old folder was checked, so a new one could be set and run."""
-    manager = start(tmp_path)
-    made, outside = two_root_org(manager, tmp_path)
-    ticket_made = act(
-        manager,
-        made,
-        "task_create",
-        title="Requested",
-        assignee="lead",
-        status="backlog",
-        workspacePath=made["projectRoot"],
-    )
-    run = self_run(manager, made)
-    target: dict[str, Any] = (
-        {"workspacePath": outside}
-        if repoint == "workspace"
-        else {"workspacePath": None, "project": "far"}
-    )
-
-    def saved() -> Any:
-        return next(
-            t for t in read(manager, made)["runtime"]["tasks"] if t["id"] == ticket_made["id"]
-        )
-
-    with pytest.raises(ValueError, match="aren't assigned"):
-        as_lead(
-            manager,
-            made,
-            "task_update",
-            run,
-            taskId=ticket_made["id"],
-            expectedRevision=ticket_made["revision"],
-            changes={**target, "status": "todo"},
-        )
-    assert saved()["status"] == "backlog" and saved()["workspacePath"] == made["projectRoot"]
-    manager.dispatch()
-    settle(manager)
-    state = read(manager, made)["runtime"]
-    assert saved()["turns"] == 0
-    assert not any(a["workspacePath"] == outside for a in state.get("attempts", {}).values())
-    manager.close()
-
-
-def test_a_check_in_can_still_move_a_ticket_within_its_projects(tmp_path: Path):
-    manager = start(tmp_path)
-    made, _ = two_root_org(manager, tmp_path)
-    ticket_made = act(
-        manager,
-        made,
-        "task_create",
-        title="Requested",
-        assignee="lead",
-        status="backlog",
-        workspacePath=made["projectRoot"],
-    )
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=ticket_made["id"],
-        expectedRevision=ticket_made["revision"],
-        changes={"status": "todo"},
-    )
-    saved = next(t for t in read(manager, made)["runtime"]["tasks"] if t["id"] == ticket_made["id"])
-    assert saved["status"] == "todo"
-    manager.close()
-
-
-def test_a_check_in_saved_before_the_flag_still_needs_a_project(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-
-    def seed(current: dict[str, Any]) -> dict[str, Any]:
-        current["runtime"]["tasks"].append(
-            Task(
-                title=HEARTBEAT_TITLE,
-                description=f"{CHECKIN_OPENING} Plan follow-up work.",
-                assignee="lead",
-            ).model_dump()
-        )
-        return {"seeded": True}
-
-    manager.store.mutate("", made["id"], "system", "test", seed)
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    settle(manager)
-    old = next(t for t in read(manager, made)["runtime"]["tasks"] if t["title"] == HEARTBEAT_TITLE)
-    assert old["status"] == "blocked" and old["turns"] == 0
-    manager.close()
-
-
-def two_worker_org(manager: OrganizationManager, tmp_path: Path) -> Any:
-    """Lead has the project; Bea reports to Lead and has no assignment."""
-    made = company(
-        manager,
-        tmp_path,
-        employees=[
-            {"id": "lead", "name": "Avery"},
-            {"id": "bea", "name": "Bea", "reportsTo": "lead"},
-        ],
-    )
-    give_lead(manager, made)
-    return made
-
-
-def saved_ticket(manager: OrganizationManager, made: dict[str, Any], identity: str) -> Any:
-    return next(t for t in read(manager, made)["runtime"]["tasks"] if t["id"] == identity)
-
-
-def test_a_check_in_cannot_hand_requested_work_to_an_unassigned_worker(tmp_path: Path):
-    """Regression: the ticket ran for the new assignee in a project it wasn't assigned to."""
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    requested = act(manager, made, "task_create", title="Req", assignee="lead", status="backlog")
-    run = self_run(manager, made)
-    with pytest.raises(ValueError, match="Bea isn't assigned"):
-        as_lead(
-            manager,
-            made,
-            "task_update",
-            run,
-            taskId=requested["id"],
-            expectedRevision=requested["revision"],
-            changes={"assignee": "bea", "status": "todo"},
-        )
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, requested["id"])
-    assert current["assignee"] == "lead" and current["status"] == "backlog"
-    assert current["turns"] == 0
-    manager.close()
-
-
-def test_a_check_in_cannot_hand_over_a_ticket_it_just_took(tmp_path: Path):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    loose = act(manager, made, "task_create", title="Loose", status="backlog")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=loose["id"],
-        expectedRevision=loose["revision"],
-        changes={"assignee": "lead"},
-    )
-    taken = saved_ticket(manager, made, loose["id"])
-    assert taken["selfWork"] is True
-    with pytest.raises(ValueError, match="Bea isn't assigned"):
-        as_lead(
-            manager,
-            made,
-            "task_update",
-            run,
-            taskId=loose["id"],
-            expectedRevision=taken["revision"],
-            changes={"assignee": "bea", "status": "todo"},
-        )
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, loose["id"])
-    assert current["assignee"] == "lead" and current["turns"] == 0
-    manager.close()
-
-
-def test_a_check_in_can_hand_work_to_an_assigned_worker(tmp_path: Path):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    act(
-        manager,
-        made,
-        "self_work_projects",
-        employeeId="bea",
-        projects=[made["projectRoot"]],
-        expectedRevision=0,
-    )
-    requested = act(manager, made, "task_create", title="Req", assignee="lead", status="backlog")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=requested["id"],
-        expectedRevision=requested["revision"],
-        changes={"assignee": "bea", "status": "todo"},
-        comment="Bea owns this part of the project and is free today.",
-    )
-    current = saved_ticket(manager, made, requested["id"])
-    assert current["assignee"] == "bea" and current["selfWork"] is True
-    # The reason is on the ticket, in the lead's name.
-    note = next(c for c in current["comments"] if c.get("kind") == "reassigned")
-    assert note["actor"] == "employee:lead" and note["to"] == "bea"
-    assert note["body"] == "Reassigned to Bea: Bea owns this part of the project and is free today."
-    manager.close()
-
-
-@pytest.mark.parametrize("column", ["todo", "in_progress"])
-def test_a_ticket_a_check_in_pulls_from_backlog_is_self_work(tmp_path: Path, column: str):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    requested = act(manager, made, "task_create", title="Req", assignee="lead", status="backlog")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=requested["id"],
-        expectedRevision=requested["revision"],
-        changes={"status": column},
-    )
-    assert saved_ticket(manager, made, requested["id"])["selfWork"] is True
-    manager.close()
-
-
-def test_requested_work_a_check_in_only_updates_stays_requested(tmp_path: Path):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    requested = act(manager, made, "task_create", title="Req", assignee="lead")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=requested["id"],
-        expectedRevision=requested["revision"],
-        changes={"priority": "high"},
-    )
-    current = saved_ticket(manager, made, requested["id"])
-    assert current["priority"] == "high" and current["selfWork"] is False
-    manager.close()
-
-
-@pytest.mark.parametrize("how", ["reopen", "unblock"])
-def test_a_check_in_restarting_a_blocked_ticket_stays_within_the_assignees_projects(
-    tmp_path: Path, how: str
-):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    created = act(manager, made, "task_create", title="Stuck", assignee="bea")
-
-    def block(current: dict[str, Any]) -> dict[str, Any]:
-        task = next(t for t in current["runtime"]["tasks"] if t["id"] == created["id"])
-        task.update(status="blocked", blockReason="dependencies")
-        return {"seeded": True}
-
-    manager.store.mutate("", made["id"], "system", "test", block)
-    run = self_run(manager, made)
-    if how == "reopen":
-        as_lead(
-            manager,
-            made,
-            "reopen",
-            run,
-            taskId=created["id"],
-            expectedRevision=created["revision"],
-        )
-    else:
-        as_lead(manager, made, "comment", run, taskId=created["id"], body="Go", unblock=True)
-    assert saved_ticket(manager, made, created["id"])["selfWork"] is True
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, created["id"])
-    assert current["status"] == "blocked" and current["turns"] == 0
-    assert "isn't assigned" in current["blockReason"]
-    manager.close()
-
-
-def set_ticket(
-    manager: OrganizationManager, made: dict[str, Any], identity: str, **fields: Any
-) -> Any:
-    """Put a ticket in a state a real run would have left it in."""
-
-    def change(current: dict[str, Any]) -> dict[str, Any]:
-        task = next(t for t in current["runtime"]["tasks"] if t["id"] == identity)
-        task.update(fields)
-        return {"seeded": True}
-
-    manager.store.mutate("", made["id"], "system", "test", change)
-    return saved_ticket(manager, made, identity)
-
-
-@pytest.mark.parametrize("status", ["done", "in_review"])
-def test_a_check_in_restarting_finished_work_stays_within_the_assignees_projects(
-    tmp_path: Path, status: str
-):
-    """Regression: a done or in-review ticket went back to To do and ran for its assignee."""
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    created = act(manager, made, "task_create", title="Finished", assignee="bea")
-    finished = set_ticket(manager, made, created["id"], status=status, evidence="Did it")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=created["id"],
-        expectedRevision=finished["revision"],
-        changes={"status": "todo"},
-    )
-    assert saved_ticket(manager, made, created["id"])["selfWork"] is True
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, created["id"])
-    assert current["status"] == "blocked" and current["turns"] == 0
-    assert "isn't assigned" in current["blockReason"]
-    assert not any(
-        a["taskId"] == created["id"] for a in read(manager, made)["runtime"]["attempts"].values()
-    )
-    manager.close()
-
-
-def test_a_reviewing_check_in_cannot_send_work_back_outside_the_assignees_projects(
-    tmp_path: Path,
-):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    created = act(manager, made, "task_create", title="Review me", assignee="bea", reviewer="lead")
-    waiting = set_ticket(manager, made, created["id"], status="in_review")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "review",
-        run,
-        taskId=created["id"],
-        expectedRevision=waiting["revision"],
-        decision="revise",
-        body="Try again",
-    )
-    assert saved_ticket(manager, made, created["id"])["selfWork"] is True
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, created["id"])
-    assert current["status"] == "blocked" and current["turns"] == 0
-    manager.close()
-
-
-def split_worker_org(manager: OrganizationManager, tmp_path: Path) -> tuple[Any, str]:
-    """Lead has both projects; Bea, who reports to Lead, has only the first."""
-    outside = tmp_path / "unassigned"
-    outside.mkdir()
-    second = str(outside.resolve())
-    made = company(
-        manager,
-        tmp_path,
-        employees=[
-            {"id": "lead", "name": "Avery"},
-            {"id": "bea", "name": "Bea", "reportsTo": "lead"},
-        ],
-        projectRoots=[str(tmp_path), second],
-        projects=[{"id": "far", "name": "Far", "workspacePath": second}],
-    )
-    for worker, roots in (("lead", [made["projectRoot"], second]), ("bea", [made["projectRoot"]])):
-        act(
-            manager,
-            made,
-            "self_work_projects",
-            employeeId=worker,
-            projects=roots,
-            expectedRevision=0,
-        )
-    return made, second
-
-
-@pytest.mark.parametrize("repoint", ["workspace", "initiative"])
-def test_a_check_in_cannot_move_a_subordinates_ticket_to_a_project_they_lack(
-    tmp_path: Path, repoint: str
-):
-    """Regression: only a change of assignee was checked, so a change of folder slipped by."""
-    manager = start(tmp_path)
-    made, second = split_worker_org(manager, tmp_path)
-    created = act(
-        manager,
-        made,
-        "task_create",
-        title="Bea's",
-        assignee="bea",
-        workspacePath=made["projectRoot"],
-    )
-    run = self_run(manager, made)
-    with pytest.raises(ValueError, match="Bea isn't assigned"):
-        as_lead(
-            manager,
-            made,
-            "task_update",
-            run,
-            taskId=created["id"],
-            expectedRevision=created["revision"],
-            changes=(
-                {"workspacePath": second}
-                if repoint == "workspace"
-                else {"workspacePath": None, "project": "far"}
-            ),
-        )
-    assert saved_ticket(manager, made, created["id"])["workspacePath"] == made["projectRoot"]
-    manager.dispatch()
-    settle(manager)
-    assert not any(
-        a["workspacePath"] == second for a in read(manager, made)["runtime"]["attempts"].values()
-    )
-    manager.close()
-
-
-def test_a_check_in_can_move_a_ticket_to_a_project_its_worker_has(tmp_path: Path):
-    manager = start(tmp_path)
-    made, second = split_worker_org(manager, tmp_path)
-    act(
-        manager,
-        made,
-        "self_work_projects",
-        employeeId="bea",
-        projects=[made["projectRoot"], second],
-        expectedRevision=1,
-    )
-    created = act(manager, made, "task_create", title="Bea's", assignee="bea", status="backlog")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=created["id"],
-        expectedRevision=created["revision"],
-        changes={"workspacePath": second},
-    )
-    assert saved_ticket(manager, made, created["id"])["workspacePath"] == second
-    manager.close()
-
-
-def test_a_check_in_can_still_tidy_a_ticket_without_moving_it(tmp_path: Path):
-    """An assignee with no projects keeps requested work; updating it changes nothing."""
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    requested = act(manager, made, "task_create", title="Req", assignee="bea")
-    run = self_run(manager, made)
-    as_lead(
-        manager,
-        made,
-        "task_update",
-        run,
-        taskId=requested["id"],
-        expectedRevision=requested["revision"],
-        changes={"priority": "high"},
-    )
-    current = saved_ticket(manager, made, requested["id"])
-    assert current["priority"] == "high" and current["selfWork"] is False
-    manager.close()
-
-
-@pytest.mark.parametrize("status", ["done", "in_review"])
-def test_the_user_can_move_a_workers_ticket_but_it_runs_only_in_their_projects(
-    tmp_path: Path, status: str
-):
-    """Workers are bounded to their assigned projects, even for work the user gives them."""
-    manager = start(tmp_path)
-    made, second = split_worker_org(manager, tmp_path)
-    created = act(manager, made, "task_create", title="Bea's", assignee="bea", status="backlog")
-    finished = set_ticket(manager, made, created["id"], status=status, evidence="Did it")
-    act(
-        manager,
-        made,
-        "task_update",
-        taskId=created["id"],
-        expectedRevision=finished["revision"],
-        changes={"status": "todo", "workspacePath": second},
-    )
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, created["id"])
-    assert current["selfWork"] is False and current["turns"] == 0
-    assert current["workspacePath"] == second
-    assert current["status"] == "blocked"
-    assert current["blockReason"] == (
-        "Bea isn't assigned to unassigned. Assign them to it, or give the ticket to someone who is."
-    )
-    manager.close()
-
-
-def test_the_user_can_still_reassign_to_a_worker_with_no_projects(tmp_path: Path):
-    manager = start(tmp_path)
-    made = two_worker_org(manager, tmp_path)
-    requested = act(manager, made, "task_create", title="Req", assignee="lead", status="backlog")
-    act(
-        manager,
-        made,
-        "task_update",
-        taskId=requested["id"],
-        expectedRevision=requested["revision"],
-        changes={"assignee": "bea", "status": "todo"},
-    )
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-    settle(manager)
-    current = saved_ticket(manager, made, requested["id"])
-    assert current["assignee"] == "bea" and current["turns"] == 1
-    assert current["status"] != "blocked" and current["selfWork"] is False
-    manager.close()
-
-
-def test_a_user_can_take_over_a_worker_made_ticket(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-
-    def seed(current: dict[str, Any]) -> dict[str, Any]:
-        current["runtime"]["tasks"].append(
-            Task(title="Planned on its own", assignee="lead", selfWork=True).model_dump()
-        )
-        return {"seeded": True}
-
-    manager.store.mutate("", made["id"], "system", "test", seed)
-    act(manager, made, "control", state="running")
-    manager.dispatch()
-
-    def planned() -> Any:
-        return next(
-            t for t in read(manager, made)["runtime"]["tasks"] if t["title"] == "Planned on its own"
-        )
-
-    assert planned()["status"] == "blocked"
-    # Reopening it is the user asking for this work, so the boundary no longer applies.
-    act(manager, made, "reopen", taskId=planned()["id"], expectedRevision=planned()["revision"])
-    assert planned()["selfWork"] is False
-    manager.dispatch()
-    settle(manager)
-    assert planned()["status"] not in {"todo", "blocked"}
-    manager.close()
-
-
 def test_a_full_set_of_outside_proposals_does_not_block_new_ones(board):
     from tests.unit.test_rem_kanban import PROPOSAL, add_proposal
 
@@ -1164,37 +369,6 @@ def test_a_full_set_of_outside_proposals_does_not_block_new_ones(board):
     tick(home)
     wait_for(lambda: not tick(home) and ticket_or_none(home, "Voice shortcuts") is not None, 8)
     assert ticket(home, "Voice shortcuts")["proposed"] is True
-
-
-def test_taking_a_project_away_revokes_a_running_check_in(tmp_path: Path):
-    manager = start(tmp_path)
-    made = lead_org(manager, tmp_path)
-    give_lead(manager, made)
-    run = self_run(manager, made)
-    stop = threading.Event()
-    manager._active[run] = (made["id"], stop, threading.current_thread())
-    try:
-        act(
-            manager,
-            made,
-            "self_work_projects",
-            employeeId="lead",
-            projects=[],
-            expectedRevision=1,
-        )
-        assert stop.is_set()
-    finally:
-        manager._active.pop(run, None)
-    manager.close()
-
-
-def test_assigning_a_worker_is_recorded_and_keeps_the_organization_stopped(board, org):
-    home, _, project = board
-    manager, oid = org
-    assign(home, project, identity=f"agent:{oid}:lead")
-    stored = manager.store.get("", oid)
-    assert stored["runtime"]["state"] == "paused"
-    assert any(e["kind"] == "self_work_projects" for e in manager.store.events("", oid))
 
 
 # The phone's interface and the desktop's ----------------------------------------------
@@ -1221,7 +395,7 @@ def link_project(home: RemHome, app: Any, peer: str, name: str = "") -> tuple[st
 
 
 def test_phone_sees_participants_without_any_folder_paths(linked):
-    app, peer, _, send, home, _, _, oid = linked
+    app, peer, _, send, home, _ = linked
     assert send("desktop.read", "overview")["value"]["kanban_participants"] is True
     key, root = link_project(home, app, peer)
     value = send("desktop.read", "kanban.board")["value"]
@@ -1229,14 +403,13 @@ def test_phone_sees_participants_without_any_folder_paths(linked):
     assert key in people["rem"]["assignable"]
     # Rem's assigned test project isn't in this phone's catalog, so it's only counted.
     assert people["rem"]["projects"] == [] and people["rem"]["hidden_projects"] == 1
-    assert people[f"agent:{oid}:lead"]["kind"] == "agent"
     assert all("root" not in p for p in value["projects"])
     assert any(p["project_id"] == key for p in value["projects"])
     assert home.data_dir.name not in str(value) and root not in str(value)
 
 
 def test_phone_changes_assignments_and_keeps_projects_it_cannot_see(linked):
-    app, peer, _, send, home, _, _, _ = linked
+    app, peer, _, send, home, _ = linked
     key, root = link_project(home, app, peer)
     before = participant(home)["projects"]
     changed = send(
@@ -1273,7 +446,7 @@ def test_phone_changes_assignments_and_keeps_projects_it_cannot_see(linked):
 
 
 def test_phone_ticket_reports_its_project_id(linked):
-    app, peer, _, send, home, _, _, _ = linked
+    app, peer, _, send, home, _ = linked
     key, root = link_project(home, app, peer)
     add(home, "Phone project", project_dir=root)
     value = send("desktop.read", "kanban.board")["value"]
@@ -1282,7 +455,7 @@ def test_phone_ticket_reports_its_project_id(linked):
 
 
 def test_phone_needs_its_device_permission_for_assignments(linked):
-    app, peer, _, send, _, _, _, _ = linked
+    app, peer, _, send, _, _ = linked
     app.desktop.enable(peer, False)
     assert (
         send("desktop.action", "kanban.participant", {"participant_id": "rem"})["code"]

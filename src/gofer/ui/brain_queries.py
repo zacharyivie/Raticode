@@ -74,10 +74,45 @@ def parse_date_bound(value: str, end: bool = False) -> str | None:
         return None
 
 
+def _one_edit_apart(typed: str, field: str) -> bool:
+    """Whether one added, dropped, changed or swapped letter turns ``typed`` into ``field``."""
+    if typed == field:
+        return True
+    if abs(len(typed) - len(field)) > 1:
+        return False
+    if len(typed) == len(field):
+        diffs = [index for index, (a, b) in enumerate(zip(typed, field, strict=True)) if a != b]
+        return len(diffs) == 1 or (
+            len(diffs) == 2
+            and diffs[1] == diffs[0] + 1
+            and typed[diffs[0]] == field[diffs[1]]
+            and typed[diffs[1]] == field[diffs[0]]
+        )
+    short, long = sorted((typed, field), key=len)
+    return any(long[:index] + long[index + 1 :] == short for index in range(len(long)))
+
+
+def misspelt_field(name: str, value: str) -> bool:
+    """Whether ``name:value`` looks like a search field with a typo, such as tpye: or tags:.
+
+    Any other unknown ``name:`` is plain text: a web address or file:// path, a
+    Windows drive, a log's ``Error:`` or ``gofer:open-media-preview``. A value that
+    starts with a slash is a path or address, never a field. The two-letter in: is
+    matched only exactly, so is:, id: and inn: stay words.
+    """
+    if value.startswith(("/", "\\")):
+        return False
+    typed = name.lower()
+    return len(typed) >= 3 and any(
+        _one_edit_apart(typed, field) for field in QUERY_FIELDS if len(field) >= 3
+    )
+
+
 def parse_query(text: str = "") -> dict[str, Any]:
     """Words, "phrases", -exclusions, OR and field:value clauses, as the app reads them.
 
     Invalid clauses are listed in ``errors`` with their position and never applied.
+    An unknown ``name:`` is part of a plain word unless it looks like a misspelt field.
     """
     result: dict[str, Any] = {
         "terms": [],
@@ -104,6 +139,9 @@ def parse_query(text: str = "") -> dict[str, Any]:
         if not field and not negated and bare == "OR":
             result["any"] = True
             continue
+        if field and not FIELDS.get(field.lower()) and not misspelt_field(field, value or ""):
+            # Not a field: the whole token is a word, such as file:///a/main.js:14:60.
+            field, quoted, value = None, None, raw[len(negated) :]
         if field:
             key = FIELDS.get(field.lower())
             if not key:
@@ -171,17 +209,38 @@ def checked_query(text: str) -> dict[str, Any]:
 
 def semantic_text(text: str) -> str:
     """Words and phrases as typed, without field clauses, exclusions or OR."""
-    return " ".join(
-        quoted if quoted is not None else bare
-        for negated, field, quoted, closed, bare in (
-            match.groups() for match in _CLAUSE.finditer(str(text))
-        )
-        if not field
-        and not negated
-        and (quoted is None or closed)
-        and (quoted or bare)
-        and bare != "OR"
-    )
+    words = []
+    for match in _CLAUSE.finditer(str(text)):
+        negated, field, quoted, closed, bare = match.groups()
+        if negated or (quoted is not None and not closed):
+            continue
+        if field:
+            value = quoted if quoted is not None else bare
+            if FIELDS.get(field.lower()) or misspelt_field(field, value):
+                continue
+            words.append(match[0])  # Not a field: a word such as https://example.com.
+        elif (quoted or bare) and bare != "OR":
+            words.append(quoted if quoted is not None else bare)
+    return " ".join(words)
+
+
+def plain_query(text: str) -> dict[str, Any]:
+    """Every word of ``text`` as a plain search word, with no query syntax.
+
+    For searches built from text nobody wrote as a query, such as a chat message
+    with pasted logs: quotes, minus signs, OR and ``field:`` are only characters,
+    so the search can't refuse it.
+    """
+    return {
+        "terms": [word.lower() for word in re.split(f"[{_SPACE}]+", str(text)) if word],
+        "phrases": [],
+        "exclude": [],
+        "any": False,
+        "filters": {},
+        "date": None,
+        "clauses": [],
+        "errors": [],
+    }
 
 
 def semantic_query(saved: dict[str, Any]) -> str:

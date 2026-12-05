@@ -10,9 +10,8 @@ from tests.unit.test_device_application import application as application
 from tests.unit.test_device_desktop_control import phone as phone
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_rem_kanban import linked as linked
-from tests.unit.test_rem_kanban import org as org
 
-assert application and phone and board and org  # fixtures, imported for linked
+assert application and phone and board  # fixtures, imported for linked
 
 GOAL = "Raise the trading strategy's risk-adjusted returns"
 
@@ -40,7 +39,7 @@ def rem_projects(home: Any, context: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def test_phone_sets_levels_of_effort_and_project_objectives_by_project_id(linked):
-    _, _, context, send, home, _, _, _ = linked
+    _, _, context, send, home, _ = linked
     first, second = rem_projects(home, context)
     view = send("desktop.read", "selfwork.read")["value"]
     assert first["root"] not in json.dumps(view) and second["root"] not in json.dumps(view)
@@ -89,7 +88,7 @@ def test_phone_sets_levels_of_effort_and_project_objectives_by_project_id(linked
 
 
 def test_phone_objective_changes_are_refused_with_the_desktops_words(linked):
-    _, _, context, send, home, _, _, _ = linked
+    _, _, context, send, home, _ = linked
     rem_projects(home, context)
     revision = send("desktop.read", "selfwork.read")["value"]["objectives"]["revision"]
     stale = send(
@@ -130,7 +129,7 @@ def test_phone_objective_changes_are_refused_with_the_desktops_words(linked):
 
 
 def test_phone_edit_moves_an_objective_to_a_project_and_back_to_the_global_ones(linked):
-    _, _, context, send, home, _, _, _ = linked
+    _, _, context, send, home, _ = linked
     _, second = rem_projects(home, context)
     view = send("desktop.read", "selfwork.read")["value"]
     assert view["objectives"]["movable"] is True
@@ -187,7 +186,7 @@ def test_phone_edit_moves_an_objective_to_a_project_and_back_to_the_global_ones(
 def test_phone_asks_rem_for_a_projects_objectives_by_project_id(linked):
     from gofer.ui import rem_objective_ideas
 
-    _, _, context, send, home, _, _, _ = linked
+    _, _, context, send, home, _ = linked
     _, second = rem_projects(home, context)
     usual = home.generate
     broad = [

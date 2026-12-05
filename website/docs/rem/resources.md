@@ -10,7 +10,7 @@ Give each thread the tools and reference material its task needs.
 
 ## Open the resource menu
 
-Use **New thread tools, skills & MCP** before starting a conversation, or **Thread tools, skills & MCP** in an existing thread. New threads copy the defaults from **Settings > Rem**; after that, each thread keeps its own choices, even when you change provider.
+Use **New thread tools, skills & MCP** before starting a conversation, or **Thread tools, skills & MCP** in an existing thread. New threads copy the defaults from **Rem resources** in **Settings > Rem > Chat and threads**; after that, each thread keeps its own choices, even when you change provider.
 
 | Section | What it gives Rem |
 | --- | --- |
@@ -61,6 +61,7 @@ Raticode rem mcp tools NAME
 - `mcp tools NAME` starts a server the way an [`mcp-tool` step](../nodes/mcp-tool.md) would and lists its tools. `--network HOST` (repeat it, or `any`) and `--no-sandbox` match the step's `network` and `sandbox` fields, and `--timeout` defaults to 30 seconds. *New in 0.6.0.*
 - `mcp remove` also deletes the server's [package cache](../nodes/mcp-tool.md#package-cache). `mcp clear-cache NAME` clears just the cache, and `--all` clears every server's.
 - Entries added here appear in **Thread tools**, off until you turn them on per thread.
+- A Codex turn's shell can't change the library: `skill add` and `mcp add` fail there, because Raticode's data folder is read-only to it. `skill new` still works in a Codex thread or task you watch, which may write the skills folder. See [What Codex turns can write in the data folder](../advanced/security.md#what-codex-turns-can-write-in-the-data-folder). *New in 0.7.0.*
 - `Raticode rem --help` lists every option.
 
 ## When changes take effect
@@ -72,4 +73,4 @@ Raticode rem mcp tools NAME
 
 A global thread can use knowledge tools, MCP servers and skills without a project. The provider limits native editing and commands until you pick a project.
 
-An MCP tool keeps its own powers: turning off **Run commands** doesn't turn off a knowledge tool that saves notes. These settings are per provider adapter, not an operating-system sandbox. See [Permissions](../advanced/security.md), [Second Brain](../knowledge/second-brain.md), and [Swarms](../advanced/swarms.md).
+An MCP tool keeps its own powers: turning off **Run commands** doesn't turn off a knowledge tool that saves notes. These settings are per provider adapter, not an operating-system sandbox. See [Permissions](../advanced/security.md) and [Second Brain](../knowledge/second-brain.md).

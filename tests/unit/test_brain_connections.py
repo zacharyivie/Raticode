@@ -36,7 +36,6 @@ def fake_library(
     assignments: dict[str, dict[str, Any]] | None = None,
     similar: list[dict[str, Any]] | None = None,
     topics: Callable[[str], dict[str, Any]] | None = None,
-    organizations: list[dict[str, Any]] | None = None,
 ) -> SimpleNamespace:
     """Just the library calls connections() makes, with one stored document."""
 
@@ -62,7 +61,6 @@ def fake_library(
             "conversations": [],
             "assignments": assignments or {},
         },
-        _organizations=lambda: list(organizations or []),
         connect=connect,
         _similar=lambda item: list(similar or []),
         topics=topics or no_topics,
@@ -91,55 +89,6 @@ def test_topics_group_similar_documents_label_them_and_keep_ids(library, tmp_pat
     assert next(t for t in second["topics"] if t["id"] == topic["id"])["label"] == "Mine"
     layout = library.topic_layout(brain["id"], topic["id"])
     assert {node["docId"] for node in layout["nodes"]} == set(topic["members"])
-
-
-def test_connections_label_evidence_suggestions_and_organization_use(library, tmp_path):
-    brain, root = build_brain(library, tmp_path)
-    vectors = doc_at(library, "Notes/vectors.md")
-    plain = doc_at(library, "Notes/plain.md")
-    library.observe(plain, "read", {"threadId": "thread-1", "projectRoot": REPO})
-    organization = {
-        "id": "org-1",
-        "config": {"name": "Lab", "slug": "lab", "projects": []},
-        "runtime": {
-            "tasks": [{"id": "task-9", "number": 9, "title": "Use cosine notes", "claim": ""}],
-            "knowledge": {
-                "k1": {
-                    "id": "k1",
-                    "title": "Plain",
-                    "summary": "",
-                    "body": "Cosine similarity basics.",
-                    "version": 1,
-                    "source": {"path": str(root / "Notes/plain.md")},
-                }
-            },
-            "links": {
-                "l1": {"id": "l1", "kind": "read", "from": "ticket:task-9", "to": "kb:k1"},
-            },
-            "claims": {
-                "c1": {
-                    "id": "c1",
-                    "taskId": "task-9",
-                    "text": "Uses the cosine basics",
-                    "evidence": {"kind": "quote", "entryId": "k1", "quote": "Cosine similarity"},
-                }
-            },
-        },
-    }
-    library.organization_source = lambda: [organization]
-    result = library.connections(plain["id"])
-    assert result["links"]["citedBy"] == [vectors["id"]]
-    kinds = {(item["kind"], item["basis"]) for item in result["usedBy"]}
-    assert ("thread", "observed") in kinds
-    assert ("ticket", "observed") in kinds and ("claim", "asserted") in kinds
-    ticket = next(item for item in result["usedBy"] if item["kind"] == "ticket")
-    assert ticket["ticket"] == "LAB-9" and ticket["organization"] == "Lab"
-    claim = next(item for item in result["usedBy"] if item["kind"] == "claim")
-    assert claim["state"] == "ok"
-    assert all(item["basis"] == "words" for item in result["similar"])
-    # A broken organization store never hides the note's own connections.
-    library.organization_source = lambda: (_ for _ in ()).throw(RuntimeError("down"))
-    assert library.connections(plain["id"])["links"]["citedBy"] == [vectors["id"]]
 
 
 def test_external_task_report_names_the_task_thread_and_model(tmp_path):
@@ -249,43 +198,6 @@ def test_brain_report_names_its_question_and_reported_model_and_cites_count(tmp_
     # Without a reported model, the requested one is named.
     del made["modelReported"]
     assert brain_connections.connections(library, "doc-1")["madeBy"][0]["model"] == "opus"
-
-
-def test_organization_field_is_written_unless_an_organization_made_the_note(tmp_path):
-    doc = note(organization="Lab")
-    written = brain_connections.connections(fake_library(tmp_path, doc), "doc-1")
-    assert written["madeBy"] == [
-        {"kind": "organization", "basis": "written", "organization": "Lab"}
-    ]
-    assert brain_connections.connections(fake_library(tmp_path, note()), "doc-1")["madeBy"] == []
-    mirrored = {
-        "id": "org-1",
-        "config": {"name": "Lab", "slug": "lab"},
-        "runtime": {
-            "knowledge": {
-                "k1": {
-                    "id": "k1",
-                    "author": "Ada",
-                    "createdAt": "2026-11-20T10:00:00Z",
-                    "mirror": {"path": str(tmp_path / "Reports/x.html")},
-                }
-            }
-        },
-    }
-    library = fake_library(tmp_path, doc, organizations=[mirrored])
-    observed = brain_connections.connections(library, "doc-1")["madeBy"]
-    assert observed == [
-        {
-            "kind": "organization",
-            "basis": "observed",
-            "organization": "Lab",
-            "organizationId": "org-1",
-            "entryId": "k1",
-            "author": "Ada",
-            "ticket": "",
-            "at": "2026-11-20T10:00:00Z",
-        }
-    ]
 
 
 def similar_to(*doc_ids: str, revision: str = "") -> list[dict[str, Any]]:
@@ -412,17 +324,3 @@ def test_topic_layout_refuses_a_topic_that_is_gone(tmp_path):
     library = SimpleNamespace(topics=lambda brain_id: {"topics": [{"id": "topic-1"}]})
     with pytest.raises(ValueError, match=r"^That topic changed\. Reopen the map\.$"):
         brain_connections.topic_layout(library, BRAIN, "topic-2")
-
-
-def test_organizations_are_empty_without_a_source_or_when_it_fails(caplog):
-    assert brain_connections.read_organizations(SimpleNamespace(organization_source=None)) == []
-    org = {"id": "org-1"}
-    working = SimpleNamespace(organization_source=lambda: (item for item in [org]))
-    assert brain_connections.read_organizations(working) == [org]
-
-    def down() -> list[dict[str, Any]]:
-        raise RuntimeError("organization store locked")
-
-    with caplog.at_level("ERROR", logger="gofer.ui.brain_connections"):
-        assert brain_connections.read_organizations(SimpleNamespace(organization_source=down)) == []
-    assert "Could not read organizations" in caplog.text

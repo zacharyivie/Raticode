@@ -42,7 +42,7 @@ export default function VoiceTidySettings({ capabilities, defaultProvider = "" }
   const chosenProvider = capabilities.find((provider) => provider.id === selection?.provider);
   const models = modelOptions(chosenProvider, selection);
   const recipient = selection?.providerName || chosenProvider?.displayName || selection?.provider || "the provider";
-  return <section className="space-y-2 border-t border-line pt-3">
+  return <section className="space-y-2 py-3">
     <h3 className="text-xs font-semibold">Tidy voice messages</h3>
     <p className="text-xs text-muted">After you dictate, a fast model adds punctuation, fixes misheard names and drops filler words. Your words appear when it’s done, ready to edit. Applies to the message box here and to voice mode on Raticode Mobile.</p>
     <label className="flex items-center gap-2 text-xs text-ink">

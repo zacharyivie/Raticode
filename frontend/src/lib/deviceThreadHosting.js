@@ -4,8 +4,6 @@ import { reportThemeContext } from "./reportThemes.js";
 export async function syncThreadHosting(peers, { settings, memory, assistant, workspace, projects }, action, sent) {
   const workflow = {
     remThreads: { projects }, remResources: assistant.resources || {},
-    remSwarmAccess: { enabled: assistant.swarmAccessEnabled !== false,
-      workspaceGrants: Object.fromEntries(projects.filter(p => p.grantId).map(p => [p.root, p.grantId])) },
     remReportTheme: reportThemeContext(memory),
     remBrowser: { target: settings.browser?.agentBrowser || "raticode" },
     remSecondBrain: { enabled: memory.secondBrainEnabled === true, root: memory.secondBrainRoot,

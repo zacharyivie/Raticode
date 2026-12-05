@@ -39,7 +39,7 @@ class LiveScreenTest {
         try {
             compose.waitUntil(10000) { client.paired }
             val bar = hasAnyAncestor(hasTestTag("desktopNavigation"))
-            val left = listOf("Rem", "Threads", "Organizations", "Swarms", "More").map {
+            val left = listOf("Rem", "Threads", "More").map {
                 compose.onNode(hasContentDescription(it) and bar).getUnclippedBoundsInRoot().left
             }
             org.junit.Assert.assertEquals(left.sorted(), left)

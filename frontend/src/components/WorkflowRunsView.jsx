@@ -92,7 +92,7 @@ function TriggerDailyLimit({ dailyBudget, save }) {
     <label className="flex items-center gap-1 text-muted">Tokens
       <input aria-label="Daily token limit for all triggers" className={LIMIT_INPUT} inputMode="numeric" placeholder="No limit" value={editing.tokens} onChange={event => setEditing(current => ({ ...current, tokens: event.target.value }))} />
     </label>
-    <button type="button" disabled={saving} className="rounded-md bg-brand px-2 py-1 font-semibold text-white disabled:opacity-50" onClick={() => void submit()}>Save</button>
+    <button type="button" disabled={saving} className="rounded-md bg-brand-solid px-2 py-1 font-semibold text-on-brand disabled:opacity-50" onClick={() => void submit()}>Save</button>
     {dailyBudget?.today ? <button type="button" disabled={saving} className="rounded-md px-2 py-1 text-muted hover:text-ink" onClick={() => void submit({ maxCostUsd: null, maxTokens: null })}>Remove limit</button> : null}
     <button type="button" className="rounded-md px-2 py-1 text-muted hover:text-ink" onClick={() => setEditing(null)}>Cancel</button>
     <p className="w-full text-muted">Covers every triggered run until midnight here. Runs you start yourself, from the phone or by Rem don&apos;t count.</p>

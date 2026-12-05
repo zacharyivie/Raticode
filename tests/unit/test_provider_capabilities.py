@@ -4,7 +4,8 @@ import asyncio
 import json
 import os
 import threading
-from typing import cast
+import time
+from typing import Any, cast
 
 import pytest
 
@@ -247,6 +248,45 @@ async def test_sync_and_async_discovery_share_one_inflight_probe(
     assert calls == 1
     assert not sync_thread.is_alive()
     assert sync_results == [async_capability]
+
+
+def test_sync_provider_runs_async_discovery_and_skips_the_loop_on_a_fresh_hit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ProviderCapabilityService()
+    ready = ProviderCapability(
+        id="codex", display_name="Codex", available=True, discovery_status="ready"
+    )
+    async_calls: list[bool] = []
+    loops = 0
+    real_run = provider_capabilities.asyncio.run
+
+    async def provider_async(provider_id: str, *, refresh: bool = False) -> ProviderCapability:
+        async_calls.append(refresh)
+        executable = provider_capabilities.resolve_provider_executable("codex")
+        key = provider_capabilities._CacheKey(
+            "codex", executable, provider_capabilities._executable_mtime_ns(executable)
+        )
+        service._cache[key] = provider_capabilities._CacheEntry(
+            expires_at=time.monotonic() + 60, capability=ready
+        )
+        return ready
+
+    def counting_run(coro: Any) -> Any:
+        nonlocal loops
+        loops += 1
+        return real_run(coro)
+
+    monkeypatch.setattr(provider_capabilities.shutil, "which", lambda _name: "/tmp/codex")
+    monkeypatch.setattr(service, "provider_async", provider_async)
+    monkeypatch.setattr(provider_capabilities.asyncio, "run", counting_run)
+
+    assert service.provider("codex") is ready
+    assert service.provider("codex") is ready
+    assert service.provider("codex", refresh=True) is ready
+
+    assert async_calls == [False, True]
+    assert loops == 2
 
 
 @pytest.mark.asyncio

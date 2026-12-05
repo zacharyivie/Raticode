@@ -231,13 +231,17 @@ def test_without_accounts_the_default_sign_in_is_watched_as_before(capped):
     add(home, "Waiting")
     at(home, 15)
     tick(home)
-    # No account exists, so the default sign-in's missing reading still holds work back.
+    # No account exists, so the missing reading of the default sign-in of the provider the
+    # Rem's tasks use (Codex here, never Claude Code) holds work back.
     assert ticket(home, "Waiting")["status"] == "todo"
-    assert (
-        "needs a Claude Code weekly allowance reading"
-        in (home.self_work.view()["state"]["limit_reason"])
-    )
+    reason = home.self_work.view()["state"]["limit_reason"]
+    assert "needs a Codex weekly allowance reading" in reason
+    # A Claude Code reading says nothing about Codex.
     store_reading(data, 10, 15)
+    at(home, 16)
+    tick(home)
+    assert ticket(home, "Waiting")["status"] == "todo"
+    store_reading(data, 10, 15, provider="codex")
     at(home, 16)
     tick(home)
     settle(home, "Waiting")

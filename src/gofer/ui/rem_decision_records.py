@@ -39,9 +39,14 @@ from collections import OrderedDict
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from gofer.utils.git_worktrees import checkout_of, parse_worktree_list
+
+if TYPE_CHECKING:
+    from gofer.ui.rem_project_checks import Work
 
 DEFAULT_FOLDER = ".raticode/decisions"
 FOLDER_TOPIC = "decisions.folder"
@@ -357,6 +362,7 @@ def _git(
     *args: str,
     env: dict[str, str] | None = None,
     stdin: bytes | None = None,
+    git_dir: bool = False,
 ) -> subprocess.CompletedProcess[bytes] | None:
     from gofer.utils.process import build_subprocess_env, run_repository_git
 
@@ -368,6 +374,7 @@ def _git(
             input=stdin,
             env={**build_subprocess_env(), **(env or {})},
             text=False,
+            git_dir=git_dir,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -537,14 +544,8 @@ def _identity(project: str) -> dict[str, str]:
 
 
 def _checkout_of(project: str, branch: str) -> str | None:
-    out = _out(project, "worktree", "list", "--porcelain") or ""
-    path = ""
-    for line in out.splitlines():
-        if line.startswith("worktree "):
-            path = line[len("worktree ") :]
-        elif line == f"branch refs/heads/{branch}":
-            return path
-    return None
+    out = _out(project, "worktree", "list", "--porcelain", "-z")
+    return checkout_of(parse_worktree_list(out), branch)
 
 
 def write_state(project: str, branch: str) -> str | None:
@@ -620,41 +621,48 @@ def commit_file(project: str, branch: str, path: str, text: str, message: str) -
     return {"ok": True, "commit": commit}
 
 
-def work_commits(
-    folder: str, base: str, *, since: str | None = None, exclude: frozenset[str] = frozenset()
-) -> list[str] | None:
-    """The commits the work in ``folder`` added, newest first, or None outside a checkout.
+def _work_out(work: Work, *args: str, **kwargs: Any) -> str | None:
+    """``_out`` on the work's recorded repository's git folder (``--git-dir``)."""
+    return _out(work.git_dir, *args, git_dir=True, **kwargs)
 
-    They are the commits reachable from ``HEAD`` but not from ``since`` (the landing
-    branch's tip when the run started), so work that was already fast-forwarded into the
-    landing branch still counts. Without ``since`` they start at the merge base with
-    ``base``. Left out: commits from other local branches that ``HEAD`` doesn't contain,
-    the commits in ``exclude`` (Raticode's own record commits), and any commit the landing
-    branch's reflog shows being made on it (``made_on``) that the checkout's own reflogs
-    don't (``made_here``), such as one the user committed on the landing branch while the
-    run went on. A commit with no such record anywhere counts as the work's: a worker
-    that builds one with ``commit-tree`` and moves to it with ``reset`` leaves no entry
-    that says it was made, and must not slip past the decision check that way.
+
+def work_commits(
+    work: Work, base: str, *, since: str | None = None, exclude: frozenset[str] = frozenset()
+) -> list[str] | None:
+    """The commits the work added, newest first, or None when git can't list them.
+
+    They are the commits reachable from the work's recorded tip (``Work.commit``) but not
+    from ``since`` (the landing branch's tip when the run started), so work that was
+    already fast-forwarded into the landing branch still counts. Without ``since`` they
+    start at the merge base with ``base``. Left out: commits from other local branches
+    that the tip doesn't contain, the commits in ``exclude`` (Raticode's own record
+    commits), and any commit the landing branch's reflog shows being made on it
+    (``made_on``) that the checkout's own reflogs don't (``made_here``), such as one the
+    user committed on the landing branch while the run went on. A commit with no such
+    record anywhere counts as the work's: a worker that builds one with ``commit-tree``
+    and moves to it with ``reset`` leaves no entry that says it was made, and must not
+    slip past the decision check that way. Every call reads the recorded repository.
     """
+    tip = work.commit
     start = None
     if since and COMMIT_ID.match(since):
-        ancestor = _git(folder, "merge-base", "--is-ancestor", since, "HEAD")
+        ancestor = _git(work.git_dir, "merge-base", "--is-ancestor", since, tip, git_dir=True)
         if ancestor is not None and ancestor.returncode == 0:
             start = since
     if start is None:
-        merge_base = _out(folder, "merge-base", base, "HEAD")
+        merge_base = _work_out(work, "merge-base", base, tip)
         if merge_base is None:
             return None
         start = merge_base.strip()
-    others = _out(
-        folder, "for-each-ref", "--no-contains", "HEAD", "--format=%(objectname)", "refs/heads"
+    others = _work_out(
+        work, "for-each-ref", "--no-contains", tip, "--format=%(objectname)", "refs/heads"
     )
-    hidden = [f"^{tip}" for tip in (others or "").split() if COMMIT_ID.match(tip)]
-    listed = _out(folder, "rev-list", "HEAD", f"^{start}", *hidden)
+    hidden = [f"^{other}" for other in (others or "").split() if COMMIT_ID.match(other)]
+    listed = _work_out(work, "rev-list", tip, f"^{start}", *hidden)
     if listed is None:
         return None
-    made = made_here(folder, base) or set()
-    elsewhere = made_on(folder, base) - made
+    made = made_here(work, base) or set()
+    elsewhere = made_on(work, base) - made
     return [c for c in listed.split() if c not in exclude and c not in elsewhere]
 
 
@@ -668,45 +676,50 @@ MADE = re.compile(
 )
 
 
-def made_here(folder: str, base: str) -> set[str] | None:
-    """Commits created in ``folder``'s checkout, read from its reflogs; None without any.
+def made_here(work: Work, base: str) -> set[str] | None:
+    """Commits created in the work's checkout, read from its reflogs; None without any.
 
-    The checkout's own HEAD reflog, plus its branch's when that isn't the landing branch
-    ``base``: a commit the user made on the landing branch elsewhere, which the work then
-    rebased onto or fast-forwarded past, never appears there as made.
+    The checkout's own HEAD reflog (``Work.head``, as the repository names it), plus the
+    work's branch's when that isn't the landing branch ``base``: a commit the user made
+    on the landing branch elsewhere, which the work then rebased onto or fast-forwarded
+    past, never appears there as made.
     """
-    logs = [_out(folder, "reflog", "show", "--format=%H%x00%gs", "HEAD")]
-    branch = (_out(folder, "symbolic-ref", "--quiet", "--short", "HEAD") or "").strip()
-    if branch and branch != base:
-        logs.append(_out(folder, "reflog", "show", "--format=%H%x00%gs", f"refs/heads/{branch}"))
+    if work.head is None:
+        return None
+    logs = [_work_out(work, "reflog", "show", "--format=%H%x00%gs", work.head)]
+    if work.branch and work.branch != base:
+        ref = f"refs/heads/{work.branch}"
+        logs.append(_work_out(work, "reflog", "show", "--format=%H%x00%gs", ref))
     entries = [line.split("\0", 1) for log in logs if log for line in log.splitlines()]
     if not entries:
         return None
     return {sha for sha, *subject in entries if subject and MADE.match(subject[0])}
 
 
-def made_on(folder: str, base: str) -> set[str]:
+def made_on(work: Work, base: str) -> set[str]:
     """Commits the landing branch ``base``'s reflog shows being made on it; empty without one.
 
-    Branch reflogs live in the repository's shared git folder, so this reads the same log
-    from any of its checkouts: a commit made on ``base`` anywhere, such as the user's
-    record edit in the main checkout, is listed here.
+    Branch reflogs live in the repository's shared git folder, so a commit made on
+    ``base`` in any of its checkouts, such as the user's record edit in the main
+    checkout, is listed here.
     """
-    log = _out(folder, "reflog", "show", "--format=%H%x00%gs", f"refs/heads/{base}") or ""
+    log = _work_out(work, "reflog", "show", "--format=%H%x00%gs", f"refs/heads/{base}") or ""
     entries = [line.split("\0", 1) for line in log.splitlines()]
     return {sha for sha, *subject in entries if subject and MADE.match(subject[0])}
 
 
 def changes(
-    folder: str, base: str, *, since: str | None = None, exclude: frozenset[str] = frozenset()
+    work: Work, base: str, *, since: str | None = None, exclude: frozenset[str] = frozenset()
 ) -> tuple[list[tuple[str, str]], list[str]] | None:
-    """``(status, path)`` for each file the work in ``folder`` changed, and its commits.
+    """``(status, path)`` for each file the work changed, and its commits.
 
     Status is git's letter (A, M, D). The work's commits (``work_commits``) count, applied
-    oldest first, and so do uncommitted and untracked files. None when ``folder`` isn't a
-    checkout or the starting point doesn't exist there.
+    oldest first, and so do the checkout's uncommitted and untracked files, read from its
+    working tree with an explicit ``--git-dir`` and ``--work-tree`` and the checkout's own
+    index. Those are left out when the repository doesn't list the checkout
+    (``Work.index``). None when the starting point doesn't exist in the repository.
     """
-    commits = work_commits(folder, base, since=since, exclude=exclude)
+    commits = work_commits(work, base, since=since, exclude=exclude)
     if commits is None:
         return None
     found: dict[str, str] = {}
@@ -718,8 +731,8 @@ def changes(
 
     for commit in reversed(commits):
         take(
-            _out(
-                folder,
+            _work_out(
+                work,
                 "diff-tree",
                 "--no-commit-id",
                 "--root",
@@ -731,11 +744,31 @@ def changes(
             )
             or ""
         )
-    take(_out(folder, "diff", "--name-status", "-z", "--no-renames", "HEAD") or "")
-    untracked = _out(folder, "ls-files", "--others", "--exclude-standard", "-z") or ""
-    for path in untracked.split("\0"):
-        if path:
-            found.setdefault(path, "A")
+    if work.index is not None:
+        tree = f"--work-tree={work.top}"
+        index = {"GIT_INDEX_FILE": work.index}
+        take(
+            _work_out(
+                work, tree, "diff", "--name-status", "-z", "--no-renames", work.commit, env=index
+            )
+            or ""
+        )
+        untracked = (
+            _work_out(
+                work,
+                tree,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+                "-z",
+                env=index,
+            )
+            or ""
+        )
+        for path in untracked.split("\0"):
+            if path:
+                found.setdefault(path, "A")
     return sorted((status, path) for path, status in found.items()), commits
 
 

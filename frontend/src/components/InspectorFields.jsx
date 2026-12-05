@@ -620,7 +620,7 @@ export function TextFileDialog({ mode, path, onClose }) {
           </button>
           {!readOnly ? (
             <button
-              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
               disabled={loading || saving || Boolean(error)}
               type="button"
               onClick={saveFile}
@@ -974,7 +974,7 @@ export function PathPickerDialog({ currentPath, label, onClose, onSelect }) {
               Cancel
             </button>
             <button
-              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
               disabled={!selectedPath}
               type="button"
               onClick={() => onSelect(selectedPath)}

@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,6 +40,7 @@ from gofer.rattish.test_sets import (
 )
 from gofer.rattish.workflow_runtime import execute_workflow
 from gofer.ui import api as ui_api
+from tests.helpers.git import git
 from tests.unit.test_rattish_jev import FakeJev, fake_client, noul
 from tests.unit.test_rattish_provider_fallback import ScriptedProvider
 from tests.unit.test_rattish_workflow_secrets import MemoryStore
@@ -321,10 +321,6 @@ async def test_a_file_input_counts_by_its_contents_not_its_run_copy(tmp_path: Pa
     assert "cached_at" not in changed.document["runs"][0]
 
 
-def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
-
-
 async def test_a_worktree_run_counts_by_its_project_not_its_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -342,10 +338,10 @@ async def test_a_worktree_run_counts_by_its_project_not_its_worktree(
         f"\nNode nested:\n  type: common-llm-task\n  provider: claude-code\n"
         f"  target: the sub folder\n  working-dir: {repo}/sub\n  cache: 7d\n",
     )
-    _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "config", "commit.gpgsign", "false")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", "base")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
     data_dir = tmp_path / "data"
     provider = ScriptedProvider("claude-code")
 

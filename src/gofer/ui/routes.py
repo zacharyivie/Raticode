@@ -108,6 +108,7 @@ class Found:
     params: dict[str, str]
     miss: tuple[int, str] | None = None
     errors: ErrorMap = ()
+    mount: str | None = None  # the prefix of the Mount whose miss answer this is
 
     def answer_for(self, exc: BaseException) -> Answer | None:
         for kind, answer in self.errors:
@@ -134,6 +135,10 @@ class RouteTable:
     @property
     def routes(self) -> tuple[Route, ...]:
         return tuple(self._routes.values())
+
+    @property
+    def mounts(self) -> tuple[Mount, ...]:
+        return tuple(self._mounts)
 
     def mount(self, mount: Mount) -> Mount:
         if any(other.prefix == mount.prefix for other in self._mounts):
@@ -223,5 +228,5 @@ class RouteTable:
                 errors=route.errors + (mount.errors if mount else ()),
             )
         if mount is not None:
-            return Found(None, {}, miss=mount.miss)
+            return Found(None, {}, miss=mount.miss, mount=mount.prefix)
         return None

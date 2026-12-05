@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
 from gofer.core import approvals, health
-from gofer.devices import desktop_control
 from gofer.social import service as social_service
-from gofer.ui import link_previews, organization_recovery, organizations, rem_home_provider
+from gofer.ui import rem_home_provider
 from gofer.utils.images import sniff_image_type
 
 SAMPLES = [
@@ -26,8 +27,6 @@ def test_every_image_reader_names_the_same_type_from_first_bytes(
     head: bytes, expected: str | None
 ) -> None:
     assert sniff_image_type(head) == expected
-    assert link_previews.image_mime(head) == expected
-    assert desktop_control.image_type(head) == expected
     assert social_service._sniff(head) == expected
     kind = rem_home_provider.image_kind(head)
     assert (kind[0] if kind else None) == expected
@@ -39,8 +38,27 @@ def test_social_media_still_recognises_its_videos() -> None:
     assert social_service._sniff(b"\x00\x00\x00\x14ftypqt  ") == "video/quicktime"
 
 
-def test_powershell_lookup_and_blocked_spell_have_one_copy() -> None:
+def test_powershell_lookup_has_one_copy() -> None:
     # Health reports the PowerShell that desktop notifications actually run.
     assert health._windows_powershell_path is approvals._windows_powershell_path
-    # Organizations stores blocked spells that recovery and Auto mode compare against.
-    assert organizations.blocked_spell is organization_recovery.blocked_spell
+
+
+PASS_THROUGH_ALIASES = [
+    ("gofer.ui.chat", "provider_payload"),
+    ("gofer.ui.api", "rattish_run_started_by"),
+    ("gofer.rattish.preflight", "_project_path"),
+    ("gofer.rattish.runtime", "_resolve_project_path"),
+    ("gofer.devices.desktop_control", "image_type"),
+    ("gofer.ui.link_previews", "image_mime"),
+    ("gofer.ui.claude_sandbox", "data_secrets"),
+    ("gofer.cli.commands._backend", "agent_session"),
+    ("gofer.cli.client_options", "timeout_value"),
+    ("gofer.ui.rem_home_models", "_worktree_skills"),
+    ("gofer.core.placement_engine", "_candidates"),
+]
+
+
+@pytest.mark.parametrize(("module", "name"), PASS_THROUGH_ALIASES)
+def test_callers_use_the_function_itself_not_a_second_name(module: str, name: str) -> None:
+    # Each of these only forwarded its arguments to one shared function.
+    assert not hasattr(importlib.import_module(module), name)

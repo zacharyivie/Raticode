@@ -9,7 +9,7 @@ has no commits yet, has no fingerprint.
 
 Readings are kept for ``KEEP_SECONDS`` per folder, so placement and the catalog a
 desktop shares don't run git on every pass. Callers that hold a lock (a device
-session answering a catalog request, Rem's admission, an organization's claim) use
+session answering a catalog request, Rem's admission) use
 ``known``, which never runs git itself: it answers from the kept reading and reads
 a missing or old one on a background thread, answering ``PENDING`` meanwhile.
 """

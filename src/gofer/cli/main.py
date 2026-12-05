@@ -42,7 +42,6 @@ from gofer.cli.commands import (
     brain,
     doctor,
     jev,
-    org,
     provider,
     rattish,
     rattish_triggers,
@@ -50,7 +49,6 @@ from gofer.cli.commands import (
     rem_api,
     schema,
     social,
-    swarm,
     system,
     tickets,
     tokens,
@@ -58,6 +56,10 @@ from gofer.cli.commands import (
     workflows,
 )
 from gofer.utils.version import installed_version
+
+ORGANIZATIONS_REMOVED = (
+    "Organizations was removed in this version. Several Rems replace it; see Settings › Rems."
+)
 
 app = typer.Typer(
     name="Raticode",
@@ -80,8 +82,6 @@ app.add_typer(tickets.selfwork_app, name="selfwork")
 app.add_typer(tokens.app, name="tokens")
 # Thin clients of a running backend (`Raticode serve --headless`); see the CLI headless guide.
 workflows.register(rattish.app, rattish_triggers.app)
-app.add_typer(org.app, name="org")
-app.add_typer(swarm.app, name="swarm")
 app.add_typer(brain.app, name="brain")
 app.add_typer(social.app, name="social")
 app.add_typer(system.usage_app, name="usage")
@@ -96,6 +96,19 @@ app.command("schema")(schema.schema_command)
 app.command("api")(api.api_command)
 app.command("wait")(api.wait_command)
 app.command("completion")(api.completion_command)
+
+
+@app.command(
+    "org",
+    hidden=True,
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def removed_org_command() -> None:
+    """Organizations was removed; this says so for one release, then goes."""
+    typer.echo(ORGANIZATIONS_REMOVED, err=True)
+    raise typer.Exit(1)
+
 
 ui_app = typer.Typer(help="Run the workflow studio API", no_args_is_help=True)
 app.add_typer(ui_app, name="ui")
@@ -201,8 +214,8 @@ _SECRETS_DIR_OPTION = typer.Option(
     None,
     "--secrets-dir",
     help=(
-        "Headless: read keychain secrets (Jev key, Organizations and webhook secrets, usage "
-        "reporting credentials, workflow secrets) from owner-only files (mode 600) in this "
+        "Headless: read keychain secrets (Jev key, usage reporting credentials, "
+        " workflow secrets) from owner-only files (mode 600) in this "
         "folder when there is no system keychain. Defaults to $CREDENTIALS_DIRECTORY from "
         "systemd. Read-only."
     ),

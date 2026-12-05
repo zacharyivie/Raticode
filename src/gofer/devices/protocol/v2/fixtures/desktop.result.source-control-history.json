@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000162",
+  "id": "10000000-0000-4000-8000-000000000297",
+  "sequence": 297,
+  "type": "desktop.result",
+  "payload": {
+    "op": "source_control.history",
+    "ok": true,
+    "part": 0,
+    "parts": 1,
+    "body": "{\"project_id\":\"project-1\",\"name\":\"Fixture repo\",\"refs\":[{\"id\":\"refs/heads/main\",\"name\":\"main\",\"hash\":\"a3f1c9e27b4d5e6f708192a3b4c5d6e7f8091a2b\",\"type\":\"local\",\"current\":true,\"upstream\":\"origin/main\",\"upstream_gone\":false,\"ahead\":1,\"behind\":0},{\"id\":\"refs/remotes/origin/main\",\"name\":\"origin/main\",\"hash\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31\",\"type\":\"remote\",\"current\":false,\"upstream\":\"\",\"upstream_gone\":false,\"ahead\":0,\"behind\":0},{\"id\":\"refs/tags/v1\",\"name\":\"v1\",\"hash\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31\",\"type\":\"tag\",\"current\":false,\"upstream\":\"\",\"upstream_gone\":false,\"ahead\":0,\"behind\":0}],\"unavailable\":[{\"id\":\"refs/heads/task-branch\",\"name\":\"task-branch\",\"type\":\"local\"}],\"head\":\"a3f1c9e27b4d5e6f708192a3b4c5d6e7f8091a2b\",\"commits\":[{\"hash\":\"a3f1c9e27b4d5e6f708192a3b4c5d6e7f8091a2b\",\"short\":\"a3f1c9e\",\"author\":\"Ada\",\"at\":\"2026-11-30T10:15:00+00:00\",\"subject\":\"Show history while a worker is busy\",\"body\":\"\",\"parents\":[\"9c1185a5c5e9fc54612808977ee8f548b2258d31\"],\"insertions\":12,\"deletions\":3,\"binary_files\":0,\"labels\":[\"refs/heads/main\"],\"is_head\":true},{\"hash\":\"9c1185a5c5e9fc54612808977ee8f548b2258d31\",\"short\":\"9c1185a\",\"author\":\"Ada\",\"at\":\"2026-11-29T09:00:00+00:00\",\"subject\":\"First commit\",\"body\":\"\",\"parents\":[],\"insertions\":4,\"deletions\":0,\"binary_files\":0,\"labels\":[\"refs/remotes/origin/main\",\"refs/tags/v1\"],\"is_head\":false}],\"has_more\":false}"
+  }
+}

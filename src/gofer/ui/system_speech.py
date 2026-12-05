@@ -449,6 +449,8 @@ class SystemSpeechSession:
                     self._handle(event)
         except (OSError, ValueError):
             pass
+        finally:
+            _close_quietly(stdout)
         returncode = self._wait_exit()
         with self._lock:
             closing = self._closing
@@ -496,6 +498,8 @@ class SystemSpeechSession:
                         self._stderr_bytes -= len(self._stderr.popleft())
         except (OSError, ValueError):
             pass
+        finally:
+            _close_quietly(stderr)
 
     def _wait_exit(self) -> int | None:
         try:
@@ -561,8 +565,15 @@ class SystemSpeechSession:
                 stdin.flush()
             except (OSError, ValueError):
                 break
+        _close_quietly(stdin)
+
+
+def _close_quietly(stream: IO[bytes] | None) -> None:
+    """Close a helper pipe once it is finished with, as Popen's context manager would."""
+    close = getattr(stream, "close", None)
+    if close is not None:
         try:
-            stdin.close()
+            close()
         except (OSError, ValueError):
             pass
 

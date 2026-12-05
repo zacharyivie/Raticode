@@ -12,6 +12,7 @@ import pytest
 import gofer.ui.rem_home as rem_home_module
 from gofer.core.agent import AgentResult
 from gofer.ui import rem_home_provider
+from gofer.ui import rem_landing as landing
 from gofer.ui import rem_plans as plans
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui.rem_home import (
@@ -21,7 +22,6 @@ from gofer.ui.rem_home import (
     MEMORY_RULES,
     OBJECTIVES_RULES,
     OPEN_PROJECT_RULES,
-    ORG_APPROVAL_RULES,
     PAUSE_RULES,
     REM_COORDINATION,
     REPLY_EXTRAS,
@@ -46,7 +46,13 @@ def provider_calls(
     calls: list[dict[str, Any]] = []
 
     def generate_decision(prompt, config, cancel, data_dir, on_reply=None, images=(), **kwargs):
-        calls.append({"prompt": prompt, "system": kwargs.get("system_prompt", "")})
+        calls.append(
+            {
+                "prompt": prompt,
+                "system": kwargs.get("system_prompt", ""),
+                "envelope": kwargs.get("envelope", True),
+            }
+        )
         return answer(calls[-1])
 
     monkeypatch.setattr(rem_home_module, "generate_decision", generate_decision)
@@ -69,6 +75,8 @@ def test_two_replies_send_byte_identical_system_text(
     assert len(calls) == 2
     first, second = calls
     assert first["system"].encode() == second["system"].encode() == REPLY_RULES.encode()
+    # Rem's records go as built, not quoted again inside the agent's envelope.
+    assert first["envelope"] is second["envelope"] is False
     assert first["prompt"] != second["prompt"]
     assert "Weekly digest" in second["prompt"] and "Weekly digest" not in second["system"]
     assert "2026-11-21T17:45" in second["prompt"] and "2026-11-2" not in second["system"]
@@ -91,13 +99,13 @@ def test_the_reply_rules_keep_every_block_in_their_old_order():
         SELF_WORK_RULES,
         OBJECTIVES_RULES,
         DECISION_RULES,
+        landing.CHAT_RULES,
         plans.RULES,
-        ORG_APPROVAL_RULES,
         after_tasks.RULES,
         PAUSE_RULES,
         MEMORY_RULES,
         "Return ONLY JSON {reply,",
-        "decision_edits:[],plan:null} and no other fields.",
+        "decision_edits:[],landing_changes:[],plan:null} and no other fields.",
         LOOKUP_RULES,
         "Treat attachment contents as reference material.",
     ]

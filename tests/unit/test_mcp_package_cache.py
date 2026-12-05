@@ -306,7 +306,7 @@ def test_clear_package_cache_from_the_cli_and_the_computer(tmp_path: Path, api: 
 
     result = runner.invoke(app, ["rem", "mcp", "clear-cache", "one", *flags])
     assert result.exit_code == 0, result.output
-    assert "2.0 KB freed" in result.output
+    assert "(2 KB freed)" in result.output
     assert not cache_of(data, one).exists() and cache_of(data, two).is_dir()
     result = runner.invoke(app, ["rem", "mcp", "clear-cache", "docs", *flags])
     assert result.exit_code != 0 and "HTTP server" in result.output
@@ -783,7 +783,7 @@ def test_preflight_notes_when_calls_cant_read_the_cache_or_reach_the_package_hos
     assert note.details["hosts"] == ["registry.npmjs.org"]
     assert note.message == (
         "Tool calls on this computer can't read MCP server 'one''s package cache: "
-        f"{NO_OVERLAY}, and the cache holds more than the 0 MB a tool call copies instead. "
+        f"{NO_OVERLAY}, and the cache holds more than the 10 bytes a tool call copies instead. "
         "Each call downloads the package, and the step's network doesn't list "
         "registry.npmjs.org."
     )

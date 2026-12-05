@@ -21,7 +21,7 @@ export default function TicketPatchReview({ ticket, worker = "the worker", decid
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [outcome, setOutcome] = useState(null);
-  const address = { ticket_id: ticket.ticket_id, scope: ticket.scope, organization_id: ticket.organization_id, revision: ticket.revision };
+  const address = { ticket_id: ticket.ticket_id, scope: ticket.scope, revision: ticket.revision };
 
   useEffect(() => {
     let cancelled = false;
@@ -30,7 +30,7 @@ export default function TicketPatchReview({ ticket, worker = "the worker", decid
     return () => { cancelled = true; };
     // Reread when the ticket changes, so Accept always names what's on the branch now.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ticket.ticket_id, ticket.scope, ticket.organization_id, ticket.revision, reload]);
+  }, [ticket.ticket_id, ticket.scope, ticket.revision, reload]);
 
   const addComment = useCallback(item => setComments(current => [...current, { ...item, key: commentKey() }]), []);
   const removeComment = useCallback(key => setComments(current => current.filter(item => item.key !== key)), []);

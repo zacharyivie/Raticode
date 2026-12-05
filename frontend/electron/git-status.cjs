@@ -19,7 +19,7 @@ function runnerMap(collection, runner) {
 function isGitRead(args) {
   const offset = args[0] === "-C" ? 2 : 0;
   const [command, subcommand] = args.slice(offset);
-  return ["status", "rev-parse", "for-each-ref", "rev-list", "show", "diff", "log", "check-ref-format"].includes(command)
+  return ["status", "rev-parse", "for-each-ref", "rev-list", "show", "diff", "log", "check-ref-format", "cat-file"].includes(command)
     || (command === "branch" && subcommand === "--show-current")
     || (command === "remote" && !subcommand)
     || (command === "stash" && ["list", "show"].includes(subcommand))
@@ -176,7 +176,7 @@ async function runGit(args, options = {}) {
   const overrides = mutates ? [] : await repositoryCommandOverrides(args, options, execFileImpl);
   if (mutates) gitReadGeneration += 1;
   return new Promise((resolve, reject) => {
-    execFileImpl(
+    const child = execFileImpl(
       "git",
       // Status/index reads can execute core.fsmonitor even with optional locks
       // disabled. Automatic refreshes must inspect files without running it.
@@ -198,6 +198,11 @@ async function runGit(args, options = {}) {
         resolve(stdout);
       },
     );
+    if (options.input != null && child?.stdin) {
+      // Git may exit before reading all of it; its exit code reports that, not EPIPE.
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.input);
+    }
   });
 }
 
@@ -503,6 +508,18 @@ function parseGitHistory(output = "") {
     .filter((entry) => entry.hash);
 }
 
+// For each object name, the commit (or other object) it peels to, or "" when the
+// repository doesn't have it. One cat-file run answers all of them.
+async function existingObjects(root, names, runner) {
+  const asked = names.map(name => (/^[0-9a-f]{40,64}$/.test(name) ? name : ""));
+  const query = asked.filter(Boolean);
+  if (!query.length) return asked.map(() => "");
+  const output = String(await runner(["-C", root, "cat-file", "--batch-check"], { input: query.map(name => `${name}^{}\n`).join("") }));
+  const answers = output.split("\n").slice(0, query.length).map(line => line.match(/^([0-9a-f]{40,64}) \S+ \d+$/)?.[1] || "");
+  let next = 0;
+  return asked.map(name => (name ? answers[next++] || "" : ""));
+}
+
 async function readGitHistory(projectRoot, options = {}) {
   const runner = options.runGit || runGit;
   let root;
@@ -512,38 +529,53 @@ async function readGitHistory(projectRoot, options = {}) {
     noteGitFailure("history", projectRoot, error, options.log);
     return { active: false, commits: [], refs: [], root: "" };
   }
-  const [refOutput, head, headRef] = await Promise.all([
-    runner(["-C", root, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(symref)%09%(upstream:short)%09%(upstream:track)", "refs/heads", "refs/remotes", "refs/tags"]),
+  // Only atoms that don't read the object: a worker's turn keeps its new commits in
+  // its own objects folder until it ends, so a branch can point at a commit this
+  // repository doesn't have yet, and peeling or walking it would fail the whole read.
+  const [refOutput, headHash, headRef] = await Promise.all([
+    runner(["-C", root, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)%09%(upstream:short)%09%(upstream:track)", "refs/heads", "refs/remotes", "refs/tags"]),
     runner(["-C", root, "rev-parse", "--verify", "HEAD"]).then(value => String(value).trim(), () => ""),
     runner(["-C", root, "symbolic-ref", "-q", "HEAD"]).then(value => String(value).trim(), () => ""),
   ]);
-  const refs = String(refOutput).trim().split("\n").filter(Boolean).map(line => {
-    const [id, object, peeled, symbolic, upstream = "", tracking = ""] = line.split("\t");
+  const listed = String(refOutput).trim().split("\n").filter(Boolean).map(line => {
+    const [id, object, symbolic, upstream = "", tracking = ""] = line.split("\t");
     const type = id.startsWith("refs/heads/") ? "local" : id.startsWith("refs/remotes/") ? "remote" : "tag";
-    return { id, name: id.replace(/^refs\/(heads|remotes|tags)\//, ""), hash: peeled || object, type, current: id === headRef, symbolic: Boolean(symbolic), upstream, upstreamGone: tracking.includes("[gone]"), ahead: Number(tracking.match(/ahead (\d+)/)?.[1] || 0), behind: Number(tracking.match(/behind (\d+)/)?.[1] || 0) };
+    return { id, name: id.replace(/^refs\/(heads|remotes|tags)\//, ""), object, type, current: id === headRef, symbolic: Boolean(symbolic), upstream, tracking };
   }).filter(ref => !ref.symbolic);
-  const categories = new Map([["local", "--branches"], ["remote", "--remotes"], ["tag", "--tags"]]);
+  const found = await existingObjects(root, [...listed.map(ref => ref.object), headHash], runner);
+  const head = headHash && found.at(-1) ? headHash : "";
+  const refs = [];
+  const unavailable = [];
+  listed.forEach(({ id, name, type, current, symbolic, upstream, tracking }, index) => {
+    if (!found[index]) { unavailable.push({ id, name, type }); return; }
+    // A tag names its tag object; the graph places it on the commit it points at.
+    refs.push({ id, name, hash: found[index], type, current, symbolic, upstream, upstreamGone: tracking.includes("[gone]"), ahead: Number(tracking.match(/ahead (\d+)/)?.[1] || 0), behind: Number(tracking.match(/behind (\d+)/)?.[1] || 0) });
+  });
+  const categories = new Set(["local", "remote", "tag"]);
   if (options.refs != null && !Array.isArray(options.refs)) throw new Error("Choose existing history branches or tags.");
   const selected = options.refs == null ? (options.ref ? [options.ref] : null) : [...new Set(options.refs)];
-  if (selected?.some(ref => ref !== "HEAD" && !categories.has(ref) && !refs.some(item => item.id === ref))) throw new Error("Choose an existing history branch or tag.");
+  const missing = new Set(unavailable.map(ref => ref.id));
+  if (selected?.some(ref => ref !== "HEAD" && !categories.has(ref) && !missing.has(ref) && !refs.some(item => item.id === ref))) throw new Error("Choose an existing history branch or tag.");
   const limit = Math.min(5000, Math.max(100, Math.trunc(Number(options.limit) || 100)));
-  const revisions = selected == null ? ["--branches", "--remotes", "--tags", ...(head ? ["HEAD"] : [])] : selected.flatMap(ref => {
+  // Refs by name, not --branches/--remotes/--tags, which would also walk the missing ones.
+  const revisions = [...new Set((selected ?? ["HEAD", ...categories]).flatMap(ref => {
     if (ref === "HEAD") return head ? [ref] : [];
-    if (categories.has(ref)) return refs.some(item => item.type === ref) ? [categories.get(ref)] : [];
-    return [ref];
-  });
-  if ((!head && !refs.length) || !revisions.length) return { active: true, commits: [], refs, head, root, hasMore: false };
+    if (categories.has(ref)) return refs.filter(item => item.type === ref).map(item => item.id);
+    return missing.has(ref) ? [] : [ref];
+  }))];
+  if (!revisions.length) return { active: true, commits: [], refs, unavailable, head, root, hasMore: false };
+  // Through stdin: a repository with thousands of tags would pass the command line limit.
   const output = await runner([
     "-C", root, "log", "--topo-order", `--max-count=${limit + 1}`, "--date=iso-strict", "--numstat", "--diff-merges=first-parent",
-    "--pretty=format:%x00%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%B%x1f%D%x1f%P", ...revisions, "--",
-  ]);
+    "--pretty=format:%x00%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%B%x1f%D%x1f%P", "--stdin", "--",
+  ], { input: `${revisions.join("\n")}\n` });
   const commits = parseGitHistory(output);
   const labels = new Map();
   for (const item of refs) {
     if (!labels.has(item.hash)) labels.set(item.hash, []);
     labels.get(item.hash).push(item);
   }
-  return { active: true, commits: commits.slice(0, limit).map(commit => ({ ...commit, labels: labels.get(commit.hash) || [], isHead: commit.hash === head })), refs, head, root, hasMore: commits.length > limit };
+  return { active: true, commits: commits.slice(0, limit).map(commit => ({ ...commit, labels: labels.get(commit.hash) || [], isHead: commit.hash === head })), refs, unavailable, head, root, hasMore: commits.length > limit };
 }
 
 function parseGitWorktrees(output = "") {

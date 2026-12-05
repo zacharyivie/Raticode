@@ -29,7 +29,7 @@ class RemTaskAfterTest {
         assertEquals("Waiting for “Audit” to finish", activity.label)
         assertEquals(listOf("scheduled"), RemTaskStatus.groups(view.tasks).map { it.id })
         assertEquals("Running" to RemTaskStatus.Tone.NEUTRAL, RemTaskStatus.prerequisite(task.dependency!!.prerequisites.single()))
-        assertEquals("Here when you need me", RemTaskStatus.summary(view.tasks))
+        assertEquals(emptyMap<String, Int>(), RemTaskStatus.workingCounts(view.tasks))
     }
 
     @Test fun aHeldTaskNeedsYouAndOffersRetryAndStartNow() {
@@ -41,7 +41,7 @@ class RemTaskAfterTest {
         val activity = RemTaskStatus.activity(task)
         assertEquals(RemTaskStatus.Kind.ATTENTION, activity.kind)
         assertEquals(reason, activity.label)
-        assertEquals("1 thing needs you", RemTaskStatus.summary(view.tasks))
+        assertEquals(emptyMap<String, Int>(), RemTaskStatus.workingCounts(view.tasks))
         assertEquals("Needs you" to RemTaskStatus.Tone.ATTENTION, RemTaskStatus.prerequisite(task.dependency!!.prerequisites.single()))
         val message = view.messages.single()
         assertTrue(message.id in RemRich.liveWork(view.messages))

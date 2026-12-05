@@ -130,6 +130,8 @@ contextBridge.exposeInMainWorld("goferDesktop", {
       return () => ipcRenderer.removeListener("gofer:global-dictation", listener);
     },
   },
+  // The count of things that need you on the app icon (app-badge.cjs).
+  appIconBadge: { update: ({ count, show }) => invokeDesktop("gofer:app-badge", { count, show }) },
   // Workflow shortcuts: system-wide keys that run a workflow. The backend keeps the list;
   // sync registers it again after a change and returns each key's status.
   workflowShortcuts: {
@@ -187,6 +189,8 @@ contextBridge.exposeInMainWorld("goferDesktop", {
       void Promise.resolve(ipcRenderer.invoke("gofer:browser-owner-zoom", {})).catch(() => {});
       return factor;
     },
+    // The resolved theme ("light" or "dark") that main paints its windows' backgrounds in.
+    setTheme: (theme) => invokeDesktop("gofer:window-theme", { theme: theme === "light" ? "light" : "dark" }),
   },
   dataDirectory: {
     choose: async (options = {}) => {
@@ -269,7 +273,12 @@ contextBridge.exposeInMainWorld("goferDesktop", {
     closePreview: (id) => invokeDesktop("gofer:close-media-preview", { id: typeof id === "string" ? id : "" }),
     readPreview: (targetPath) =>
       readBinaryPreview(targetPath),
-    readAttachment: (targetPath) => invokeDesktop("gofer:read-attachment-file", { targetPath: typeof targetPath === "string" ? targetPath : "", grantId: grantForPath(targetPath) }),
+    // `within`: a page preview's folder; the desktop then reads only a picture inside it.
+    readAttachment: (targetPath, options = {}) => invokeDesktop("gofer:read-attachment-file", {
+      targetPath: typeof targetPath === "string" ? targetPath : "",
+      ...(typeof options?.within === "string" ? { within: options.within } : {}),
+      grantId: grantForPath(targetPath),
+    }),
     read: (targetPath) =>
       readTextFile(targetPath),
     write: (options = {}) =>
@@ -719,7 +728,8 @@ function readTextFile(targetPath) {
 }
 
 // The main process answers missing: true for a moved or deleted file. Callers expect
-// the rejection older builds gave, so they can say the file is gone.
+// the rejection older builds gave, so they can say the file is gone. unsupported: true,
+// for a picture or video the window can't decode, passes through as it is.
 async function openMediaPreview(targetPath) {
   const payload = await invokeDesktop("gofer:open-media-preview", {
     targetPath: typeof targetPath === "string" ? targetPath : "",

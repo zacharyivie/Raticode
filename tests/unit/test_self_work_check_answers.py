@@ -245,7 +245,7 @@ def test_a_stop_check_whose_met_isnt_a_boolean_is_repaired(board):
         return chat(prompt, config, cancel)
 
     home.generate = generate
-    start_session(home, clock, model, "REM-1 is done")
+    start_session(home, clock, model, "the release is published")
     tick(home)
     judged(home)
     assert len(prompts) == 2 and "Input should be true or false" in prompts[1]

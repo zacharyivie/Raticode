@@ -119,7 +119,7 @@ def test_history_pages_back_to_the_first_message(api):
     assert page["tickets"] == {}
     last = history("before=m10")
     assert ids(last["messages"]) == [f"m{i}" for i in range(10)] and last["earlier"] == 0
-    assert history("before=m0") == {"messages": [], "earlier": 0, "tickets": {}}
+    assert history("before=m0") == {"messages": [], "earlier": 0, "tickets": {}, "reply_extras": []}
     assert ids(history("before=m50&limit=5")["messages"]) == [f"m{i}" for i in range(45, 50)]
     # A search result far back: the page reaches it and the messages that led up to it.
     found = history("before=m50&through=m30&limit=5")
@@ -196,10 +196,13 @@ def test_clear_finds_the_conversation_of_a_long_chat(home: RemHome):
     )
     assert cleared["conversation"]["id"] != snapshot["conversation"]["id"]
     assert home.store.conversation() == {
-        "conversation": cleared["conversation"],
+        "conversation": {**cleared["conversation"], "lanes": {}},
         "messages": [],
         "earlier": 0,
+        "rems": [{"id": "rem", "name": "Rem", "picture": "rem", "default": True}],
+        "rems_former": {},
         "waiting": [],
+        "conversation_threads": [],
     }
 
 

@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.raticode.mobile.live.LinkSource
+import dev.raticode.mobile.live.RemFile
 import dev.raticode.mobile.live.LiveClient.LiveMessage
 import kotlinx.coroutines.delay
 
@@ -154,12 +155,37 @@ internal fun duration(milliseconds: Long): String {
     return if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${seconds % 60}s"
 }
 
+/** What a row offers besides Copy: Edit on your latest message, and Fork thread from here. */
+internal data class RowActions(val edit: Boolean = false, val fork: Boolean = false)
+
+/** States of your message once the desktop has it and its turn is over. */
+private val SETTLED = setOf("Completed", "completed")
+
+/**
+ * Edit sits on your latest message and Fork thread from here on your messages and Rem's final replies, as on the
+ * desktop. Both need a desktop that takes them ([enabled]) and a message the desktop has: one of yours it finished,
+ * or a reply from its history. Edit is hidden while Rem works in the thread ([running]).
+ */
+internal fun rowActions(items: List<ChatItem>, enabled: Boolean, running: Boolean): Map<String, RowActions> {
+    if (!enabled) return emptyMap()
+    fun yours(m: LiveMessage) = !m.fromRem && !m.system && m.kind.isBlank() && (m.state in SETTLED || m.shared)
+    fun reply(m: LiveMessage) = m.fromRem && m.shared && m.kind in setOf("", "final") && !m.running && m.text.isNotBlank()
+    val rows = items.filter { !it.thoughts }
+    val latest = rows.lastOrNull { yours(it.messages.first()) }?.id?.takeUnless { running }
+    return rows.mapNotNull { item ->
+        val message = item.messages.first()
+        val fork = yours(message) || reply(message)
+        if (fork || item.id == latest) item.id to RowActions(edit = item.id == latest, fork = fork) else null
+    }.toMap()
+}
+
 /** Delivery states the phone still shows under your message. Desktop shows none once a turn is done. */
 internal fun deliveryNote(state: String): String? = state.takeUnless { it in setOf("Completed", "completed", "Rem", "Desktop") }
 
 @Composable
-internal fun ChatHistoryItem(item: ChatItem, searchId: String?, newest: Boolean = true) {
-    CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle()) { HistoryItem(item, searchId, newest) }
+internal fun ChatHistoryItem(item: ChatItem, searchId: String?, newest: Boolean = true, actions: RowActions = RowActions(),
+                             onEdit: (LiveMessage) -> Unit = {}, onFork: (LiveMessage) -> Unit = {}) {
+    CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle()) { HistoryItem(item, searchId, newest, actions, onEdit, onFork) }
 }
 
 /** The newest reply in [items], which starts open; earlier long replies fold to a preview. */
@@ -167,7 +193,8 @@ internal fun newestReplyId(items: List<ChatItem>): String? =
     items.lastOrNull { !it.thoughts && it.messages.firstOrNull()?.let { m -> m.fromRem && !m.system && m.kind !in setOf("turn-summary", "error") } == true }?.id
 
 @Composable
-private fun HistoryItem(item: ChatItem, searchId: String?, newest: Boolean) {
+private fun HistoryItem(item: ChatItem, searchId: String?, newest: Boolean, actions: RowActions,
+                        onEdit: (LiveMessage) -> Unit, onFork: (LiveMessage) -> Unit) {
     if (item.thoughts) {
         ThoughtGroup(item, searchId)
         return
@@ -188,21 +215,20 @@ private fun HistoryItem(item: ChatItem, searchId: String?, newest: Boolean) {
             }
         }
         // A search match opens its reply so the matching words are on screen.
-        message.fromRem -> RemReply(message, open = newest, matched = searchId != null && searchId in item.anchors)
-        else -> YourMessage(message)
+        message.fromRem -> RemReply(message, open = newest, matched = searchId != null && searchId in item.anchors,
+            onFork = { onFork(message) }.takeIf { actions.fork })
+        else -> YourMessage(message, onEdit = { onEdit(message) }.takeIf { actions.edit }, onFork = { onFork(message) }.takeIf { actions.fork })
     }
 }
 
 /** Rem's answer: a full-width bordered card with Copy Markdown under it, as on desktop. */
 @Composable
-private fun RemReply(message: LiveMessage, open: Boolean = true, matched: Boolean = false) {
+private fun RemReply(message: LiveMessage, open: Boolean = true, matched: Boolean = false, onFork: (() -> Unit)? = null) {
     Surface(Modifier.fillMaxWidth().testTag("remReply"), shape = MaterialTheme.shapes.small, color = LocalStudioColors.current.reply,
         contentColor = LocalStudioColors.current.onChat, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)) {
             Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (message.attachments.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    message.attachments.forEach { AttachmentTile(it.id, it.name, it.size) }
-                }
+                if (message.attachments.isNotEmpty()) MessageAttachments(message.attachments.map { RemFile(it.id, it.name, it.size) })
                 // Whether a reply starts open is decided once, so a new reply doesn't fold the one being read.
                 if (message.text.isNotBlank()) key(matched) {
                     FoldableText(startOpen = open || matched, toggleColor = MaterialTheme.colorScheme.primary) {
@@ -212,34 +238,52 @@ private fun RemReply(message: LiveMessage, open: Boolean = true, matched: Boolea
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (onFork != null) ForkButton(onFork)
                 CopyButton(message.text, "Copy Markdown", "Copy response as Markdown")
             }
         }
     }
 }
 
-/** Your message: a full-width brand bubble with Copy, plus the phone's delivery state while it is still pending. */
+/**
+ * Your message: a full-width brand bubble with Copy, and Edit when it is your latest, plus the phone's delivery
+ * state while it is still pending. Fork thread from here sits under it.
+ */
 @Composable
-private fun YourMessage(message: LiveMessage) {
+private fun YourMessage(message: LiveMessage, onEdit: (() -> Unit)? = null, onFork: (() -> Unit)? = null) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
         Surface(Modifier.fillMaxWidth().testTag("yourMessage"), shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) {
             // Copy sits beside the text so a one-line message stays one line tall.
             Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f).padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (message.attachments.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        message.attachments.forEach { AttachmentTile(it.id, it.name, it.size) }
-                    }
+                    if (message.attachments.isNotEmpty()) MessageAttachments(message.attachments.map { RemFile(it.id, it.name, it.size) })
                     if (message.text.isNotBlank()) SelectionContainer { Text(message.text, style = threadMarkdownStyle().body) }
+                }
+                if (onEdit != null) IconButton(onClick = onEdit, modifier = Modifier.size(48.dp),
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = LocalContentColor.current.copy(alpha = .8f))) {
+                    Icon(ThreadIcons.Edit, "Edit message", Modifier.size(14.dp))
                 }
                 CopyButton(message.text, null, "Copy message")
             }
         }
+        if (onFork != null) ForkButton(onFork)
         if (message.state in setOf("failed", "cancelled", "Desktop rejected request", "outcome_unknown") && message.detail.isNotBlank())
             Text(message.detail, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         deliveryNote(message.state)?.let {
             Text(it, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+}
+
+/** The desktop's Fork button: a new thread with the history through this message. */
+@Composable
+private fun ForkButton(onFork: () -> Unit) {
+    TextButton(onClick = onFork, contentPadding = PaddingValues(horizontal = 8.dp),
+        modifier = Modifier.heightIn(min = 48.dp).semantics(mergeDescendants = true) { contentDescription = "Fork thread from here" },
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+        Icon(ThreadIcons.Fork, null, Modifier.size(14.dp))
+        Spacer(Modifier.width(4.dp)); Text("Fork", style = MaterialTheme.typography.labelSmall)
     }
 }
 

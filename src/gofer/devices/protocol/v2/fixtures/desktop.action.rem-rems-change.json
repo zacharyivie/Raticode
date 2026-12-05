@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000303",
+  "id": "10000000-0000-4000-8000-000000000303",
+  "sequence": 303,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.rems.change",
+    "params": {
+      "action": "add",
+      "name": "Hamtaro",
+      "picture": "amber",
+      "instructions": "Security reviews",
+      "projects": [
+        "project-1"
+      ],
+      "max_threads": 2,
+      "revision": 0
+    }
+  }
+}

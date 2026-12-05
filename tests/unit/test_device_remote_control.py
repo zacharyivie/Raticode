@@ -1,9 +1,10 @@
-"""Background phone use: bounded polling records, resource toggles, approvals and swarms."""
+"""Background phone use: bounded polling records, resource toggles and approvals."""
 
 from typing import Any
 
+import pytest
+
 from gofer.core.approvals import ApprovalRequest, ApprovalStore
-from gofer.devices.remote_control import swarm_wire_id
 from gofer.devices.workspace import resource_options
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_application import event
@@ -139,56 +140,9 @@ def test_provider_catalog_failure_never_breaks_a_device_session(application):
     assert reply["type"] == "catalog.snapshot" and reply["payload"]["providers"] == []
 
 
-class Swarms:
-    def __init__(self, root: str) -> None:
-        self.root = root
-        self.calls: list[tuple[str, Any]] = []
-        self.swarm: dict[str, Any] = {
-            "id": "swarm1",
-            "name": "Previews",
-            "agents": [{"id": "lead", "name": "Lead"}],
-            "run": {
-                "state": "running",
-                "task": "Add previews",
-                "progress": {"percent": 40.0},
-                "agentStates": {"lead": {"state": "working"}},
-                "messages": [{"senderId": "lead", "body": "Started", "createdAt": "now"}],
-                "humanInbox": [
-                    {
-                        "id": "ask1",
-                        "state": "pending",
-                        "description": "Merge the branch?",
-                        "recommendedAction": "Merge",
-                        "createdAt": "now",
-                    }
-                ],
-            },
-        }
-
-    def list(self, root: str) -> list[dict[str, Any]]:
-        return [self.swarm] if root == self.root else []
-
-    def get(self, root: str, identifier: str, **_: Any) -> dict[str, Any]:
-        return self.swarm
-
-    def control(self, root: str, identifier: str, action: str, **options: Any) -> None:
-        self.calls.append(("control", action))
-
-    def message(self, root: str, identifier: str, payload: dict[str, Any]) -> None:
-        self.calls.append(("message", payload["body"]))
-
-    def execution(self, root: str, identifier: str, payload: dict[str, Any]) -> None:
-        self.calls.append(("execution", payload))
-        self.swarm["run"]["humanInbox"][0]["state"] = "addressed"
-
-
-def test_approvals_and_swarms_need_desktop_opt_in(application, tmp_path):
+def test_approvals_need_desktop_opt_in(application, tmp_path):
     app, peer = application
-    context, _, _, _ = parity(app, peer, tmp_path)
-    root = context["projects"][0]["root"]
-    swarms = Swarms(root)
     remote = app.remote
-    remote.swarms = swarms
     remote.data_dir = tmp_path / "data"
     decided: list[tuple[Any, ...]] = []
     remote.decide_workflow = lambda *args, **kwargs: decided.append((args, kwargs))
@@ -203,18 +157,21 @@ def test_approvals_and_swarms_need_desktop_opt_in(application, tmp_path):
 
     locked = send("approval.request", {})
     assert locked["payload"] == {"remote_allowed": False, "approvals": []}
-    assert send("swarm.request", {"swarm_id": None})["payload"]["swarms"] == []
-    wire = swarm_wire_id(root, "swarm1")
-    refused = send("swarm.control", {"swarm_id": wire, "action": "pause"})
-    assert refused["type"] == "error" and swarms.calls == []
+    refused = send(
+        "approval.resolve",
+        {
+            "approval_id": "00000000-0000-4000-8000-000000000007",
+            "action_digest": "0" * 64,
+            "decision": "approve",
+        },
+    )
+    assert refused["type"] == "error" and refused["payload"]["code"] == "unauthorized"
 
     remote.enable(peer, True)
     snapshot = send("approval.request", {})["payload"]
     assert snapshot["remote_allowed"]
-    by_source = {a["source"]: a for a in snapshot["approvals"]}
-    assert by_source["workflow"]["summary"] == "Ship it?"
-    assert by_source["swarm"]["instruction_required"]
-    workflow = by_source["workflow"]
+    [workflow] = snapshot["approvals"]
+    assert workflow["source"] == "workflow" and workflow["summary"] == "Ship it?"
     stale = send(
         "approval.resolve",
         {"approval_id": workflow["approval_id"], "action_digest": "0" * 64, "decision": "approve"},
@@ -230,36 +187,24 @@ def test_approvals_and_swarms_need_desktop_opt_in(application, tmp_path):
     )
     assert decided[0][0][:4] == ("deploy", "run1", "gate", "approved")
     assert decided[0][1]["decided_by"] == "phone"
-    swarm_approval = by_source["swarm"]
-    needs_text = send(
-        "approval.resolve",
-        {
-            "approval_id": swarm_approval["approval_id"],
-            "action_digest": swarm_approval["action_digest"],
-            "decision": "deny",
-        },
-    )
-    assert needs_text["type"] == "error"
-    send(
-        "approval.resolve",
-        {
-            "approval_id": swarm_approval["approval_id"],
-            "action_digest": swarm_approval["action_digest"],
-            "decision": "deny",
-            "instruction": "Run the tests first",
-        },
-    )
-    assert swarms.calls[-1][1]["decision"] == "redirect"
 
-    listed = send("swarm.request", {"swarm_id": wire})["payload"]["swarms"][0]
-    assert listed["status"] == "running" and listed["progress"] == 40
-    assert listed["agents"] == [{"name": "Lead", "state": "working"}]
-    assert listed["messages"][0]["sender"] == "Lead"
-    send("swarm.control", {"swarm_id": wire, "action": "pause"})
-    send("swarm.message", {"swarm_id": wire, "body": "Focus on tests"})
-    assert ("control", "pause") in swarms.calls and ("message", "Focus on tests") in swarms.calls
-    remote.enable(peer, False)
-    assert send("swarm.control", {"swarm_id": wire, "action": "stop"})["type"] == "error"
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        ("swarm.request", {"swarm_id": None}),
+        ("swarm.control", {"swarm_id": "00000000-0000-4000-8000-000000000006", "action": "pause"}),
+        ("swarm.message", {"swarm_id": "00000000-0000-4000-8000-000000000006", "body": "Hi"}),
+    ],
+)
+def test_an_older_phones_swarm_requests_are_answered_unsupported(application, kind, payload):
+    # Swarms were removed. A phone on an older release can still ask for them; it gets
+    # the answer every desktop gives a request it doesn't know, and the session goes on.
+    app, peer = application
+    app.remote.enable(peer, True)
+    [reply] = app.handle(peer, request(kind, 10, payload))
+    assert reply["type"] == "error" and reply["payload"]["code"] == "unsupported"
+    assert app.handle(peer, request("approval.request", 11))[-1]["type"] == "approval.snapshot"
 
 
 def test_phone_sees_approval_options_only_when_it_asks(application, tmp_path):

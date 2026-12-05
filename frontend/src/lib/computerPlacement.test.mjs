@@ -58,22 +58,27 @@ test("each computer says its state, running of limit, room and pressure", () => 
 });
 
 test("a computer's running workers read by kind, most first, only when they add up", () => {
-  const full = { ...studio, this_computer: true, running_threads: 4, running_by_kind: { rem: 1, phone: 0, organizations: 2, swarms: 1 } };
-  assert.equal(runningBreakdown(full), "2 organization workers, 1 Rem task, 1 swarm turn");
-  assert.equal(runningText(full), "4 of 4 running: 2 organization workers, 1 Rem task, 1 swarm turn");
-  assert.equal(runningText({ ...full, max_threads: null }), "4 running, limit not reported: 2 organization workers, 1 Rem task, 1 swarm turn");
+  const full = { ...studio, this_computer: true, running_threads: 4, running_by_kind: { rem: 1, phone: 3 } };
+  assert.equal(runningBreakdown(full), "3 phone turns, 1 Rem task");
+  assert.equal(runningText(full), "4 of 4 running: 3 phone turns, 1 Rem task");
+  assert.equal(runningText({ ...full, max_threads: null }), "4 running, limit not reported: 3 phone turns, 1 Rem task");
   // An older paired desktop shares only its total; counts that disagree with it aren't shown.
   assert.equal(runningText({ ...full, running_by_kind: null }), "4 of 4 running");
   assert.equal(runningText({ ...full, running_by_kind: { rem: 1 } }), "4 of 4 running");
   assert.equal(runningText({ ...full, state: "offline" }), "0 of 4 running");
-  assert.equal(runningBreakdown({ ...studio, running_threads: 0, running_by_kind: { rem: 0, phone: 0, organizations: 0, swarms: 0 } }), "");
+  assert.equal(runningBreakdown({ ...studio, running_threads: 0, running_by_kind: { rem: 0, phone: 0, retired: 0 } }), "");
+  // An older desktop may count a kind this version has no words for: only the total shows.
+  const older = { ...full, running_by_kind: { rem: 1, organizations: 2, retired: 1 } };
+  assert.equal(runningBreakdown(older), "");
+  assert.equal(runningText(older), "4 of 4 running");
+  assert.equal(runningBreakdown({ ...full, running_by_kind: { ...full.running_by_kind, retired: 0 } }), "3 phone turns, 1 Rem task");
 });
 
 test("only this computer lists what its workers are", () => {
-  const work = [{ kind: "rem", label: "Fix the login page" }, { kind: "organizations", label: "Acme · Ada" }, { kind: "later", label: "Unknown kind" }];
+  const work = [{ kind: "rem", label: "Fix the login page" }, { kind: "phone", label: "Pixel 9" }, { kind: "later", label: "Unknown kind" }];
   assert.deepEqual(runningWork({ ...studio, this_computer: true, running_work: work }), [
     { kind: "Rem task", label: "Fix the login page" },
-    { kind: "organization worker", label: "Acme · Ada" },
+    { kind: "phone turn", label: "Pixel 9" },
     { kind: "worker", label: "Unknown kind" },
   ]);
   assert.deepEqual(runningWork({ ...studio, this_computer: false, running_work: work }), []);

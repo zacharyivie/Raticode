@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-04",
+  "probe": "benchmarks/kanban_ticket_change.py",
+  "baseline": "6ada00d8 (dev before ?only=ticket); the whole-board answer is that baseline's route",
+  "store": "A VACUUM INTO copy of the maintainer's rem-home.sqlite3 (2.3 GB, 917 tickets, 120 shown on the board) and usage.sqlite3",
+  "notes": "Medians of 7 priority edits per row. write_ms is RemKanban.act; answer_ms is building and encoding what the route sends back. The machine had a load average of about 17 from other work, so write_ms (mostly SQLite's commit and fsync) varies a lot between runs; it is the same code for both answers. A first run that timed write and answer together on the same store measured 236, 169 and 247 ms against 17.7, 12.0 and 12.3 ms.",
+  "runs": {
+    "copy-of-real-store": {
+      "tickets": 917,
+      "whole board": {"write_ms": 10.7, "answer_ms": 145.1, "bytes": 446979},
+      "one ticket": {"write_ms": 54.8, "answer_ms": 4.7, "bytes": 2972}
+    },
+    "generated-100": {
+      "tickets": 100,
+      "whole board": {"write_ms": 21.6, "answer_ms": 8.0, "bytes": 162453},
+      "one ticket": {"write_ms": 17.0, "answer_ms": 0.8, "bytes": 1609}
+    },
+    "generated-1000": {
+      "tickets": 1000,
+      "whole board": {"write_ms": 22.4, "answer_ms": 62.1, "bytes": 802526},
+      "one ticket": {"write_ms": 42.9, "answer_ms": 0.8, "bytes": 1611}
+    },
+    "generated-3000": {
+      "tickets": 3000,
+      "whole board": {"write_ms": 112.9, "answer_ms": 90.4, "bytes": 803530},
+      "one ticket": {"write_ms": 131.9, "answer_ms": 0.6, "bytes": 1609}
+    }
+  }
+}

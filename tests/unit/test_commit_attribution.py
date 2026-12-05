@@ -16,6 +16,7 @@ from gofer.rattish import run_worktrees
 from gofer.ui import ticket_patch
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import build_subprocess_env
+from tests.helpers.git import git
 
 MESSAGE = (
     "Fix the thing\n\nBody text mentions co-authored-by: inline.\n\nCo-Authored-By: Bot <b@x>\n"
@@ -40,29 +41,18 @@ def _install_cli() -> Path:
     return cli
 
 
-def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-        timeout=60,
-    ).stdout
-
-
 def _repo(path: Path) -> Path:
     path.mkdir()
-    _git(path, "init", "-q", "-b", "main")
-    _git(path, "config", "user.name", "Test")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "commit.gpgsign", "false")
-    _git(path, "commit", "-q", "--allow-empty", "-m", "base")
+    git(path, "init", "-q", "-b", "main")
+    git(path, "config", "user.name", "Test")
+    git(path, "config", "user.email", "test@example.com")
+    git(path, "config", "commit.gpgsign", "false")
+    git(path, "commit", "-q", "--allow-empty", "-m", "base")
     return path
 
 
 def _last_message(repo: Path) -> str:
-    return _git(repo, "log", "-1", "--format=%B").rstrip("\n")
+    return git(repo, "log", "-1", "--format=%B").rstrip("\n")
 
 
 def test_hook_environment_follows_the_setting(tmp_path: Path) -> None:
@@ -126,12 +116,12 @@ def test_an_agents_own_git_commit_is_cleaned_before_it_is_made(tmp_path: Path) -
     _turn_on()
     env = build_subprocess_env()
 
-    _git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=env)
+    git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=env)
     assert _last_message(repo) == CLEANED.rstrip("\n")
     assert "Co-Authored-By" not in seen.read_text()
 
     # Raticode's own git calls turn repository hooks off; its hook still runs.
-    _git(
+    git(
         repo,
         "-c",
         "core.hooksPath=/dev/null",
@@ -145,16 +135,16 @@ def test_an_agents_own_git_commit_is_cleaned_before_it_is_made(tmp_path: Path) -
     )
     assert _last_message(repo) == CLEANED.rstrip("\n")
 
-    _git(repo, "switch", "-q", "-c", "side", env=env)
-    _git(repo, "commit", "-q", "--allow-empty", "-m", "side", env=env)
-    _git(repo, "switch", "-q", "main", env=env)
-    _git(repo, "commit", "-q", "--allow-empty", "-m", "main", env=env)
-    _git(repo, "merge", "-q", "--no-ff", "-m", MESSAGE, "side", env=env)
+    git(repo, "switch", "-q", "-c", "side", env=env)
+    git(repo, "commit", "-q", "--allow-empty", "-m", "side", env=env)
+    git(repo, "switch", "-q", "main", env=env)
+    git(repo, "commit", "-q", "--allow-empty", "-m", "main", env=env)
+    git(repo, "merge", "-q", "--no-ff", "-m", MESSAGE, "side", env=env)
     assert _last_message(repo) == CLEANED.rstrip("\n")
 
     # Only Co-authored-by lines go: no hook means git's own cleanup alone.
     with_trailer_only = "Subject\n\nCo-authored-by: a <a@x>\nSigned-off-by: Me <m@x>\n"
-    _git(repo, "commit", "-q", "--allow-empty", "-m", with_trailer_only, env=env)
+    git(repo, "commit", "-q", "--allow-empty", "-m", with_trailer_only, env=env)
     assert _last_message(repo) == "Subject\n\nSigned-off-by: Me <m@x>"
 
     # A message of nothing but co-authors leaves nothing to commit with.
@@ -172,7 +162,7 @@ def test_an_agents_own_git_commit_is_cleaned_before_it_is_made(tmp_path: Path) -
 def test_commits_are_untouched_while_the_setting_is_off(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     _install_cli()
-    _git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=build_subprocess_env())
+    git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=build_subprocess_env())
     assert _last_message(repo) == MESSAGE.rstrip("\n")
 
 
@@ -184,7 +174,7 @@ def test_an_outer_environment_with_the_hook_keeps_cleaning(tmp_path: Path) -> No
     _turn_on()
     env = build_subprocess_env()
     _turn_on(False)
-    _git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=env)
+    git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=env)
     assert _last_message(repo) == CLEANED.rstrip("\n")
 
 
@@ -255,13 +245,11 @@ def test_a_claude_code_sandbox_shell_still_runs_the_hook(tmp_path: Path) -> None
     _turn_on()
     built = build_subprocess_env()
     # Without the COUNT copy the sandbox loses the hook: the line stays.
-    _git(
-        repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=_claude_code_sandbox_shell(built)
-    )
+    git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=_claude_code_sandbox_shell(built))
     assert _last_message(repo) == MESSAGE.rstrip("\n")
     claude = {**built, **commit_attribution.count_hook_environment(built)}
     shell = _claude_code_sandbox_shell(claude)
-    _git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=shell)
+    git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=shell)
     assert _last_message(repo) == CLEANED.rstrip("\n")
     # Outside the sandbox both copies are present, and the hook still runs once.
     marker = tmp_path / "runs"
@@ -273,7 +261,7 @@ def test_a_claude_code_sandbox_shell_still_runs_the_hook(tmp_path: Path) -> None
         **commit_attribution.hook_environment({}, counting),
         **commit_attribution.count_hook_environment(built, counting),
     }
-    _git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=both)
+    git(repo, "commit", "-q", "--allow-empty", "-m", MESSAGE, env=both)
     assert _last_message(repo) == CLEANED.rstrip("\n")
     assert marker.read_text() == "run\n"
 

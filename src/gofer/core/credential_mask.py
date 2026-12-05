@@ -16,10 +16,36 @@ The whole CLI runs inside, so only Raticode's folders are covered, never the pro
 own credentials. A Claude Code, Codex or Grok turn that uses one of Raticode's accounts
 gets that one account folder back (``account_folders``), since the CLI keeps its sign-in
 and sessions there; the files in it that can make the CLI run a program (its settings,
-``config.toml``, hooks and plugins) stay read-only, so the turn can't plant a hook in its
-own account either. The other accounts' folders stay covered. Without bubblewrap, and
+``config.toml``, hooks and plugins) stay read-only, and missing ones are covered by empty
+read-only folders and placeholder files, so the turn can't plant a hook in its own
+account either. The other accounts' folders stay covered. A chat turn also covers
+every private Second Brain this way (``hidden``). Without bubblewrap, and
 on macOS and Windows, the command runs as before; ``unavailable_reason`` says why for
 docs and preflight.
+
+Unattended turns on those five providers (self-work, reviews and handed-over tasks)
+also get a write limit (``WriteLimit``), like Claude Code's
+sandbox: the whole disk is read-only, and only the turn's own folders are bound back
+writable, namely its working folder, scratch and temp folders, the command-slot folders,
+its git object quarantine, the git paths its branch needs, and the provider's own state
+folders (``PROVIDER_STATE_FOLDERS``), whose program files stay read-only and whose
+folders holding them can't be renamed. The home
+credential stores (``agent_credentials.HOME_SECRET_PATHS``, such as ``~/.ssh`` and
+``~/.config/gh``) are covered too, apart from any inside the provider's own state
+folders (Grok's default sign-in). Such a turn never runs without bubblewrap, nor when
+a program file is a symbolic link the turn could swap (``linked_program_files``):
+``write_limit_unavailable_reason`` says why it's refused.
+
+A read-only folder still lets a program connect to the sockets in it, so a write-limited
+command also loses the user's session sockets (``SESSION_SOCKET_FOLDERS``): through the
+session bus systemd starts a unit outside the sandbox and the keyring hands out secrets,
+and the SSH and GPG agents and the display take requests too. An agent or bus socket
+that sits directly in the home folder or ``/tmp``, whose folder can't be emptied, is
+covered on its own (``session_socket_files``). MCP servers' sandbox
+(``mcp_tool.bwrap_command``) covers the same folders and sockets, and so does the Codex
+profile of unattended Codex turns and workflow steps (``codex_sandbox.step_denied_paths``).
+Without the keyring Copilot can't read its own sign-in, so Raticode gives it one
+(``keychain_sign_ins``).
 """
 
 from __future__ import annotations
@@ -27,11 +53,20 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import sys
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from gofer.core.agent_credentials import credential_folders
+from gofer.core.agent_credentials import credential_folders, data_secret_files
+from gofer.core.provider_groups import UNSANDBOXED_CLI_PROVIDERS
+
+if TYPE_CHECKING:
+    from gofer.ui.claude_sandbox import MountStubs
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +75,8 @@ logger = logging.getLogger(__name__)
 ENABLED = True
 # Starts every masked command, so a command is never masked twice.
 _MARKER = ("--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/")
+# Starts every write-limited command: the same, with the disk bound read-only.
+_WRITE_LIMIT_MARKER = ("--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/")
 
 
 def unavailable_reason(
@@ -55,7 +92,7 @@ def unavailable_reason(
 
 
 def is_masked(command: list[str]) -> bool:
-    return tuple(command[1 : 1 + len(_MARKER)]) == _MARKER
+    return tuple(command[1 : 1 + len(_MARKER)]) in {_MARKER, _WRITE_LIMIT_MARKER}
 
 
 def inner_command(command: list[str]) -> list[str]:
@@ -182,16 +219,19 @@ def _create_empty(path: Path, text: str) -> None:
         pass
 
 
-def _program_files(folder: Path) -> list[Path]:
-    """The kept account's files that name programs, creating the main ones first.
+def _program_files(folder: Path) -> tuple[list[Path], list[Path]]:
+    """The kept account's program files, and the missing ones a placeholder covers.
 
     A missing program file is one the turn's own shell could create, and a later run of
     the account would load it. So a Claude Code account gets an empty settings.json, a
-    Grok account an empty config.toml, and a Codex account an empty config.toml, an
-    empty .env and an empty rules folder before they are bound read-only. Plugins come
-    only from settings.
+    Grok account an empty config.toml, and a Codex account an empty config.toml and an
+    empty .env, kept on disk. Each missing program folder is made empty, and each other
+    missing program file is returned second: the mask covers it with a read-only
+    placeholder for the turn (``placeholders_cleared`` removes the empty file bubblewrap
+    leaves there).
     """
     from gofer.core.provider_accounts import ACCOUNTS_FOLDER_SUFFIX
+    from gofer.ui.claude_sandbox import is_mount_stub
 
     claude = folder.parent.name == "claude" + ACCOUNTS_FOLDER_SUFFIX
     grok = folder.parent.name == "grok" + ACCOUNTS_FOLDER_SUFFIX
@@ -203,28 +243,69 @@ def _program_files(folder: Path) -> list[Path]:
     elif codex:
         _create_empty(folder / "config.toml", "")
         _create_empty(folder / ".env", "")
-        if not os.path.lexists(folder / "rules"):
-            try:
-                os.mkdir(folder / "rules", 0o700)
-            except OSError:
-                pass
     names: tuple[str, ...] = PROGRAM_FILES
     if grok:
         names = (*PROGRAM_FILES, *GROK_PROGRAM_FILES)
-    return [folder / name for name in names if os.path.lexists(folder / name)]
+    present: list[Path] = []
+    missing: list[Path] = []
+    for name in names:
+        path = folder / name
+        if _stale_stub(path):
+            path.unlink(missing_ok=True)
+        if name in _PROGRAM_FOLDERS:
+            if not os.path.lexists(path):
+                try:
+                    os.mkdir(path, 0o700)
+                except OSError:
+                    continue
+            present.append(path)
+        elif os.path.lexists(path) and not is_mount_stub(path):
+            present.append(path)
+        else:
+            # Missing, or the empty file another run of the account's mask left.
+            missing.append(path)
+    return present, missing
 
 
-def mask_arguments(folders: Iterable[Path], keep: Iterable[Path] = ()) -> list[str]:
+def _hidden_paths(hidden: Iterable[Path], covered: list[Path]) -> list[Path]:
+    """The existing ``hidden`` folders and files that no covered folder (or earlier one) holds.
+
+    A path inside a folder already covered is gone anyway, and bubblewrap couldn't mount
+    over it once the outer folder is read-only.
+    """
+    found: list[Path] = []
+    outer = [Path(os.path.realpath(path)) for path in covered]
+    for value in hidden:
+        path = Path(value)
+        if not path.exists():
+            continue
+        real = Path(os.path.realpath(path))
+        if any(real.is_relative_to(folder) for folder in outer):
+            continue
+        found.append(path)
+        outer.append(real)
+    return found
+
+
+def mask_arguments(
+    folders: Iterable[Path], keep: Iterable[Path] = (), hidden: Iterable[Path] = ()
+) -> list[str]:
     """bubblewrap arguments that cover each existing folder with an empty read-only one.
 
-    Each ``keep`` folder inside a covered folder is bound back, with its program files
-    read-only.
+    A file is covered with an empty read-only file instead. Each ``keep`` folder inside
+    a covered folder is bound back, with its program files read-only and each missing
+    one covered by a read-only placeholder (``_program_files``). The placeholders come
+    from a folder in the covered folder, which the command can't see. ``hidden`` are
+    more folders and files to cover, such as private Second Brains
+    (``chat._private_brains_in_turn``) or a write-limited turn's home credential stores
+    (``WriteLimit.hidden``); unlike credential folders, a missing one is never created.
     """
     from gofer.core.codex_sandbox import existing_denied
 
     kept = [Path(os.path.abspath(path)) for path in keep if Path(path).is_dir()]
     args: list[str] = ["--proc", "/proc"]
-    for path in existing_denied(folders):
+    covered = existing_denied(folders)
+    for path in [*covered, *_hidden_paths(hidden, covered)]:
         if not path.is_dir():
             args += ["--ro-bind", os.devnull, str(path)]
             continue
@@ -233,10 +314,64 @@ def mask_arguments(folders: Iterable[Path], keep: Iterable[Path] = ()) -> list[s
             for variant in dict.fromkeys((folder, folder.resolve())):
                 if variant != path and variant.is_relative_to(path):
                     args += ["--bind", str(variant), str(variant)]
-                    for item in _program_files(variant):
+                    present, missing = _program_files(variant)
+                    for item in present:
                         args += ["--ro-bind", str(item), str(item)]
+                    for item in missing:
+                        source = _stub_source(path / STUB_SOURCE_FOLDER, item.suffix)
+                        args += ["--ro-bind", str(source), str(item)]
         args += ["--remount-ro", str(path)]
     return args
+
+
+def placeholder_folders(command: list[str]) -> list[Path]:
+    """The folders a masked ``command``'s bubblewrap leaves empty placeholder files in.
+
+    Each read-only placeholder (``STUB_SOURCE_FOLDER``) covering a missing program file
+    needs a file to mount over, so bubblewrap makes an empty one that stays after the
+    command ends.
+    """
+    if not is_masked(command):
+        return []
+    mounts = command[: command.index("--")] if "--" in command else command
+    found: list[Path] = []
+    for index, arg in enumerate(mounts[:-2]):
+        if arg == "--ro-bind" and Path(mounts[index + 1]).parent.name == STUB_SOURCE_FOLDER:
+            found.append(Path(mounts[index + 2]).parent)
+    return list(dict.fromkeys(found))
+
+
+@contextmanager
+def placeholders_cleared(command: list[str]) -> Iterator[None]:
+    """Run ``command`` in this block; its placeholders go once the last run using them ends.
+
+    ``claude_sandbox.track_mount_stubs`` notes what each folder held before, so only new
+    empty read-only files go, and none while another run still uses the folder.
+    """
+    stubs = track_placeholders(placeholder_folders(command))
+    try:
+        yield
+    finally:
+        release_placeholders(stubs)
+
+
+def track_placeholders(folders: Iterable[Path]) -> list[MountStubs]:
+    """Note what each folder holds before a run may leave placeholders in it.
+
+    Each folder is tracked on its own, the same way by every run, so one run's end never
+    takes a placeholder another run's bubblewrap still mounts over.
+    """
+    from gofer.ui.claude_sandbox import track_mount_stubs
+
+    return [track_mount_stubs(folder) for folder in folders]
+
+
+def release_placeholders(stubs: Iterable[MountStubs]) -> None:
+    """Remove the placeholders of ``track_placeholders`` once no run uses their folder."""
+    from gofer.ui.claude_sandbox import release_mount_stubs
+
+    for entry in stubs:
+        release_mount_stubs(entry)
 
 
 def _claude_sandboxed(command: list[str]) -> bool:
@@ -270,7 +405,7 @@ def needs_mask(provider: str, command: list[str]) -> bool:
     return provider in UNSANDBOXED_PROVIDERS
 
 
-UNSANDBOXED_PROVIDERS = frozenset({"cursor", "copilot", "opencode", "antigravity", "grok"})
+UNSANDBOXED_PROVIDERS = UNSANDBOXED_CLI_PROVIDERS
 
 
 def mask_unsandboxed(
@@ -280,11 +415,12 @@ def mask_unsandboxed(
     env: dict[str, str] | None = None,
     data_dir: Path | None = None,
     check: list[str] | None = None,
+    hidden: Iterable[Path] = (),
 ) -> list[str]:
     """``command`` masked when ``needs_mask`` says so for ``check`` (default ``command``)."""
     if not needs_mask(provider, check if check is not None else command):
         return command
-    return masked_command(command, data_dir=data_dir, keep=account_folders(env))
+    return masked_command(command, data_dir=data_dir, keep=account_folders(env), hidden=hidden)
 
 
 def masked_command(
@@ -292,17 +428,631 @@ def masked_command(
     *,
     data_dir: Path | None = None,
     keep: Iterable[Path] = (),
+    hidden: Iterable[Path] = (),
+    write_limit: WriteLimit | None = None,
     platform: str | None = None,
     which: Callable[[str], str | None] | None = None,
 ) -> list[str]:
-    """``command`` started so it can't see Raticode's credential folders, where possible."""
+    """``command`` started so it can't see Raticode's credential folders, where possible.
+
+    ``hidden`` folders are covered the same way (``mask_arguments``). With
+    ``write_limit`` the disk is read-only too, apart from the limit's folders; such a
+    command never runs without bubblewrap (``WriteLimitUnavailable``).
+    """
     if not ENABLED or not command or is_masked(command):
         return command
     which = which or shutil.which
     reason = unavailable_reason(platform, which)
     bwrap = which("bwrap")
     if reason or bwrap is None:
+        if write_limit is not None:
+            raise WriteLimitUnavailable(
+                write_limit_unavailable_reason(platform, which) or str(reason)
+            )
         logger.warning("Credential folders stay visible to %s: %s", command[0], reason)
         return command
-    mounts = mask_arguments(credential_folders(data_dir), keep)
-    return [bwrap, *_MARKER, *mounts, "--", *command]
+    if write_limit is not None:
+        hidden = [*hidden, *write_limit.hidden]
+    mounts = mask_arguments(credential_folders(data_dir), keep, hidden)
+    if write_limit is None:
+        return [bwrap, *_MARKER, *mounts, "--", *command]
+    # The credential folders are covered last, so no writable folder shows one again.
+    return [
+        bwrap,
+        *_WRITE_LIMIT_MARKER,
+        *write_limit_arguments(write_limit),
+        *mounts,
+        "--",
+        *command,
+    ]
+
+
+# Write limits ------------------------------------------------------------------------
+
+
+class WriteLimitUnavailable(OSError):
+    """A write-limited turn can't start: bubblewrap can't run here, or a program file of
+    the provider's is a symbolic link (``linked_program_files``)."""
+
+
+def write_limit_unavailable_reason(
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    *,
+    provider: str | None = None,
+    data_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Why an unattended turn on a provider without a sandbox can't run here, or None.
+
+    With ``provider``, also when one of its program files is a symbolic link
+    (``linked_program_files``); ``data_dir``, ``env`` and ``home`` are ``write_limit``'s.
+    """
+    platform = platform or sys.platform
+    which = which or shutil.which
+    if not platform.startswith("linux"):
+        return (
+            "Raticode keeps unattended Cursor, Copilot, OpenCode, Antigravity and Grok turns "
+            "to their own folders with bubblewrap, which runs only on Linux. Use Claude Code "
+            "or Codex for unattended work on this computer."
+        )
+    if which("bwrap") is None:
+        return (
+            "Raticode keeps unattended Cursor, Copilot, OpenCode, Antigravity and Grok turns "
+            "to their own folders with bubblewrap (bwrap), which isn't installed. Install it "
+            "with your package manager, for example `sudo apt install bubblewrap`."
+        )
+    if provider is not None:
+        links: list[Path] = []
+        for folder, program_files in _own_state_folders(provider, data_dir, env, home):
+            links += linked_program_files(folder, program_files)
+        if links:
+            return _linked_reason(links)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class StateFolder:
+    """A folder in the home folder where a provider keeps its own state.
+
+    ``program_files`` are the entries in it, as paths relative to it, that name programs
+    the CLI starts or loosen what it asks before running one: settings, MCP servers,
+    hooks, plugins, permission rules and the CLI's own binaries. Ones ending in ``/``
+    are folders.
+    """
+
+    path: str
+    program_files: tuple[str, ...] = ()
+
+
+# The folders among the program files of an account folder or a Grok folder.
+_PROGRAM_FOLDERS = frozenset(
+    {
+        "plugins",
+        "rules",
+        "hooks",
+        "installed-plugins",
+        "plugin-data",
+        "bundled",
+        "bundles",
+        "workflows",
+        "bin",
+    }
+)
+# Where each provider without a sandbox keeps its sign-in, sessions, logs and caches. A
+# write-limited turn may write these, but none of their program files. Grok's folder is
+# GROK_HOME's when that names one outside Raticode's accounts (which the mask's
+# ``keep`` binds back with GROK_PROGRAM_FILES read-only).
+PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
+    "cursor": (
+        StateFolder(
+            ".cursor",
+            (
+                # Cursor's own sandbox keeps these from its commands too.
+                "cli-config.json",
+                "cli.json",
+                "mcp.json",
+                "mcp-approvals.json",
+                "permissions.json",
+                "hooks.json",
+                "hooks/",
+                "plugins/",
+                "extensions/",
+                "argv.json",
+                "sandbox-policies/",
+                "skills/",
+                "skills-cursor/",
+            ),
+        ),
+        StateFolder(".config/cursor"),
+        # The installed versions of cursor-agent itself.
+        StateFolder(".local/share/cursor-agent", ("versions/",)),
+    ),
+    "copilot": (
+        StateFolder(
+            ".copilot",
+            (
+                # config.json is Copilot's own record of sign-ins; settings are the user's.
+                "settings.json",
+                "settings.local.json",
+                "mcp-config.json",
+                "lsp-config.json",
+                "hooks/",
+                "installed-plugins/",
+                "plugins/",
+                "agents/",
+                "skills/",
+            ),
+        ),
+    ),
+    "opencode": (
+        StateFolder(
+            ".config/opencode",
+            (
+                "opencode.json",
+                "opencode.jsonc",
+                "config.json",
+                "package.json",
+                "node_modules/",
+                "plugin/",
+                "plugins/",
+                "tool/",
+                "tools/",
+                "agent/",
+                "agents/",
+                "command/",
+                "commands/",
+                "mode/",
+                "modes/",
+            ),
+        ),
+        StateFolder(".local/share/opencode", ("bin/",)),
+        StateFolder(".cache/opencode", ("bin/", "node_modules/", "package.json")),
+        StateFolder(".local/state/opencode"),
+    ),
+    "antigravity": (
+        StateFolder(
+            ".gemini",
+            (
+                "settings.json",
+                "trustedFolders.json",
+                "extensions/",
+                "config/mcp_config.json",
+                "antigravity/mcp_config.json",
+                "antigravity-cli/settings.json",
+                "antigravity-cli/mcp/",
+                "antigravity-cli/bin/",
+                "antigravity-cli/builtin/",
+                "antigravity-cli/plugins/",
+                "antigravity-cli/updater/",
+            ),
+        ),
+    ),
+    "grok": (
+        StateFolder(
+            ".grok",
+            tuple(
+                f"{name}/" if name in _PROGRAM_FOLDERS else name
+                for name in (*PROGRAM_FILES, *GROK_PROGRAM_FILES)
+            ),
+        ),
+    ),
+}
+# Folders among the program files of a state folder: an empty one is made for each
+# missing one, so the turn can't plant one there.
+_FOLDER_SUFFIX = "/"
+# What a missing program file reads as inside the turn: JSON files an empty object.
+_EMPTY_JSON = "{}\n"
+# The folder in Raticode's data folder holding those files (``write_limit``'s
+# ``stub_source``).
+STUB_SOURCE_FOLDER = "write-limit-stubs"
+
+
+@dataclass(frozen=True, slots=True)
+class WriteLimit:
+    """What a write-limited command may write, on a disk that is otherwise read-only.
+
+    ``writable`` folders and files are bound back writable; ``read_only`` paths inside
+    them stay read-only, such as a state folder's program files or other branches' refs.
+    ``stubs`` are (``source``, ``path``) pairs: a program file that doesn't exist yet,
+    covered with the read-only ``source`` for the turn, so the turn can't create it.
+    bubblewrap leaves an empty file at each ``path`` while the command runs
+    (``claude_sandbox.track_mount_stubs`` removes it afterwards). ``hidden`` are the
+    home credential stores the command can't read (``home_secrets``), covered like
+    Raticode's credential folders.
+    """
+
+    writable: tuple[Path, ...]
+    read_only: tuple[Path, ...] = ()
+    stubs: tuple[tuple[Path, Path], ...] = ()
+    hidden: tuple[Path, ...] = ()
+
+    def stub_folders(self) -> list[Path]:
+        """The folders bubblewrap may leave a stub in."""
+        return list(dict.fromkeys(path.parent for _, path in self.stubs))
+
+
+def provider_state_folders(
+    provider: str, env: Mapping[str, str] | None = None, home: Path | None = None
+) -> list[tuple[Path, tuple[str, ...]]]:
+    """``provider``'s state folders on this computer and their program files."""
+    home = home or Path.home()
+    found: list[tuple[Path, tuple[str, ...]]] = []
+    for folder in PROVIDER_STATE_FOLDERS.get(provider, ()):
+        path = home / folder.path
+        if provider == "grok" and (env or {}).get("GROK_HOME"):
+            path = Path((env or {})["GROK_HOME"])
+        found.append((path, folder.program_files))
+    return found
+
+
+def home_secrets(own: Iterable[Path] = ()) -> list[Path]:
+    """The home credential stores on this computer, apart from those in ``own`` folders.
+
+    ``agent_credentials.HOME_SECRET_PATHS``, the stores sandboxed Claude Code turns and
+    unattended Codex turns can't read either. ``own`` are the running provider's own
+    folders, so Grok keeps its default sign-in (``~/.grok/auth.json``).
+    """
+    from gofer.core.agent_credentials import HOME_SECRET_PATHS
+
+    folders: list[Path] = []
+    for folder in own:
+        for variant in (Path(os.path.abspath(folder)), Path(os.path.realpath(folder))):
+            if variant not in folders:
+                folders.append(variant)
+    found: list[Path] = []
+    for value in HOME_SECRET_PATHS:
+        path = Path(os.path.abspath(os.path.expanduser(value)))
+        if not path.exists():
+            continue
+        variants = (path, Path(os.path.realpath(path)))
+        if any(v.is_relative_to(folder) for v in variants for folder in folders):
+            continue
+        found.append(path)
+    return found
+
+
+def _stale_stub(path: Path) -> bool:
+    """An empty, read-only file a stopped turn's bubblewrap left an hour or more ago."""
+    from gofer.ui.claude_sandbox import STALE_STUB_SECONDS, is_mount_stub
+
+    try:
+        old = time.time() - path.lstat().st_mtime > STALE_STUB_SECONDS
+    except OSError:
+        return False
+    return old and is_mount_stub(path)
+
+
+def _folders_above(folder: Path, program_files: Iterable[str]) -> list[Path]:
+    """The folders between ``folder`` and each of its nested program files.
+
+    In a writable state folder a turn could rename such a folder (``config`` above
+    ``config/mcp_config.json``), taking the read-only bind inside along, then make its own
+    file at the old path. Bound onto itself it is a mount point, which rename(2) refuses
+    with EBUSY. A symbolic link can't be a mount point, so ``write_limit`` refuses the
+    turn before this (``linked_program_files``), and one is never bound here.
+    """
+    found: list[Path] = []
+    for name in program_files:
+        parts = Path(name.rstrip(_FOLDER_SUFFIX)).parts[:-1]
+        for depth in range(1, len(parts) + 1):
+            path = folder.joinpath(*parts[:depth])
+            if path.is_dir() and not path.is_symlink():
+                found.append(path)
+    return list(dict.fromkeys(found))
+
+
+def linked_program_files(folder: Path, program_files: Iterable[str]) -> list[Path]:
+    """The program files in ``folder``, or folders above them, that are symbolic links.
+
+    bubblewrap binds a program file read-only where its link points, such as a dotfiles
+    checkout that GNU Stow or home-manager links ``~/.cursor/mcp.json`` to, but the link
+    itself sits in the writable state folder: the turn could delete it and write its own
+    file in its place, which the provider's next run loads. A link can't be a mount
+    point, so it can't be bound onto itself either. ``write_limit`` refuses such a turn.
+    The state folder itself may be a link, since it sits in the read-only home folder.
+    """
+    found: list[Path] = []
+    for name in program_files:
+        parts = Path(name.rstrip(_FOLDER_SUFFIX)).parts
+        for depth in range(1, len(parts) + 1):
+            path = folder.joinpath(*parts[:depth])
+            if path.is_symlink():
+                found.append(path)
+                break
+    return list(dict.fromkeys(found))
+
+
+def _linked_reason(links: list[Path]) -> str:
+    """Why a turn whose program files include the symbolic ``links`` can't start."""
+    named = ", ".join(str(path) for path in links)
+    if len(links) == 1:
+        return (
+            "Raticode keeps the provider's program files read-only in an unattended run, "
+            f"but {named} is a symbolic link, which can't be kept read-only: the run could "
+            "replace it with a file of its own that the provider's next run would load. "
+            "Replace the link with a copy of the file or folder it points to, or do this "
+            "work in a thread you watch."
+        )
+    return (
+        "Raticode keeps the provider's program files read-only in an unattended run, "
+        f"but {named} are symbolic links, which can't be kept read-only: the run could "
+        "replace them with files of its own that the provider's next run would load. "
+        "Replace each link with a copy of the file or folder it points to, or do this "
+        "work in a thread you watch."
+    )
+
+
+def _own_state_folders(
+    provider: str,
+    data_dir: Path | None,
+    env: Mapping[str, str] | None,
+    home: Path | None,
+) -> list[tuple[Path, tuple[str, ...]]]:
+    """``provider``'s state folders that ``write_limit`` binds writable.
+
+    One inside Raticode's credential folders (a Raticode Grok account) is left out: the
+    mask's ``keep`` binds that one.
+    """
+    credentials = [Path(os.path.realpath(path)) for path in credential_folders(data_dir)]
+    return [
+        (folder, files)
+        for folder, files in provider_state_folders(provider, env, home)
+        if not any(Path(os.path.realpath(folder)).is_relative_to(path) for path in credentials)
+    ]
+
+
+def write_limit(
+    provider: str,
+    *,
+    writable: Iterable[Path | None],
+    read_only: Iterable[Path | None] = (),
+    stub_source: Path,
+    data_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> WriteLimit:
+    """The write limit of an unattended turn on ``provider``.
+
+    ``writable`` are the turn's own folders (working folder, scratch, temp, command
+    slots, git quarantine and git paths); ``read_only`` paths inside them stay
+    read-only. The provider's state folders are added, made if missing, with their
+    program files read-only: a missing program folder is made empty first, and a
+    missing program file is covered for the turn with a read-only file in
+    ``stub_source``, a folder of Raticode's the turn can't write. Each folder holding a
+    nested program file is bound onto itself, so it can't be renamed away
+    (``_folders_above``). A state folder inside
+    one of Raticode's credential folders (a Raticode Grok account) is left to the mask's
+    ``keep``. The home credential stores outside the provider's state folders are
+    hidden (``home_secrets``). A program file, or a folder above one, that is a symbolic
+    link raises ``WriteLimitUnavailable`` (``linked_program_files``).
+    """
+    writes = [Path(path) for path in writable if path is not None and os.path.lexists(path)]
+    protected: list[Path] = []
+    stubs: list[tuple[Path, Path]] = []
+    real_writes = [Path(os.path.realpath(path)) for path in writes]
+    for item in read_only:
+        if item is None:
+            continue
+        path = Path(item)
+        if os.path.lexists(path):
+            protected.append(path)
+            continue
+        # A missing protected file inside a writable folder would be the turn's to make:
+        # a worktree's config.worktree, say, which git reads (core.fsmonitor and all)
+        # once extensions.worktreeConfig is on. It is covered by a read-only empty file,
+        # as a missing program file is; an empty config file means the same as none.
+        parent = Path(os.path.realpath(path.parent))
+        if parent.is_dir() and any(parent.is_relative_to(w) for w in real_writes):
+            stubs.append((_stub_source(stub_source, path.suffix), parent / path.name))
+    state_folders = provider_state_folders(provider, env, home)
+    hidden = [
+        *home_secrets(folder for folder, _files in state_folders),
+        *data_secret_files(data_dir),
+    ]
+    own = _own_state_folders(provider, data_dir, env, home)
+    links = [path for folder, files in own for path in linked_program_files(folder, files)]
+    if links:
+        raise WriteLimitUnavailable(_linked_reason(links))
+    for folder, program_files in own:
+        real = Path(os.path.realpath(folder))
+        try:
+            real.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning("Couldn't make %s for a write-limited turn: %s", real, exc)
+            continue
+        writes.append(real)
+        for name in program_files:
+            path = real / name.rstrip(_FOLDER_SUFFIX)
+            if _stale_stub(path):
+                path.unlink(missing_ok=True)
+            if os.path.lexists(path):
+                protected.append(path)
+                continue
+            if name.endswith(_FOLDER_SUFFIX):
+                try:
+                    path.mkdir(mode=0o700, parents=True)
+                except OSError:
+                    continue
+                protected.append(path)
+                continue
+            if not path.parent.is_dir():
+                try:
+                    path.parent.mkdir(mode=0o700, parents=True)
+                except OSError:
+                    continue
+            stubs.append((_stub_source(stub_source, path.suffix), path))
+        writes += _folders_above(real, program_files)
+    return WriteLimit(
+        writable=tuple(dict.fromkeys(writes)),
+        read_only=tuple(dict.fromkeys(protected)),
+        stubs=tuple(stubs),
+        hidden=tuple(hidden),
+    )
+
+
+# Folders of the user's session sockets, hidden from a write-limited command: the
+# session bus (systemd starts units outside the sandbox through it, and the keyring
+# answers on it), the SSH and GPG agents and Wayland in the runtime folder, the system
+# bus, and X11's socket folder. bubblewrap shares the network, so X11's abstract socket
+# stays reachable; DISPLAY is unset and the X cookie file covered (``x_cookie``) so
+# programs don't go looking for it. MCP servers' sandbox and unattended Codex turns'
+# profile cover the same folders.
+SESSION_SOCKET_FOLDERS = ("/run/dbus", "/var/run/dbus", "/tmp/.X11-unix")
+# Variables that point a program at those sockets.
+SESSION_SOCKET_ENV = (
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+)
+# The folder of Raticode's own single-instance socket, set by the desktop app. Chromium
+# puts it in a temporary folder (``/tmp/scoped_dir*/SingletonSocket`` on Linux), and a
+# command that connects to it can make the running app open links, toggle dictation and
+# press workflow shortcuts, as a second launch would. Not a sealed credential, so the
+# backend keeps it in its environment.
+SINGLE_INSTANCE_SOCKET_ENV = "GOFER_SINGLE_INSTANCE_SOCKET_DIR"
+
+
+def x_cookie(env: Mapping[str, str] | None = None) -> Path | None:
+    """The X server's cookie file (``XAUTHORITY``, else ``~/.Xauthority``), when it exists."""
+    env = os.environ if env is None else env
+    value = env.get("XAUTHORITY") or str(Path.home() / ".Xauthority")
+    path = Path(os.path.normpath(value))
+    return path if path.is_absolute() and path.is_file() else None
+
+
+def session_socket_folders(env: Mapping[str, str] | None = None) -> list[Path]:
+    """The existing folders of the user's session sockets (``SESSION_SOCKET_FOLDERS``).
+
+    The runtime folder is ``/run/user/<uid>`` and ``$XDG_RUNTIME_DIR``; an SSH agent's
+    socket outside it (``ssh-agent`` makes ``/tmp/ssh-*/agent.<pid>``) adds its folder, and
+    so does the desktop app's single-instance socket (``SINGLE_INSTANCE_SOCKET_ENV``).
+    A socket whose folder is skipped here is covered on its own (``session_socket_files``).
+    """
+    env = os.environ if env is None else env
+    found: list[Path] = []
+    candidates = [Path(item) for item in SESSION_SOCKET_FOLDERS]
+    if hasattr(os, "getuid"):
+        candidates.insert(0, Path(f"/run/user/{os.getuid()}"))
+    if env.get("XDG_RUNTIME_DIR"):
+        candidates.append(Path(env["XDG_RUNTIME_DIR"]))
+    agent = env.get("SSH_AUTH_SOCK")
+    if agent and os.path.isabs(agent):
+        candidates.append(Path(os.path.realpath(agent)).parent)
+    single_instance = env.get(SINGLE_INSTANCE_SOCKET_ENV)
+    if single_instance and os.path.isabs(single_instance):
+        candidates.append(Path(single_instance))
+    home = Path(os.path.realpath(Path.home()))
+    for path in candidates:
+        real = Path(os.path.realpath(path))
+        # Never a top-level folder such as /tmp, nor one holding the home folder: an
+        # odd XDG_RUNTIME_DIR must not empty the files the turn reads.
+        if len(real.parts) <= 2 or home.is_relative_to(real) or not real.is_dir():
+            continue
+        found.append(real)
+    return list(dict.fromkeys(found))
+
+
+# Variables whose ``unix:path=`` entries name a bus socket (``session_socket_files``).
+_BUS_ADDRESS_ENV = ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS")
+
+
+def bus_socket_paths(address: str) -> list[str]:
+    """The ``unix:path=`` values of a D-Bus address; abstract names aren't files."""
+    from urllib.parse import unquote
+
+    paths: list[str] = []
+    for entry in address.split(";"):
+        transport, _, options = entry.partition(":")
+        if transport.strip() != "unix":
+            continue
+        for option in options.split(","):
+            key, _, value = option.partition("=")
+            if key == "path" and value:
+                paths.append(unquote(value))
+    return paths
+
+
+def _is_socket(path: Path) -> bool:
+    try:
+        return stat.S_ISSOCK(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+def session_socket_files(env: Mapping[str, str] | None = None) -> list[Path]:
+    """Session sockets that ``session_socket_folders`` can't cover by their folder.
+
+    ``SSH_AUTH_SOCK`` and the ``unix:path=`` of ``DBUS_SESSION_BUS_ADDRESS`` and
+    ``DBUS_SYSTEM_BUS_ADDRESS``, when the path is a socket outside every folder
+    ``session_socket_folders`` returns: an agent at ``~/.bitwarden-ssh-agent.sock`` or
+    ``/tmp/agent.sock`` (``ssh-agent -a``), or a ``dbus-launch`` bus at
+    ``/tmp/dbus-XXXX``, whose folder is the home folder or a top-level one. Each is
+    covered on its own by an empty read-only file. ``env`` defaults to the backend's own
+    environment, read before a sandboxed command's copy loses these variables.
+    """
+    env = os.environ if env is None else env
+    named = [env.get("SSH_AUTH_SOCK", "")]
+    for name in _BUS_ADDRESS_ENV:
+        named += bus_socket_paths(env.get(name, ""))
+    folders = session_socket_folders(env)
+    found: list[Path] = []
+    for value in named:
+        if not value or not os.path.isabs(value):
+            continue
+        real = Path(os.path.realpath(value))
+        if any(real.is_relative_to(folder) for folder in folders) or not _is_socket(real):
+            continue
+        found.append(real)
+    return list(dict.fromkeys(found))
+
+
+def _stub_source(folder: Path, suffix: str) -> Path:
+    """A read-only file in ``folder`` for a missing program file with this suffix."""
+    json_file = suffix in {".json", ".jsonc"}
+    path = folder / ("empty.json" if json_file else "empty")
+    if not path.is_file():
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _create_empty(path, _EMPTY_JSON if json_file else "")
+    return path
+
+
+def write_limit_arguments(limit: WriteLimit) -> list[str]:
+    """bubblewrap arguments after ``--ro-bind / /`` for ``limit``.
+
+    A private ``/dev``, empty folders over the session sockets' folders, an empty file
+    over the X cookie and their variables unset, then each writable path bound back
+    (outer folders first), then the read-only paths and stubs inside them, and last an
+    empty file over each session socket no folder covers (``session_socket_files``), so
+    a writable folder can't show one again.
+    """
+    args = ["--dev", "/dev"]
+    for name in SESSION_SOCKET_ENV:
+        args += ["--unsetenv", name]
+    folders = session_socket_folders()
+    for folder in folders:
+        args += ["--tmpfs", str(folder)]
+    cookie = x_cookie()
+    if cookie is not None and not any(cookie.is_relative_to(folder) for folder in folders):
+        args += ["--ro-bind", os.devnull, str(cookie)]
+    writable = sorted(
+        {Path(os.path.realpath(path)) for path in limit.writable if os.path.lexists(path)},
+        key=lambda path: (len(path.parts), str(path)),
+    )
+    for path in writable:
+        args += ["--bind", str(path), str(path)]
+    for path in limit.read_only:
+        real = Path(os.path.realpath(path))
+        if os.path.lexists(real) and any(real.is_relative_to(w) for w in writable):
+            args += ["--ro-bind", str(real), str(real)]
+    for source, path in limit.stubs:
+        args += ["--ro-bind", str(source), str(path)]
+    for path in session_socket_files():
+        args += ["--ro-bind", os.devnull, str(path)]
+    return args

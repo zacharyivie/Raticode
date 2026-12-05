@@ -193,13 +193,13 @@ async def test_initialize_checks_http_before_session_and_preserves_auth(tmp_path
 
 def server(**state: Any) -> dict[str, Any]:
     return {
-        "name": "raticode-run-swarm",
+        "name": "raticode-run-tools",
         "type": "http",
         "url": "http://127.0.0.1:12345/mcp",
         "session": {
             "enabled": True,
             "status": "ready",
-            "tools": [{"name": "swarm_action", "enabled": True}],
+            "tools": [{"name": "search", "enabled": True}],
             **state,
         },
     }
@@ -242,7 +242,7 @@ async def test_grok_readiness_failures_prevent_prompt(tmp_path, entry, match):
     )
     async with open_acp_transport(command, cwd=tmp_path) as rpc:
         with pytest.raises(AcpTransportError, match=match) as error:
-            await wait_grok_mcp(rpc, "s", {entry["name"]: (server()["url"], {"swarm_action"})})
+            await wait_grok_mcp(rpc, "s", {entry["name"]: (server()["url"], {"search"})})
         assert "private token" not in str(error.value)
 
 
@@ -263,7 +263,7 @@ async def test_grok_waits_for_actual_session_tools(tmp_path, placeholder):
         "time.sleep(30)\n",
     )
     async with open_acp_transport(command, cwd=tmp_path) as rpc:
-        await wait_grok_mcp(rpc, "s", {server()["name"]: (server()["url"], {"swarm_action"})})
+        await wait_grok_mcp(rpc, "s", {server()["name"]: (server()["url"], {"search"})})
 
 
 @pytest.mark.parametrize(
@@ -285,7 +285,7 @@ async def test_grok_readiness_rejects_missing_and_invalid_results(tmp_path, resp
     async with open_acp_transport(command, cwd=tmp_path) as rpc:
         with pytest.raises(AcpTransportError, match=match):
             await wait_grok_mcp(
-                rpc, "s", {server()["name"]: (server()["url"], {"swarm_action"})}, timeout=0.2
+                rpc, "s", {server()["name"]: (server()["url"], {"search"})}, timeout=0.2
             )
 
 

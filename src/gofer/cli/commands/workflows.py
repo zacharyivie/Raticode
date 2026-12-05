@@ -532,7 +532,7 @@ def list_runs(
                 ),
                 str(run.get("startedAt") or ""),
                 f"{float(run.get('durationSeconds') or 0):.1f}s",
-                *_usage_cells(run.get("usage")),
+                *usage_cells(run.get("usage")),
             ]
             for run in data.get("runs", [])
         ]
@@ -563,7 +563,7 @@ def _all_runs_text(data: dict[str, Any]) -> str:
             + (" (needs approval)" if run.get("awaitingApproval") else "")
             + (" (switched provider)" if switched(run.get("fallbacks")) else ""),
             f"{float(run.get('durationSeconds') or 0):.1f}s",
-            *_usage_cells(run.get("usage")),
+            *usage_cells(run.get("usage")),
             str(run.get("id")),
         ]
         for run in data.get("runs", [])
@@ -829,7 +829,6 @@ def discard_run(
 def run_logs(
     workflow_id: str = typer.Argument(...),
     run_id: str | None = typer.Argument(None, help="Run ID; defaults to the latest run."),
-    tail_bytes: int | None = typer.Option(None, "--tail-bytes", help="Only the end of the log."),
     output: opts.Output = opts.OutputFormat.json,
     endpoint: opts.EndpointUrl = None,
     token_file: opts.TokenFile = None,
@@ -842,10 +841,7 @@ def run_logs(
         if run_id is None:
             path = f"/workflows/{quote(workflow_id)}/logs/latest"
             return dict(backend.request("GET", path).get("log") or {})
-        query = {"tailBytes": tail_bytes}
-        return dict(
-            backend.request("GET", _run_path(workflow_id, run_id), query=query).get("log") or {}
-        )
+        return dict(backend.request("GET", _run_path(workflow_id, run_id)).get("log") or {})
 
     def text(data: dict[str, Any]) -> str:
         body = data.get("text") or data.get("logText") or data.get("content")
@@ -857,7 +853,7 @@ def run_logs(
     finish(current, call, text)
 
 
-def _usage_cells(usage: Any) -> list[str]:
+def usage_cells(usage: Any) -> list[str]:
     """Tokens and estimated cost cells; runs saved before usage tracking show a dash."""
     if not isinstance(usage, dict):
         return ["-", "-"]

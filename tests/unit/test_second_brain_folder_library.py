@@ -1,6 +1,6 @@
 """Turns whose Second Brain names only a folder search the library brain registered there.
 
-Organizations and device-hosted threads send the Settings > Memory folder by path. When
+Device-hosted threads send the Settings > Memory folder by path. When
 a library brain is registered at that folder, the run gets its brain ID so Rem searches
 the library's extracted passages. Unregistered folders keep the folder's own index,
 which now stores extracted text rather than raw bytes.
@@ -27,8 +27,6 @@ from gofer.ui import second_brain
 from gofer.ui import server as server_module
 from gofer.ui.brain_library import BrainLibrary
 from gofer.ui.device_context import shared_context
-from gofer.ui.organization_store import OrganizationConfig
-from gofer.ui.organizations import second_brain_widened
 from gofer.ui.second_brain import SecondBrain, library_brain_config, with_second_brain
 from gofer.ui.server import DesktopPathGrantStore, GoferUiRequestHandler, GoferUiServer
 from tests.helpers.brain_library import wait_idle
@@ -84,57 +82,6 @@ def assert_library_args(args: list[str], data: Path, brain_id: str) -> None:
     assert "--memory-folder" in args
 
 
-def test_root_only_org_config_runs_with_the_library_brain(setup, monkeypatch) -> None:
-    folder = {"enabled": True, "root": str(setup.vault), "format": "md"}
-    config = {"remSecondBrain": dict(folder)}
-    # Saving the organization keeps the folder exactly as entered.
-    entered = {**folder, "grantId": setup.grant}
-    setup.handler._validate_second_brain({"workflow": {"remSecondBrain": entered}}, fill=False)
-    assert entered == {**folder, "grantId": setup.grant}
-    assert second_brain_widened(config, config) == ""
-
-    project = setup.vault.parent / "project"
-    project.mkdir()
-    seen: list[dict[str, Any]] = []
-
-    @contextlib.contextmanager
-    def rem_session(*_args: Any, **_kwargs: Any):
-        yield "http://127.0.0.1:1/swarm"
-
-    async def capture(_source: Any, **options: Any):
-        seen.append(options["workflow"])
-        if False:
-            yield {}
-
-    setup.server.swarms = SimpleNamespace(rem_session=rem_session)
-    setup.server.resource_limits = None
-    monkeypatch.setattr("gofer.ui.rem_threads.stream_with_thread_tools", capture)
-    stored = config["remSecondBrain"]
-    workflow = {
-        "projectRoot": str(project),
-        "organizationWorkspacePaths": [str(project)],
-        "remSecondBrain": stored,
-        "remResources": {},
-    }
-
-    async def run() -> None:
-        async for _ in setup.server._employee_chat_source(workflow=workflow):
-            pass
-
-    asyncio.run(run())
-    run_brain = seen[0]["remSecondBrain"]
-    assert run_brain["brainIds"] == [setup.brain["id"]]
-    assert_library_args(mcp_args(seen[0]), setup.data, setup.brain["id"])
-    # Filled for the run only: the stored configuration still names the folder alone.
-    assert stored == folder
-    assert second_brain_widened(config, {"remSecondBrain": stored}) == ""
-    # The organization model never stores the run-time mark.
-    saved = OrganizationConfig.model_validate(
-        {"name": "Org", "remSecondBrain": {**folder, "memoryFolder": True}}
-    )
-    assert "memoryFolder" not in saved.remSecondBrain
-
-
 def test_root_only_device_workflow_gets_library_args(setup, monkeypatch) -> None:
     # deviceThreadHosting.js / deviceWorkspaceSync.js send the Memory folder by path.
     workflow = {
@@ -156,17 +103,16 @@ def test_root_only_device_workflow_gets_library_args(setup, monkeypatch) -> None
     # A stored hosted context is derived again from the folder when its turn runs.
     seen: list[dict[str, Any]] = []
 
-    class Organizations:
-        def rem_stream(self, _source: Any, **options: Any):
-            seen.append(options["workflow"])
+    def stream(**options: Any) -> AsyncIterator[dict[str, Any]]:
+        seen.append(options["workflow"])
 
-            async def empty() -> AsyncIterator[dict[str, Any]]:
-                if False:
-                    yield {}
+        async def empty() -> AsyncIterator[dict[str, Any]]:
+            if False:
+                yield {}
 
-            return empty()
+        return empty()
 
-    setup.server.organizations = Organizations()
+    monkeypatch.setattr(server_module, "stream_workflow_chat", stream)
     forged = {
         "remSecondBrain": {
             "enabled": True,
@@ -409,8 +355,6 @@ def test_rem_home_context_searches_the_library_brain(setup, monkeypatch) -> None
         tail=lambda _n, roles=(): [{"body": "What color are the charts?"}],
     )
     setup.server.rem_home = SimpleNamespace(store=store)
-    setup.server.organizations = SimpleNamespace(store=SimpleNamespace(summaries=lambda: []))
-    setup.server.swarms = SimpleNamespace(list=lambda _root: [])
     setup.server.chat_jobs = SimpleNamespace(active_snapshot=lambda: [])
     monkeypatch.setattr(GoferUiServer, "_authorize_rem_home", lambda *_a: None)
     monkeypatch.setattr(server_module, "list_workflow_payloads", lambda _d: {"workflows": []})

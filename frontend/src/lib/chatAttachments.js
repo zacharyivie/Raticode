@@ -1,4 +1,5 @@
 import { apiUrl } from "./api.js";
+import { formatBytes } from "./sizeText.js";
 
 export const CHAT_ATTACHMENT_MAX_COUNT = 5;
 export const CHAT_ATTACHMENT_MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -41,11 +42,11 @@ export function readChatAttachments(fileList, existingAttachments = []) {
       break;
     }
     if (file.size > CHAT_ATTACHMENT_MAX_FILE_BYTES) {
-      errors.push(`${file.name} is larger than ${formatAttachmentBytes(CHAT_ATTACHMENT_MAX_FILE_BYTES)}.`);
+      errors.push(`${file.name} is larger than ${formatBytes(CHAT_ATTACHMENT_MAX_FILE_BYTES)}.`);
       continue;
     }
     if (totalBytes + file.size > CHAT_ATTACHMENT_MAX_TOTAL_BYTES) {
-      errors.push(`Attachments cannot exceed ${formatAttachmentBytes(CHAT_ATTACHMENT_MAX_TOTAL_BYTES)} in one message.`);
+      errors.push(`Attachments cannot exceed ${formatBytes(CHAT_ATTACHMENT_MAX_TOTAL_BYTES)} in one message.`);
       break;
     }
     attachments.push({
@@ -125,13 +126,6 @@ export function chatMessageForRequest(message) {
       })),
     } : {}),
   };
-}
-
-export function formatAttachmentBytes(bytes) {
-  const value = Number(bytes) || 0;
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${Math.ceil(value / 1024)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function appendTranscription(base, transcript) {

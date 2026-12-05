@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
-import { allowanceMode, allowancePaceLine, autoApproveHint, autoApproveWarning, hasAllowanceModes, hasAutoApprove, paceRateWarning, selfWorkAccountChange, selfWorkAccountRows, selfWorkToggle } from "./remKanban.js";
-import { activityLine, assignmentLine, formatTokens, selfWorkLimitsLine, dailyAllowanceLine, usageSentence, usageShort, autoPullHint, avatarColor, boardOn, cappedThreads, canDropOn, canUndoMove, moveNotice, checksLine, columnTickets, entryHeadline, entryTone, filterTickets, initials, modeLabel, ownerFilters, participantOf, remProjectChoices, savedSwitchNote, scopeNote, selfWorkLine, selfWorkWindows, selfWorkStop, stopJudgmentLine, lastStopLine, stopPayload, visibleEntries, windowDetail, withProject } from "./remKanban.js";
+import { allowanceMode, allowancePaceLine, autoApproveHint, autoApproveWarning, changeLabel, changePreview, hasAllowanceModes, hasAutoApprove, paceRateWarning, pendingBoard, pendingSelfWork, pendingTickets, selfWorkQuery, saveQueue, selfWorkAccountChange, selfWorkAccountRows, selfWorkToggle } from "./remKanban.js";
+import { assigneeChoices, assignTicket, defaultParticipant, participantFor, ticketRem, activityLine, assignmentLine, formatTokens, selfWorkLimitsLine, dailyAllowanceLine, usageSentence, usageShort, autoPullHint, avatarColor, boardOn, cappedThreads, canDropOn, canUndoMove, moveNotice, checksLine, columnTickets, entryHeadline, entryTone, filterTickets, initials, modeLabel, ownerFilters, participantOf, remProjectChoices, savedSwitchNote, scopeNote, selfWorkLine, selfWorkWindows, selfWorkStop, stopJudgmentLine, lastStopLine, stopPayload, visibleEntries, windowDetail, withProject } from "./remKanban.js";
 
-const ticket = (fields = {}) => ({ ticket_id: "t", key: "REM-1", title: "Export", scope: "rem", organization_id: "", status: "todo", priority: "medium", proposed: false, running: false, created_at: "2026-11-01", ...fields });
+const ticket = (fields = {}) => ({ ticket_id: "t", key: "REM-1", title: "Export", scope: "rem", status: "todo", priority: "medium", proposed: false, running: false, created_at: "2026-11-01", ...fields });
 
-test("a filter by owner keeps Rem's and an organization's tickets apart", () => {
-  const tickets = [ticket({ ticket_id: "a" }), ticket({ ticket_id: "b", scope: "organization", organization_id: "eng" })];
+test("a filter by owner keeps Rem's tickets apart from ones of another scope", () => {
+  const tickets = [ticket({ ticket_id: "a" }), ticket({ ticket_id: "b", scope: "other" })];
   assert.deepEqual(filterTickets(tickets, { owner: "rem" }).map(t => t.ticket_id), ["a"]);
-  assert.deepEqual(filterTickets(tickets, { owner: "eng" }).map(t => t.ticket_id), ["b"]);
   assert.deepEqual(filterTickets(tickets, { owner: "all" }).map(t => t.ticket_id), ["a", "b"]);
 });
 
@@ -56,14 +55,11 @@ test("cards go only where the backend accepts them", () => {
   assert.equal(canDropOn(ticket(), "todo"), false);
   assert.equal(canDropOn(ticket({ proposed: true, status: "backlog" }), "todo"), false);
   assert.equal(canDropOn(ticket({ running: true }), "backlog"), false);
-  const review = ticket({ scope: "organization", status: "in_review" });
-  assert.equal(canDropOn(review, "backlog"), false);
-  assert.equal(canDropOn(ticket({ scope: "organization" }), "done"), false);
+  assert.equal(canDropOn(ticket({ status: "in_review" }), "in_review"), false);
 });
 
-test("owner filters list Rem and each organization", () => {
-  assert.deepEqual(ownerFilters({ organizations: [{ organization_id: "eng", name: "Eng" }] }), [["all", "Everyone"], ["rem", "Rem"], ["eng", "Eng"]]);
-  assert.deepEqual(ownerFilters(null), [["all", "Everyone"], ["rem", "Rem"]]);
+test("owner filters list everyone and Rem", () => {
+  assert.deepEqual(ownerFilters(), [["all", "Everyone"], ["rem", "Rem"]]);
 });
 
 test("the status line reads what self-work is doing", () => {
@@ -81,24 +77,22 @@ test("a cap from Rem's worker limit is reported only when it applies", () => {
 });
 
 const rem = { participant_id: "rem", kind: "rem", name: "Rem", projects: [], unavailable: [] };
-const agent = { participant_id: "agent:eng:lead", kind: "agent", name: "Avery Lane", organization_id: "eng", employee_id: "lead", projects: ["/a", "/b"], unavailable: ["/b"] };
+const agent = { participant_id: "agent:lead", kind: "agent", name: "Avery Lane", projects: ["/a", "/b"], unavailable: ["/b"] };
 
 test("people match their tickets, and filtering by one person leaves only theirs", () => {
   const mine = ticket({ ticket_id: "a" });
-  const theirs = ticket({ ticket_id: "b", scope: "organization", organization_id: "eng", assignee_id: "lead" });
-  const other = ticket({ ticket_id: "c", scope: "organization", organization_id: "eng", assignee_id: "" });
+  const other = ticket({ ticket_id: "c", scope: "other" });
   assert.equal(participantOf(mine, [rem, agent]), rem);
-  assert.equal(participantOf(theirs, [rem, agent]), agent);
   assert.equal(participantOf(other, [rem, agent]), null);
-  assert.deepEqual(filterTickets([mine, theirs, other], { participant: agent }).map(t => t.ticket_id), ["b"]);
-  assert.deepEqual(filterTickets([mine, theirs, other], { participant: rem }).map(t => t.ticket_id), ["a"]);
+  assert.deepEqual(filterTickets([mine, other], { participant: rem }).map(t => t.ticket_id), ["a"]);
+  assert.deepEqual(filterTickets([mine, other], { participant: agent }).map(t => t.ticket_id), []);
 });
 
 test("an avatar has initials and the same color each time", () => {
   assert.equal(initials("Avery Lane"), "AL");
   assert.equal(initials("Rem"), "RE");
   assert.equal(initials("  "), "?");
-  assert.equal(avatarColor("agent:eng:lead"), avatarColor("agent:eng:lead"));
+  assert.equal(avatarColor("agent:lead"), avatarColor("agent:lead"));
 });
 
 test("a ticket says why self-work leaves it alone, only while it's waiting", () => {
@@ -108,7 +102,7 @@ test("a ticket says why self-work leaves it alone, only while it's waiting", () 
   assert.equal(scopeNote(ticket({ self_work_scope: "assigned" })), "");
   assert.equal(scopeNote(ticket({ self_work_scope: "unassigned", status: "done" })), "");
   assert.equal(scopeNote(ticket({ self_work_scope: "unassigned", proposed: true })), "");
-  assert.equal(scopeNote(ticket({ scope: "organization", self_work_scope: "" })), "");
+  assert.equal(scopeNote(ticket({ scope: "other", self_work_scope: "unassigned" })), "");
 });
 
 test("a person's row counts only projects that can be used", () => {
@@ -236,7 +230,7 @@ test("allowance use is one choice of Off, Daily cap or Pace to reset", () => {
   assert.equal(allowanceMode({ allowance_mode: "pace", daily_allowance_percent: 0 }), "pace");
   assert.equal(
     selfWorkLimitsLine({ allowance_mode: "pace", pace_aim_percent: 95 }),
-    "Holds new work while ahead of a pace line to 95% by the weekly reset. Running work finishes normally.",
+    "Holds new work while ahead of a pace line to 95% by the weekly or 5-hour reset. Running work finishes normally.",
   );
   assert.equal(allowancePaceLine({ message: "Pacing Codex's weekly allowance: 23% used, line 24%. Up to 1 task can start." }), "Pacing Codex's weekly allowance: 23% used, line 24%. Up to 1 task can start.");
   assert.equal(allowancePaceLine(null), "");
@@ -301,15 +295,13 @@ test("a ticket waits only for tickets with the same owner, each once", async () 
     ticket({ ticket_id: "ten", key: "REM-10" }),
     ticket({ ticket_id: "three", key: "REM-3", status: "done" }),
     ticket({ ticket_id: "gone", key: "REM-4", status: "cancelled" }),
-    ticket({ ticket_id: "org", key: "ENG-1", scope: "organization", organization_id: "eng" }),
+    ticket({ ticket_id: "other", key: "ENG-1", scope: "other" }),
   ] };
   assert.deepEqual(waitChoices(board, me).map(t => t.ticket_id), ["three", "ten"]);
-  const orgTicket = ticket({ ticket_id: "o2", key: "ENG-2", scope: "organization", organization_id: "eng" });
-  assert.deepEqual(waitChoices({ tickets: [...board.tickets, orgTicket] }, orgTicket).map(t => t.ticket_id), ["org"]);
-  assert.deepEqual(waitsChange(me, ["ten"]), { action: "edit", ticket_id: "me", scope: "rem", organization_id: undefined, expected_revision: 4, waits_for: ["ten"] });
+  assert.deepEqual(waitsChange(me, ["ten"]), { action: "edit", ticket_id: "me", scope: "rem", expected_revision: 4, waits_for: ["ten"] });
   assert.equal(canEditWaits(me), true);
   assert.equal(canEditWaits(ticket({ running: true })), true);
-  assert.equal(canEditWaits(ticket({ scope: "organization", running: true })), false);
+  assert.equal(canEditWaits(ticket({ scope: "other" })), false);
   assert.equal(canEditWaits(ticket({ status: "done" })), false);
   assert.equal(canEditWaits(ticket({ proposed: true, status: "backlog" })), false);
 });
@@ -324,10 +316,10 @@ test("a Rem ticket says which self-work objective it advances, or that self-work
   assert.equal(left.off, true);
   assert.equal(left.short, "Not on an objective: self-work leaves it");
   assert.match(left.detail, /Unrelated work/);
-  // Nothing to say without open objectives, for finished work, or on organization tickets.
+  // Nothing to say without open objectives, for finished work, or on tickets of another scope.
   assert.equal(objectiveLine(ticket()), null);
   assert.equal(objectiveLine(ticket({ status: "done", objective: { id: "o1", text: "x" } })), null);
-  assert.equal(objectiveLine(ticket({ scope: "organization", objective_left: "x" })), null);
+  assert.equal(objectiveLine(ticket({ scope: "other", objective_left: "x" })), null);
 });
 
 test("self-work's account rows offer Rem's setting, the default sign-in, choose by usage and each account", () => {
@@ -405,7 +397,7 @@ test("a move's notice names the ticket and its column", () => {
   assert.equal(moveNotice(rem, "backlog"), "REM-12 moved to Backlog.");
   assert.equal(moveNotice(rem, "in_progress"), "REM-12 started.");
   assert.equal(moveNotice({ ...rem, paused: "paused" }, "in_progress"), "REM-12 resumed.");
-  assert.equal(moveNotice({ ...rem, key: "STU-5", scope: "organization" }, "in_progress"), "STU-5 moved to In progress.");
+  assert.equal(moveNotice({ ...rem, key: "STU-5", scope: "other" }, "in_progress"), "STU-5 moved to In progress.");
 });
 
 // The phone's KanbanTest.kt reads the same table, so both apps offer Undo for the same moves.
@@ -434,4 +426,145 @@ test("an edit form only moves onto a newer ticket when that doesn't save over so
   assert.deepEqual(draftConflicts(start, { ...start, priority: "high" }, newer), []);
   assert.deepEqual(draftConflicts(start, { ...start, title: "Theirs " }, newer), []);
   assert.deepEqual(rebaseDraft(start, { ...start, priority: "high" }, newer), { ...newer, priority: "high" });
+});
+
+test("each Rem is an assignee: owner filter, participant and Assignee menu", () => {
+  const rem = { participant_id: "rem", kind: "rem", name: "Rem" };
+  const pax = { participant_id: "pax-9f00", kind: "rem", name: "Pax", picture: "teal" };
+  const mine = { ticket_id: "a", scope: "rem", status: "todo", title: "A", key: "REM-1", revision: 3 };
+  const his = { ticket_id: "b", scope: "rem", status: "todo", title: "B", key: "REM-2", assignee_rem: "pax-9f00", revision: 1 };
+  assert.equal(ticketRem(mine), "rem");
+  assert.equal(ticketRem(his), "pax-9f00");
+  assert.deepEqual(ownerFilters([rem, pax]), [["all", "Everyone"], ["rem", "Rem"], ["pax-9f00", "Pax"]]);
+  assert.deepEqual(filterTickets([mine, his], { owner: "pax-9f00" }).map(t => t.ticket_id), ["b"]);
+  assert.deepEqual(filterTickets([mine, his], { owner: "rem" }).map(t => t.ticket_id), ["a"]);
+  assert.deepEqual(filterTickets([mine, his], { participant: pax }).map(t => t.ticket_id), ["b"]);
+  assert.equal(participantOf(his, [rem, pax]), pax);
+  assert.equal(participantOf(mine, [rem, pax]), rem);
+  assert.equal(defaultParticipant({ participants: [pax, rem] }), rem);
+  const menu = assigneeChoices(his, [rem, pax]);
+  assert.deepEqual(menu, { options: [["rem", "Rem"], ["pax-9f00", "Pax"]], value: "pax-9f00", locked: false });
+  assert.equal(assigneeChoices({ ...mine, running: true }, [rem, pax]).locked, true);
+  assert.deepEqual(assignTicket(mine, "pax-9f00"), { action: "assign", ticket_id: "a", scope: "rem", expected_revision: 3, assignee_id: "pax-9f00" });
+});
+
+test("a self-work change still saving shows over the last answer, merged where the backend merges", () => {
+  const view = {
+    settings: { enabled: true, max_threads: 2, revision: 3, project_effort: { "/a": 60, "/b": 40 }, provider_accounts: { codex: "work" } },
+    accounts: [{ provider: "claude_code", choice: "" }, { provider: "codex", choice: "work" }],
+  };
+  assert.equal(pendingSelfWork(view, []), view, "nothing pending keeps the same view");
+  const shown = pendingSelfWork(view, [
+    { id: 1, settings: { enabled: false, expected_revision: 3 } },
+    { id: 2, settings: { project_effort: { "/a": 70 } } },
+    { id: 3, settings: { provider_accounts: { claude_code: "home" } } },
+    { id: 4, settings: { auto_approve_proposals: true, confirm_auto_approve: true } },
+    { id: 5, project: ["/c", true] },
+  ]);
+  assert.equal(shown.settings.enabled, false);
+  assert.equal(shown.settings.revision, 3, "the revision isn't a setting");
+  assert.equal("expected_revision" in shown.settings || "confirm_auto_approve" in shown.settings, false);
+  assert.equal(shown.settings.auto_approve_proposals, true);
+  assert.deepEqual(shown.settings.project_effort, { "/a": 70, "/b": 40 });
+  assert.deepEqual(shown.settings.provider_accounts, { codex: "work", claude_code: "home" });
+  assert.deepEqual(shown.accounts.map(row => row.choice), ["home", "work"], "the account menu shows the new choice");
+  assert.equal(view.settings.enabled, true, "the answer itself is left as it was");
+});
+
+test("Rem's project boxes still saving show ticked or cleared on the board's participants", () => {
+  const board = { participants: [{ participant_id: "rem", kind: "rem", projects: ["/a"], revision: 4 }, { participant_id: "pax", kind: "rem", projects: ["/x"] }], projects: [] };
+  assert.equal(pendingBoard(board, [{ id: 1, settings: { enabled: true } }]), board);
+  const shown = pendingBoard(board, [{ id: 1, project: ["/b", true] }, { id: 2, project: ["/a", false] }]);
+  assert.deepEqual(shown.participants[0].projects, ["/b"]);
+  assert.deepEqual(shown.participants[1].projects, ["/x"], "other Rems keep theirs");
+  assert.equal(pendingBoard(null, [{ id: 1, project: ["/b", true] }]), null);
+});
+
+test("queued saves go one at a time and each is built when its turn comes", async () => {
+  const queue = saveQueue();
+  let revision = 3;
+  const sent = [];
+  let finishFirst;
+  const first = queue(() => { sent.push(revision); return new Promise(resolve => { finishFirst = resolve; }); });
+  const second = queue(() => { sent.push(revision); return "second"; });
+  await Promise.resolve();
+  assert.deepEqual(sent, [3], "the second waits for the first");
+  revision = 4;
+  finishFirst("first");
+  assert.equal(await first, "first");
+  assert.equal(await second, "second");
+  assert.deepEqual(sent, [3, 4], "the second carries the revision the first left");
+  // A failed save doesn't stop the ones after it.
+  const failed = queue(() => Promise.reject(new Error("refused")));
+  const after = queue(() => "after");
+  await assert.rejects(failed, /refused/);
+  assert.equal(await after, "after");
+});
+
+test("a ticket change shows on its ticket before the desktop answers, newest change last", () => {
+  assert.deepEqual(changePreview({ action: "assign", assignee_id: "cody" }), { assignee_rem: "cody", assignee_id: "cody" });
+  assert.deepEqual(changePreview({ action: "move", column: "running" }), { status: "in_progress" });
+  assert.deepEqual(changePreview({ action: "move", column: "done" }), { status: "done" });
+  assert.deepEqual(changePreview({ action: "decline", reason: "No" }), { proposed: false, status: "cancelled" });
+  assert.deepEqual(changePreview({ action: "edit", priority: "high", expected_revision: 3 }), { priority: "high" });
+  assert.deepEqual(changePreview({ action: "edit", project_dir: "/work/site" }), { project_dir: "/work/site", project: "site" });
+  assert.deepEqual(changePreview({ action: "edit", project_dir: null }), { project_dir: null, project: "" });
+  // What a ticket waits for needs the desktop's titles and states, so it shows with the answer.
+  assert.deepEqual(changePreview({ action: "edit", waits_for: ["t-2"] }), {});
+  assert.deepEqual(changePreview({ action: "comment", body: "Hi" }), {});
+
+  const board = { participants: [], tickets: [{ ticket_id: "a", status: "todo", priority: "medium" }, { ticket_id: "b", status: "todo", priority: "low" }] };
+  assert.equal(pendingTickets(board, []), board, "nothing saving: the same board");
+  const shown = pendingTickets(board, [
+    { id: 1, ticket_id: "a", preview: { priority: "high" } },
+    { id: 2, ticket_id: "a", preview: { status: "backlog", priority: "critical" } },
+  ]);
+  assert.deepEqual(shown.tickets[0], { ticket_id: "a", status: "backlog", priority: "critical", saving: true });
+  assert.equal(shown.tickets[1], board.tickets[1], "other tickets stay as they were");
+  assert.equal(board.tickets[0].priority, "medium", "the answered board isn't changed, so a refused save shows it again");
+  assert.equal(pendingTickets(null, [{ id: 1, ticket_id: "a", preview: {} }]), null);
+});
+
+test("a refused ticket change is named in words", () => {
+  const ticket = { key: "REM-4" };
+  const people = [{ participant_id: "cody", name: "Cody" }];
+  assert.equal(changeLabel(ticket, { action: "assign", assignee_id: "cody" }, people), "give REM-4 to Cody");
+  assert.equal(changeLabel(ticket, { action: "move", column: "backlog" }), "move REM-4 to Backlog");
+  assert.equal(changeLabel(ticket, { action: "move", column: "cancelled" }), "cancel REM-4");
+  assert.equal(changeLabel(ticket, { action: "move", column: "in_progress" }), "start REM-4");
+  assert.equal(changeLabel(ticket, { action: "edit", ticket_id: "t", scope: "rem", expected_revision: 2, priority: "critical" }), "set REM-4's priority to Critical");
+  assert.equal(changeLabel(ticket, { action: "edit", project_dir: "/work/site" }), "move REM-4 to site");
+  assert.equal(changeLabel(ticket, { action: "edit", project_dir: null }), "take REM-4 off its project");
+  assert.equal(changeLabel(ticket, { action: "edit", waits_for: [] }), "change what REM-4 waits for");
+  assert.equal(changeLabel(ticket, { action: "approve" }), "approve REM-4");
+});
+
+test("an added Rem's own self-work is read and changed with its id, never as Rem's", () => {
+  assert.equal(selfWorkQuery("cody-f70f"), "?only=self_work&rem_id=cody-f70f");
+  assert.equal(selfWorkQuery("a b&c"), "?only=self_work&rem_id=a%20b%26c");
+  // The default Rem's stay on the plain routes, as older desktops and the phone read them.
+  assert.equal(selfWorkQuery("rem"), "?only=self_work");
+  assert.equal(selfWorkQuery(""), "?only=self_work");
+});
+
+test("a Rem's settings pane finds that Rem's projects on the board, and its toggle names it", () => {
+  const board = {
+    projects: [{ root: "/w/app", name: "app" }, { root: "/w/bot", name: "bot" }],
+    participants: [
+      { participant_id: "rem", kind: "rem", projects: ["/w/app"], assignable: ["/w/app", "/w/bot"], unavailable: [], revision: 2 },
+      { participant_id: "cody-1a2b", kind: "rem", projects: ["/w/bot"], assignable: ["/w/app", "/w/bot"], unavailable: [], revision: 5 },
+    ],
+  };
+  assert.equal(participantFor(board, "cody-1a2b").revision, 5);
+  assert.equal(participantFor(board).revision, 2);
+  assert.equal(participantFor(board, "gone"), null);
+  assert.deepEqual(remProjectChoices(board, "cody-1a2b").filter(choice => choice.checked).map(choice => choice.name), ["bot"]);
+  assert.deepEqual(remProjectChoices(board).filter(choice => choice.checked).map(choice => choice.name), ["app"]);
+  // A project box still saving shows on the Rem it was ticked for, not on Rem.
+  const shown = pendingBoard(board, [{ project: ["/w/app", true] }], "cody-1a2b");
+  assert.deepEqual(participantFor(shown, "cody-1a2b").projects, ["/w/bot", "/w/app"]);
+  assert.deepEqual(participantFor(shown, "rem").projects, ["/w/app"]);
+  const off = { settings: { enabled: false, revision: 3 }, state: { mode: "off" } };
+  assert.match(selfWorkToggle(off, "Cody").detail, /^Cody starts on its objectives now/);
+  assert.match(selfWorkToggle(off).detail, /^Rem starts on its objectives now/);
 });

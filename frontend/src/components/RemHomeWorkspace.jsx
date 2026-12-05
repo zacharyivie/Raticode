@@ -1,26 +1,31 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Brain, MessageSquare, MoreHorizontal, Paperclip, Search, ShieldCheck, Settings, Sparkles, Trash2, X } from "lucide-react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Brain, Check, CheckCheck, ChevronUp, MessageSquare, MoreHorizontal, Paperclip, Pencil, Search, Settings, Settings2, ShieldCheck, Sparkles, Trash2, Undo2, X } from "lucide-react";
 import ChatComposer, { MessageAttachments } from "./ChatComposer.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
 import RatFaceIcon from "./RatFaceIcon.jsx";
 import RemAvatar from "./RemAvatar.jsx";
+import RemPicture from "./RemPicture.jsx";
+import RemStrip from "./RemStrip.jsx";
+import { belongsTo, completeMention, hasAddedRems, mentionAt, mentionKey, mentionMatches, remById, remOf, replyingLanes, replyingRems, routedNote, routedTo, showsRemNames, startsRun, waitingRems } from "../lib/rems.js";
 import RemMemoryPanel, { MemoryNote } from "./RemMemoryPanel.jsx";
 import RemChatSearch from "./RemChatSearch.jsx";
 // Files on a reply; a paired phone that asked receives them too.
 import { ReplyFiles } from "./RemMedia.jsx";
+import { MessageGallery } from "./MessageGallery.jsx";
 import { OutcomeGlyph, RemMenu, typeLabel } from "./RemHomeParts.jsx";
 import { WorkflowDraftForMessage } from "./RemWorkflowDraft.jsx";
 import { DecisionCard, DecisionEditCard } from "./RemDecisions.jsx";
 import { FoldPinContext, FoldableText, revealFold, FollowUps, MessageActions, MessageDetails, NewMessagesPill, ProgressSteps, ReplyQuote, ResultActions, ResultCard } from "./RemRichParts.jsx";
-import { bodyWithoutCardLinks, latestRemMessageId, latestSuggestionMessageId, remPresence } from "../lib/remRich.js";
+import { ALREADY_READ, EDITING_UNREAD, WAITING_LABEL, bodyWithoutCardLinks, cancellableReply, editableCancelledRequest, editableUnread, latestRemMessageId, newestEditableMessage, latestSuggestionMessageId, readCountdown, readCountdownText, turnStatus } from "../lib/remRich.js";
 import { selfWorkVerifiedLine } from "../lib/verifiedWork.js";
-import { chatRows, criteriaSummary, conversationMessages, messageStamp, messagesByDay, selfWorkBatchLine, selfWorkReportItems, statusLine, latestWorkMessageIds, workStatus } from "../lib/remHome.js";
+import { criteriaSummary, messageStamp, repliesLabel, replyGroups, replyRows, replySummary, rowsByDay, selfWorkReportItems, selfWorkReportStats, latestWorkMessageIds, taskResultMessageIds, workStatus, workingCounts } from "../lib/remHome.js";
 import { cardTickets } from "../lib/ticketMentions.js";
 import { TicketPills } from "./TicketPill.jsx";
 import AwayReport from "./RemAwayReport.jsx";
-import { followsAfterScroll, gapToEnd, readingPlace, restoreReadingPlace, wheelLeavesEnd } from "../lib/remScroll.js";
+import { JUMP_HOLD_MS, followsAfterScroll, gapToEnd, readingPlace, restoreReadingPlace, wheelLeavesEnd } from "../lib/remScroll.js";
 import { searchWords } from "../lib/remSearch.js";
-import { clearRemHistory, connectRemHome, dismissNotice, editRemMessage, loadEarlierRemMessages, loadRemHomeFixture, openRemThread, openTaskSheet, resetRemHomeStore, retryRemMessage, sendRemMessage, suggestMessage, useRemHome } from "../lib/remHomeStore.js";
+import { cancelRemReply, clearRemHistory, connectRemHome, dismissNotice, editCancelledRemMessage, editRemMessage, editUnreadRemMessage, loadEarlierRemMessages, loadRemHomeFixture, noteRemTyping, openRemThread, openTaskSheet, readRemNow, resetRemHomeStore, retryRemMessage, sendRemMessage, setRemFilter, suggestMessage, takeBackRemMessage, useRemHome } from "../lib/remHomeStore.js";
+import { openSelfWorkSettings } from "../lib/remKanban.js";
 import { applyRemComposerRequest, attachToRemComposer, restoreRemComposerDraft, updateRemComposer, useRemComposerState } from "../lib/remComposer.js";
 import { clipboardAttachmentFiles, largePasteFile, transferContainsFiles } from "../lib/chatAttachments.js";
 import { copiedFilePaths, readFileAttachments } from "../lib/fileAttachments.js";
@@ -81,8 +86,13 @@ export default function RemHomeWorkspace({ avatar = {}, onOpenLink, onOpenSettin
   useEffect(() => connectRemHome(), []);
   const now = useNow();
   const replying = store.conversation?.turn_state === "replying";
-  const presence = remPresence({ offline: store.status === "offline", replying, turnLabel: store.conversation?.turn_label, tasks: store.tasks, status: statusLine(store.tasks, now) });
-  const status = presence.label;
+  // Rem waits to read the user's unread messages together until they stop typing.
+  const waiting = store.conversation?.turn_state === "waiting";
+  const working = useMemo(() => workingCounts(store.tasks, now), [store.tasks, now]);
+  const added = hasAddedRems(store.rems);
+  // The Rem whose messages the chat shows, from the pictures at the top; gone Rems show everyone.
+  const filter = added && store.rems.some(rem => rem.id === store.remFilter) ? store.remFilter : null;
+  const filtered = filter ? remById(store.rems, filter) : null;
   return <section className="rem-home" aria-label="Rem" onKeyDown={event => {
     // Ctrl+F (Cmd+F on a Mac) inside Rem's chat searches it.
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f" && canSearch) {
@@ -91,11 +101,20 @@ export default function RemHomeWorkspace({ avatar = {}, onOpenLink, onOpenSettin
       setSearching(true);
     }
   }}>
+    {/* Every Rem's picture leads the header: each pulses in its own colour while it works and
+        shows how many things it is working on. Clicking one shows only its messages. */}
     <header className="rem-home-header">
-      <span className="rem-face" data-size="lg" data-presence={presence.state}><RatFaceIcon size={22} /></span>
-      <div className="rem-home-title"><h2>Rem</h2><p role="status">{status}</p></div>
+      <div className="rem-home-rems">
+        <RemStrip rems={store.rems} selected={filter} replying={replyingRems(store.conversation, store.rems)} working={working} onSelect={added ? setRemFilter : null}
+          onAdd={onOpenSettings ? () => onOpenSettings({ selectors: ["#settings-rems-add", "#settings-rems"] }) : null} />
+        {filtered ? <p className="rem-strip-showing" role="status">Showing {filtered.name}<span aria-hidden="true"> · </span><button type="button" onClick={() => setRemFilter(null)}>Show everyone</button></p> : null}
+      </div>
       <button ref={searchButton} type="button" className="rem-home-search" aria-label="Search chat" title="Search chat (Ctrl+F)" aria-expanded={searching}
         disabled={!canSearch} onClick={() => setSearching(current => !current)}><Search size={17} aria-hidden="true" /></button>
+      {/* One Rem's own settings, beside the chat in place of the threads. */}
+      <button type="button" className="rem-home-search rem-home-settings" aria-label={filtered ? `${filtered.name}'s settings` : "Rem settings"}
+        title={filtered ? `${filtered.name}'s self-work, projects and limits` : "Each Rem's self-work, projects and limits"} disabled={store.fixture}
+        onClick={() => openSelfWorkSettings()}><Settings2 size={17} aria-hidden="true" /></button>
       {store.fixture ? <span className="rem-preview-pill">Preview<button type="button" onClick={() => { resetRemHomeStore(); connectRemHome(); }}>Exit</button></span> : null}
       <RemMenu label="Rem options" className="rem-home-options" trigger={<MoreHorizontal size={18} />} items={[
         { label: "Provider, model and effort…", icon: Settings, onSelect: onOpenSettings },
@@ -115,7 +134,7 @@ export default function RemHomeWorkspace({ avatar = {}, onOpenLink, onOpenSettin
     {/* An opened task shows in the Rem sidebar, so the conversation keeps its width. */}
     <div className="rem-home-main">
       {searching ? <RemChatSearch now={now} onJump={jumpToResult} onClose={closeSearch} /> : null}
-      <Conversation key={store.conversation?.id || "loading"} store={store} now={now} replying={replying} avatar={avatar} onOpenLink={openLink} messageFocus={messageFocus} onShowMessage={showMessage} remProvider={remProvider} onOpenSettings={onOpenSettings} />
+      <Conversation key={store.conversation?.id || "loading"} store={store} filter={filter} added={added} now={now} replying={replying} waiting={waiting} avatar={avatar} onOpenLink={openLink} messageFocus={messageFocus} onShowMessage={showMessage} remProvider={remProvider} onOpenSettings={onOpenSettings} />
     </div>
   </section>;
 }
@@ -126,20 +145,71 @@ function useNow() {
   return now;
 }
 
-function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, onShowMessage, remProvider, onOpenSettings }) {
+function Conversation({ store, filter = null, added = false, now, replying, waiting, avatar, onOpenLink, messageFocus, onShowMessage, remProvider, onOpenSettings }) {
   const scrollRef = useRef(null);
   const pinnedRef = useRef(true);
   // Where the last scroll left the chat, so a move up is told apart from a resize.
   const lastScroll = useRef(null);
-  const days = useMemo(() => messagesByDay(conversationMessages(store.messages), now), [store.messages, now]);
-  const liveWork = useMemo(() => latestWorkMessageIds(store.messages), [store.messages]);
+  // Filtered to one Rem, the chat shows its messages and the ones it was given.
+  const visible = useMemo(() => (filter ? store.messages.filter(message => belongsTo(message, filter)) : store.messages), [store.messages, filter]);
+  // Replies fold under the message they reply to, as in a Teams channel (replyGroups). A
+  // filtered chat still finds a group's root and replies among everyone's messages.
+  const groups = useMemo(() => replyGroups(visible, filter ? [...store.replyExtras, ...store.messages] : store.replyExtras), [visible, filter, store.replyExtras, store.messages]);
+  const days = useMemo(() => rowsByDay(replyRows(visible, [], groups), now), [visible, groups, now]);
+  // Everything the chat can show, the groups' roots and replies from outside the loaded pages too.
+  const everything = useMemo(() => (store.replyExtras.length ? [...store.replyExtras, ...store.messages] : store.messages), [store.replyExtras, store.messages]);
+  // The groups whose replies are open. One opens when the user sends a reply into it, or when
+  // the chat jumps to a message inside it.
+  const [openGroups, setOpenGroups] = useState(() => new Set());
+  const toggleGroup = useCallback(root => setOpenGroups(current => {
+    const next = new Set(current);
+    if (next.has(root)) next.delete(root); else next.add(root);
+    return next;
+  }), []);
+  // Messages sent from this window whose thread hasn't opened yet: a reply opens its thread
+  // at once, and a new prompt opens its own once a Rem answers it, so the answer is in view.
+  const openedFor = useRef(new Set());
+  const sentHere = useRef(new Set());
+  useEffect(() => {
+    const roots = [];
+    for (const message of store.messages) {
+      if (message.role !== "user" || openedFor.current.has(message.id)) continue;
+      if (message.pending) sentHere.current.add(message.id);
+      if (!sentHere.current.has(message.id)) continue;
+      const root = groups.groupOf.get(message.id) || (groups.members.has(message.id) ? message.id : "");
+      if (!root) continue;
+      openedFor.current.add(message.id);
+      sentHere.current.delete(message.id);
+      roots.push(root);
+    }
+    if (roots.length) setOpenGroups(current => (roots.every(root => current.has(root)) ? current : new Set([...current, ...roots])));
+  }, [store.messages, groups]);
+  const lanes = useMemo(() => replyingLanes(store.conversation, store.rems, store.remsFormer).filter(entry => !filter || entry.rem.id === filter), [store.conversation, store.rems, store.remsFormer, filter]);
+  // Names and pictures show while there are added Rems, and for a removed Rem's messages.
+  const named = useMemo(() => showsRemNames(store.rems, store.messages), [store.rems, store.messages]);
+  const authorOf = message => (named ? remById(store.rems, remOf(message), store.remsFormer) : null);
+  // The Rems the unread messages go to, named on the waiting line ("Cody is waiting…").
+  const waitingFor = useMemo(() => waitingRems(store.conversation, store.rems, store.remsFormer), [store.conversation, store.rems, store.remsFormer]);
+  const liveWork = useMemo(() => latestWorkMessageIds(everything), [everything]);
+  // Each task start card's result: the update its run finished with, for Go to result.
+  const results = useMemo(() => taskResultMessageIds(everything), [everything]);
   const taskLists = useTaskLists(store.tasks);
   // Board tickets named in chat and on task cards, as the board has them now.
   const tickets = useMemo(() => ({ ...store.olderTickets, ...store.taskTickets, ...store.chatTickets }), [store.olderTickets, store.taskTickets, store.chatTickets]);
   const followUpsFor = latestSuggestionMessageId(store.messages);
   const newestRem = latestRemMessageId(store.messages);
-  // A reply's quote scrolls to the message it refers to when that message is in the chat.
-  const shown = useMemo(() => new Set(store.messages.map(message => message.id)), [store.messages]);
+  // A reply's quote scrolls to the message it refers to when that message is in the chat, or
+  // in its earlier pages, which are read back to it first. A task's update replies to the
+  // message that started the task, which can be long before it.
+  const shown = useMemo(() => new Set(everything.map(message => message.id)), [everything]);
+  const canShow = useCallback(reference => Boolean(reference?.id) && !reference.unavailable
+    && (shown.has(reference.id) || (store.earlier > 0 && !store.fixture)), [shown, store.earlier, store.fixture]);
+  // The user's last message whose reply they cancelled offers Edit, to fix it and send it again.
+  const editable = useMemo(() => editableCancelledRequest(store.messages, store.conversation), [store.messages, store.conversation]);
+  // Messages Rem hasn't read yet, as one string so the message box re-renders only when they change.
+  const unread = useMemo(() => store.messages.filter(message => message.unread).map(message => message.id).join(" "), [store.messages]);
+  // The newest message in view that shows Edit, which the Up arrow in an empty message box edits.
+  const editLast = useMemo(() => newestEditableMessage(visible, editable), [visible, editable]);
   const [unseen, setUnseen] = useState(0);
   // The newest message the person has seen. What came after it is new; earlier pages
   // loaded above it never count.
@@ -154,7 +224,7 @@ function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, 
     if (pinnedRef.current) { setUnseen(0); return; }
     const index = store.messages.findLastIndex(message => message.id === seenId.current);
     if (index >= 0) setUnseen(store.messages.length - 1 - index);
-  }, [store.messages, replying]);
+  }, [store.messages, replying, waiting]);
   // Earlier messages go in above what you are reading without moving it. The message at
   // the top stays put: the chat scrolls by however far adding the page moved it. Keeping
   // the distance from the end instead let the new rows' real heights, known only once they
@@ -164,11 +234,19 @@ function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, 
   // HOLD_PLACE_MS and only until you scroll yourself (wheel, touch, keys or the scroll
   // bar) or jump somewhere.
   const holdPlace = useRef(null);
-  const releasePlace = useCallback(() => { holdPlace.current = null; }, []);
+  // Until when a jump to the end keeps the chat following while rows lay out (jumpToLatest).
+  const jumpHold = useRef(0);
+  const releasePlace = useCallback(() => { holdPlace.current = null; jumpHold.current = 0; }, []);
   const firstId = store.messages[0]?.id;
   useLayoutEffect(() => {
-    restoreReadingPlace(scrollRef.current, keepPlace.current);
-    if (keepPlace.current) holdPlace.current = keepPlace.current;
+    if (pinnedRef.current) {
+      // Jumped to the end while the page was loading: the end wins over the old place.
+      const element = scrollRef.current;
+      if (element) element.scrollTop = element.scrollHeight;
+    } else {
+      restoreReadingPlace(scrollRef.current, keepPlace.current);
+      if (keepPlace.current) holdPlace.current = keepPlace.current;
+    }
     keepPlace.current = null;
   }, [firstId]);
   const showEarlier = useCallback(() => {
@@ -204,13 +282,32 @@ function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, 
     observer.observe(inner);
     return () => observer.disconnect();
   }, [keepPinned]);
+  // The new-messages button goes to the very end at once, however far up you are. A smooth
+  // scroll aimed at the end as it was measured then stopped short: rows it passed laid out
+  // at their real height (content-visibility) and the end moved away, and its first frames
+  // read as reading up, which stopped following. Now the chat jumps and keeps following for
+  // JUMP_HOLD_MS while rows lay out, and a page of earlier messages loading meanwhile
+  // doesn't pull it back to where you were.
   const jumpToLatest = () => {
     const element = scrollRef.current;
     pinnedRef.current = true;
+    holdPlace.current = null;
+    keepPlace.current = null;
+    jumpHold.current = Date.now() + JUMP_HOLD_MS;
     seenId.current = store.messages.at(-1)?.id;
     setUnseen(0);
-    element?.scrollTo({ top: element.scrollHeight, behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    if (element) element.scrollTop = element.scrollHeight;
   };
+  // A jump to a reply opens its group first; the jump below runs again once it shows.
+  const focusOpened = useRef(null);
+  useLayoutEffect(() => {
+    const root = messageFocus ? groups.groupOf.get(messageFocus.id) : "";
+    if (!root || focusOpened.current === messageFocus) return;
+    focusOpened.current = messageFocus;
+    if (openGroups.has(root)) return;
+    setOpenGroups(current => new Set([...current, root]));
+    setFocusLoads(count => count + 1);
+  }, [messageFocus, groups, openGroups]);
   useLayoutEffect(() => {
     if (!messageFocus) return;
     const message = [...(scrollRef.current?.querySelectorAll?.("[data-message-id]") || [])]
@@ -219,17 +316,29 @@ function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, 
     pinnedRef.current = false;
     holdPlace.current = null;
     message.focus({ preventScroll: true });
-    message.scrollIntoView({ block: messageFocus.found ? "start" : "center" });
-    if (!messageFocus.found) return undefined;
-    // A search result's message is marked for a moment so the eye finds it, and in a message
-    // taller than the chat the matched words are brought into view and highlighted.
+    // A message taller than the chat opens at its start, so it reads from the beginning.
+    const tall = (message.getBoundingClientRect?.()?.height || 0) > (scrollRef.current?.clientHeight || Infinity);
+    message.scrollIntoView({ block: messageFocus.found || tall ? "start" : "center" });
+    // Rows around it lay out as they come into view; the message stays where it landed.
+    holdPlace.current = readingPlace(scrollRef.current);
+    jumpHold.current = 0;
+    // The message is marked for a moment so the eye finds it: a search result, or the message
+    // a reply's quote or "View in conversation" jumped to. In a search result taller than the
+    // chat the matched words are brought into view and highlighted.
     message.dataset.found = "true";
-    let frame = window.requestAnimationFrame?.(() => {
+    let frame = messageFocus.found ? window.requestAnimationFrame?.(() => {
       frame = window.requestAnimationFrame?.(() => { frame = null; showMatch(scrollRef.current, message, messageFocus.words); });
-    });
+    }) : null;
     const timer = window.setTimeout(() => { delete message.dataset.found; clearMatch(); }, 2400);
     return () => { if (frame) window.cancelAnimationFrame?.(frame); window.clearTimeout(timer); delete message.dataset.found; clearMatch(); };
   }, [messageFocus, focusLoads]);
+  // One message's row. [quoted] shows what it replies to: only replies inside a group do.
+  // A group's root is drawn [live]: its card shows its task as it is now.
+  const renderMessage = (message, { first = true, quoted = false, root = false } = {}) => {
+    // The other messages a reply answers, beyond the first, which the chat can show.
+    const alsoShown = quoted && message.also_referenced?.length ? message.also_referenced.filter(canShow).map(reference => reference.id).join(" ") : "";
+    return <Message key={message.id} message={message} quoted={quoted} rem={message.role === "user" ? null : authorOf(message)} routed={message.role === "user" ? routedNote(message, store.rems, store.remsFormer) : ""} readBy={message.role === "user" && added ? routedTo(message).map(id => remById(store.rems, id, store.remsFormer).name).join(", ") : ""} first={first} now={now} tasks={message.work ? taskLists.get(message.work.task_id) || NO_TASKS : message.kind === "self_work_report" ? store.tasks : NO_TASKS} tickets={tickets} onOpenLink={onOpenLink} live={root || liveWork.has(message.id)} followUps={message.id === followUpsFor} newest={message.id === newestRem} onShowMessage={quoted && message.refers_to && canShow(message.referenced) ? onShowMessage : null} alsoShown={alsoShown} onShowAlso={alsoShown ? onShowMessage : null} editable={message.id === editable} resultId={results.get(message.id) || ""} onShowResult={onShowMessage} />;
+  };
   const disabled = offline || store.status === "loading" || store.resetting;
   const drop = useRemDropZone();
   return <div className="rem-convo" {...drop.handlers}>
@@ -240,7 +349,7 @@ function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, 
     }} onScroll={event => {
       const element = event.currentTarget;
       const position = { top: element.scrollTop, gap: gapToEnd(element) };
-      pinnedRef.current = followsAfterScroll(pinnedRef.current, position, lastScroll.current);
+      pinnedRef.current = Date.now() < jumpHold.current || followsAfterScroll(pinnedRef.current, position, lastScroll.current);
       // Scrolling up near the top reads the next earlier page.
       if (lastScroll.current && position.top < lastScroll.current.top && position.top < EARLIER_MARGIN && store.earlier && !store.loadingEarlier) showEarlier();
       lastScroll.current = position;
@@ -256,27 +365,38 @@ function Conversation({ store, now, replying, avatar, onOpenLink, messageFocus, 
         <FoldPinContext.Provider value={keepPinned}>
           {store.messages.length ? days.map(day => <div key={day.key} className="rem-day">
             <div className="rem-day-label" role="separator"><span>{day.label}</span></div>
-            {chatRows(day.messages).map((row, index, rows) => {
+            {day.rows.map((row, index, rows) => {
               const before = rows[index - 1];
-              const first = (before ? before.message?.role || "rem" : "") !== (row.message?.role || "rem");
-              if (row.batch) return <SelfWorkBatch key={row.key} messages={row.messages} first={first} now={now} taskLists={taskLists} liveWork={liveWork} tickets={tickets} />;
-              const message = row.message;
-              return <Message key={message.id} message={message} first={first} now={now} tasks={message.work ? taskLists.get(message.work.task_id) || NO_TASKS : message.kind === "self_work_report" ? store.tasks : NO_TASKS} tickets={tickets} onOpenLink={onOpenLink} live={liveWork.has(message.id)} followUps={message.id === followUpsFor} newest={message.id === newestRem} onShowMessage={message.refers_to && shown.has(message.refers_to) ? onShowMessage : null} />;
+              // A group ends a run of one sender's messages, so what follows shows its face again.
+              const first = !before || Boolean(before.root) || Boolean(row.root) || startsRun(before.message, row.message);
+              if (row.root) return <ReplyGroup key={row.key} root={row.root} replies={row.replies} open={openGroups.has(row.root.id)} onToggle={toggleGroup} first={first} tasks={store.tasks} onOpenLink={onOpenLink} renderMessage={renderMessage} />;
+              return renderMessage(row.message, { first });
             })}
-          </div>) : <Welcome offline={offline} loading={store.status === "loading"} avatar={avatar} remProvider={remProvider} onOpenSettings={onOpenSettings} />}
+          </div>) : filter && store.messages.length ? <p className="rem-filter-empty">No messages from {remById(store.rems, filter).name} here yet.</p> : <Welcome offline={offline} loading={store.status === "loading"} avatar={avatar} remProvider={remProvider} onOpenSettings={onOpenSettings} />}
         </FoldPinContext.Provider>
-        {replying ? <div className="rem-msg" data-role="rem"><span className="rem-face"><RatFaceIcon size={18} /></span><div className="rem-msg-body">
+        {/* While Rem replies, or waits to read the unread messages until the user stops typing. */}
+        {/* Waiting for "@Cody …", the line shows Cody's picture and its label names Cody. */}
+        {(replying || waiting) && (!filter || filter === "rem" || waitingFor.some(rem => rem.id === filter)) ? <div className="rem-msg" data-role="rem" data-turn={waiting ? "waiting" : "replying"} data-rem={waiting && waitingFor.length ? waitingFor[0].id : undefined}>{waiting && waitingFor.length ? <Face rem={waitingFor[0]} /> : <span className="rem-face"><RatFaceIcon size={18} /></span>}<div className="rem-msg-body">
+          {added && !(waiting && waitingFor.length) ? <span className="rem-msg-author">Rem</span> : null}
           {/* The reply as it is written. Screen readers hear the finished message instead. */}
-          {store.conversation?.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={store.conversation.draft_reply} /></div> : null}
-          <div className="rem-turn" role="status" aria-label={store.conversation?.turn_label ? `Rem is ${store.conversation.turn_label.toLowerCase()}` : "Rem is replying"}>
-            <span className="rem-typing" aria-hidden="true"><i /><i /><i /></span>
-            {store.conversation?.turn_label ? <span className="rem-turn-label" aria-hidden="true">{store.conversation.turn_label}…</span> : null}
-          </div>
+          {replying && store.conversation?.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={store.conversation.draft_reply} /></div> : null}
+          <TurnLine conversation={store.conversation} />
         </div></div> : null}
+        {/* Each added Rem answering its own messages at the same time, in its own lane. */}
+        {lanes.map(({ rem, lane }) => <div key={rem.id} className="rem-msg" data-role="rem" data-turn="replying" data-rem={rem.id}>
+          <span className="rem-face rem-face-picture"><RemPicture rem={rem} size={26} /></span>
+          <div className="rem-msg-body">
+            <span className="rem-msg-author">{rem.name}</span>
+            {lane.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={lane.draft_reply} /></div> : null}
+            <TurnLine conversation={lane} remId={rem.id} name={rem.name} />
+          </div>
+        </div>)}
       </div>
     </div>
-    <NewMessagesPill count={unseen} onClick={jumpToLatest} />
-    <Composer disabled={disabled} replying={replying} request={store.composerRequest} offline={offline} onShowMessage={onShowMessage} shown={shown} />
+    {/* A line with no height at the composer's top edge: the button sits just above it,
+        so it never covers what you type, however tall the composer grows. */}
+    <div className="rem-new-anchor"><NewMessagesPill count={unseen} onClick={jumpToLatest} /></div>
+    <Composer rems={added ? store.rems : null} disabled={disabled} replying={replying} request={store.composerRequest} offline={offline} onShowMessage={onShowMessage} canShow={canShow} editable={editable} unread={unread} editLast={editLast} />
   </div>;
 }
 
@@ -364,67 +484,105 @@ function QueuedSource({ after }) {
   return <span className="rem-msg-source" title="You asked for this earlier. Rem kept it until these tasks finished.">Queued until {titles.join(", ") || "earlier tasks"} finished</span>;
 }
 
+// The picture at the start of a run of one Rem's messages: Rem's own face, or an added
+// Rem's picture.
+function Face({ rem }) {
+  if (!rem || rem.default || rem.id === "rem") return <span className="rem-face"><RatFaceIcon size={18} /></span>;
+  return <span className="rem-face rem-face-picture" title={rem.name}><RemPicture rem={rem} size={26} /></span>;
+}
+
 // Rows re-render only when their own props change, not on every keystroke or poll.
 // [newest] opens a long reply in full when it first shows; older long messages start folded.
-const Message = memo(function Message({ message, first, now, tasks, tickets = null, onOpenLink, live = true, followUps = false, newest = false, onShowMessage = null }) {
+// [alsoShown] names, space-separated, the messages in also_referenced the chat can scroll to.
+// [quoted] shows what the message replies to, for a reply inside a group; elsewhere it shows none.
+const Message = memo(function Message({ message, quoted = false, rem = null, routed = "", readBy = "", first, now, tasks, tickets = null, onOpenLink, live = true, followUps = false, newest = false, onShowMessage = null, alsoShown = "", onShowAlso = null, editable = false, resultId = "", onShowResult = null }) {
   const stamp = <MessageStamp iso={message.created_at} now={now} />;
-  const quote = message.referenced ? <ReplyQuote reference={message.referenced} onShow={onShowMessage ? () => onShowMessage(message.refers_to) : null} /> : null;
+  // A reply to several messages Rem read together has a banner for each, stacked.
+  const also = Array.isArray(message.also_referenced) ? message.also_referenced : [];
+  const showable = new Set(alsoShown.split(" ").filter(Boolean));
+  const quote = quoted && (message.referenced || also.length) ? <>
+    {message.referenced ? <ReplyQuote reference={message.referenced} onShow={onShowMessage ? () => onShowMessage(message.refers_to) : null} /> : null}
+    {also.map((reference, index) => <ReplyQuote key={reference?.id || index} reference={reference} onShow={onShowAlso && showable.has(reference?.id) ? () => onShowAlso(reference.id) : null} />)}
+  </> : null;
   if (message.role === "user") {
-    return <div className="rem-msg" data-message-id={message.id} tabIndex={-1} data-role="user" data-first={first || undefined} data-pending={message.pending || undefined}>
-      <div className="rem-bubble">
+    // On the server but not read yet: sent, so not dimmed like a message still sending.
+    return <div className="rem-msg" data-message-id={message.id} tabIndex={-1} data-role="user" data-first={first || undefined} data-pending={(message.pending && !message.unread) || undefined}>
+      <MessageGallery><div className="rem-bubble">
         {quote}
         {message.attachments?.length ? <div className="rem-bubble-files"><MessageAttachments attachments={message.attachments} inverse onOpenLink={onOpenLink} /></div> : null}
         {message.body ? <FoldableText id={message.id}>{message.body}</FoldableText> : null}
-      </div>
+      </div></MessageGallery>
       {message.failed ? <p className="rem-msg-failed">Didn’t send. <button type="button" onClick={() => retryRemMessage(message.id)}>Try again</button> <button type="button" onClick={() => editRemMessage(message.id)}>Edit</button></p>
-        : message.pending && message.waiting ? <p className="rem-msg-waiting" role="status">Sends when Rem finishes replying</p>
-        : <div className="rem-msg-foot">{message.pending ? null : <MessageActions message={message} />}{message.screen_capture ? <ScreenSentChip name={message.screen_capture} /> : null}{message.source === "workflow" ? <WorkflowSource workflow={message.workflow} /> : null}{message.source === "after" ? <QueuedSource after={message.queued_after} /> : null}{message.source === "plan" ? <span className="rem-msg-source" title="Raticode sent this when you settled the plan's last question, so Rem files the work.">Your plan's answers</span> : null}{stamp}</div>}
+        : message.pending && message.waiting && !message.unread ? <p className="rem-msg-waiting" role="status">Sends when Rem finishes replying</p>
+        : <>{routed ? <p className="rem-msg-routed">{routed}</p> : null}<div className="rem-msg-foot">{editableUnread(message) ? <UnreadActions id={message.id} /> : null}{editable ? <button type="button" className="rem-msg-edit" onClick={() => editCancelledRemMessage(message.id)} title="Put this message back in the message box to change it and send it again. The edit takes its place.">
+            <Pencil size={13} aria-hidden="true" />Edit</button> : null}{message.pending ? null : <MessageActions message={message} />}{message.screen_capture ? <ScreenSentChip name={message.screen_capture} /> : null}{message.source === "workflow" ? <WorkflowSource workflow={message.workflow} /> : null}{message.source === "after" ? <QueuedSource after={message.queued_after} /> : null}{message.source === "plan" ? <span className="rem-msg-source" title="Raticode sent this when you settled the plan's last question, so Rem files the work.">Your plan's answers</span> : null}{stamp}<ReadMark message={message} rem={readBy} /></div></>}
     </div>;
   }
+  // A self-work report shows its numbers as a table in place of its text.
+  const reportStats = selfWorkReportStats(message);
   // A Rem message right after another Rem message gets a faint rule above it (data-follows).
-  return <div className="rem-msg" data-message-id={message.id} tabIndex={-1} data-role="rem" data-first={first || undefined} data-follows={first ? undefined : true}>
-    {first ? <span className="rem-face"><RatFaceIcon size={18} /></span> : <span className="rem-face-space" aria-hidden="true" />}
-    <div className="rem-msg-body">
+  return <div className="rem-msg" data-message-id={message.id} tabIndex={-1} data-role="rem" data-rem={rem?.id} data-first={first || undefined} data-follows={first ? undefined : true}>
+    {first ? <Face rem={rem} /> : <span className="rem-face-space" aria-hidden="true" />}
+    {/* The message's pictures, in its text, its files and the files it links, open as one set. */}
+    <MessageGallery><div className="rem-msg-body">
+      {first && rem ? <span className="rem-msg-author">{rem.name}</span> : null}
       {quote}
-      <FoldableText id={message.id} startOpen={newest}>
+      {reportStats ? <SelfWorkReportStats stats={reportStats} /> : <FoldableText id={message.id} startOpen={newest}>
         <MarkdownContent onOpenRelativeLink={onOpenLink} compact className="rem-markdown" fileMentions={message.file_mentions} loadWebImages={Boolean(message.sources?.length || message.result?.sources?.length)} tickets={tickets} value={message.result ? bodyWithoutCardLinks(message.body, message.result) : message.body} />
-      </FoldableText>
+      </FoldableText>}
       <MessageDetails details={message.details} fileMentions={message.file_mentions} tickets={tickets} onOpenLink={onOpenLink} />
-      {message.kind === "self_work_report" ? <SelfWorkVerifiedLine message={message} /> : null}
+      {message.kind === "self_work_report" && !reportStats ? <SelfWorkVerifiedLine message={message} /> : null}
       {message.kind === "self_work_report" ? <SelfWorkReportItems message={message} tasks={tasks} /> : null}
       <ResultCard result={message.result} body={message.body} onOpenLink={onOpenLink} />
       {message.files?.length ? <ReplyFiles files={message.files} onOpenLink={onOpenLink} /> : null}
-      {message.work ? <WorkCard work={message.work} tasks={tasks} live={live} tickets={tickets} /> : null}
+      {message.work ? <WorkCard work={message.work} tasks={tasks} live={live} tickets={tickets} resultId={resultId} onShowResult={onShowResult} /> : null}
       {message.work?.decision ? <DecisionCard card={message.work.decision} /> : null}
       <ResultActions message={message} tasks={tasks} live={live} onOpenLink={onOpenLink} />
       <WorkflowDraftForMessage message={message} tasks={tasks} live={live} />
       <MemoryNote messageId={message.id} memory={message.memory} />
       {message.role !== "user" && Array.isArray(message.decision_edits) ? message.decision_edits.map(card => <DecisionEditCard key={card.id} card={card} />) : null}
       {/* Files the message links to, shown like the user's attachments. They stay where they are; a tile previews or opens the file. */}
-      {message.linked_files?.length ? <div role="group" aria-label="Linked files"><MessageAttachments attachments={message.linked_files} onOpenLink={onOpenLink} /></div> : null}
+      {message.linked_files?.length ? <div role="group" aria-label="Linked files"><MessageAttachments attachments={message.linked_files} onOpenLink={onOpenLink} htmlRows /></div> : null}
       {followUps ? <FollowUps suggestions={message.suggestions} /> : null}
       {/* The time and the message's actions (Reply, Copy, model and time) share one line. */}
       <div className="rem-msg-foot">{stamp}<MessageActions message={message} /></div>
-    </div>
+    </div></MessageGallery>
   </div>;
 });
 
-// Cards one self-work pass started at once, as one Rem message: a line saying what
-// started, then each task's card with the tickets it works on.
-const SelfWorkBatch = memo(function SelfWorkBatch({ messages, first, now, taskLists, liveWork, tickets }) {
-  return <div className="rem-msg" data-role="rem" data-first={first || undefined} data-follows={first ? undefined : true} data-batch="self-work">
-    {first ? <span className="rem-face"><RatFaceIcon size={18} /></span> : <span className="rem-face-space" aria-hidden="true" />}
-    <div className="rem-msg-body">
-      <p className="rem-batch-line">{selfWorkBatchLine(messages)}</p>
-      <ul className="rem-batch" aria-label="Work Rem started on its own">
-        {messages.map(message => <li key={message.id} data-message-id={message.id} tabIndex={-1} title={message.body}>
-          <WorkCard work={message.work} tasks={taskLists.get(message.work.task_id) || NO_TASKS} live={liveWork.has(message.id)} tickets={tickets} />
-        </li>)}
-      </ul>
-      <div className="rem-msg-foot"><MessageStamp iso={messages[0].created_at} now={now} /></div>
+// A message with replies, as a Teams channel shows a post: the message, then what its
+// replies carry as it is now (every task in them and the files they show, once each) and
+// "3 replies", which opens them below. Open replies show what each one replies to.
+function ReplyGroup({ root, replies, open, onToggle, first, tasks, onOpenLink, renderMessage }) {
+  const summary = replySummary(root);
+  const count = replies.length;
+  return <div className="rem-reply-group" data-open={open || undefined} data-root={root.id}>
+    {renderMessage(root, { first, root: true })}
+    <div className="rem-reply-summary">
+      {summary.tasks.length ? <ul className="rem-reply-tasks" aria-label="Tasks in the replies">
+        {summary.tasks.map(work => <ReplyTask key={work.task_id} work={work} tasks={tasks} />)}
+      </ul> : null}
+      {summary.files.length ? <div className="rem-reply-files" role="group" aria-label="Files in the replies"><MessageAttachments attachments={summary.files} onOpenLink={onOpenLink} htmlRows /></div> : null}
+      <button type="button" className="rem-reply-toggle" aria-expanded={open} onClick={() => onToggle(root.id)}>
+        {open ? <ChevronUp size={14} aria-hidden="true" /> : <MessageSquare size={14} aria-hidden="true" />}{open ? "Hide replies" : repliesLabel(count)}
+      </button>
     </div>
+    {open ? <div className="rem-replies" role="group" aria-label={repliesLabel(count)}>
+      {replies.map((reply, index) => renderMessage(reply, { first: index === 0 || startsRun(replies[index - 1], reply), quoted: true }))}
+    </div> : null}
   </div>;
-});
+}
+
+// One task a group's replies carry, as it is now. It opens the task like its card does.
+function ReplyTask({ work, tasks }) {
+  const status = workStatus(work, tasks);
+  return <li data-tone={status.tone}>
+    <button type="button" className="rem-reply-task" disabled={!status.task} onClick={() => status.task && openTaskSheet(status.task.id)} title={status.task ? "Task details" : status.deleted ? "This task was deleted" : undefined}>
+      <span className="rem-work-glyph"><OutcomeGlyph status={status} /></span>
+      <strong>{status.title}</strong><small>{status.label}</small>
+    </button>
+  </li>;
+}
 
 // "3 of 4 tickets passed review first time" in the period, from Usage › Verified work. Shown
 // on the card only: the report's text, which Rem reads back, never carries it.
@@ -433,12 +591,30 @@ function SelfWorkVerifiedLine({ message }) {
   return line ? <p className="rem-sw-verified">{line}</p> : null;
 }
 
+// A self-work report's numbers: the period it covers, then one label and value per row in
+// the desktop's fixed order, and each project's share under By project. No task's story.
+function SelfWorkReportStats({ stats }) {
+  return <div className="rem-sw-stats-card">
+    <p className="rem-sw-headline"><strong>{stats.title}</strong>{stats.span ? <span>{stats.span}</span> : null}</p>
+    <dl className="rem-sw-stats" aria-label="Self-work numbers">
+      {stats.rows.map(row => <div key={row.key} className="rem-sw-stat"><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
+    </dl>
+    {stats.projects.length ? <>
+      <p className="rem-sw-group">By project</p>
+      <dl className="rem-sw-stats" aria-label="Self-work by project">
+        {stats.projects.map(row => <div key={row.key} className="rem-sw-stat"><dt title={row.key.replace(/^project:/, "")}>{row.label}</dt><dd>{row.value}</dd></div>)}
+      </dl>
+    </> : null}
+  </div>;
+}
+
 // What one self-work period did, under the report Rem posted when it ended: each thing it
-// worked on and how it went. A row opens its task, or its thread when the task is gone.
+// worked on and how it went, folded under Tasks. A row opens its task, or its thread when
+// the task is gone.
 function SelfWorkReportItems({ message, tasks }) {
   const items = selfWorkReportItems(message, tasks);
   if (!items.length) return null;
-  return <ul className="rem-sw-report" aria-label="What self-work did">
+  return <details className="rem-sw-tasks"><summary>Tasks ({items.length})</summary><ul className="rem-sw-report" aria-label="What self-work did">
     {items.map(item => {
       const content = <><span className="rem-sw-report-title">{item.title}</span>{item.outcome ? <small>{item.outcome}</small> : null}</>;
       const open = item.taskId ? () => openTaskSheet(item.taskId) : item.threadId ? () => openRemThread(item.threadId) : null;
@@ -446,7 +622,34 @@ function SelfWorkReportItems({ message, tasks }) {
         {open ? <button type="button" onClick={open} title={item.taskId ? "Task details" : "Open thread"}>{content}</button> : <span className="rem-sw-report-row">{content}</span>}
       </li>;
     })}
-  </ul>;
+  </ul></details>;
+}
+
+// Edit and Take back under the user's message while Rem hasn't read it (one check). Edit puts it
+// back in the message box and sending replaces it where it stands; Take back removes it from
+// what Rem will read and puts it back in the box, so nothing is lost.
+function UnreadActions({ id }) {
+  const [taking, setTaking] = useState(false);
+  const takeBack = async () => {
+    setTaking(true);
+    try { await takeBackRemMessage(id); } finally { setTaking(false); }
+  };
+  return <>
+    <button type="button" className="rem-msg-edit" onClick={() => editUnreadRemMessage(id)} title="Put this message back in the message box to change it. Sending replaces it before Rem reads it.">
+      <Pencil size={13} aria-hidden="true" />Edit</button>
+    <button type="button" className="rem-msg-edit" disabled={taking} onClick={() => void takeBack()} title="Rem won't read this message. Its words and files go back in the message box.">
+      <Undo2 size={13} aria-hidden="true" />{taking ? "Taking back…" : "Take back"}</button>
+  </>;
+}
+
+// After the time on the user's message: one check while it waits for Rem to read it, two
+// once Rem has read it. A message still sending, or from before read marks, has none.
+function ReadMark({ message, rem = "" }) {
+  const read = !message.unread && Boolean(message.read_at);
+  if (!message.unread && !read) return null;
+  const label = read ? `Read by ${rem || "Rem"}` : "Sent, not read yet";
+  const Icon = read ? CheckCheck : Check;
+  return <span className="rem-msg-read" data-read={read || undefined} role="img" aria-label={label} title={label}><Icon size={13} aria-hidden="true" /></span>;
 }
 
 // Shows nothing when the message has no usable date.
@@ -460,7 +663,10 @@ function MessageStamp({ iso, now }) {
 
 // Live view of the thread Rem started for a request. The thread link is always shown.
 // Earlier cards for the same run point to the newest one instead of repeating its state.
-function WorkCard({ work, tasks, live = true, tickets = null }) {
+// A start card whose run has finished ends with Go to result, which jumps to the update the
+// run finished with (resultId) as a reply's quote does. It stays hidden while there is no
+// such update, or while the run works again, such as fixing what its review found.
+function WorkCard({ work, tasks, live = true, tickets = null, resultId = "", onShowResult = null }) {
   const current = workStatus(work, tasks);
   const refs = cardTickets(work, current.run);
   const status = live ? current : { ...current, tone: "neutral", spinning: false, state: "earlier", label: "Latest update below", verificationThreadId: null };
@@ -476,7 +682,10 @@ function WorkCard({ work, tasks, live = true, tickets = null }) {
       {status.threadId ? <button type="button" onClick={() => openRemThread(status.threadId)}><MessageSquare size={13} aria-hidden="true" />Open thread</button> : status.state === "held" || status.state === "waiting" ? null : <span className="rem-work-pending">Thread starting…</span>}
       {status.verificationThreadId && status.verificationThreadId !== status.threadId && status.state !== "succeeded" ? <button type="button" onClick={() => openRemThread(status.verificationThreadId)} aria-label="Open review thread" title="Open review thread"><ShieldCheck size={13} aria-hidden="true" /><span>Review</span></button> : null}
     </div>
-    {refs.length ? <div className="rem-work-tickets"><TicketPills refs={refs} index={tickets} label={`Tickets for ${status.title}`} /></div> : null}
+    {refs.length ? <div className="rem-work-tickets"><TicketPills refs={refs} index={tickets} label={`Tickets for ${status.title}`} withProject /></div> : null}
+    {resultId && onShowResult && !(current.run && current.active) ? <div className="rem-work-result">
+      <button type="button" onClick={() => onShowResult(resultId)} aria-label={`Go to result for ${status.title}`} title="Show the message this task finished with"><ArrowDown size={13} aria-hidden="true" />Go to result</button>
+    </div> : null}
   </div>;
 }
 
@@ -495,12 +704,15 @@ function useRemDropZone() {
       const copiedPaths = files.length ? [] : copiedFilePaths(pastedText);
       if (copiedPaths.length) {
         event.preventDefault();
+        noteRemTyping();
         void readFileAttachments(copiedPaths).then(add, cause => updateRemComposer({ error: cause.message }));
         return;
       }
       const textFile = largePasteFile(pastedText);
       if (!files.length && !textFile) return;
       event.preventDefault();
+      // Pasting files is writing a message too, so Rem waits for it.
+      noteRemTyping();
       add(textFile ? [...files, textFile] : files);
     },
     onDragEnter(event) {
@@ -531,26 +743,137 @@ function useRemDropZone() {
   return { dragging, handlers };
 }
 
-function Composer({ disabled, replying, request, offline, onShowMessage, shown }) {
-  const { draft, attachments, error: attachmentError, replyTo, screen } = useRemComposerState();
+// Rem's progress line while it replies, with Cancel beside it while Rem is still reading,
+// thinking or retrying. Cancel sits outside the status region, so a screen reader announces
+// the progress without the button and reaches the button as one. While Rem waits to read
+// the unread messages it says so, with the seconds left and Read now instead of Cancel:
+// nothing is being answered yet. The seconds are shown, not announced, so a screen reader
+// doesn't read out every tick. While the user types there is no countdown.
+function TurnLine({ conversation, remId = "", name = "" }) {
+  const label = conversation?.turn_label || (conversation?.turn_state === "waiting" ? WAITING_LABEL : "");
+  const cancellable = cancellableReply(conversation);
+  const waiting = conversation?.turn_state === "waiting";
+  const seconds = useReadCountdown(conversation);
+  // The message a Cancel was tapped for; the button waits on the backend for that one only.
+  const [cancelling, setCancelling] = useState("");
+  const cancel = async () => {
+    setCancelling(cancellable);
+    try { await cancelRemReply(cancellable, remId); } finally { setCancelling(""); }
+  };
+  const countdown = readCountdownText(seconds);
+  return <div className="rem-turn-line">
+    <div className="rem-turn" role="status" aria-label={name ? `${name}: ${turnStatus(label)}` : turnStatus(label)}>
+      <span className="rem-typing" aria-hidden="true"><i /><i /><i /></span>
+      {label ? <span className="rem-turn-label" aria-hidden="true">{countdown ? `${label} · ${countdown}` : `${label}…`}</span> : null}
+    </div>
+    {cancellable ? <button type="button" className="rem-turn-cancel" title={`Stop ${name ? `${name}'s` : "this"} reply. Your message stays so you can send it again.`} disabled={cancelling === cancellable} onClick={() => void cancel()}>
+      {cancelling === cancellable ? "Cancelling…" : "Cancel"}
+    </button> : null}
+    {/* Read now shows Rem reading at once (readRemNow), so this line goes the moment it's pressed. */}
+    {waiting ? <button type="button" className="rem-turn-read-now" title="Have Rem read your messages now instead of waiting. They are still read together." onClick={() => void readRemNow()}>
+      Read now
+    </button> : null}
+  </div>;
+}
+
+// The seconds left on Rem's wait to read, updated each second while it counts down.
+function useReadCountdown(conversation) {
+  const [now, setNow] = useState(() => Date.now());
+  const counting = readCountdown(conversation, now) !== null;
+  useEffect(() => {
+    if (!counting) return undefined;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [counting, conversation?.read_due_at]);
+  return readCountdown(conversation, now);
+}
+
+// "@" in the message box suggests Rems: the names that start with what follows it, with
+// the arrows to move, Enter or Tab to complete the name, and Escape to close the list.
+function useMentions(rems, draft) {
+  const [caret, setCaret] = useState(null);
+  const [index, setIndex] = useState(0);
+  const [closedAt, setClosedAt] = useState(null);
+  const [caretRequest, setCaretRequest] = useState(null);
+  const listId = useId();
+  const mention = rems ? mentionAt(draft, Math.min(caret ?? draft.length, draft.length)) : null;
+  const matches = mention && closedAt !== mention.start ? mentionMatches(rems, mention.query) : [];
+  const shown = matches.length ? Math.min(index, matches.length - 1) : 0;
+  const complete = rem => {
+    const next = completeMention(draft, mention, rem.name);
+    updateRemComposer({ draft: next.draft });
+    setCaret(next.caret);
+    setIndex(0);
+    setCaretRequest({ position: next.caret, id: Date.now() });
+  };
+  const onKeyDown = event => {
+    const step = mentionKey(event.key, shown, matches.length);
+    if (!step || event.shiftKey || event.isComposing) return false;
+    event.preventDefault();
+    if (step.complete) complete(matches[step.index]);
+    else if (step.close) setClosedAt(mention.start);
+    else setIndex(step.index);
+    return true;
+  };
+  const onCaretChange = position => { setCaret(position); setIndex(0); if (closedAt !== null) setClosedAt(null); };
+  const list = matches.length ? <ul id={listId} className="rem-mentions" role="listbox" aria-label="Rems">
+    {matches.map((rem, position) => <li key={rem.id} id={`${listId}-${rem.id}`} role="option" aria-selected={position === shown}
+      onMouseDown={event => { event.preventDefault(); complete(rem); }} onMouseEnter={() => setIndex(position)}>
+      <RemPicture rem={rem} size={20} /><span>{rem.name}</span>{rem.default ? <small>default</small> : null}
+    </li>)}
+  </ul> : null;
+  const textareaProps = matches.length
+    ? { role: "combobox", "aria-expanded": true, "aria-controls": listId, "aria-autocomplete": "list", "aria-activedescendant": `${listId}-${matches[shown].id}` }
+    : null;
+  return { list, onKeyDown, onCaretChange, caretRequest, textareaProps };
+}
+
+function Composer({ rems = null, disabled, replying, request, offline, onShowMessage, canShow, editable, unread = "", editLast = "" }) {
+  const { draft, attachments, error: attachmentError, replyTo, screen, replaces, unreadEdit } = useRemComposerState();
+  // An edit after Cancel only replaces the message while that is still the last one whose reply
+  // was cancelled. An edit of a message Rem hasn't read replaces it while Rem still hasn't; once
+  // Rem has read it the box says so and Send waits for × (send it as a new message) or Cancel.
+  const cancelledEdit = Boolean(replaces) && replaces === editable;
+  const editing = cancelledEdit || (replaces && unreadEdit) ? replaces : null;
+  const readMeanwhile = Boolean(editing) && !cancelledEdit && !unread.split(" ").includes(editing);
+  const editNotice = cancelledEdit ? "Editing your message. Sending replaces it and Rem answers the new one." : readMeanwhile ? ALREADY_READ : EDITING_UNREAD;
   const [focusRequest, setFocusRequest] = useState(0);
+  const mentions = useMentions(rems, draft);
   useEffect(() => { restoreRemComposerDraft(); }, []);
   const send = async () => {
     const text = draft.trim();
-    if ((!text && !attachments.length && !screen) || disabled) return;
-    updateRemComposer({ draft: "", attachments: [], error: "", replyTo: null, screen: null });
+    if ((!text && !attachments.length && !screen) || disabled || readMeanwhile) return;
+    updateRemComposer({ draft: "", attachments: [], error: "", replyTo: null, screen: null, replaces: null, unreadEdit: false });
     // A message that doesn't send stays in the conversation with Try again and Edit.
-    await sendRemMessage(text, attachments, null, replyTo, screen);
+    await sendRemMessage(text, attachments, null, replyTo, screen, editing);
   };
   useEffect(() => {
     if (applyRemComposerRequest(request)) setFocusRequest(current => current + 1);
   }, [request]);
+  // Up arrow in the empty box does what that message's Edit does.
+  const editLastMessage = () => {
+    if (!editLast) return false;
+    if (editLast === editable) editCancelledRemMessage(editLast);
+    else editUnreadRemMessage(editLast);
+    return true;
+  };
   return <div className="rem-composer">
-    {replyTo ? <ReplyQuote composing reference={replyTo} onShow={shown.has(replyTo.id) ? () => onShowMessage(replyTo.id) : null}
+    {editing ? <div className="rem-editing" role="status">
+      <Pencil size={13} aria-hidden="true" /><span>{editNotice}</span>
+      <button type="button" className="rem-quote-cancel" onClick={() => { updateRemComposer({ replaces: null, unreadEdit: false }); setFocusRequest(current => current + 1); }} aria-label="Stop editing" title="Stop editing: send this as a new message instead"><X size={14} aria-hidden="true" /></button>
+    </div> : null}
+    {replyTo ? <ReplyQuote composing reference={replyTo} onShow={canShow(replyTo) ? () => onShowMessage(replyTo.id) : null}
       onCancel={() => { updateRemComposer({ replyTo: null }); setFocusRequest(current => current + 1); }} /> : null}
+    {mentions.list}
     <ChatComposer
-      inputLabel="Message Rem"
-      placeholder={offline ? "Rem isn't connected yet" : replying ? "Rem is replying… you can keep typing" : screen ? "Ask Rem about this screenshot" : attachments.length ? "Add a note about the attached file" : "Message Rem"}
+      inputLabel={rems ? "Message your Rems" : "Message Rem"}
+      placeholder={offline ? "Rem isn't connected yet" : replying ? "Rem is replying… you can keep typing" : screen ? "Ask Rem about this screenshot" : attachments.length ? "Add a note about the attached file" : rems ? "Message your Rems · @ to pick one" : "Message Rem"}
+      onTextareaKeyDown={rems ? mentions.onKeyDown : null}
+      onEditLast={editLastMessage}
+      onCaretChange={rems ? mentions.onCaretChange : null}
+      caretRequest={mentions.caretRequest}
+      textareaProps={mentions.textareaProps}
       sendLabel="Send"
       rem
       attachments={attachments}
@@ -558,11 +881,12 @@ function Composer({ disabled, replying, request, offline, onShowMessage, shown }
       draft={draft}
       focusRequest={focusRequest}
       permissionOptions={[]}
-      sendDisabled={disabled}
+      sendDisabled={disabled || readMeanwhile}
       onAddAttachments={files => attachToRemComposer(files)}
       onAttachmentErrorChange={error => updateRemComposer({ error })}
       onAttachmentsChange={attachments => updateRemComposer({ attachments })}
       onDraftChange={draft => updateRemComposer({ draft })}
+      onActivity={noteRemTyping}
       onSend={() => void send()}
       tools={<ScreenButton disabled={disabled} />}
       extraTiles={screen ? <ScreenTile screen={screen} /> : null}

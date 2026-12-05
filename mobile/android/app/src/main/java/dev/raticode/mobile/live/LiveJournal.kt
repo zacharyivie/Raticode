@@ -29,6 +29,19 @@ object LiveJournal {
         if (pendingBytes + encoded.toByteArray(Charsets.UTF_8).size > MAX_OUTBOX_BYTES)
             throw LiveStorageLimit("The offline queue byte limit is reached. Reconnect to deliver queued requests. Your draft is kept.")
         outbox.put(encoded); next.put("outbox", outbox).put("sequence", sequence + 1)
+        if (type == "thread.edit") {
+            // The edited text shows at once, with the files it keeps, as a sent message does.
+            LiveHistory.makeRoom(next, thread, 1)
+            val messages = next.optJSONArray("messages") ?: JSONArray()
+            val kept = (0 until payload.getJSONArray("attachment_ids").length()).map { payload.getJSONArray("attachment_ids").getString(it) }.toSet()
+            val original = (0 until messages.length()).map { messages.getJSONObject(it) }
+                .firstOrNull { it.optString("thread") == thread && it.optString("source_id", it.optString("id")) == payload.getString("message_id") }
+            val files = original?.optJSONArray("attachments") ?: JSONArray()
+            messages.put(JSONObject().put("id", event.getString("request_id")).put("thread", thread)
+                .put("text", payload.getString("text")).put("state", "Queued on phone")
+                .put("attachments", JSONArray((0 until files.length()).map { files.getJSONObject(it) }.filter { it.optString("id") in kept })))
+            next.put("messages", messages)
+        }
         if (type == "chat.submit") {
             LiveHistory.makeRoom(next, thread, 1)
             val messages = next.optJSONArray("messages") ?: JSONArray()
@@ -65,7 +78,7 @@ object LiveJournal {
 
     /** Snapshots replace state and recur every few seconds, so their duplicate check is a recent window. */
     val SNAPSHOT_TYPES = setOf("sync.snapshot", "thread.history.snapshot", "catalog.snapshot", "thread.search.snapshot",
-        "fleet.snapshot", "swarm.snapshot", "approval.snapshot", "desktop.result")
+        "fleet.snapshot", "approval.snapshot", "desktop.result")
     const val RECENT_SNAPSHOTS = 512
 
     /** What [receive] decided for one incoming event. */

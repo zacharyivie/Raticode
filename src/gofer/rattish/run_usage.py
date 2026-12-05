@@ -15,7 +15,7 @@ A provider that reports nothing until a call ends can still take the run past a 
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from gofer.core.usage_context import (
@@ -538,3 +538,36 @@ def usage_payload(usage: Any) -> dict[str, Any] | None:
             if (node_payload := usage_payload(item)) is not None
         }
     return payload
+
+
+def combined_usage(payloads: Iterable[Any]) -> dict[str, Any] | None:
+    """Several runs' ``usage_payload`` values added up, or None when none tracked usage.
+
+    A token or cost total stays unknown until some run reports it. A run's unreported
+    calls carry over, so the labels read "at least" when the sum is only a lower bound.
+    """
+    total = empty_usage()
+    total["cached_results"] = 0
+    tracked = False
+    for payload in payloads:
+        if not isinstance(payload, Mapping):
+            continue
+        tracked = True
+        total["calls"] += int(payload.get("calls") or 0)
+        for source, field in (
+            ("inputTokens", "input_tokens"),
+            ("outputTokens", "output_tokens"),
+            ("totalTokens", "total_tokens"),
+            ("costUsd", "cost_usd"),
+        ):
+            value = payload.get(source)
+            if value is not None:
+                total[field] = (total[field] or 0) + value
+        total["unknown_calls"] += int(payload.get("unreportedTokenCalls") or 0)
+        total["cost_unknown_calls"] += int(payload.get("unreportedCostCalls") or 0)
+        total["cached_results"] += int(payload.get("cachedResults") or 0)
+    if not tracked:
+        return None
+    if total["cost_usd"] is not None:
+        total["cost_usd"] = round(float(total["cost_usd"]), 6)
+    return usage_payload(total)

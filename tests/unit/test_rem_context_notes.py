@@ -13,6 +13,7 @@ import pytest
 
 from gofer.ui.brain_library import BrainLibrary
 from gofer.ui.rem_home_lookups import RULES, Lookup, RemLookups
+from gofer.ui.rem_thread_listing import DESKTOP_LISTED
 from gofer.ui.second_brain import (
     CONTEXT_KNOWLEDGE_CHARS,
     CONTEXT_MIN_PASSAGE_CHARS,
@@ -96,9 +97,7 @@ def server(tmp_path: Path, library: BrainLibrary, root: Path, brain_ids: list[st
         _authorize_rem_home=lambda config, recipe: None,
         _private_rem_projects=lambda config, recipe, roots: {},
         data_dir=data,
-        organizations=SimpleNamespace(store=SimpleNamespace(summaries=lambda: [])),
         second_brains=library,
-        swarms=SimpleNamespace(list=lambda root: []),
         chat_jobs=SimpleNamespace(active_snapshot=lambda: []),
     )
 
@@ -211,6 +210,26 @@ def test_document_without_passages_falls_back_to_the_raw_read(
     assert "<" not in notes[0]["passage"]
 
 
+def test_pasted_logs_in_a_chat_message_never_fail_the_note_search(
+    tmp_path: Path, library: BrainLibrary, root: Path
+) -> None:
+    # The chat message is not a query. On 2026-12-02 a message with pasted Electron
+    # log lines failed the whole reply: "“file:” is not a search field".
+    table = Path(__file__).parents[1] / "fixtures/brain-query-syntax.json"
+    pasted = next(
+        case["query"]
+        for case in json.loads(table.read_text(encoding="utf-8"))["cases"]
+        if case["name"] == "pasted Electron log lines are plain words"
+    )
+    brain = registered(library, root)
+    fake = server(tmp_path, library, root, [brain["id"]])
+    # Even text the Library's syntax refuses: an open quote, a bad date, a misspelt field.
+    message = pasted + '\nIs the launch window "still open? modified:soon tpye:note -tag:x'
+    notes = knowledge(fake, message)
+    assert str(root / "Reports" / "orbit.html") in [note["path"] for note in notes]
+    assert isinstance(knowledge(fake, pasted), list)  # The exact paste alone: no error.
+
+
 def test_at_most_five_notes(tmp_path: Path, library: BrainLibrary, root: Path) -> None:
     for index in range(8):
         (root / f"comet-{index}.md").write_text(f"# Comet {index}\n\nComet sighting.\n")
@@ -308,7 +327,9 @@ def test_rem_sees_the_newest_desktop_threads_and_how_many_there_are(tmp_path: Pa
         },
     )
     desktop = GoferUiServer._rem_home_context(fake, "anything")["desktop"]
-    assert [t["id"] for t in desktop["threads"]] == [f"t{n}" for n in range(29, 4, -1)]
+    assert [t["id"] for t in desktop["threads"]] == [
+        f"t{n}" for n in range(29, 29 - DESKTOP_LISTED, -1)
+    ]
     assert desktop["threads_total"] == 30
     # The stored snapshot keeps every thread for the threads lookup.
     assert len(fake.rem_home.store.config["workspace_snapshot"]["threads"]) == 30

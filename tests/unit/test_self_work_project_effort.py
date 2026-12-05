@@ -100,6 +100,33 @@ def test_threads_follow_the_shares_with_rounding_left_to_the_closest():
     assert effort.targets({"a": 100, "b": 0}, 4) == {"a": 4, "b": 0}
 
 
+def test_each_start_goes_to_the_project_a_whole_thread_behind_its_share():
+    # 28 Nov: 50/50 of 15 threads, Raticode 3 running and auto-day-trading none. Raticode
+    # waits until auto-day-trading has caught up to within a thread.
+    slots = effort.Slots(
+        {"raticode": 7, "trading": 8}, {"raticode": 3}, {"raticode": 50, "trading": 50}
+    )
+    starts = []
+    for _ in range(5):
+        project = next(p for p in ("raticode", "trading") if slots.allows(p))
+        slots.take(project)
+        starts.append(project)
+    assert starts == ["trading", "trading", "trading", "raticode", "trading"]
+    # 70/30 from nothing: the starts follow the shares, never a whole thread off.
+    slots = effort.Slots({"a": 7, "b": 3}, {}, {"a": 70, "b": 30})
+    order = []
+    for _ in range(10):
+        project = next(p for p in ("a", "b") if slots.allows(p))
+        slots.take(project)
+        order.append(project)
+    assert order == ["a", "a", "a", "b", "a", "a", "b", "a", "a", "b"]
+    # A project held back this pass borrows in the next what one with nothing left free; a
+    # project at 0% gets only borrowed threads.
+    slots = effort.Slots({"a": 1, "b": 1, "c": 0}, {"a": 1}, {"a": 50, "b": 50, "c": 0})
+    assert not slots.allows("a") and not slots.allows("c")
+    assert slots.lend() and slots.allows("a") and not slots.allows("c")
+
+
 # The scheduler ----------------------------------------------------------------------------
 
 
@@ -316,3 +343,39 @@ def test_edit_moves_an_objective_between_the_global_list_and_a_project_and_back(
     # A project that isn't one of Rem's is refused before anything changes.
     with pytest.raises(objectives.ObjectiveRefused, match="isn't one of Rem's projects"):
         home.self_work.change_objectives({"action": "edit", "id": goal["id"], "project": "nowhere"})
+
+
+# Few free threads -------------------------------------------------------------------------
+
+RATICODE_GOAL = "Bolster existing logic throughout the project"
+
+
+def test_an_idle_project_with_open_objectives_gets_research_before_the_other_fills_up(
+    board, monkeypatch
+):
+    """With fewer free threads than both projects' shares, as when the allowance's pace line
+    allows two starts of ten threads, they go one to each project at 50/50. agent-trading
+    has an open objective and an empty board, so its share starts research for that
+    objective rather than going to another of Raticode's tickets, which come first in the
+    order of work."""
+    home, fake, project = board
+    trading = trading_project(home, project)
+    # The pace line's room: two new starts this pass, however many threads are free.
+    monkeypatch.setattr(home.self_work, "_pace_room", lambda free: min(free, 2))
+    change(home, {"action": "add", "text": RATICODE_GOAL, "project": str(project)}, actor="user")
+    change(home, {"action": "add", "text": TRADING_GOAL, "project": trading}, actor="user")
+    quick = [f"Raticode task {number}" for number in range(4)]
+    checker(home, dict.fromkeys(quick, RATICODE_GOAL))
+    for title in quick:
+        add(home, title, status="todo")
+    set_options(home, max_threads=10)
+    at(home, 15)
+    step(home)
+    started = [stored(home, title)["status"] for title in quick].count("in_progress")
+    research = [
+        r["project"]
+        for r in home.self_work.view()["state"]["activity"]
+        if TRADING_GOAL in r["title"]
+    ]
+    assert (started, research) == (1, ["agent-trading"])
+    assert threads(home) == {"project": (1, 5), "agent-trading": (1, 5)}

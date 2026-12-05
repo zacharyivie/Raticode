@@ -131,7 +131,7 @@ export function ConvertTomlWorkflowDialog({
         <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-4">
           {result ? (
             <button
-              className="h-9 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700"
+              className="h-9 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700"
               type="button"
               onClick={onClose}
             >
@@ -148,7 +148,7 @@ export function ConvertTomlWorkflowDialog({
                 Cancel
               </button>
               <button
-                className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
                 disabled={saving || !projectRoot.trim()}
                 type="submit"
               >

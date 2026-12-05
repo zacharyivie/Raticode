@@ -179,7 +179,7 @@ private fun RemAlertChoices(filterSupported: Boolean?, workflowSupported: Boolea
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Also alert me about", style = MaterialTheme.typography.titleSmall)
         if (filterSupported == false) Text("Update Raticode on your computer to get these alerts.", style = MaterialTheme.typography.bodySmall)
-        AlertSwitch("A task needs you", "From any source: tasks started on the desktop, self-work and organizations.",
+        AlertSwitch("A task needs you", "From any source: tasks started on the desktop and self-work.",
             RemAlertRules.NEEDS_YOU in include, "remAlertNeedsYou") { filter(RemAlertRules.NEEDS_YOU, it) }
         AlertSwitch("A task finishes", "Any task, wherever it started.",
             RemAlertRules.FINISHED in include, "remAlertFinished") { filter(RemAlertRules.FINISHED, it) }

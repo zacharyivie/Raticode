@@ -1,20 +1,19 @@
 """Review and land a board ticket's work: its patch, the user's Accept, and change requests.
 
-For an organization ticket every step goes through the organization (``ticket_patch``,
-``land``, ``review``), so its own rules apply. For a Rem ticket the work is on a branch
-its last run recorded: Rem's temporary worktree branch, or the feature branches a worktree
-skill had the worker create. Accept is the user's alone, never Rem's or self-work's, and
-a request for changes goes back to the same thread as a follow-up.
+A ticket's work is on a branch its last run recorded: Rem's temporary worktree branch,
+or the feature branches a worktree skill had the worker create. Accept is the user's
+alone, never Rem's or self-work's, and a request for changes goes back to the same
+thread as a follow-up.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from gofer.ui import organization_landing, ticket_patch
+from gofer.ui import ticket_patch
 from gofer.ui.rem_home_landing import LEGACY_LANDING_BRANCH
+from gofer.ui.rem_landed_worktrees import removed_tip
 
 ONLY_YOU = "Only you can accept and land a ticket's work."
 
@@ -26,7 +25,11 @@ class ReviewRefused(ValueError):
 
 
 def run_sources(run: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The branches a Rem run left its work on, each with the branch it should land in."""
+    """The branches a Rem run left its work on, each with the branch it should land in.
+
+    A branch Raticode deleted after it landed still has its patch: ``commit`` is where
+    it was.
+    """
     if not run:
         return []
     project = str((run.get("recipe") or {}).get("project_dir") or "")
@@ -52,6 +55,7 @@ def run_sources(run: dict[str, Any] | None) -> list[dict[str, Any]]:
                 "baseBranchGuessed": guessed,
                 "base": temporary.get("base"),
                 "checkout": (run.get("worktree") or {}).get("checkout"),
+                "commit": removed_tip(run, temporary["branch"]),
             }
         )
     tips = run.get("branch_tips") or {}
@@ -60,7 +64,12 @@ def run_sources(run: dict[str, Any] | None) -> list[dict[str, Any]]:
         LEGACY_LANDING_BRANCH if "landing_branch" not in run else None
     )
     for branch in run.get("work_branches") or []:
-        if project and Path(project).is_dir() and ticket_patch.branch_commit(project, branch):
+        removed = removed_tip(run, branch)
+        if (
+            project
+            and Path(project).is_dir()
+            and (removed or ticket_patch.branch_commit(project, branch))
+        ):
             sources.append(
                 {
                     "branch": branch,
@@ -69,6 +78,7 @@ def run_sources(run: dict[str, Any] | None) -> list[dict[str, Any]]:
                     "baseBranchGuessed": False,
                     "base": tips.get(landing) if landing else None,
                     "checkout": None,
+                    "commit": removed,
                 }
             )
     return sources
@@ -91,7 +101,7 @@ def read_rem_patch(run: dict[str, Any] | None, branch: Any = None) -> dict[str, 
         return {"branch": None, "files": [], "branches": []}
     source = _pick(sources, branch)
     try:
-        view = organization_landing.patch_view(source)
+        view = patch_view(source)
     except ticket_patch.PatchError as exc:
         raise ReviewRefused("unavailable", str(exc)) from None
     return {**view, "branches": [s["branch"] for s in sources]}
@@ -110,7 +120,7 @@ def land_rem(run: dict[str, Any] | None, payload: dict[str, Any], title: str) ->
         raise ReviewRefused("invalid", "Open the ticket's changes before accepting them.")
     repository, branch = source["repository"], source["branch"]
     try:
-        current = organization_landing.patch_view(source)
+        current = patch_view(source)
         if current["revision"] != reviewed:
             raise ReviewRefused(
                 "conflict", "The ticket's changes moved since you opened them. Review them again."
@@ -166,32 +176,34 @@ def change_request(payload: dict[str, Any]) -> str:
         raise ReviewRefused("invalid", str(exc)) from None
 
 
-def organization_request_changes(
-    call: Callable[[str, dict[str, Any]], Any],
-    task: dict[str, Any],
-    revision: int,
-    body: str,
-    request_id: str,
-) -> None:
-    """Send an organization ticket back to its worker with the user's request."""
-    status = task.get("status")
-    if task.get("claim") or status == "in_progress":
-        raise ReviewRefused("conflict", "This ticket is running. Wait for the run to finish.")
-    if status == "in_review":
-        call(
-            "review",
-            {
-                "taskId": task["id"],
-                "expectedRevision": revision,
-                "decision": "revise",
-                "body": body,
-            },
-        )
-        return
-    if status in {"done", "blocked", "cancelled"}:
-        call("reopen", {"taskId": task["id"], "expectedRevision": revision, "status": "todo"})
-    call("comment", {"taskId": task["id"], "body": body, "idempotencyKey": request_id})
+def patch_view(source: dict[str, Any]) -> dict[str, Any]:
+    """The branch's full patch plus whether it can land in its base right now."""
+    if source.get("missing"):
+        return {"branch": source["branch"], "files": [], "missing": True}
+    patch = ticket_patch.read_patch(
+        source["repository"],
+        source["branch"],
+        base_branch=source.get("baseBranch"),
+        base_commit=source.get("base"),
+        checkout=source.get("checkout"),
+        commit=source.get("commit"),
+    )
+    merge: dict[str, Any] | None = None
+    if source.get("baseBranch"):
+        state = ticket_patch.merge_state(source["repository"], source["baseBranch"], patch["tip"])
+        merge = {"state": state["state"], "conflicts": state.get("conflicts") or []}
+    return {
+        **patch,
+        "baseBranchGuessed": source.get("baseBranchGuessed", False),
+        "repository": source["repository"],
+        "merge": merge,
+    }
 
 
 def landed_note(result: dict[str, Any]) -> str:
-    return organization_landing.landed_sentence(result)
+    """One sentence saying where a ticket's branch landed and how."""
+    short = str(result.get("commit") or "")[:10]
+    if result.get("how") == "landed":
+        return f"{result['branch']} was already in {result['baseBranch']}."
+    how = "fast-forwarded" if result.get("how") == "fast_forward" else "merged"
+    return f"Landed {result['branch']} in {result['baseBranch']} ({how}, {short})."

@@ -63,6 +63,8 @@ Triggered runs happen with nobody watching, so agent steps run in an [operating-
 
 A triggered run also refuses a Codex profile that gives Codex full access, unless the step sets `sandbox: off`. Runs you start yourself allow it, with a **Runs unsandboxed** warning.
 
+A [`rem-task`](../nodes/rem-task.md) node, and a [`rem-prompt`](../nodes/rem-prompt.md) node with `allow-actions: true`, is listed too when Rem's task worker on its provider runs without a sandbox. The run is the same as pressing Run in Rem, and only self-work and reviews get Claude Code's sandbox, so this is every provider but Codex, whose workers Rem starts in `workspace-write`. The task's own provider counts for a `rem-task` node, and Rem's for a prompt.
+
 From 0.6.0, a sandboxed step whose workflow file widens its own sandbox is listed too, under **Widens its sandbox**: each `extra-paths` entry outside the project, which its shell may write, and `network: any`. **Add trigger** asks once more for these as well, `Raticode rattish triggers add` prints a `Widens its sandbox:` line for each, and its JSON output has a `widened` list. An extra path that is or holds a credential folder isn't a warning: the run stops at preflight.
 
 ### Retiring models
@@ -80,7 +82,7 @@ A schedule can keep firing long after you last looked at a workflow, so the Trig
 - Set a day of the month or a weekday, not both.
 - A schedule no date can match, such as `0 9 31 2 *` (February 31), is refused.
 - The schedule follows the time zone you choose, including daylight saving changes.
-- On the day clocks go back, a scheduled time that happens twice runs once, at the first, so `30 1 * * *` runs once that night. A schedule with `*` or `*/N` in its minute or hour, such as `*/30 * * * *`, runs in both real hours. Rem's Daily, Weekly and Custom cron tasks and organization routines do the same.
+- On the day clocks go back, a scheduled time that happens twice runs once, at the first, so `30 1 * * *` runs once that night. A schedule with `*` or `*/N` in its minute or hour, such as `*/30 * * * *`, runs in both real hours. Rem's Daily, Weekly and Custom cron tasks do the same.
 - While you type, the form shows the schedule in words, such as **Weekdays at 9:00**, with its next three times, or why the expression isn't valid, before you save.
 - A schedule card reads in words with its time zone, such as **Weekdays at 9:00 · Europe/London**, and the expression in small type under it. The phone's **Triggers** tab uses the same words, and `Raticode rattish triggers list` prints them followed by `cron="0 9 * * 1-5"`.
 - Words cover the common shapes: every N minutes (when N divides the hour), every hour at :MM, every day, weekdays, weekends or named days at a time, and day 1 to 28 of every month at a time. Any other expression, such as `0 9-17 * * 1-5`, shows by itself rather than words that might not match it. `list --format json` carries the words as `summary`, empty for those.
@@ -187,7 +189,7 @@ Manual runs are never held back or checked, whether started from the Studio, the
 
 Approving takes the same user-only path as accepting a ticket's work, so an agent can't approve its own edit:
 
-- Rem, its workers and organization workers can still add or change triggers through `Raticode rattish triggers`, but from inside an agent turn that approves nothing. A trigger an agent adds waits with **Waiting for you to approve this workflow version.**, and its first review shows every file as new.
+- Rem and its workers can still add or change triggers through `Raticode rattish triggers`, but from inside an agent turn that approves nothing. A trigger an agent adds waits with **Waiting for you to approve this workflow version.**, and its first review shows every file as new.
 - `Raticode rattish triggers approve` refuses to run inside an agent turn (exit code 5), and limited agent tokens can't reach the approve route.
 - Inside an agent turn, `rotate-token`, `webhook-port PORT`, setting a `budget` and `resume --all` are refused too (exit code 5), so an agent can't take a webhook's token, move the webhook listener, loosen the daily limit or turn every trigger back on. Reading the port and the budget, and `pause --all`, still work.
 - Inside an agent turn, `add` and `update` can lower a trigger's own daily cost limit, daily token limit and Time limit, or set one where there was none, but can't raise or remove them (exit code 5). `--daily-max-cost-usd 0`, `--daily-max-tokens 0` and `--max-run-time none` are refused, and a trigger an agent adds keeps the default Time limit or a shorter one.
@@ -320,6 +322,8 @@ Raticode rattish triggers resume --all
 ```
 
 The paired phone has the same switch under **More › Workflows**; see [Workflows on the phone](../mobile/workspace.md#triggers).
+
+Raticode's icon in the system tray has it too, so you can pause triggers with the window closed: open its menu (right-click the icon on Windows, click it on macOS and most Linux desktops) and choose **Pause all triggers**. A check mark shows they're paused, whether the pause came from the tray, Workflow runs, the CLI or the phone; the tray reads it again every 15 seconds. While Raticode's backend is starting or can't be reached, the item is greyed out and reads **Pause all triggers (Raticode isn't ready)**. *New in 0.7.0.* The rest of the tray menu is described in [What needs you, outside the side pane](../rem/home.md#what-needs-you-outside-the-side-pane).
 
 - Pausing doesn't change any trigger's own on/off setting. Resuming brings back exactly the triggers that were on, and the ones that were off stay off. You can still turn single triggers on or off while paused; they take effect when you resume.
 - While paused, nothing starts on its own. Cron times are recorded as **skipped** and are never caught up, even with **Show as missed and run once**. File changes aren't watched. Webhook calls get `409` and are recorded as skipped. A queued run that was waiting is dropped and recorded as skipped.

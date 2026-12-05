@@ -305,7 +305,7 @@ def test_labels_never_turn_unknown_into_zero() -> None:
 
 
 def test_cli_text_shows_run_and_node_usage() -> None:
-    from gofer.cli.commands.workflows import _usage_cells, _usage_text
+    from gofer.cli.commands.workflows import _usage_text, usage_cells
     from gofer.rattish.run_usage import usage_payload
 
     usage = {
@@ -330,8 +330,8 @@ def test_cli_text_shows_run_and_node_usage() -> None:
     payload = usage_payload(usage)
     assert payload is not None
 
-    assert _usage_cells(payload) == ["at least 120 (1 of 2 calls unreported)", "unknown"]
-    assert _usage_cells(None) == ["-", "-"]
+    assert usage_cells(payload) == ["at least 120 (1 of 2 calls unreported)", "unknown"]
+    assert usage_cells(None) == ["-", "-"]
     assert _usage_text(payload).splitlines() == [
         "Usage: 2 model calls, tokens at least 120 (1 of 2 calls unreported), "
         "estimated cost unknown",
@@ -339,6 +339,129 @@ def test_cli_text_shows_run_and_node_usage() -> None:
         "  draft: tokens 120, estimated cost unknown (1 calls)",
         "  review: tokens unknown, estimated cost unknown (1 calls)",
     ]
+
+
+def test_combined_usage_adds_runs_and_keeps_unknowns_unknown() -> None:
+    from gofer.rattish.run_usage import combined_usage, usage_payload
+
+    reported = {
+        **empty_usage(),
+        "calls": 1,
+        "reported_calls": 1,
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "total_tokens": 120,
+        "cost_usd": 0.1,
+        "cost_reported_calls": 1,
+    }
+    unreported = {**empty_usage(), "calls": 1, "unknown_calls": 1, "cost_unknown_calls": 1}
+
+    both = combined_usage([usage_payload(reported), usage_payload(reported), None])
+    assert both is not None
+    assert (both["calls"], both["totalTokens"], both["costUsd"]) == (2, 240, 0.2)
+    assert (both["tokensLabel"], both["costLabel"]) == ("240", "$0.20")
+
+    lower_bound = combined_usage([usage_payload(reported), usage_payload(unreported)])
+    assert lower_bound is not None
+    assert lower_bound["tokensLabel"] == "at least 120 (1 of 2 calls unreported)"
+    assert lower_bound["costLabel"] == "at least $0.10 (1 of 2 calls unreported)"
+
+    nothing_reported = combined_usage([usage_payload(unreported)])
+    assert nothing_reported is not None
+    assert nothing_reported["totalTokens"] is None and nothing_reported["costUsd"] is None
+    assert (nothing_reported["tokensLabel"], nothing_reported["costLabel"]) == (
+        "unknown",
+        "unknown",
+    )
+    # Runs saved before usage tracking say nothing at all, not zero.
+    assert combined_usage([None, None]) is None
+
+
+def test_workflow_usage_command_reports_each_runs_tracked_usage(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from gofer.cli.main import app
+    from gofer.rattish.workspaces import create_registered_workflow
+    from gofer.ui.api import list_workflow_run_logs_payload, workflow_run_log_payload
+
+    data_dir = tmp_path / "app-data"
+    project = tmp_path / "project"
+    project.mkdir()
+    workflow = create_registered_workflow(project, "Usage flow", registry_dir=data_dir)
+    workflow.entrypoint.write_text(
+        "Rattish: 1\nWorkflow:\n  name: Usage flow\n"
+        "Node draft:\n  type: bash-command\n  command: printf ok\n",
+        encoding="utf-8",
+    )
+    workflow_id = workflow.workflow_id
+    flags = ["--data-dir", str(data_dir)]
+    runner = CliRunner()
+
+    def invoke(*args: str) -> Any:
+        result = runner.invoke(app, ["workflow", *args, workflow_id, *flags])
+        assert result.exit_code == 0, result.output
+        return result
+
+    invoke("run")
+    invoke("run")
+    newest, older = (
+        str(run["id"]) for run in list_workflow_run_logs_payload(workflow_id, data_dir)["runs"]
+    )
+
+    # The older run made one model call from node draft: 1,500 tokens for $0.012.
+    meter = RunUsageMeter(older)
+    meter.add(
+        "draft",
+        1,
+        ProviderCall(
+            provider="claude_code",
+            model="sonnet",
+            tokens={"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500},
+            cost_usd=0.012,
+            partial=False,
+            estimated=False,
+        ),
+    )
+    # The newest run was saved before usage tracking, so its record has no usage at all.
+    for run_id, usage in ((older, meter.snapshot()), (newest, None)):
+        path = Path(workflow_run_log_payload(workflow_id, run_id, data_dir)["logPath"])
+        document = json.loads(path.read_text(encoding="utf-8"))
+        if usage is None:
+            document.pop("usage", None)
+        else:
+            document["usage"] = usage
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+    payload = json.loads(invoke("usage", "--json").stdout)
+    runs = {run["runId"]: run for run in payload["runs"]}
+    assert runs[older]["usage"]["calls"] == 1
+    assert runs[older]["usage"]["totalTokens"] == 1500
+    assert runs[older]["usage"]["costUsd"] == pytest.approx(0.012)
+    assert runs[older]["nodes"]["draft"]["totalTokens"] == 1500
+    assert runs[newest]["usage"] is None and runs[newest]["nodes"] == {}
+    totals = payload["totals"]
+    assert totals["calls"] == 1
+    assert (totals["inputTokens"], totals["outputTokens"], totals["totalTokens"]) == (
+        1200,
+        300,
+        1500,
+    )
+    assert totals["costUsd"] == pytest.approx(0.012)
+    assert (totals["tokensLabel"], totals["costLabel"]) == ("1,500", "$0.01")
+    assert payload["runsWithoutUsage"] == 1
+
+    text = invoke("usage").stdout
+    assert "Usage across 2 runs: 1 model call, tokens 1,500, estimated cost $0.01" in text
+    assert "1 of these runs was saved before usage tracking" in text
+
+    # Only the run saved before usage tracking: every total is unknown, none is 0.
+    untracked = json.loads(invoke("usage", "--json", "--limit", "1").stdout)
+    assert [run["runId"] for run in untracked["runs"]] == [newest]
+    assert untracked["totals"]["calls"] is None
+    assert untracked["totals"]["totalTokens"] is None
+    assert untracked["totals"]["costUsd"] is None
+    assert untracked["totals"]["tokensLabel"] == "unknown"
+    assert untracked["totals"]["costLabel"] == "unknown"
 
 
 def test_rattish_run_text_reports_usage_when_models_were_called(

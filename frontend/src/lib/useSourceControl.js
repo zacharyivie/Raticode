@@ -6,6 +6,8 @@ import { dismissGenerationJob, jobIsRunning, latestGenerationJob } from "./gener
 import { shareInFlight, startPolling } from "./refresh.js";
 import { parentWorkspacePath } from "./workspacePaths.js";
 
+const HISTORY_WAIT_POLL_MS = 15000;
+
 // The project sidebar's Source control: Git status (the file tree shows it too),
 // Changes, History and Branches, the commit message Rem drafts, and every Git action.
 // refreshTree reloads the file tree after an action changes the working tree;
@@ -358,7 +360,7 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
     }
   }, [rootPath, historyRefs, historyLimit]);
 
-  // Git metadata events cover worktrees and commits from agents, swarms and
+  // Git metadata events cover worktrees and commits from agents and
   // terminals. Polling stays as a slower safety net while the watch is live.
   const [gitWatchMode, setGitWatchMode] = useState("");
   const gitEventRef = useRef(null);
@@ -390,6 +392,14 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
     if (sidebarView !== "source-control") return undefined;
     return startPolling(() => loadGitPanels({ includeHistory: false }), { interval: ["watch", "poll"].includes(gitWatchMode) ? 15000 : 2000 });
   }, [sidebarView, loadGitPanels, gitWatchMode]);
+  // A worker's turn adds its commits to the repository's objects when it ends, which the
+  // git watch doesn't report: the branch itself moved earlier. While History names a branch
+  // it can't show yet, it reads again every 15 seconds, so the branch appears without a click.
+  const historyWaiting = sidebarView === "source-control" && sourceTab === "history" && Boolean(gitHistory.unavailable?.length);
+  useEffect(() => {
+    if (!historyWaiting) return undefined;
+    return startPolling(() => loadGitPanels(), { interval: HISTORY_WAIT_POLL_MS });
+  }, [historyWaiting, loadGitPanels]);
 
   useEffect(() => {
     setHistoryRefs(null);

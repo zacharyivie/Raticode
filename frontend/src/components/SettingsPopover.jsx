@@ -5,7 +5,7 @@ STORY: Choose a category, change a value, and see it take effect without leaving
 FIRST VIEWPORT: A searchable two-column dropdown with categories left and dense setting rows right.
 FORM: Operate-mode app popover extending the existing studio chrome.
 */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { apiUrl } from "../lib/api";
 import {
   Bot,
@@ -31,10 +31,14 @@ import {
 
 import DeveloperSettings, { RemMemorySettings } from "./DeveloperSettings.jsx";
 import RemResources from "./RemResources.jsx";
-import { NumberControl, SwitchControl } from "./SettingControls.jsx";
-import SelfWorkSettings from "./SelfWorkSettings.jsx";
+import { NumberControl, SettingRowContext, SwitchControl, useSettingRowName } from "./SettingControls.jsx";
+import RemsSettings from "./RemsSettings.jsx";
+import { openSelfWorkSettings } from "../lib/remKanban.js";
+import { SettingsGroup, SettingsGroupsProvider, useSettingsGroupsState } from "./SettingsGroup.jsx";
+import { REM_SETTINGS_GROUPS, closedGroupsAround, rowsByGroup } from "../lib/settingsGroups.js";
 import ProviderSettings from "./ProviderSettings.jsx";
 import CommitMessageSettings from "./CommitMessageSettings.jsx";
+import LandingSettings from "./LandingSettings.jsx";
 import VoiceTidySettings from "./VoiceTidySettings.jsx";
 import DictateAnywhereSettings from "./DictateAnywhereSettings.jsx";
 import WorkflowShortcutsSettings from "./WorkflowShortcutsSettings.jsx";
@@ -94,7 +98,7 @@ import {
 import { menuModels } from "../lib/providerModels.js";
 import { SETTINGS_SECTIONS } from "../lib/settingsSections.js";
 
-const INITIAL_ACTIVITY_IDS = ["rem", "workflows", "files", "search", "source-control", "kanban", "posts", "organizations", "second-brain"];
+const INITIAL_ACTIVITY_IDS = ["rem", "workflows", "files", "search", "source-control", "kanban", "posts", "second-brain"];
 
 const SECTION_ICONS = {
   general: MonitorCog, devices: PcCase, computers: Server, appearance: Palette, editor: Code2, browser: Globe2, terminal: Terminal,
@@ -133,6 +137,9 @@ export default function SettingsPopover({
   // A setting another category's link asked for, such as a Change link in Settings >
   // Providers: { category, selectors }, tried in order until one is on the page.
   const [reveal, setReveal] = useState(() => (initialReveal?.length ? { selectors: initialReveal } : null));
+  // Folded groups, such as Settings › Rem's Self-work. A link into one opens it first.
+  const groups = useSettingsGroupsState();
+  const openGroups = groups.open;
   const openSetting = useCallback((target) => {
     setQuery("");
     setCategory(target.category);
@@ -188,12 +195,19 @@ export default function SettingsPopover({
       if (!node && !last) { tries += 1; timer = window.setTimeout(find, 50); return; }
       setReveal(null);
       if (!node) return;
-      node.scrollIntoView?.({ block: "center", inline: "nearest" });
-      if (FOCUSABLE_TAGS.has(node.tagName)) node.focus?.({ preventScroll: true });
+      const show = () => {
+        node.scrollIntoView?.({ block: "center", inline: "nearest" });
+        if (FOCUSABLE_TAGS.has(node.tagName)) node.focus?.({ preventScroll: true });
+      };
+      // A setting inside folded groups shows once they open.
+      const closed = closedGroupsAround(node);
+      if (!closed.length) { show(); return; }
+      openGroups(closed);
+      window.requestAnimationFrame(show);
     };
     timer = window.setTimeout(find, 0);
     return () => window.clearTimeout(timer);
-  }, [open, reveal]);
+  }, [open, reveal, openGroups]);
 
   const matchingCategories = useMemo(
     () => settingsCategoriesForQuery(query, providerState.capabilities),
@@ -270,6 +284,7 @@ export default function SettingsPopover({
         {/* The panel clips instead of hiding overflow, so focus can never scroll it
             and leave half of Settings empty. Positioned content scrolls with this list. */}
         <div className="workflow-scrollbar relative min-h-0 flex-1 overflow-y-auto px-5 pb-8 pt-4 max-[600px]:px-3">
+          <SettingsGroupsProvider value={groups} searching={Boolean(query.trim())}>
           {query ? (
             matchingCategories.length ? matchingCategories.map((categoryId) => (
               <SettingsCategory
@@ -297,6 +312,7 @@ export default function SettingsPopover({
               onChooseDataDirectory={onChooseDataDirectory}
             />
           )}
+          </SettingsGroupsProvider>
         </div>
       </div>
     </section>
@@ -311,17 +327,30 @@ function SettingsCategory({ browserSection = "", category, dataDir, onChange, on
     onChooseDataDirectory,
     openSetting,
   });
+  const groups = category === "assistant" ? remSettingsGroups(settings, providerState) : [];
+  const groupTitles = new Map(groups.map((group) => [group.id, group.title]));
   const normalizedQuery = query.trim().toLowerCase();
+  // A group's title finds its rows too, so searching "Advanced" shows what's in it.
   const visibleRows = normalizedQuery
-    ? rows.filter((row) => row.searchText.toLowerCase().includes(normalizedQuery))
+    ? rows.filter((row) => `${row.searchText} ${groupTitles.get(row.group) ?? ""}`.toLowerCase().includes(normalizedQuery))
     : rows;
   if (!visibleRows.length) return null;
   return (
     <section className={query ? "mb-7" : ""}>
       <h2 className="mb-1 text-sm font-semibold">{heading}</h2>
-      <div className="divide-y divide-line">
-        {visibleRows.map((row) => row.element)}
-      </div>
+      {groups.length ? (
+        <div className="settings-groups">
+          {rowsByGroup(visibleRows, groups).map(({ group, rows: inGroup }) => (group ? (
+            <SettingsGroup key={group.id} id={group.id} title={group.title} summary={group.summary} sectionId={`settings-rem-${group.id}`}>
+              <div className="divide-y divide-line">{inGroup.map((row) => row.element)}</div>
+            </SettingsGroup>
+          ) : inGroup.map((row) => row.element)))}
+        </div>
+      ) : (
+        <div className="divide-y divide-line">
+          {visibleRows.map((row) => row.element)}
+        </div>
+      )}
     </section>
   );
 }
@@ -360,6 +389,9 @@ function categoryRows(category, settings, onChange, providerState, appControls) 
     )),
     row("backgroundNotices", "Notify me when Raticode is in the background", "Show a desktop notification when a thread's turn ends, Rem replies, Rem waits on your approval in a tab or a Rem task finishes. It names the thread or tab, not what was said; click it to open that place.", (
       <SwitchControl label="Notify me when Raticode is in the background" checked={settings.general.backgroundNotices} onChange={(value) => onChange("general.backgroundNotices", value)} />
+    )),
+    row("appIconBadge", "Show what needs you on the app icon", "Put the number of things that need you, as Rem's side pane counts them, on Raticode's dock or taskbar icon. Rem's button in the sidebar shows it either way.", (
+      <SwitchControl label="Show what needs you on the app icon" checked={settings.general.appIconBadge} onChange={(value) => onChange("general.appIconBadge", value)} />
     )),
     row("archivedThreadRetention", "Delete archived threads", "Permanently delete archived Rem threads with no activity for this long. A configured conversation archive keeps a copy.", (
       <SelectControl value={settings.general.archivedThreadRetention} onChange={(value) => onChange("general.archivedThreadRetention", value)} options={ARCHIVE_RETENTION_OPTIONS} />
@@ -512,39 +544,23 @@ function assistantRows(settings, onChange, row, providerState, appControls) {
   const chatModel = chatModels.find((item) => item.id === settings.assistant.chatModel)
     ?? chatModels.find((item) => item.id === chatProvider?.defaultModel)
     ?? chatModels[0];
+  const inGroup = (group, item) => ({ ...item, group });
   return [
-    { searchText: "Self-work self work idle quiet away minutes max threads backlog auto pull tickets projects research report kanban board", element: <SelfWorkSettings key="self-work" /> },
-    { searchText: "Rem commit messages provider model auto commit changes template format remove co-authored-by co-author coauthor trailer attribution", element: <CommitMessageSettings key="commit-messages" capabilities={capabilities} /> },
-    { searchText: "Tidy voice messages dictation transcription speech punctuation model provider", element: <VoiceTidySettings key="voice-tidy" capabilities={capabilities} defaultProvider={provider?.id ?? settings.assistant.provider} /> },
-    row("defaultScope", "Default scope", "Start threads in the current directory or let Rem choose from open projects.", <SelectControl value={settings.assistant.defaultScope} onChange={(value) => onChange("assistant.defaultScope", value)} options={[["current-directory", "Current directory"], ["global", "Global"]]} />),
-    row("avatar", "Show Rem avatar", "Show Rem on the welcome screen of Rem’s home.", <SwitchControl checked={settings.assistant.avatarEnabled} onChange={(value) => onChange("assistant.avatarEnabled", value)} />),
-    row("autoHideThoughts", "Auto-hide thoughts", "Collapse thoughts when Rem replies. You can reopen them at any time.", <SwitchControl checked={settings.assistant.autoHideThoughts} onChange={(value) => onChange("assistant.autoHideThoughts", value)} />),
-    row("avatarAnimation", "Animate Rem", "Greet you when Rem’s home opens, then blink while seated. Respects reduced motion.", <SwitchControl checked={settings.assistant.avatarAnimated} onChange={(value) => onChange("assistant.avatarAnimated", value)} />),
-    row("swarmAccess", "Swarm access", "Let Rem manage project teams and runs when asked. Instructions load on demand. Changes apply to the next message.", <SwitchControl checked={settings.assistant.swarmAccessEnabled} onChange={(value) => onChange("assistant.swarmAccessEnabled", value)} />),
-    { searchText: WORKER_LIMIT_SEARCH, element: <WorkerLimitPointer key="workerLimit" onOpen={appControls.openSetting} /> },
-    row("commandSlots", "Queue tests and builds", "Tests, builds and browser test runs from all Rem tasks and threads wait for a free slot, so many agents can work at once without overloading this computer. On Linux, agents also get less CPU than your own apps when both are busy.", <SwitchControl checked={settings.assistant.commandSlotsEnabled} onChange={(value) => onChange("assistant.commandSlotsEnabled", value)} />),
-    ...(settings.assistant.commandSlotsEnabled ? [
-      row("testSlots", "Test runs at once", "0 picks a number from this computer's cores.", <NumberControl value={settings.assistant.testSlots} min={0} max={16} onCommit={(value) => onChange("assistant.testSlots", Math.round(value))} />),
-      row("buildSlots", "Builds at once", "0 picks a number from this computer's cores.", <NumberControl value={settings.assistant.buildSlots} min={0} max={16} onCommit={(value) => onChange("assistant.buildSlots", Math.round(value))} />),
-      row("browserSlots", "Browser test runs at once", "0 runs one at a time.", <NumberControl value={settings.assistant.browserSlots} min={0} max={16} onCommit={(value) => onChange("assistant.browserSlots", Math.round(value))} />),
-    ] : []),
-    row("resources", "Rem resources", "Defaults copied into new threads. Each thread can change its own selection.", <RemResources value={settings.assistant.resources} memory={settings.memory} onChange={(value) => onChange("assistant.resources", value)} />, { stacked: true }),
-    row("provider", "Default provider", "Used for new tasks and threads, and for Rem’s chat unless it has its own provider below.", (
+    { searchText: "Rems add a Rem name picture default Rem several Rems", element: <RemsSettings key="rems" providerState={providerState} /> },
+    { searchText: REM_SETTINGS_PANE_SEARCH, element: <RemSettingsPointer key="rem-settings-pane" /> },
+    inGroup("models", row("provider", "Default provider", "Used for new tasks and threads, and for Rem’s chat unless it has its own provider below.", (
       <div className="space-y-1">
         <SelectControl label="Default provider" disabled={loading || !availableProviders.length} value={savedProvider || provider?.id || ""} onChange={(value) => onChange("assistant.provider", value)} options={withSaved(savedProvider)} />
         <ProviderProblemNote problem={providerIssue?.kind === "sign_in" ? null : providerIssue} onOpen={() => openProviders(savedProvider, providerIssue)} />
       </div>
-    )),
-    row("model", "Default model", "Used for new tasks and threads. Automatic follows the app’s Default model in Settings › Providers. Existing task and thread selections stay unchanged.", (
+    ))),
+    inGroup("models", row("model", "Default model", "Used for new tasks and threads. Automatic follows the app’s Default model in Settings › Providers. Existing task and thread selections stay unchanged.", (
       <RemModelSelect provider={provider} value={settings.assistant.model} onChange={(value) => onChange("assistant.model", value)} />
-    )),
-    row("effort", "Default reasoning effort", "Reasoning level for new tasks and threads.", (
+    ))),
+    inGroup("models", row("effort", "Default reasoning effort", "Reasoning level for new tasks and threads.", (
       <SelectControl disabled={!model?.efforts?.length} value={settings.assistant.effort || model?.defaultEffort || ""} onChange={(value) => onChange("assistant.effort", value)} options={(model?.efforts ?? []).map((item) => [item.id, item.displayName ?? item.id])} />
-    )),
-    row("providerAccounts", "Accounts", "Which account each provider’s threads, tasks and Rem’s replies use, such as your Claude Code or Codex account. Choose by usage picks the signed-in account with the most room left when a thread or task starts, and keeps it there. Add accounts in Settings › Providers.", (
-      <ProviderAccountSelects value={settings.assistant.providerAccounts} onChange={(value) => onChange("assistant.providerAccounts", value)} />
-    ), { stacked: true }),
-    row("chatProvider", "Rem chat provider", "Who writes Rem’s replies in its chat. A faster model or lower effort here makes chat quicker, while tasks and threads keep the defaults above.", (
+    ))),
+    inGroup("models", row("chatProvider", "Rem chat provider", "Who writes Rem’s replies in its chat. A faster model or lower effort here makes chat quicker, while tasks and threads keep the defaults above.", (
       <div className="space-y-1">
         <SelectControl
           label="Rem chat provider"
@@ -555,16 +571,60 @@ function assistantRows(settings, onChange, row, providerState, appControls) {
         />
         <ProviderProblemNote problem={chatProviderIssue?.kind === "sign_in" ? null : chatProviderIssue} onOpen={() => openProviders(savedChatProvider, chatProviderIssue)} />
       </div>
-    )),
+    ))),
     ...(chatProvider ? [
-      row("chatModel", "Rem chat model", "Model for Rem’s chat replies.", (
+      inGroup("models", row("chatModel", "Rem chat model", "Model for Rem’s chat replies.", (
         <RemModelSelect provider={chatProvider} value={settings.assistant.chatModel} onChange={(value) => { onChange("assistant.chatModel", value); onChange("assistant.chatEffort", ""); }} />
-      )),
-      row("chatEffort", "Rem chat reasoning effort", "Low or medium keeps chat replies quick.", (
+      ))),
+      inGroup("models", row("chatEffort", "Rem chat reasoning effort", "Low or medium keeps chat replies quick.", (
         <SelectControl disabled={!chatModel?.efforts?.length} value={settings.assistant.chatEffort || chatModel?.defaultEffort || ""} onChange={(value) => onChange("assistant.chatEffort", value)} options={(chatModel?.efforts ?? []).map((item) => [item.id, item.displayName ?? item.id])} />
-      )),
+      ))),
     ] : []),
+    inGroup("models", row("providerAccounts", "Accounts", "Which account each provider’s threads, tasks and Rem’s replies use, such as your Claude Code or Codex account. Choose by usage picks the signed-in account with the most room left when a thread or task starts, and keeps it there. Add accounts in Settings › Providers.", (
+      <ProviderAccountSelects value={settings.assistant.providerAccounts} onChange={(value) => onChange("assistant.providerAccounts", value)} />
+    ), { stacked: true })),
+    inGroup("chat", row("defaultScope", "Default scope", "Start threads in the current directory or let Rem choose from open projects.", <SelectControl value={settings.assistant.defaultScope} onChange={(value) => onChange("assistant.defaultScope", value)} options={DEFAULT_SCOPE_OPTIONS} />)),
+    inGroup("chat", row("resources", "Rem resources", "Defaults copied into new threads. Each thread can change its own selection.", <RemResources value={settings.assistant.resources} memory={settings.memory} onChange={(value) => onChange("assistant.resources", value)} />, { stacked: true })),
+    inGroup("chat", row("autoHideThoughts", "Auto-hide thoughts", "Collapse thoughts when Rem replies. You can reopen them at any time.", <SwitchControl checked={settings.assistant.autoHideThoughts} onChange={(value) => onChange("assistant.autoHideThoughts", value)} />)),
+    inGroup("chat", row("avatar", "Show Rem avatar", "Show Rem on the welcome screen of Rem’s home.", <SwitchControl checked={settings.assistant.avatarEnabled} onChange={(value) => onChange("assistant.avatarEnabled", value)} />)),
+    inGroup("chat", row("avatarAnimation", "Animate Rem", "Greet you when Rem’s home opens, then blink while seated. Respects reduced motion.", <SwitchControl checked={settings.assistant.avatarAnimated} onChange={(value) => onChange("assistant.avatarAnimated", value)} />)),
+    inGroup("chat", { searchText: "Tidy voice messages dictation transcription speech punctuation model provider", element: <VoiceTidySettings key="voice-tidy" capabilities={capabilities} defaultProvider={provider?.id ?? settings.assistant.provider} /> }),
+    inGroup("commits", { searchText: "Rem commit messages provider model auto commit changes template format remove co-authored-by co-author coauthor trailer attribution", element: <CommitMessageSettings key="commit-messages" capabilities={capabilities} /> }),
+    inGroup("commits", { searchText: "Landing land branch dev main release merge fast-forward automatic worktree feature branch integration leave on branch", element: <LandingSettings key="landing" /> }),
+    inGroup("advanced", row("commandSlots", "Queue tests and builds", "Tests, builds and browser test runs from all Rem tasks and threads wait for a free slot, so many agents can work at once without overloading this computer. On Linux, agents also get less CPU than your own apps when both are busy.", <SwitchControl checked={settings.assistant.commandSlotsEnabled} onChange={(value) => onChange("assistant.commandSlotsEnabled", value)} />)),
+    ...(settings.assistant.commandSlotsEnabled ? [
+      inGroup("advanced", row("testSlots", "Test runs at once", "0 picks a number from this computer's cores.", <NumberControl value={settings.assistant.testSlots} min={0} max={16} onCommit={(value) => onChange("assistant.testSlots", Math.round(value))} />)),
+      inGroup("advanced", row("buildSlots", "Builds at once", "0 picks a number from this computer's cores.", <NumberControl value={settings.assistant.buildSlots} min={0} max={16} onCommit={(value) => onChange("assistant.buildSlots", Math.round(value))} />)),
+      inGroup("advanced", row("browserSlots", "Browser test runs at once", "0 runs one at a time.", <NumberControl value={settings.assistant.browserSlots} min={0} max={16} onCommit={(value) => onChange("assistant.browserSlots", Math.round(value))} />)),
+    ] : []),
+    inGroup("advanced", { searchText: WORKER_LIMIT_SEARCH, element: <WorkerLimitPointer key="workerLimit" onOpen={appControls.openSetting} /> }),
   ];
+}
+
+const DEFAULT_SCOPE_OPTIONS = [["current-directory", "Current directory"], ["global", "Global"]];
+
+// Settings › Rem's folding groups for plain rows, each with the line its folded header
+// shows: the current models, or what the group holds.
+function remSettingsGroups(settings, providerState) {
+  const { capabilities = [] } = providerState;
+  const assistant = settings.assistant;
+  const appName = (id) => (id ? providerName(capabilities, id) : capabilities.find(providerUsable)?.displayName ?? "");
+  const app = appName(assistant.provider);
+  const models = [app, assistant.model ? modelName(capabilities, assistant.provider, assistant.model) : app && "Automatic model"].filter(Boolean);
+  if (assistant.chatProvider) models.push(`Chat: ${appName(assistant.chatProvider)}`);
+  const scope = DEFAULT_SCOPE_OPTIONS.find(([id]) => id === assistant.defaultScope)?.[1];
+  const summaries = {
+    models: models.join(" · ") || "Providers, models and accounts for tasks, threads and Rem’s chat",
+    chat: [scope && `Default scope: ${scope}`, "thread tools, Rem’s look, voice tidying"].filter(Boolean).join(" · "),
+    commits: "Who writes commit messages, and where finished work lands",
+    advanced: `Queue tests and builds: ${assistant.commandSlotsEnabled ? "On" : "Off"} · worker limit`,
+  };
+  return REM_SETTINGS_GROUPS.map((group) => ({ ...group, summary: summaries[group.id] }));
+}
+
+function modelName(capabilities, providerId, modelId) {
+  const provider = capabilities.find((item) => item.id === providerId);
+  return provider?.models?.find((item) => item.id === modelId)?.displayName ?? modelId;
 }
 
 function layoutRows(settings, onChange, row) {
@@ -595,7 +655,7 @@ function layoutRows(settings, onChange, row) {
     row("bottomPanelAtStartup", "Open at startup", "Expand the bottom panel on this view when Raticode starts. A terminal in an editor tab opens there instead.", (
       <SelectControl label="Open at startup" value={layout.bottomPanelAtStartup} onChange={change("bottomPanelAtStartup")} options={BOTTOM_PANEL_STARTUP_OPTIONS} />
     )),
-    row("compactWidth", "Compact window width", "Windows narrower than this show one side pane at a time. 0 always shows both.", (
+    row("compactWidth", "Compact window width", "Windows narrower than this show one side pane at a time, over the main view. 0 always shows both.", (
       <NumberControl value={layout.compactWidth} min={0} max={2000} step={50} suffix="px" onCommit={change("compactWidth")} />
     )),
     row("workflowPane", "Project pane width", "Default and current width of the project pane.", <NumberControl value={layout.workflowPaneWidth} min={240} max={420} suffix="px" onCommit={change("workflowPaneWidth")} />),
@@ -676,22 +736,29 @@ function keybindingRows(settings, onChange) {
   });
 }
 
-// Stacked rows give list-like controls the full width beneath their label.
+// Stacked rows give list-like controls the full width beneath their label. The row's
+// label and description name and describe a control that has no label of its own.
 function SettingRow({ children, description, label, rowKey, stacked = false }) {
+  const labelId = useId();
+  const descriptionId = useId();
+  const ids = useMemo(() => ({ labelId, descriptionId: description ? descriptionId : undefined }), [description, descriptionId, labelId]);
+  const text = (
+    <>
+      <p id={labelId} className="text-xs font-semibold text-ink">{label}</p>
+      {description ? <p id={descriptionId} className="mt-1 max-w-[54ch] text-[11px] leading-4 text-muted">{description}</p> : null}
+    </>
+  );
+  const control = <SettingRowContext.Provider value={ids}>{children}</SettingRowContext.Provider>;
   if (stacked) return (
     <div className="py-3" data-setting-row={rowKey}>
-      <p className="text-xs font-semibold text-ink">{label}</p>
-      <p className="mt-1 max-w-[54ch] text-[10px] leading-4 text-muted">{description}</p>
-      <div className="mt-3 rounded-lg border border-line px-2 py-3">{children}</div>
+      {text}
+      <div className="mt-3 rounded-lg border border-line px-2 py-3">{control}</div>
     </div>
   );
   return (
     <div className="flex min-h-[66px] items-center gap-5 py-3" data-setting-row={rowKey}>
-      <div className="min-w-0 flex-1">
-        <p className="text-xs font-semibold text-ink">{label}</p>
-        <p className="mt-1 max-w-[54ch] text-[10px] leading-4 text-muted">{description}</p>
-      </div>
-      <div className="w-52 shrink-0">{children}</div>
+      <div className="min-w-0 flex-1">{text}</div>
+      <div className="w-52 shrink-0">{control}</div>
     </div>
   );
 }
@@ -716,6 +783,16 @@ function ProviderProblemNote({ problem, onOpen }) {
 }
 
 // The worker limit is per computer, so it lives on this computer's row in Settings > Computers.
+// Each Rem's own settings live beside its chat in the Rem plugin, not here: one line that
+// opens them, so a search for "self-work" or "max threads" still finds where they went.
+function RemSettingsPointer() {
+  return (
+    <p className="py-3 text-[11px] text-muted" data-setting-row="remSettingsPane">
+      Each Rem&rsquo;s self-work, projects, max threads, limits, allowance use and models are in <button type="button" className="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={() => openSelfWorkSettings()}>its settings in the Rem plugin</button>: the gear at the top of Rem&rsquo;s chat. Objectives are in the Rem plugin&rsquo;s side pane.
+    </p>
+  );
+}
+
 function WorkerLimitPointer({ onOpen }) {
   const open = () => onOpen?.({ category: "computers", selectors: ['[data-setting-row="maxWorkers"] input', '[data-testid="computers-settings"]'] });
   return (
@@ -726,15 +803,19 @@ function WorkerLimitPointer({ onOpen }) {
 }
 
 function PathControl({ onChoose, value }) {
+  const name = useSettingRowName("");
+  const valueId = useId();
   return (
     <button
+      aria-describedby={name["aria-describedby"]}
+      aria-labelledby={name["aria-labelledby"] ? `${name["aria-labelledby"]} ${valueId}` : undefined}
       className="flex h-8 w-full items-center gap-2 rounded-md border border-line bg-white px-2 text-left text-xs text-ink transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
       disabled={!onChoose}
       title={value || "Data folder"}
       type="button"
       onClick={onChoose}
     >
-      <span className="min-w-0 flex-1 truncate text-muted">{value || "Desktop app only"}</span>
+      <span id={valueId} className="min-w-0 flex-1 truncate text-muted">{value || "Desktop app only"}</span>
       <span className="shrink-0 font-semibold text-brand">Choose…</span>
     </button>
   );
@@ -834,9 +915,10 @@ export function RemModelSelect({ label, onChange, provider, value = "" }) {
 }
 
 function SelectControl({ disabled = false, label, onChange, options, value }) {
+  const name = useSettingRowName(label);
   return (
     <select
-      aria-label={label}
+      {...name}
       className="h-8 w-full rounded-md border border-line bg-white px-2 text-xs text-ink outline-none transition focus:border-brand disabled:cursor-not-allowed disabled:opacity-50"
       disabled={disabled}
       value={value}
@@ -1042,8 +1124,7 @@ function FeaturePreviewSettings({ onChange, settings }) {
     const preview = feature.plugin ? withPluginPreview(settings.plugins, feature.plugin, next) : settings.plugins.preview;
     if (!restarts(feature)) { onChange("plugins.preview", preview); return; }
     // A restart reloads this window, so store the plugin choice first. Live
-    // settings change only once the backend agrees, so the Organizations
-    // availability check cannot undo the choice mid-restart.
+    // settings change only once the backend agrees.
     saveAppSettings({ ...settings, plugins: { ...settings.plugins, preview } });
     setBusy(feature.id);
     try {
@@ -1190,6 +1271,7 @@ function PluginSettings({ onChange, value }) {
 
 
 function TextControl({ onCommit, placeholder, value }) {
+  const name = useSettingRowName("");
   const [draft, setDraft] = useState(value);
   const focusedRef = useRef(false);
   useEffect(() => {
@@ -1197,6 +1279,7 @@ function TextControl({ onCommit, placeholder, value }) {
   }, [value]);
   return (
     <input
+      {...name}
       className="h-8 w-full rounded-md border border-line bg-white px-2 text-xs text-ink outline-none transition placeholder:text-muted focus:border-brand"
       placeholder={placeholder}
       spellCheck={false}
@@ -1344,18 +1427,19 @@ export function settingsCategoriesForQuery(query, capabilities = []) {
 // old name stays here only, so settings search still finds the row under it. Keep them
 // to words that name this limit: broad ones such as "phone" belong to other sections.
 const WORKER_LIMIT_SEARCH = "Worker limit Rem task workers max workers workers at once";
+const REM_SETTINGS_PANE_SEARCH = "Self-work self work idle quiet away minutes max threads backlog auto pull tickets approve projects objectives level of effort kanban board limits tokens rate limit allowance pace accounts windows stop models Rem settings gear";
 
 function categoryKeywords(category) {
   return {
     general: "startup default workspace update data folder data directory storage artifacts autosave files archived threads delete cleanup retention notifications notify background unfocused desktop notice alert",
     devices: "microphone mic audio input device recording transcription dictation speech recognition recognizer offline model macOS Windows Linux test signal level paired devices phone mobile desktop pairing qr trust revoke workflow shortcuts global hotkey run workflow from any app",
-    computers: `computers paired desktops ${WORKER_LIMIT_SEARCH} running room load pressure order move up down where work runs placement strategy fill one computer then the next overflow spread evenly balanced only computers i pick manual shared organizations rem`,
+    computers: `computers paired desktops ${WORKER_LIMIT_SEARCH} running room load pressure order move up down where work runs placement strategy fill one computer then the next overflow spread evenly balanced only computers i pick manual shared rem`,
     appearance: "theme dark light system motion animation",
     editor: "font line tab wrap minimap autosave markdown html preview code",
     browser: "web browser default new tab raticode chromium engine system default browser default apps links from other apps open with xdg-settings mimeapps firefox gecko google chrome chromium microsoft edge msedge sync extensions add-ons addons import profile preferences about:config https-only tracking dns proxy homepage new tab search engine url web rem agent playwright chrome automation testing sign-in cookies sites allowlist blocklist downloads memory approval approve prompts full access permission scripts",
     terminal: "font line cursor blink scrollback shell",
     usage: "usage tokens allowance limits remaining quotas credits billing spend accounts providers history refresh",
-    assistant: "self-work self work idle away max threads backlog auto pull research report kanban commit messages auto commit template format default scope current directory global projects rem provider model effort chat faster speed codex claude conversation skills tools mcp servers resources swarm access teams runs",
+    assistant: "self-work self work idle away max threads backlog auto pull research report kanban commit messages auto commit template format default scope current directory global projects rem provider model effort chat faster speed codex claude conversation skills tools mcp servers resources rems add a rem objectives level of effort landing land branch models and accounts chat and threads commits and landing advanced queue tests and builds slots avatar animate thoughts tidy voice messages",
     memory: "rem memory conversation archive folder purge retention delete permanently git second brain knowledge notes reports html markdown",
     developer: "developer diagnostics application log logs logging errors warnings debug info filter connection data folder app data storage version backend restart tools feature preview experimental",
     layout: "width pane sidebar panel inspector arrangement preset position side left right swap mirror dock chat rem files explorer project activity bar terminal tab editor startup open hidden compact narrow reset",

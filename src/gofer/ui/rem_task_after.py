@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from gofer.ui import rem_self_work_windows as windows
+from gofer.ui import rems
 from gofer.ui.rem_home_models import ACTIVE, now
 from gofer.utils.instants import stored_instant
 
@@ -124,13 +125,18 @@ def conditions(
     elif mode == "idle":
         waits["idle"] = True
     if recipe.get("after_self_work"):
-        window = windows.waitable(db, clock)
+        # The window is the owning Rem's own (each Rem keeps its schedule under its own key),
+        # pinned with that Rem so due() reads the same schedule from any thread.
+        owner = rems.of(recipe)
+        with rems.acting_as(owner):
+            window = windows.waitable(db, clock)
         if window is None:
             raise ValueError(
                 "Self-work has no window that ends, so nothing can wait for it. Set one first, "
                 "such as “self-work until 7 PM”."
             )
         waits["self_work_window"] = window["id"]
+        waits["self_work_rem"] = owner
     return waits or None
 
 
@@ -318,8 +324,12 @@ def _condition_items(
             }
         )
     if waits.get("self_work_window"):
-        done, window = windows.settled(db, waits["self_work_window"])
-        if done or window is None:
+        # A wait saved before Rems kept their own schedules names a window in the default
+        # Rem's, which every Rem shared then.
+        with rems.acting_as(str(waits.get("self_work_rem") or rems.DEFAULT_ID)):
+            done, window = windows.settled(db, waits["self_work_window"])
+            described = windows.describe(window, clock, db) if window and not done else None
+        if done or window is None or described is None:
             items.append(
                 {
                     "kind": "self_work",
@@ -331,7 +341,6 @@ def _condition_items(
                 }
             )
         else:
-            described = windows.describe(window, clock, db)
             items.append(
                 {
                     "kind": "self_work",

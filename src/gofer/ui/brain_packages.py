@@ -28,7 +28,6 @@ from gofer.ui.brain_backups import (
     backup_settings,
     clean_partials,
     due_key,
-    format_size,
     prune,
     smaller_counts,
     validate_backup,
@@ -46,6 +45,7 @@ from gofer.ui.case_twins import CaseTwinError, case_twins, twin_message
 from gofer.utils.atomic_output import atomic_binary_output, open_binary_input
 from gofer.utils.drive_format import write_error_message
 from gofer.utils.paths import chosen_destination
+from gofer.utils.size_text import size_text
 
 if TYPE_CHECKING:
     from gofer.ui.brain_library import BrainLibrary
@@ -380,8 +380,8 @@ def export_package(
     largest = max(sizes.items(), key=lambda item: item[1], default=("", 0))
     if largest[1] > MAX_FILE:
         raise ValueError(
-            f"{largest[0].removeprefix('files/')} is {format_size(largest[1])}, over"
-            f" the {format_size(MAX_FILE)} limit for one file in a package"
+            f"{largest[0].removeprefix('files/')} is {size_text(largest[1])}, over"
+            f" the {size_text(MAX_FILE)} limit for one file in a package"
         )
     if purpose != "documents":
         # The verifier rejects a package over its limit. A documents export is plain
@@ -394,8 +394,8 @@ def export_package(
                 else " Move large files out of the brain."
             )
             raise ValueError(
-                f"This package would be {format_size(total)}, over the"
-                f" {format_size(MAX_PACKAGE)} package limit.{hint}"
+                f"This package would be {size_text(total)}, over the"
+                f" {size_text(MAX_PACKAGE)} package limit.{hint}"
             )
 
     def read(name: str) -> bytes | None:

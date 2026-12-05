@@ -21,8 +21,9 @@ later one that overlaps other upcoming windows replaces them.
 
 A *period* is the time self-work is on, from the moment it turns on (by the switch or a
 window) to the moment it turns off. When a period ends, a report of what self-work did in it
-is posted in Rem's chat once, built from the run and ticket records of that period. A period
-in which self-work did nothing gets one line in the running report instead of a chat report.
+is posted in Rem's chat once, built from that Rem's own run and ticket records of that
+period. A period in which self-work started and changed nothing, even with tasks it started
+earlier still running, gets one line in the running report instead of a chat report.
 """
 
 from __future__ import annotations
@@ -30,11 +31,15 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from gofer.core import usage_ledger
+from gofer.ui import rem_self_work_stats as stats
 from gofer.ui import rem_verified_work as verified
+from gofer.ui import rems
 from gofer.ui.rem_home_models import ACTIVE, ClockTime, SelfWorkRequest
 from gofer.utils.instants import stored_instant
 
@@ -183,7 +188,10 @@ def _resolve(
 
 
 def read(db: sqlite3.Connection) -> dict[str, Any]:
-    row = db.execute("SELECT body FROM settings WHERE key=?", (SCHEDULE_KEY,)).fetchone()
+    """The schedule of the Rem this thread acts for (``rems.acting_as``); each Rem has its own."""
+    row = db.execute(
+        "SELECT body FROM settings WHERE key=?", (rems.scoped(SCHEDULE_KEY),)
+    ).fetchone()
     stored = json.loads(row[0]) if row else {}
     stored.setdefault("windows", [])
     stored.setdefault("history", [])
@@ -194,7 +202,7 @@ def write(db: sqlite3.Connection, schedule: dict[str, Any]) -> None:
     schedule["history"] = schedule.get("history", [])[-HISTORY:]
     db.execute(
         "INSERT OR REPLACE INTO settings VALUES(?,?)",
-        (SCHEDULE_KEY, json.dumps(schedule, sort_keys=True, separators=(",", ":"))),
+        (rems.scoped(SCHEDULE_KEY), json.dumps(schedule, sort_keys=True, separators=(",", ":"))),
     )
 
 
@@ -543,14 +551,15 @@ def waitable(db: sqlite3.Connection, clock: datetime) -> dict[str, Any] | None:
 
 
 def advance(
-    db: sqlite3.Connection, saved: dict[str, Any], clock: datetime
+    db: sqlite3.Connection, saved: dict[str, Any], clock: datetime, *, keep: bool = True
 ) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
     """Start and end windows that are due; returns the saved settings and what happened.
 
     Each event is ``(kind, window)`` with kind ``started``, ``ended`` or ``missed`` (a window
     that began and ended while Raticode wasn't running). Ending a window applies its
     ``after_end`` to the saved switch. Called inside one transaction, so each window starts
-    and ends once.
+    and ends once. With ``keep`` False nothing is written: what a tick would do, read on a
+    snapshot.
     """
     schedule = read(db)
     events: list[tuple[str, dict[str, Any]]] = []
@@ -581,7 +590,7 @@ def advance(
             saved = {**saved, "enabled": how == "on", "revision": int(saved["revision"]) + 1}
         changed = True
         events.append(("missed" if missed else "ended", dict(window)))
-    if changed:
+    if changed and keep:
         write(db, schedule)
     return saved, events
 
@@ -603,24 +612,90 @@ def current_period(db: sqlite3.Connection) -> dict[str, Any] | None:
     return dict(period) if period else None
 
 
+def report_runs(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every run self-work may have started, oldest first, with only what a report reads.
+
+    A run record carries its workers' traces, often megabytes; a report needs a dozen small
+    fields, so SQLite picks them out instead of each whole record being decoded here.
+    """
+    rows = db.execute(
+        "SELECT id, state, json_extract(body,'$.self_work'), json_extract(body,'$.created_at'), "
+        "json_extract(body,'$.finished_at'), json_extract(body,'$.paused.at'), "
+        "json_extract(body,'$.task_id'), json_extract(body,'$.thread_id'), "
+        "json_extract(body,'$.recipe.title'), json_extract(body,'$.recipe.project_dir'), "
+        "json_extract(body,'$.tickets'), json_extract(body,'$.rem_id'), "
+        "json_extract(body,'$.landed'), json_extract(body,'$.remote'), "
+        "json_extract(body,'$.pausing'), json_extract(body,'$.resumed'), "
+        "json_extract(body,'$.gaps') "
+        "FROM runs WHERE json_extract(body,'$.self_work') IS NOT NULL"
+    ).fetchall()
+    runs = []
+    for row in rows:
+        (identity, state, started, created, finished, paused_at, task_id, thread_id) = row[:8]
+        title, project_dir, tickets, rem_id, landed, remote, pausing, resumed, gaps = row[8:]
+        runs.append(
+            {
+                "id": identity,
+                "state": state,
+                "self_work": _object(started),
+                "created_at": created,
+                "finished_at": finished,
+                "paused": {"at": paused_at} if paused_at else None,
+                "task_id": task_id,
+                "thread_id": thread_id,
+                "recipe": {"title": title, "project_dir": project_dir},
+                "tickets": _object(tickets),
+                # Where Raticode landed its work and how many commits (rem_home._note_landed).
+                "landed": _object(landed),
+                # What the report's thread time reads (rem_self_work_effort.held_minutes).
+                "remote": _object(remote),
+                "pausing": _object(pausing),
+                "resumed": _object(resumed),
+                "gaps": _object(gaps),
+                # The Rem whose self-work started it (rems.of); absent for the default Rem.
+                **({"rem_id": rem_id} if rem_id else {}),
+            }
+        )
+    # Stored times are ISO text, so their order is their text's, as SQLite sorted it before.
+    runs.sort(key=lambda run: str(run["created_at"] or ""))
+    return runs
+
+
+def _object(value: Any) -> Any:
+    """An object or list json_extract returned as JSON text, decoded; anything else as is."""
+    if isinstance(value, str) and value[:1] in {"{", "["}:
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
 def build_report(
-    db: sqlite3.Connection, period: dict[str, Any], ended_at: datetime, zone_name: str
+    db: sqlite3.Connection,
+    period: dict[str, Any],
+    ended_at: datetime,
+    zone_name: str,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
     """What self-work did from a period's start to ``ended_at``, from its records only.
 
     Runs are self-work's own (origin self_work) that started in the period, or started before
     it and changed state in it. Tickets and proposals come from the running report's rows
-    written in the period.
+    written in the period. Only the acting Rem's (``rems.acting_as``) runs and rows count:
+    another Rem's self-work is in that Rem's own report. ``stats`` adds the numbers the report
+    shows (rem_self_work_stats), with the tokens the usage ledger in ``data_dir`` recorded
+    for those runs in the period. Nothing in it is written by a model.
     """
+    owner = rems.current()
     started_at = stored_instant(period["started_at"]) or ended_at
     items: list[dict[str, Any]] = []
-    counts = dict.fromkeys(("started", "finished", "paused", "blocked", "running", "stopped"), 0)
-    for (body,) in db.execute(
-        "SELECT body FROM runs WHERE json_extract(body,'$.self_work') IS NOT NULL "
-        "ORDER BY json_extract(body,'$.created_at')"
-    ):
-        run = json.loads(body)
-        if not _self_started(run):
+    counted: list[dict[str, Any]] = []
+    counts = dict.fromkeys(
+        ("started", "finished", "paused", "blocked", "failed", "running", "stopped"), 0
+    )
+    for run in report_runs(db):
+        if not _self_started(run) or rems.of(run) != owner:
             continue
         created = stored_instant(run.get("created_at")) or started_at
         finished = stored_instant(run.get("finished_at"))
@@ -630,21 +705,29 @@ def build_report(
             moment is not None and started_at <= moment <= ended_at
             for moment in (finished, paused_at)
         )
-        if not (new or moved or (created < started_at and run["state"] in ACTIVE)):
+        # Each run as it stood at ended_at: one that finished or paused after it was running
+        # then, so a report built again later says the same as the first one.
+        later = any(moment is not None and moment > ended_at for moment in (finished, paused_at))
+        running = run["state"] in ACTIVE or later
+        if not (new or moved or (created < started_at and running)):
             continue
-        outcome = "running" if run["state"] in ACTIVE else OUTCOMES.get(run["state"], run["state"])
+        outcome = "running" if running else OUTCOMES.get(run["state"], run["state"])
         if new:
             counts["started"] += 1
         if outcome == "finished":
             counts["finished"] += 1
         elif outcome == "paused":
             counts["paused"] += 1
-        elif outcome in {"blocked", "failed"}:
+        elif outcome == "blocked":
             counts["blocked"] += 1
+        elif outcome == "failed":
+            counts["failed"] += 1
         elif outcome == "running":
             counts["running"] += 1
         elif outcome == "stopped":
             counts["stopped"] += 1
+        counted.append({**run, "outcome": outcome, "new": new})
+        # A title and how it went, to open its task: never what it did in words.
         items.append(
             {
                 "task_id": run["task_id"],
@@ -653,10 +736,7 @@ def build_report(
                 "title": str(run["recipe"].get("title") or "a task")[:160],
                 "kind": str((run.get("self_work") or {}).get("kind") or "task")[:20],
                 "outcome": outcome,
-                "summary": str(run.get("summary_short") or "")[:300],
                 "tickets": list(run.get("tickets") or [])[:10],
-                # The self-work objective the run served, if it served one.
-                "objective": str((run.get("objective") or {}).get("text") or "")[:200],
                 "new": new,
             }
         )
@@ -667,7 +747,11 @@ def build_report(
             (int(period.get("from_seq") or 0),),
         )
     ]
-    rows = [r for r in rows if (stored_instant(r.get("at")) or ended_at) <= ended_at]
+    rows = [
+        r
+        for r in rows
+        if rems.of(r) == owner and (stored_instant(r.get("at")) or ended_at) <= ended_at
+    ]
     numbers = {
         row[0]: row[1]
         for row in db.execute(
@@ -747,6 +831,17 @@ def build_report(
         # "31 of 40 tickets passed review first time" for the card. The user sees it; the
         # chat text (report_text), which Rem reads back as history, never carries it.
         "verified_work": verified.report_numbers(db, started_at, ended_at),
+        "stats": stats.compute(
+            counted,
+            usage_ledger.run_usage(
+                [run["id"] for run in counted], data_dir, since=started_at, until=ended_at
+            ),
+            started_at,
+            ended_at,
+            usage_ledger.run_usage_by_account(
+                [run["id"] for run in counted], data_dir, since=started_at, until=ended_at
+            ),
+        ),
     }
 
 
@@ -769,6 +864,18 @@ def empty(report: dict[str, Any]) -> bool:
     )
 
 
+def quiet(report: dict[str, Any]) -> bool:
+    """Whether self-work started and changed nothing in the period.
+
+    Tasks it started before the period and still running count as nothing new: a period
+    that only carried them along gets a line in the running report, not a chat report.
+    """
+    carried = not report["counts"]["started"] and all(
+        item["outcome"] == "running" for item in report["items"]
+    )
+    return carried and empty({**report, "items": []})
+
+
 def summary(report: dict[str, Any]) -> str:
     counts = report["counts"]
     parts = []
@@ -782,6 +889,8 @@ def summary(report: dict[str, Any]) -> str:
         parts.append(f"{counts['paused']} paused")
     if counts["blocked"]:
         parts.append(f"{counts['blocked']} blocked")
+    if counts.get("failed"):
+        parts.append(f"{counts['failed']} failed")
     if counts["stopped"]:
         parts.append(f"{counts['stopped']} stopped")
     if counts["tickets_created"]:
@@ -812,52 +921,42 @@ ENDED_BY = {
 }
 
 
-def report_text(report: dict[str, Any], clock: datetime, ended_by: str) -> str:
-    """The chat message: a lead line, then one line per task, with ticket keys as pills."""
+def headline(report: dict[str, Any], clock: datetime) -> str:
+    """ "Self-work report: 9:00 AM today to 11:30 AM today (America/New_York)"."""
     name = report["timezone"]
     start = stored_instant(report["started_at"]) or clock
     end = stored_instant(report["ended_at"]) or clock
-    lines = [
-        f"**Self-work report**: {when_label(start, name, clock)} to "
-        f"{when_label(end, name, clock)}, {ENDED_BY.get(ended_by, 'it stopped')}.",
-        summary(report),
-    ]
-    words = {
-        "finished": "Finished",
-        "running": "Still running",
-        "paused": "Paused",
-        "blocked": "Blocked",
-        "failed": "Didn't finish",
-        "stopped": "Stopped",
+    return f"Self-work report: {when_label(start, name, clock)} to {when_label(end, name, clock)}"
+
+
+def card(report: dict[str, Any], clock: datetime, ended_by: str) -> dict[str, Any]:
+    """The report's headline and stat rows as every client shows them (rem_self_work_stats)."""
+    return {
+        "headline": headline(report, clock),
+        "rows": stats.rows(
+            report,
+            ENDED_BY.get(ended_by, "it stopped"),
+            lambda moment, zone_name: when_label(moment, zone_name, clock),
+        ),
     }
-    for item in report["items"]:
-        keys = " ".join(ref.get("key", "") for ref in item["tickets"] if ref.get("key"))
-        detail = f": {item['summary']}" if item["summary"] and item["outcome"] != "running" else ""
-        serves = item.get("objective") or ""
-        lines.append(
-            f"- {words.get(item['outcome'], item['outcome'].title())}: “{item['title']}”"
-            + (f" ({keys})" if keys else "")
-            + (f", for “{serves}”" if serves and serves not in item["title"] else "")
-            + detail
-        )
-    if report["tickets_created"]:
-        lines.append("- Added: " + ", ".join(report["tickets_created"]))
-    if report.get("auto_approved"):
-        lines.append("- Approved by self-work on its own: " + ", ".join(report["auto_approved"]))
-    if report["proposals"]:
-        lines.append("- Proposed for your approval: " + ", ".join(report["proposals"]))
-    if report.get("off_objective"):
-        lines.append(
-            "- Left where they are, not advancing an open objective: "
-            + ", ".join(report["off_objective"])
-        )
-    for text in report.get("limits") or []:
-        lines.append(f"- {text}")
-    if report.get("stop_line"):
-        # The user's stop condition and the evidence Rem judged it on.
-        lines.append(str(report["stop_line"]))
-    if report["counts"]["running"] and ended_by != "request":
-        lines.append("Tasks still running finish in their threads; self-work starts nothing new.")
+
+
+def report_text(report: dict[str, Any], clock: datetime, ended_by: str) -> str:
+    """The chat message: the headline, then one "label: value" line per stat, in a set order.
+
+    Rows only the card shows (``card``) are left out: Rem reads this text back as history.
+    """
+    shown = card(report, clock, ended_by)
+    title, _, span = shown["headline"].partition(": ")
+    lines = [f"**{title}**: {span}"]
+    projects = False
+    for row in shown["rows"]:
+        if row.get("card"):
+            continue
+        if row.get("group") == "projects" and not projects:
+            projects = True
+            lines.append("By project:")
+        lines.append(f"- {row['label']}: {row['value']}")
     return "\n".join(lines)[:6000]
 
 
@@ -867,30 +966,40 @@ def close_period(
     ended_by: str,
     *,
     stop: dict[str, Any] | None = None,
-    stop_line: str = "",
+    allowance: dict[str, Any] | None = None,
+    built: tuple[str, dict[str, Any]] | None = None,
+    data_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """End the period running now; returns (report, message) to post, or None.
 
-    The period is cleared in the same transaction, so it is reported once. An empty
-    period returns its report with an empty message, so the caller can say so in a line.
-    ``stop`` and ``stop_line`` carry the user's stop condition and its evidence, if any;
-    a period that stopped for its condition is reported even when it did nothing else.
+    The period is cleared in the same transaction, so it is reported once. A quiet period
+    (``quiet``) returns its report with an empty message, so the caller can say so in a line.
+    ``stop`` carries the user's stop condition, if any; a period that stopped for its
+    condition is reported even when it did nothing else. ``allowance`` is today's use of the
+    allowance as one stat row's value (``{"value": ...}``), if any.
+    ``built`` is (period id, report) built on a read snapshot for ``clock`` before this
+    transaction took the write lock; it stands in for building the report here when it is
+    this period's, since reading every run while holding the lock makes other writes wait.
     """
     schedule = read(db)
     period = schedule.pop("period", None)
     if not period:
         return None
-    report = build_report(db, period, clock, default_zone())
+    if built is not None and built[0] == period["id"]:
+        report = dict(built[1])
+    else:
+        report = build_report(db, period, clock, default_zone(), data_dir)
     if stop:
         report["stop"] = stop
-        report["stop_line"] = stop_line
+    if allowance:
+        report["allowance"] = allowance
     message: dict[str, Any] = {}
-    if not empty(report) or ended_by in {"done_when", "no_later_than"}:
+    if not quiet(report) or ended_by in {"done_when", "no_later_than"}:
         message = {
             "id": f"self-work-period-{period['id']}",
             "body": report_text(report, clock, ended_by),
             "kind": "self_work_report",
-            "self_work_report": {**report, "ended_by": ended_by},
+            "self_work_report": {**report, "ended_by": ended_by, **card(report, clock, ended_by)},
         }
     schedule["last_period"] = {
         "id": period["id"],

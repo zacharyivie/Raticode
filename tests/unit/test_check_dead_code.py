@@ -158,6 +158,39 @@ def test_every_upper_case_module_assignment_counts_as_a_constant(
     assert not {"lowercase", "Mixed", "LATER", "NESTED"} & set(out.split())
 
 
+def test_an_unread_private_module_name_fails_the_check(
+    check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _tree(tmp_path)
+    _append(
+        root,
+        "src/gofer/server.py",
+        "\n\n_unused = 1\n"
+        "_alias: int = _port()\n"
+        "_read = 2\n"
+        "__all__ = ['serve']\n"
+        "public = 3\n"
+        "print(_read)\n",
+    )
+    code, out = _run(check_dead_code, root, capsys)
+    assert code == 1
+    assert out.splitlines()[:2] == [
+        "src/gofer/server.py:28 _unused",
+        "src/gofer/server.py:29 _alias",
+    ]
+    assert not {"_read", "__all__", "public"} & set(out.split())
+
+
+def test_a_private_module_name_a_test_reads_counts_as_used(
+    check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Tests may read or patch a private name, such as a cache they clear.
+    test_file = {"tests/test_cache.py": "from gofer import server\n\nserver._cache.clear()\n"}
+    root = _tree(tmp_path, test_file)
+    _append(root, "src/gofer/server.py", "\n\n_cache: dict[str, int] = {}\n")
+    assert _run(check_dead_code, root, capsys) == (0, "check-dead-code: nothing unused\n")
+
+
 def test_a_constant_only_tests_read_needs_a_test_seam_reason(
     check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -840,7 +873,7 @@ def test_raticode_bridge_has_no_key_or_channel_nothing_uses(check_dead_code: Any
 ROUTES = {
     "GET /api/workflows": {"cli": "list"},
     "GET /api/greetings/*": {"excluded": "window-ui"},
-    "POST /api/swarms/*/start": {"excluded": "runs-agents"},
+    "POST /api/jobs/*/start": {"excluded": "runs-agents"},
     "GET /api/workflows/*/logs/*": {"excluded": "window-ui"},
     "POST /api/devices#pair": {"excluded": "pairing"},
 }
@@ -848,8 +881,8 @@ ROUTE_TREE = {
     "frontend/src/lib/greetings.js": (
         'import { apiUrl } from "./api.js";\n\n'
         "export const greeting = id => fetch(apiUrl(`/greetings/${id}`));\n"
-        "const swarm = (id, suffix) => fetch(apiUrl(`/swarms/${id}${suffix}`));\n"
-        'export const start = id => swarm(id, "/start");\n'
+        "const job = (id, suffix) => fetch(apiUrl(`/jobs/${id}${suffix}`));\n"
+        'export const start = id => job(id, "/start");\n'
     ),
     "frontend/src/lib/api.js": "export const apiUrl = path => `/api${path}`;\n",
     "frontend/src/main.jsx": (
@@ -902,7 +935,7 @@ def test_a_planted_route_nothing_calls_fails_the_check(
 def test_a_route_needs_both_path_pieces_from_the_apps(
     check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # "/start" alone isn't enough: nothing joins it to /swarms, and Python pieces don't count.
+    # "/start" alone isn't enough: nothing joins it to /runs, and Python pieces don't count.
     root = _route_tree(tmp_path, {"POST /api/runs/*/start": {"excluded": "runs-agents"}})
     _append(root, "src/gofer/client.py", 'runs_path = "/runs"\n')
     code, out = _run(check_dead_code, root, capsys)

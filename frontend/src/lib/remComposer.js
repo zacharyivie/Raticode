@@ -9,8 +9,10 @@ import { focusRemComposer } from "./remHomeStore.js";
 // the sidebar, and out of App's chunk because only Rem's view needs it.
 // replyTo is the preview of the message being replied to, sent as refers_to.
 // screen is a screenshot for this one message (screenContext.js), kept only in memory.
+// replaces is the ID of the user's message they are editing: one whose reply they cancelled,
+// or one Rem hasn't read yet (unreadEdit). It is sent with the edit, which takes its place.
 // The draft's text is also saved on this computer (chatDrafts.js) so it survives a restart.
-const emptyComposer = () => ({ draft: "", attachments: [], error: "", replyTo: null, screen: null });
+const emptyComposer = () => ({ draft: "", attachments: [], error: "", replyTo: null, screen: null, replaces: null, unreadEdit: false });
 let composer = emptyComposer();
 let appliedRequest = 0;
 const listeners = new Set();
@@ -56,14 +58,19 @@ export function attachFilesToRemComposer(files, draft = "") {
 }
 
 // Applies a store request (a suggestion, an edited message, a cleared history)
-// once. Returns whether it is new, so returning to Rem doesn't replay it.
+// once. Returns whether it is new, so returning to Rem doesn't replay it. With `keep`, words
+// and files already in the box stay, after the ones the request puts back.
 export function applyRemComposerRequest(request) {
   if (!request || request.id === appliedRequest) return false;
   appliedRequest = request.id;
-  if (typeof request.text === "string") updateRemComposer({ draft: request.text });
-  if (request.attachments?.length) updateRemComposer({ attachments: request.attachments });
+  const keep = request.keep === true;
+  if (typeof request.text === "string") updateRemComposer({ draft: keep ? [request.text, composer.draft].filter(text => text.trim()).join("\n") : request.text });
+  if (request.attachments?.length) {
+    updateRemComposer({ attachments: keep ? [...request.attachments, ...composer.attachments.filter(file => !request.attachments.some(back => back.id && back.id === file.id))] : request.attachments });
+  }
   if (request.screen) updateRemComposer({ screen: request.screen });
   if ("replyTo" in request) updateRemComposer({ replyTo: request.replyTo || null });
+  if ("replaces" in request) updateRemComposer({ replaces: request.replaces || null, unreadEdit: Boolean(request.replaces && request.unreadEdit) });
   return true;
 }
 

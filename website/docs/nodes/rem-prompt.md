@@ -56,6 +56,7 @@ Be careful with `allow-actions: true` in a workflow started by a [webhook or fil
 
 - Raticode tells Rem when a webhook or file trigger started the run. Rem then does only what the prompt plainly asks, and describes rather than acts on any work the outside text asks for.
 - The backend log records a warning for each such prompt.
+- Tasks Rem starts run the same as tasks you ask for, so unless Rem's tasks use Codex their worker runs without a sandbox. The workflow's [Triggers](../workflows/triggers.md#unsandboxed-steps) section lists an `allow-actions: true` node under **Runs unsandboxed**, and adding a trigger asks you to confirm.
 - Keep these prompts answer-only when you can, and pass outside text through a step that checks it first.
 :::
 

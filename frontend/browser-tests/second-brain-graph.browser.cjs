@@ -80,14 +80,13 @@ async function main() {
   await wait(`${text}.includes('also Taskurotta')`);
   assert.equal(await evaluate("[...document.querySelectorAll('.sb-project-list strong')].some(el=>el.textContent==='Taskurotta')"), false);
 
-  // Connections: the organization ticket read the note (observed), the other note links to it (written),
-  // and similar notes are labelled as suggestions.
+  // Connections: the other note links to it (written), and similar notes are labelled as
+  // suggestions. (The ticket that read it was an organization's, removed with Organizations.)
   const ranking = await evaluate("__sb.getState().documents.find(d=>d.path==='Notes/ranking.md').id");
   await evaluate(`__sb.openDocument(${JSON.stringify(ranking)},{preview:false})`);
   await click(".sb-segmented button, .sb-reader button", "Details");
-  await wait("document.querySelector('.sb-connections')?.innerText.includes('LAB-3')");
+  await wait("document.querySelector('.sb-connections')?.innerText.includes('Embedding notes')");
   const connections = await evaluate("document.querySelector('.sb-connections').innerText");
-  assert.match(connections, /Read for LAB-3 Tune ranking/);
   assert.match(connections, /Linked from Embedding notes/);
   assert.match(connections, /Similar documents/i);
   assert.match(connections, /Shared words/);

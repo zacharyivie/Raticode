@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.LinkedBlockingQueue
 
-internal const val DESKTOP_OFF = "To use Rem, organizations and desktop settings from this phone, open Paired devices on your computer and turn on Use Raticode from this phone."
+internal const val DESKTOP_OFF = "To use Rem and desktop settings from this phone, open Paired devices on your computer and turn on Use Raticode from this phone."
 internal const val FILE_LINKS_OFF = "To get files from links, open Paired devices on your computer and turn on Use Raticode from this phone."
 internal const val FILE_LINKS_OLD = "Update Raticode on your computer to get files from links on this phone."
 
@@ -101,14 +101,6 @@ class LiveClient(app: Application,
     var approvals by mutableStateOf<List<Approval>>(emptyList()); private set
     var approvalsLoaded by mutableStateOf(false); private set
     private val seenApprovals = mutableSetOf<String>()
-    data class SwarmAgent(val name: String, val state: String)
-    data class SwarmMessage(val sender: String, val body: String, val createdAt: String)
-    data class Swarm(val id: String, val title: String, val status: String, val detail: String, val project: String,
-                     val progress: Int, val agents: List<SwarmAgent>?, val messages: List<SwarmMessage>?)
-    var swarms by mutableStateOf<List<Swarm>>(emptyList()); private set
-    var swarmsLoaded by mutableStateOf(false); private set
-    /** Null when no swarm screen is open, "" for the list, or the swarm being viewed. */
-    @Volatile private var swarmScreen: String? = null
     var desktopControl by mutableStateOf(false); private set
     @Volatile private var desktopAllowed = false
     /** What this session's desktop overview said it takes; [DesktopFeatures.NONE] until it arrives. */
@@ -126,6 +118,13 @@ class LiveClient(app: Application,
      * desktop's overview reports `thread_purge`.
      */
     var threadPurgeSync by mutableStateOf(false); private set
+    /**
+     * Whether the desktop takes Edit on your latest message and Fork thread from here. Older desktops reject
+     * `thread.edit` and `thread.fork`, so the phone shows both only after the overview reports `thread_edit_fork`.
+     */
+    var threadEditFork by mutableStateOf(false); private set
+    /** What the status line says when a fork this phone asked for arrives, by its request. */
+    private val forkNotes = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** The thread picker's Account menus and the open thread's choices; null until the desktop answers. */
     var threadAccounts by mutableStateOf<ThreadAccounts.View?>(null); private set
     var threadAccountsSync by mutableStateOf(false); private set
@@ -145,6 +144,8 @@ class LiveClient(app: Application,
     var remEarlierCount by mutableStateOf<Int?>(null); private set
     /** Board tickets named in [remEarlier], so its ticket keys show as pills too. */
     var remEarlierTickets by mutableStateOf<Map<String, RemTicket>>(emptyMap()); private set
+    /** The roots and replies of the groups [remEarlier]'s pages touch that came with them, from outside the pages. */
+    var remEarlierExtras by mutableStateOf<List<RemMessage>>(emptyList()); private set
     var remHistoryBusy by mutableStateOf(false); private set
     var remHistoryError by mutableStateOf(""); private set
     /** A message the chat should scroll to now that it is loaded, with a count so asking again counts. */
@@ -157,11 +158,20 @@ class LiveClient(app: Application,
     var desktopErrors by mutableStateOf<Map<String, String>>(emptyMap()); private set
     /** Screens with a desktop action that has not answered yet. */
     var desktopBusy by mutableStateOf<Set<String>>(emptySet()); private set
+    /** Board changes shown on the tap and saved one at a time, oldest first; the first may be on its way. Main thread. */
+    var kanbanChanges by mutableStateOf<List<KanbanChange>>(emptyList()); private set
+    /** What the last refused board change was and why, kept until dismissed. */
+    var kanbanRefused by mutableStateOf<String?>(null); private set
+    // The changes and the request of the one on its way. Main thread.
+    private val kanbanQueue = KanbanChangeQueue()
+    private var kanbanSendingRequest: String? = null
     @Volatile private var desktopScreen: Pair<String, JSONObject>? = null
     @Volatile private var desktopFast = false
     private var nextDesktop = 0L
     private val desktopRequests = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Boolean>>()
     private val desktopParts = DesktopParts()
+    /** When the phone last told the desktop you were typing or dictating to Rem; shared by the box and voice mode. */
+    private val typing = RemTyping { android.os.SystemClock.elapsedRealtime() }
     /** Digest of each screen's latest view; the desktop answers "unchanged" when it still matches. */
     private val desktopDigests = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Web images in messages. The desktop fetches them over the encrypted link; the phone never contacts their sites. */
@@ -181,6 +191,10 @@ class LiveClient(app: Application,
     /** A file link the user tapped: waiting for the desktop, then the file it offered. */
     data class LinkFetch(val key: String, val name: String, val fileId: String? = null, val error: String? = null)
     var linkFetch by mutableStateOf<LinkFetch?>(null); private set
+    /** Downloads holding linked files, by link key ([ChatLinks.KEY] and the link as written), once the desktop offered them. */
+    var linkCopies by mutableStateOf<Map<String, String>>(emptyMap()); private set
+    /** Link keys the desktop refused to send when fetched without a tap; their tiles open the usual sheet, which says why. */
+    var linkRefusals by mutableStateOf<Set<String>>(emptySet()); private set
     /** Whether this desktop sends the file behind a tapped file link. */
     var fileLinks by mutableStateOf(false); private set
     /** Whether this desktop offers any Rem chat attachment on request (`rem.attachment`). */
@@ -219,11 +233,25 @@ class LiveClient(app: Application,
     private var replyDraft = RemRich.Draft()
     private var nextDraft = 0L
     /** A Rem message the desktop refused, kept so it can be sent again or edited instead of lost. */
-    data class RemUnsent(val text: String, val fileIds: List<String>, val detail: String = "", val replyTo: RemReference? = null)
+    data class RemUnsent(val text: String, val fileIds: List<String>, val detail: String = "", val replyTo: RemReference? = null,
+                         /** The earlier message it edits, with the files it keeps from it. */
+                         val edit: RemRich.Edit? = null)
     var remUnsent by mutableStateOf<RemUnsent?>(null); private set
     /** A Rem message sent while its files were uploading; it goes once they have all arrived. Kept in the journal. */
-    data class RemHeld(val text: String, val fileIds: List<String>, val replyTo: RemReference? = null)
+    data class RemHeld(val text: String, val fileIds: List<String>, val replyTo: RemReference? = null, val edit: RemRich.Edit? = null)
     var remHeld by mutableStateOf<RemHeld?>(null); private set
+    /** Your unread messages sent to the desktop with Take back, by request, until it answers. */
+    private val remTakeBacks = java.util.concurrent.ConcurrentHashMap<String, RemMessage>()
+    /** Your message the desktop took back before Rem read it; the chat puts it back in the message box, then calls [restoredTakenBack]. */
+    var remTakenBack by mutableStateOf<RemMessage?>(null); private set
+    /**
+     * Read now tapped and the desktop hasn't answered ([readRemNow]): until then the chat and the voice panel show Rem
+     * reading ([RemRich.readingNow]), even when a read from before the tap still has Rem waiting. [readNowRequest] is the
+     * request's ID once it is queued, and [remHomeSent] the chat as the desktop last sent it, which a refusal puts back.
+     */
+    var remReadingNow by mutableStateOf(false); private set
+    @Volatile private var readNowRequest: String? = null
+    private var remHomeSent: RemHome? = null
     /** The latest refused Rem message: its request ID and the desktop's reason. Voice mode watches it. */
     var remRefusal by mutableStateOf<Pair<String, String>?>(null); private set
     private val remSends = java.util.concurrent.ConcurrentHashMap<String, RemUnsent>()
@@ -283,26 +311,12 @@ class LiveClient(app: Application,
     var desktopPosts by mutableStateOf<Boolean?>(null); private set
     /** Whether the desktop lists its computers; null until its overview answers. */
     var desktopComputers by mutableStateOf<Boolean?>(null); private set
-    /** Whether the desktop says where Rem and organizations run; null until its overview answers. */
+    /** Whether the desktop says where Rem runs; null until its overview answers. */
     var desktopComputerPlacement by mutableStateOf<Boolean?>(null); private set
     /** Whether the desktop takes Run there (`computers.run_there`), from its overview. */
     var desktopRunThere by mutableStateOf(false); private set
-    /** Whether this desktop takes the five-section Organizations actions: null until its overview arrives this session. */
-    var organizationsV2 by mutableStateOf<Boolean?>(null); private set
-    @Volatile private var organizationsV2Known = false
-    /** Whether this desktop takes `organizations.schedule`: null until its overview arrives this session. */
-    var organizationSchedule by mutableStateOf<Boolean?>(null); private set
-    /** Whether this desktop takes `organizations.backlog_pull`: null until its overview arrives this session. */
-    var organizationBacklogPull by mutableStateOf<Boolean?>(null); private set
-    /** Whether this desktop takes `organizations.requests`: null until its overview arrives this session. */
-    var organizationRequests by mutableStateOf<Boolean?>(null); private set
-    /** Whether this desktop takes `organizations.auto_mode`: null until its overview arrives this session. */
-    var organizationAutoMode by mutableStateOf<Boolean?>(null); private set
-    /** The last approve or decline answer from `organizations.requests`, by organization ID; held in memory only. */
-    var organizationRequestResults by mutableStateOf<Pair<String, List<OrgRequests.Result>>?>(null); private set
-    fun dismissOrganizationRequestResults() { organizationRequestResults = null }
-    /** Organization actions tapped before this session's overview said whether the desktop takes them. */
-    private val organizationsV2Waiting = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, JSONObject>>()
+    /** The desktop has several Rems and their settings page ([Rems.READ]). */
+    var desktopRems by mutableStateOf(false); private set
     /** Whether this desktop has the global board and Rem's self-work: null until its overview arrives this session. */
     var kanban by mutableStateOf<Boolean?>(null); private set
     /** Whether this desktop lists the board's people and takes their project changes: null until its overview arrives this session. */
@@ -329,12 +343,13 @@ class LiveClient(app: Application,
     // The link sheet still open, so only its file downloads, and files already sent per link.
     @Volatile private var awaitingLink: String? = null
     private val linkFiles = java.util.concurrent.ConcurrentHashMap<String, String>()
+    // Linked pictures fetched without a tap this session, so their thumbnails show and they open as one set.
+    private val linkAuto = java.util.Collections.synchronizedSet(HashSet<String>())
     private val linkDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var nextApprovals = 0L
     // Desktops before option buttons refuse include_choices; after one does, ask without it.
     private var approvalChoices = true
     private val choiceRequests = mutableSetOf<String>()
-    private var nextSwarms = 0L
     private var nextHistory = 0L
     private var activeThread: String? = null
     // The open chat on screen; only it is marked read on this phone.
@@ -353,7 +368,9 @@ class LiveClient(app: Application,
         val sourceId: String = id, val offset: Long = 0, val kind: String = "", val groupId: String = "",
         val trace: Map<String, String> = emptyMap(), val attachments: List<Attachment> = emptyList(),
         val running: Boolean = false, val durationMs: Long? = null, val completedAt: String = "", val truncated: Boolean = false,
-        val startedAt: Long? = null)
+        val startedAt: Long? = null,
+        /** It came in a page of the desktop's history, so [sourceId] names the desktop's own message. */
+        val shared: Boolean = false)
     private fun publishStatus(value: String, level: String = "info") {
         phoneLog.add(level, value)
         val entries = phoneLog.snapshot()
@@ -657,13 +674,13 @@ class LiveClient(app: Application,
         reconnect = false; connection?.close(); connection = null; pendingDrafts.clear(); transfers.release(); store.reset(); saved = store.load(); store.save(saved); locked = false
         OpenedFiles.cleanup(getApplication<Application>().cacheDir, keepMillis = 0); OpenedFiles.handedOut.clear()
         dev.raticode.mobile.data.CameraCaptures.cleanup(getApplication<Application>().cacheDir, keepMillis = 0)
-        linkFiles.clear(); linkDownloads.clear(); awaitingLink = null; awaitingExplorer = null; explorerWaiting = null; mediaRequested.clear(); mediaDownloads.clear(); attachmentAuto.clear(); attachmentWaiting.clear()
+        linkFiles.clear(); linkAuto.clear(); linkDownloads.clear(); awaitingLink = null; awaitingExplorer = null; explorerWaiting = null; mediaRequested.clear(); mediaDownloads.clear(); attachmentAuto.clear(); attachmentWaiting.clear()
         main.post { attachmentFetches = emptyMap() }
         alertReplies.clear(); RemNotifications.clear(getApplication())
         // Run a workflow's remembered inputs and direct-share shortcuts name the old desktop's workflows.
         dev.raticode.mobile.share.WorkflowShareStore.clear(getApplication()); main.post { dev.raticode.mobile.share.WorkflowShareInbox.clear() }
         progressRuns = emptyList(); progressFresh = 0; TaskNotification.clear(getApplication())
-        publish(); main.post { connected = false; cantConnect = false; linkFetch = null; mediaPreviews = emptyMap() }; publishStatus("Local pairing deleted. Also revoke this phone on desktop.")
+        publish(); main.post { connected = false; cantConnect = false; linkFetch = null; linkCopies = emptyMap(); linkRefusals = emptySet(); mediaPreviews = emptyMap() }; publishStatus("Local pairing deleted. Also revoke this phone on desktop.")
     } }
     private fun connectNow(invite: DeviceInvitation?) {
         check(!stopped && !locked)
@@ -675,7 +692,7 @@ class LiveClient(app: Application,
         }
         // This desktop may be older than the last one; ask what it supports before polling workflows again.
         features = DesktopFeatures.NONE
-        explorerKnown = false; organizationsV2Known = false; logRequest = null; kanbanKnown = false; nextSelfWork = 0
+        explorerKnown = false; logRequest = null; kanbanKnown = false; nextSelfWork = 0
         // A new connection may reach an updated desktop: ask for approvals with options again.
         approvalChoices = true
         JSONObject(saved.toString()).let { next ->
@@ -683,8 +700,8 @@ class LiveClient(app: Application,
             val explorerDropped = FileExplorer.dropQueued(next)
             if (explorerDropped) explorerFetch?.takeIf { it.fileId == null && it.error == null && it.key == awaitingExplorer }?.let { explorerWaiting = it }
             if (explorerDropped or Workflows.dropQueuedReads(next) or dropQueuedNoticeReads(next) or SourceControl.dropQueuedReads(next) or RemAttachments.dropQueued(next)
-                or DesktopBrowser.dropQueuedReads(next)
-                or dropQueuedReads(next, setOf(DeveloperLog.OP, OrganizationModel.NOTE) + Kanban.READS)) {
+                or DesktopBrowser.dropQueuedReads(next) or Outbox.dropRemoved(next)
+                or dropQueuedReads(next, setOf(DeveloperLog.OP) + Kanban.READS)) {
                 store.save(next); saved = next
             }
         }
@@ -738,7 +755,7 @@ class LiveClient(app: Application,
         activeCandidate = null
         connection = candidate; reconnect = true; failures = 0; mediaChecked = false
         main.post { connected = true; cantConnect = false; route = candidate.route; workflows = null; workflowRuns = null; workflowTriggers = null; workflowTriggerApproval = null; workflowFailures = null; workflowTests = null; runFailure = null; sourceControl = null; sourceControlHistory = null; fileExplorer = null
-            developerLogSupported = null; organizationsV2 = null; organizationSchedule = null; organizationBacklogPull = null; organizationRequests = null; organizationAutoMode = null; organizationRequestResults = null; desktopBrowser = null; desktopPosts = null; kanban = null; kanbanParticipants = null; kanbanComments = null }
+            developerLogSupported = null; desktopBrowser = null; desktopPosts = null; kanban = null; kanbanParticipants = null; kanbanComments = null }
         notePhone("info", "Connected to desktop over ${candidate.route}")
         publish()
         val pending = saved.optJSONArray("outbox") ?: JSONArray()
@@ -932,12 +949,12 @@ class LiveClient(app: Application,
     private fun releaseHeld(advanced: Advanced) {
         val held = advanced.state.optJSONObject(HeldSends.KEY) ?: return
         val ids = HeldSends.ids(held)
-        val sent = RemUnsent(held.getString("text"), ids, replyTo = held.optJSONObject("reply")?.let(::referenceOf))
+        val sent = RemUnsent(held.getString("text"), ids, replyTo = held.optJSONObject("reply")?.let(::referenceOf), edit = RemRich.Edit.of(held.optJSONObject("edit")))
         when (val decision = HeldSends.decide(advanced.state, System.currentTimeMillis()/1000)) {
             HeldSends.Check.Send -> {
                 // With phone access off on the desktop it waits until it is back on.
                 if (!desktopAllowed || connection == null) return
-                val params = JSONObject(held.getJSONObject("params").toString()).put("attachment_ids", JSONArray(ids))
+                val params = RemRich.withFiles(JSONObject(held.getJSONObject("params").toString()), ids)
                 val request = java.util.UUID.randomUUID().toString()
                 val (queued, event) = try {
                     LiveJournal.prepare(advanced.state, "desktop.action", null, JSONObject().put("op", "rem.message").put("params", params), request)
@@ -966,7 +983,8 @@ class LiveClient(app: Application,
         val held = saved.optJSONObject(HeldSends.KEY) ?: return@enqueue
         val next = JSONObject(saved.toString()).apply { remove(HeldSends.KEY) }
         store.save(next); saved = next; publish()
-        val shown = RemHeld(held.getString("text"), HeldSends.ids(held), held.optJSONObject("reply")?.let(::referenceOf))
+        val shown = RemHeld(held.getString("text"), HeldSends.ids(held), held.optJSONObject("reply")?.let(::referenceOf),
+            RemRich.Edit.of(held.optJSONObject("edit")))
         main.post { onReturned(shown) }
     } }
     private fun referenceJson(reference: RemReference) = JSONObject().put("id", reference.id).put("role", reference.role).put("body", reference.body)
@@ -1050,6 +1068,30 @@ class LiveClient(app: Application,
         // The desktop's answer brings unread back sooner than the next scheduled sync.
         if (action == "unread") nextSync = 0
     }
+    /**
+     * Edit and resend your latest message: the desktop removes it and every later message, then runs [text] with
+     * the files in [attachmentIds] in a new provider session. Sent only to a desktop that takes it.
+     */
+    fun editMessage(thread: String, messageId: String, text: String, attachmentIds: List<String>) {
+        if (text.length > 4000 || attachmentIds.size > 8 || (text.isBlank() && attachmentIds.isEmpty())) return
+        enqueue {
+            if (!features.threadEditFork) return@enqueue
+            val list = saved.optJSONArray("threads") ?: JSONArray()
+            val source = (0 until list.length()).map { list.getJSONObject(it) }.firstOrNull { it.optString("thread_id") == thread } ?: return@enqueue
+            try {
+                queue("thread.edit", thread, JSONObject().put("expected_revision", source.optLong("revision", 1)).put("message_id", messageId)
+                    .put("text", text).put("attachment_ids", JSONArray(attachmentIds.distinct())))
+            } catch (failure: LiveStorageLimit) { main.post { requestError = failure.message } }
+        }
+    }
+    /** A new thread with the history through [messageId]; one from your message ([yours]) sends it to Rem again. */
+    fun forkThread(thread: String, messageId: String, yours: Boolean) { enqueue {
+        if (!features.threadEditFork) return@enqueue
+        val request = java.util.UUID.randomUUID().toString()
+        forkNotes[request] = if (yours) "Thread forked. Sending your message to Rem." else "Thread forked. Continue from here."
+        try { queue("thread.fork", thread, JSONObject().put("message_id", messageId), requestId = request) }
+        catch (failure: LiveStorageLimit) { forkNotes.remove(request); main.post { requestError = failure.message } }
+    } }
     fun openThread(thread: String?) { enqueue { activeThread = thread; if (thread != null && connection != null) requestHistory(thread, null) } }
     private fun requestHistory(thread: String, before: Long?) {
         val outbox = saved.optJSONArray("outbox") ?: JSONArray()
@@ -1097,7 +1139,7 @@ class LiveClient(app: Application,
         if (screen != null && desktopAllowed && now >= nextDesktop && !pendingDesktop(screen.first, screen.second)
             && (features.workflows || !Workflows.isWorkflowOp(screen.first)) && (features.workflowRuns || screen.first != Workflows.RUNS) && (features.workflowTriggerApproval || screen.first != Workflows.CHANGES) && (features.workflowTests || screen.first !in Workflows.TEST_READS) && (features.sourceControl || !SourceControl.isOp(screen.first))
             && (features.sourceControlHistory || screen.first !in SourceControl.LATER) && (features.fileExplorer || !FileExplorer.isOp(screen.first))
-            && (features.developerLog || screen.first != DeveloperLog.OP) && (features.organizationsV2 || screen.first != OrganizationModel.NOTE)
+            && (features.developerLog || screen.first != DeveloperLog.OP)
             && (features.browser || screen.first != DesktopBrowser.TABS) && (features.kanban || !Kanban.isOp(screen.first))
             && (features.posts || screen.first !in Posts.READS) && !Computers.blocked(screen.first, features.computers) && !Computers.placementBlocked(screen.first, features.computerPlacement)
             && (features.kanbanComments || screen.first != Kanban.TIMELINE)) {
@@ -1140,11 +1182,6 @@ class LiveClient(app: Application,
         }
         pumpImages()
         pumpPreviews()
-        val swarm = swarmScreen
-        if (swarm != null && now >= nextSwarms && !pendingRead("swarm.request")) {
-            nextSwarms = now + 5000
-            queue("swarm.request", null, JSONObject().put("swarm_id", swarm.ifBlank { null } ?: JSONObject.NULL))
-        }
     }
     private fun pendingRead(type: String): Boolean {
         val outbox = saved.optJSONArray("outbox") ?: return false
@@ -1206,6 +1243,11 @@ class LiveClient(app: Application,
         val params = ThreadAccounts.params(thread)
         if (!pendingDesktop(ThreadAccounts.OP, params)) queueDesktop("desktop.read", ThreadAccounts.OP, params)
     } }
+    /** Reads Settings › Rems once, such as for the self-work page's Rem picker. Older desktops aren't asked. */
+    fun readRems() { enqueue {
+        if (!desktopRems || !desktopAllowed || connection == null) return@enqueue
+        if (!pendingDesktop(Rems.READ, JSONObject())) queueDesktop("desktop.read", Rems.READ, JSONObject())
+    } }
     fun dismissWorkflowNotice() { workflowNotice = null }
     /**
      * Ask Rem about this failure on a run: reads what the desktop attaches for it once. The Workflows page puts the answer in
@@ -1249,18 +1291,95 @@ class LiveClient(app: Application,
             // An older desktop would refuse the unknown action; say what's needed instead.
             if (Kanban.isComment(op, copy) && !features.kanbanComments) { requestError = Kanban.UPDATE_COMMENTS; return }
         }
-        if (needsOrganizationsV2(op, copy)) {
-            // Tapped before this session's overview answered: it goes once the desktop says it takes it.
-            if (!organizationsV2Known) { main.post { desktopBusy = desktopBusy + DesktopViews.key(op, copy) }; organizationsV2Waiting.add(op to copy); return }
-            if (!features.organizationsV2) { requestError = OrganizationModel.UPDATE_DESKTOP; return }
-            if (op == WorkSchedule.OP && !features.organizationSchedule) { requestError = WorkSchedule.UPDATE_DESKTOP; return }
-            if (op == BacklogPulls.OP && !features.organizationBacklogPull) { requestError = BacklogPulls.UPDATE_DESKTOP; return }
-            if (op == OrgRequests.OP && !features.organizationRequests) { requestError = OrgRequests.UPDATE_DESKTOP; return }
-            if (op == AutoMode.OP && !features.organizationAutoMode) { requestError = AutoMode.UPDATE_DESKTOP; return }
-        }
         main.post { desktopBusy = desktopBusy + DesktopViews.key(op, copy) }
         if (!enqueue { queueDesktop("desktop.action", op, copy) }) main.post { desktopBusy = desktopBusy - DesktopViews.key(op, copy) }
     }
+    /**
+     * A ticket change from the board or a ticket's page. One [Kanban.showsAtOnce] shows on the tap and saves in the background:
+     * changes go one at a time, each built in its turn with the ticket's newest revision and asking for that ticket alone.
+     * A refused one goes back, with the ones queued after it on the same ticket, and [kanbanRefused] says why. Once the last
+     * is answered the board is read again for whatever else a change touched. Anything else goes as [desktopAction]. Main thread.
+     */
+    fun kanbanChange(params: JSONObject) {
+        if (!Kanban.showsAtOnce(params) || !kanbanKnown || !features.kanban || !desktopAllowed || !connected) { desktopAction(Kanban.TICKET, params); return }
+        val board = desktopViews[Kanban.BOARD] as? KanbanBoard
+        val ticket = board?.tickets?.firstOrNull { it.id == params.optString("ticket_id") }?.let { Kanban.shown(it, kanbanChanges, board) }
+        val now = kanbanQueue.add(params, ticket, board)
+        kanbanChanges = kanbanQueue.pending
+        if (now) sendKanbanChange()
+    }
+    fun dismissKanbanRefusal() { kanbanRefused = null }
+    private fun sendKanbanChange() {
+        val (head, params) = kanbanQueue.next(desktopViews[Kanban.BOARD] as? KanbanBoard) ?: run { refreshDesktop(); return }
+        kanbanSendingRequest = null
+        val queued = enqueue {
+            val request = try { queueDesktop("desktop.action", Kanban.TICKET, params) }
+            catch (failure: Exception) { main.post { if (kanbanQueue.sending == head) kanbanChangeDone(null, "The phone couldn't send it.") }; throw failure }
+            main.post { if (kanbanQueue.sending == head) kanbanSendingRequest = request }
+        }
+        if (!queued) kanbanChangeDone(null, "The phone is busy. Try again.")
+    }
+    /** The desktop answered the change on its way with [body], or refused it with [detail] when [body] is null. Main thread. */
+    private fun kanbanChangeAnswered(request: String, body: JSONObject?, detail: String) {
+        if (kanbanQueue.sending == null || kanbanSendingRequest != request) return
+        kanbanChangeDone(body, detail)
+    }
+    private fun kanbanChangeDone(body: JSONObject?, detail: String) {
+        kanbanSendingRequest = null
+        if (body == null) kanbanRefused = kanbanQueue.refused(detail)
+        else kanbanQueue.saved(desktopViews[Kanban.BOARD] as? KanbanBoard, body)?.let { desktopViews = desktopViews + (Kanban.BOARD to it); desktopErrors = desktopErrors - Kanban.BOARD }
+        kanbanChanges = kanbanQueue.pending
+        sendKanbanChange()
+    }
+    /**
+     * Take back under your [message] Rem hasn't read ([RemRich.takeBackRequest]): Rem never reads it. Only once the desktop
+     * agrees does it come back as [remTakenBack] for the message box; a refusal (Rem read it meanwhile) shows its reason.
+     */
+    fun takeBackRemMessage(message: RemMessage) {
+        val (op, params) = RemRich.takeBackRequest(message, desktopViews["rem.home"] as? RemHome) ?: return
+        if (!desktopAllowed) { requestError = DESKTOP_OFF; return }
+        val key = DesktopViews.key(op, params)
+        main.post { desktopBusy = desktopBusy + key }
+        if (!enqueue { remTakeBacks[queueDesktop("desktop.action", op, params)] = message }) main.post { desktopBusy = desktopBusy - key }
+    }
+    /**
+     * Read now beside "Waiting for more messages", in the chat or the voice panel: Rem reads every unread message at once.
+     * The chat shows Rem reading the moment it's tapped and the request goes in the background; the desktop's answer
+     * replaces that view, and a refusal puts the wait back with its reason. Main thread.
+     */
+    fun readRemNow() {
+        val home = desktopViews["rem.home"] as? RemHome
+        val (op, params) = RemRich.readNowRequest(home) ?: return
+        if (!desktopAllowed) { requestError = DESKTOP_OFF; return }
+        if (remReadingNow || home == null) return
+        remHomeSent = home
+        remReadingNow = true
+        desktopViews = desktopViews + ("rem.home" to RemRich.readingNow(home))
+        desktopBusy = desktopBusy + "rem.home"
+        val queued = enqueue {
+            try { readNowRequest = queueDesktop("desktop.action", op, params) }
+            catch (failure: Exception) { main.post { undoReadNow(null) }; throw failure }
+        }
+        if (!queued) undoReadNow(null)
+    }
+    /**
+     * Read now's [request] was refused or read nothing: the chat shows the wait again, as the desktop last sent it. With
+     * no request, the one that couldn't be queued. Main thread.
+     */
+    private fun undoReadNow(request: String?) {
+        if (!remReadingNow || (request != null && request != readNowRequest)) return
+        readNowRequest = null; remReadingNow = false
+        desktopBusy = desktopBusy - "rem.home"
+        remHomeSent?.let { desktopViews = desktopViews + ("rem.home" to it) }
+    }
+    /** The chat [view] the desktop sent, as the phone shows it: Rem reading while Read now is on its way. Main thread. */
+    private fun shownRemHome(request: String, view: RemHome): RemHome {
+        remHomeSent = view
+        if (request == readNowRequest) { readNowRequest = null; remReadingNow = false }
+        return if (remReadingNow) RemRich.readingNow(view) else view
+    }
+    /** The chat has put [remTakenBack] back in the message box. */
+    fun restoredTakenBack() { remTakenBack = null }
     /**
      * Send a Rem chat message with files already uploaded on the Rem chat file channel.
      * [onRequest] receives the request ID, which is also the message's ID in Rem's chat.
@@ -1270,12 +1389,18 @@ class LiveClient(app: Application,
      * that advertises `screen_context`, and leaves the encrypted outbox once the desktop answers. [replyTo] is the
      * earlier message this one replies to; its ID waits in the encrypted outbox with the message. With [hold], files
      * still uploading don't stop it: the message waits on this phone as [remHeld] and goes once they have all arrived.
+     * [edit] is your earlier message put back with Edit after Cancel: the desktop replaces it and sends its kept files.
      */
     fun sendRemMessage(text: String, fileIds: List<String>, screen: dev.raticode.mobile.voice.ScreenContext? = null,
-                       replyTo: RemReference? = null, hold: Boolean = false, onCommitted: () -> Unit = {}, onRequest: (String) -> Unit = {}) {
-        if ((text.isBlank() && fileIds.isEmpty()) || fileIds.size > 8 || text.length > 4000) return
+                       replyTo: RemReference? = null, hold: Boolean = false, edit: RemRich.Edit? = null,
+                       onCommitted: () -> Unit = {}, onRequest: (String) -> Unit = {}) {
+        val home = desktopViews["rem.home"] as? RemHome
+        // Kept files go only to a desktop that takes them, like the edit itself.
+        val kept = edit?.files.orEmpty().takeIf { RemRich.editTaken(edit, home) }.orEmpty()
+        if ((text.isBlank() && fileIds.isEmpty() && kept.isEmpty()) || fileIds.size + kept.size > 8 || text.length > 4000) return
         if (!desktopAllowed) { requestError = DESKTOP_OFF; return }
-        val params = RemRich.messageParams(text, desktopViews["rem.home"] as? RemHome, screen?.let { it.app to it.text }, replyTo?.id)
+        val params = RemRich.messageParams(text, home, screen?.let { it.app to it.text }, replyTo?.id, edit)
+        val sentEdit = edit?.takeIf { params.has("replaces") || params.has("attachments_from") }
         val thread = remFiles
         main.post { desktopBusy = desktopBusy + "rem.home" }
         if (!enqueue {
@@ -1283,7 +1408,7 @@ class LiveClient(app: Application,
                 if (hold && fileIds.isNotEmpty() && HeldSends.decide(saved.optJSONObject("files"), fileIds.distinct(), thread,
                         System.currentTimeMillis()/1000) == HeldSends.Check.Wait) {
                     val next = JSONObject(saved.toString())
-                    HeldSends.hold(next, text.trim(), params, fileIds.distinct(), thread!!, replyTo?.let(::referenceJson))
+                    HeldSends.hold(next, text.trim(), params, fileIds.distinct(), thread!!, replyTo?.let(::referenceJson), sentEdit?.json())
                     store.save(next); saved = next
                     // The message box clears as the waiting message appears.
                     main.post { desktopBusy = desktopBusy - "rem.home"; remUnsent = null; onCommitted() }
@@ -1295,10 +1420,10 @@ class LiveClient(app: Application,
                     for (id in fileIds.distinct()) files.getJSONObject(id).let {
                         check(it.getString("thread") == remFiles && it.getString("direction") == "upload" && it.getString("state") == "available")
                     }
-                    params.put("attachment_ids", JSONArray(fileIds.distinct()))
+                    RemRich.withFiles(params, fileIds.distinct())
                 }
                 val request = queueDesktop("desktop.action", "rem.message", params)
-                remSends[request] = RemUnsent(text.trim(), fileIds.distinct(), replyTo = replyTo?.takeIf { params.has("refers_to") })
+                remSends[request] = RemUnsent(text.trim(), fileIds.distinct(), replyTo = replyTo?.takeIf { params.has("refers_to") }, edit = sentEdit)
                 main.post { remUnsent = null; onCommitted(); onRequest(request) }
             } catch (failure: Exception) {
                 main.post { desktopBusy = desktopBusy - "rem.home" }
@@ -1326,9 +1451,35 @@ class LiveClient(app: Application,
         if (known != null) { if (files.firstOrNull { it.id == known }?.state == "offered") requestFile(known); return }
         val params = JSONObject().put("source", source.kind).put("message_id", source.messageId).put("href", link.destination)
         source.threadId?.let { params.put("thread_id", it) }
+        source.ticket.forEach { (key, value) -> params.put(key, value) }
         if (!enqueue { queueDesktop("desktop.action", "files.link", params) }) linkFetch = LinkFetch(key, link.name, error = "The phone is busy. Try again.")
     }
     fun dismissLinkFetch() { awaitingLink = null; linkFetch = null }
+    /**
+     * Fetches a picture a message links to without a tap, once per session, so it shows as a thumbnail and opens with
+     * the message's other pictures. The desktop applies the same checks as for a tapped link. Skipped while this phone
+     * can't ask (no connection, Use Raticode from this phone off, or a desktop without file links); a later call retries.
+     */
+    fun autoFetchLink(link: ChatLink.File, source: LinkSource, size: Long) {
+        val key = ChatLinks.KEY + link.destination
+        if (size > FileTransfers.MAX_FILE || !linkAuto.add(key)) return
+        if (!enqueue {
+            if (connection == null || !desktopAllowed || !features.fileLinks) { linkAuto.remove(key); return@enqueue }
+            linkFiles[key]?.let { id ->
+                val file = saved.optJSONObject("files")?.optJSONObject(id)
+                if (file != null && file.getString("state") in setOf("offered", "receiving", "available")) {
+                    main.post { linkCopies = linkCopies + (key to id) }
+                    if (file.getString("state") == "offered") queue("file.request", file.getString("thread"), JSONObject().put("file_id", id))
+                    return@enqueue
+                }
+            }
+            if (desktopRequests.values.any { it.first == key }) return@enqueue
+            val params = JSONObject().put("source", source.kind).put("message_id", source.messageId).put("href", link.destination)
+            source.threadId?.let { params.put("thread_id", it) }
+            source.ticket.forEach { (name, value) -> params.put(name, value) }
+            queueDesktop("desktop.action", "files.link", params)
+        }) linkAuto.remove(key)
+    }
     /**
      * Downloads a file the user opened in the file explorer, or reuses a copy of it as it is now, which also opens
      * offline. The desktop checks the project, the path and the file before it offers it; older explorer copies,
@@ -1429,8 +1580,10 @@ class LiveClient(app: Application,
     private fun receiveLinkFile(key: String, body: JSONObject?, detail: String?) {
         val id = body?.optString("file_id")?.takeIf { runCatching { java.util.UUID.fromString(it).toString() == it }.getOrDefault(false) }
         val name = body?.optString("name").orEmpty().take(160)
-        if (id != null) { linkFiles[key] = id; if (awaitingLink == key) linkDownloads.add(id) }
+        if (id != null) { linkFiles[key] = id; if (awaitingLink == key || key in linkAuto) linkDownloads.add(id) }
+        val auto = key in linkAuto
         main.post {
+            if (id != null) linkCopies = linkCopies + (key to id) else if (auto) linkRefusals = linkRefusals + key
             linkFetch?.takeIf { it.key == key }?.let { shown ->
                 linkFetch = if (id != null) shown.copy(fileId = id, name = name.ifBlank { shown.name }, error = null)
                     else shown.copy(error = detail?.ifBlank { null } ?: "Your desktop couldn't send this file.")
@@ -1494,9 +1647,12 @@ class LiveClient(app: Application,
         }
     }
     /** The start of a stored text file, or null when it can't be read or isn't text. */
-    fun readText(id: String, onReady: (TextPreview?) -> Unit) = readMedia(id) { bytes ->
+    fun readText(id: String, onReady: (TextPreview?) -> Unit) = readTextUpTo(id, FileKinds.TEXT_PREVIEW_BYTES, onReady)
+    /** The start of a stored HTML file, for its page preview, or null when it can't be read or isn't text. */
+    fun readPage(id: String, onReady: (TextPreview?) -> Unit) = readTextUpTo(id, FileKinds.HTML_PREVIEW_BYTES, onReady)
+    private fun readTextUpTo(id: String, limit: Int, onReady: (TextPreview?) -> Unit) = readMedia(id) { bytes ->
         mediaWorker.execute {
-            val text = try { bytes?.let { FileKinds.previewText(it) } } finally { bytes?.fill(0) }
+            val text = try { bytes?.let { FileKinds.previewText(it, limit) } } finally { bytes?.fill(0) }
             main.post { onReady(text) }
         }
     }
@@ -1630,7 +1786,6 @@ class LiveClient(app: Application,
         reconnect = false; connection?.close(); connection = null; main.post { connected = false }
         publishStatus("Disconnected. Pairing is retained.")
     }
-    fun dismissDesktopError(key: String) { desktopErrors = desktopErrors - key }
     /**
      * Tidies dictated words on the desktop with the model chosen in its Settings. Never fails: when tidying is off,
      * the desktop isn't connected, is slow or refuses, the words come back as heard with the reason. The words go
@@ -1688,12 +1843,22 @@ class LiveClient(app: Application,
         }
         return request
     }
+    /** You changed the text in Rem's message box from [before] to [after]: maybe tell the desktop you are typing. */
+    fun remTyped(before: String, after: String) { if (remTypingTaken() && typing.edited(before, after)) sendRemTyping(dictating = false) }
+    /** Voice mode looked at its microphone: while [listening], tell the desktop you are dictating, about every 2 s. */
+    fun remDictating(listening: Boolean) { if (remTypingTaken() && typing.heard(listening)) sendRemTyping(dictating = true) }
+    /** Only a desktop whose Rem chat says it takes the signal gets it; an older one would refuse the unknown op. */
+    private fun remTypingTaken() = connected && desktopAllowed && (desktopViews["rem.home"] as? RemHome)?.typing == true
+    /**
+     * Fire-and-forget: nothing shows if it can't go, and its answer is dropped. It never waits in a busy queue or for a
+     * connection, since a late signal would only make Rem wait longer.
+     */
+    private fun sendRemTyping(dictating: Boolean) {
+        if (stopped) return
+        commands.offer { runCatching { if (connection != null && desktopAllowed && !locked) queueDesktop("desktop.action", RemTyping.OP, RemTyping.params(dictating)) } }
+    }
     /** Forgets a refused Rem message once it was sent again or moved back into the message box. */
     fun dismissRemUnsent() { remUnsent = null }
-    /** Ops and fields an older desktop would refuse by closing the session, so they wait for its overview. */
-    private fun needsOrganizationsV2(op: String, params: JSONObject) = op == OrganizationModel.KNOWLEDGE || op == OrganizationModel.WORKER || op == WorkSchedule.OP ||
-        op == BacklogPulls.OP || op == OrgRequests.OP || op == AutoMode.OP ||
-        (op == "organizations.task" && (params.optString("action") == "move" || params.has("status") || params.has("epic_id") || params.has("project_id")))
     /** Drops queued polling reads of [ops]; an older desktop would close the session on an op it doesn't know. */
     private fun dropQueuedReads(state: JSONObject, ops: Set<String>): Boolean {
         return Outbox.drop(state) { it.optString("type") == "desktop.read" && it.optJSONObject("payload")?.optString("op").orEmpty() in ops }
@@ -1776,6 +1941,8 @@ class LiveClient(app: Application,
                 remUnsent = sent.copy(detail = reason); remRefusal = request to reason
             }
         }
+        // Taken back: its words, files and quote go back in the message box. A refusal shows below, like any action's.
+        remTakeBacks.remove(request)?.let { taken -> if (payload.getBoolean("ok")) main.post { remTakenBack = taken } }
         if (alertReplies.remove(request) && !payload.getBoolean("ok")) {
             val detail = payload.optString("detail").ifBlank { "Your desktop didn't take this reply." }
             RemNotifications.note(getApplication(), "Not sent: $detail Open Rem's chat to try again.")
@@ -1786,6 +1953,8 @@ class LiveClient(app: Application,
             desktopRequests.remove(request); receiveNotices(state, body); return
         }
         if (key == VoiceTidy.KEY) { receiveTidy(request, payload); return }
+        // Nothing waits on the typing signal's answer, and a refusal shows nothing.
+        if (key == RemTyping.OP) { desktopRequests.remove(request); desktopParts.drop(request); return }
         if (key == DeveloperLog.OP && payload.getBoolean("ok")) {
             val body = desktopParts.add(request, payload) ?: return
             desktopRequests.remove(request); receiveLog(request, body); return
@@ -1825,6 +1994,19 @@ class LiveClient(app: Application,
             main.post { runFailure?.takeIf { it.key == key }?.let { runFailure = it.copy(failure = failure) } }
             return
         }
+        if (key == Kanban.CHANGE) {
+            if (!payload.getBoolean("ok")) {
+                desktopRequests.remove(request); desktopParts.drop(request)
+                val detail = payload.optString("detail")
+                notePhone("warn", "Desktop answered a board change with ${payload.optString("code").ifBlank { "an error" }}: $detail")
+                main.post { kanbanChangeAnswered(request, null, detail) }
+                return
+            }
+            val body = desktopParts.add(request, payload) ?: return
+            desktopRequests.remove(request)
+            main.post { kanbanChangeAnswered(request, body, "") }
+            return
+        }
         if (key == RemSearch.SEARCH || key == RemSearch.HISTORY) {
             if (!payload.getBoolean("ok")) { desktopRequests.remove(request); desktopParts.drop(request); receiveRemSearch(key, request, null, payload.optString("code"), payload.optString("detail")); return }
             val body = desktopParts.add(request, payload) ?: return
@@ -1834,7 +2016,7 @@ class LiveClient(app: Application,
             desktopRequests.remove(request); desktopParts.drop(request)
             val detail = payload.optString("detail").ifBlank { "The desktop could not complete this request." }
             notePhone(if (action) "warn" else "info", "Desktop answered ${payload.optString("op")} with ${payload.optString("code").ifBlank { "an error" }}: $detail")
-            main.post { desktopErrors = desktopErrors + (key to detail); if (action) { desktopBusy = desktopBusy - key; requestError = detail } }
+            main.post { desktopErrors = desktopErrors + (key to detail); if (action) { desktopBusy = desktopBusy - key; requestError = detail }; undoReadNow(request) }
             // A decision that changed on the desktop since the phone showed it: read the open screen again, list or chat.
             if (action && key == RemDecisions.READ && payload.optString("code") == "conflict") nextDesktop = 0
             return
@@ -1843,7 +2025,8 @@ class LiveClient(app: Application,
         desktopRequests.remove(request)
         if (body.optBoolean("unchanged")) {
             if (key == "rem.home") progressConfirmed()
-            main.post { desktopErrors = desktopErrors - key }
+            // Read now answered with nothing changed: nothing was read, so the wait shows again.
+            main.post { desktopErrors = desktopErrors - key; undoReadNow(request) }
             return
         }
         if (key.startsWith(ChatImages.KEY)) { receiveImage(key.removePrefix(ChatImages.KEY), body); return }
@@ -1885,11 +2068,6 @@ class LiveClient(app: Application,
             main.post { desktopBusy = desktopBusy - key; desktopErrors = desktopErrors - key }
             return
         }
-        // An approve or decline answer carries each request's result; keep it after later reads replace the screen.
-        if (action && key.startsWith("organizations.read:")) OrgRequests.parseResults(body)?.let { results ->
-            val organization = key.substringAfter(':')
-            main.post { organizationRequestResults = organization to results }
-        }
         val view = DesktopViews.parse(key, body)
         when (view) {
             is DesktopOverview -> {
@@ -1903,8 +2081,8 @@ class LiveClient(app: Application,
                 else if (before.remNoticesWorkflow && !reported.remNoticesWorkflow) dropQueuedNoticeFilters(state, workflowOnly = true)
                 WakeOnLan.remember(state, view.wakeMac)
                 nextNotices = 0
-                explorerKnown = true; organizationsV2Known = true
-                main.post { desktopPosts = reported.posts; desktopComputers = reported.computers; desktopComputerPlacement = reported.computerPlacement; desktopRunThere = reported.runThere }
+                explorerKnown = true
+                main.post { desktopPosts = reported.posts; desktopComputers = reported.computers; desktopComputerPlacement = reported.computerPlacement; desktopRunThere = reported.runThere; desktopRems = reported.rems }
                 kanbanKnown = true; nextSelfWork = 0
                 val board = reported.kanban
                 val boardPeople = reported.kanbanParticipants
@@ -1915,21 +2093,12 @@ class LiveClient(app: Application,
                     else main.post { desktopBusy = desktopBusy - DesktopViews.key(op, params)
                         requestError = if (!board) Kanban.UPDATE_DESKTOP else if (op == Kanban.PARTICIPANT) Kanban.UPDATE_PARTICIPANTS else Kanban.UPDATE_COMMENTS }
                 }
-                val log = reported.developerLog; val organizations = reported.organizationsV2; val browser = reported.browser
-                val schedule = reported.organizationSchedule
-                val pulls = reported.organizationBacklogPull; val requests = reported.organizationRequests; val auto = reported.organizationAutoMode
-                main.post { developerLogSupported = log; organizationsV2 = organizations; organizationSchedule = schedule; organizationBacklogPull = pulls; organizationRequests = requests; organizationAutoMode = auto; desktopBrowser = browser }
-                // Runs as later commands, after this event's save.
-                generateSequence { organizationsV2Waiting.poll() }.toList().forEach { (op, params) ->
-                    if (organizations && (op != WorkSchedule.OP || schedule) && (op != BacklogPulls.OP || pulls) && (op != OrgRequests.OP || requests) && (op != AutoMode.OP || auto)) enqueue { queueDesktop("desktop.action", op, params) }
-                    else main.post { desktopBusy = desktopBusy - DesktopViews.key(op, params)
-                        requestError = if (!organizations) OrganizationModel.UPDATE_DESKTOP else if (op == BacklogPulls.OP) BacklogPulls.UPDATE_DESKTOP
-                            else if (op == OrgRequests.OP) OrgRequests.UPDATE_DESKTOP else if (op == AutoMode.OP) AutoMode.UPDATE_DESKTOP else WorkSchedule.UPDATE_DESKTOP }
-                }
-                val supported = view.workflows; val reading = view.threadRead; val purging = view.threadPurge; val alerts = view.remNotices; val alertFilter = view.remNoticesFilter; val alertWorkflow = view.remNoticesFilter && view.remNoticesWorkflow; val git = view.sourceControl; val gitHistory = view.sourceControlHistory
+                val log = reported.developerLog; val browser = reported.browser
+                main.post { developerLogSupported = log; desktopBrowser = browser }
+                val supported = view.workflows; val reading = view.threadRead; val purging = view.threadPurge; val editing = view.threadEditFork; val alerts = view.remNotices; val alertFilter = view.remNoticesFilter; val alertWorkflow = view.remNoticesFilter && view.remNoticesWorkflow; val git = view.sourceControl; val gitHistory = view.sourceControlHistory
                 val files = view.fileExplorer
                 val allRuns = view.workflowRuns; val triggerSwitches = view.workflowTriggers; val triggerApproval = view.workflowTriggerApproval; val failures = view.workflowFailures; val tests = view.workflowTests
-                main.post { workflows = supported; workflowRuns = allRuns; workflowTriggers = triggerSwitches; workflowTriggerApproval = triggerApproval; workflowFailures = failures; workflowTests = tests; threadReadSync = reading; threadPurgeSync = purging; remAlerts = alerts; remAlertFilter = alertFilter; remAlertWorkflow = alertWorkflow; sourceControl = git; sourceControlHistory = gitHistory; fileExplorer = files }
+                main.post { workflows = supported; workflowRuns = allRuns; workflowTriggers = triggerSwitches; workflowTriggerApproval = triggerApproval; workflowFailures = failures; workflowTests = tests; threadReadSync = reading; threadPurgeSync = purging; threadEditFork = editing; remAlerts = alerts; remAlertFilter = alertFilter; remAlertWorkflow = alertWorkflow; sourceControl = git; sourceControlHistory = gitHistory; fileExplorer = files }
                 explorerWaiting?.let { waiting ->
                     explorerWaiting = null
                     // Runs as a later command, after this event's save.
@@ -1958,11 +2127,11 @@ class LiveClient(app: Application,
             val tidy = features.voiceTidy; val attachments = features.attachmentFiles; val pausing = features.runPause
             main.post { mediaProxy = allowed; fileLinks = links; richResults = rich; reviewRetry = retry; voiceTidy = tidy; attachmentFiles = attachments; runPause = pausing }
         }
-        if (key == "swarms.start") nextSwarms = 0
         // An action can change the open screen too, such as a task's runs.
         if (action) nextDesktop = 0
         if (key == desktopScreen?.let { DesktopViews.key(it.first, it.second) }) desktopFast = when (view) {
-            is RemHome -> view.turnState == "replying" || view.tasks.any { it.activeRun != null }
+            // Waiting for you too: the next read shows Rem starting on your messages.
+            is RemHome -> view.busy || view.tasks.any { it.activeRun != null }
             is RemThread -> view.running
             is Workflow -> view.activeRun != null
             is WorkflowList -> view.items.any { it.active }
@@ -1972,9 +2141,10 @@ class LiveClient(app: Application,
             if (view is RemHome) {
                 // Messages that slid out of the newest window join the earlier pages, so none go missing between them.
                 remEarlier = RemSearch.keepEarlier(remEarlier, desktopViews["rem.home"] as? RemHome, view)
-                if (remEarlier.isEmpty()) { remEarlierCount = null; remEarlierTickets = emptyMap() }
+                if (remEarlier.isEmpty()) { remEarlierCount = null; remEarlierTickets = emptyMap(); remEarlierExtras = emptyList() }
             }
-            desktopViews = desktopViews + (key to view); desktopErrors = desktopErrors - key
+            val shown = if (key == "rem.home" && view is RemHome) shownRemHome(request, view) else view
+            desktopViews = desktopViews + (key to shown); desktopErrors = desktopErrors - key
             if (action) desktopBusy = desktopBusy - key
         }
     }
@@ -2059,13 +2229,15 @@ class LiveClient(app: Application,
                 historyTarget = null
                 remHistoryError = detail.ifBlank { "Your desktop couldn't send earlier messages." }
                 // The chat was cleared on the desktop meanwhile; start again from the newest messages.
-                if (code == "not_found") { remEarlier = emptyList(); remEarlierCount = null; remEarlierTickets = emptyMap() }
+                if (code == "not_found") { remEarlier = emptyList(); remEarlierCount = null; remEarlierTickets = emptyMap(); remEarlierExtras = emptyList() }
                 return@post
             }
             val held = remEarlier.mapTo(HashSet()) { it.id }
             remEarlier = page.messages.filter { it.id !in held } + remEarlier
             remEarlierCount = page.earlier
             remEarlierTickets = remEarlierTickets + page.tickets
+            // A newer copy of a group's message replaces the one held.
+            remEarlierExtras = RemSearch.joined(remEarlierExtras, page.extras)
             remHistoryError = ""
             if (target == null) return@post
             when {
@@ -2091,17 +2263,6 @@ class LiveClient(app: Application,
         if (instruction.isNotBlank()) payload.put("instruction", instruction.trim().take(2000))
         queue("approval.resolve", null, payload)
     } }
-    fun openSwarms(swarm: String? = null) { swarmScreen = swarm.orEmpty(); enqueue { nextSwarms = 0 } }
-    fun closeSwarms() { swarmScreen = null }
-    fun controlSwarm(swarm: String, action: String) { enqueue {
-        require(action in setOf("pause", "resume", "stop"))
-        queue("swarm.control", null, JSONObject().put("swarm_id", swarm).put("action", action))
-    } }
-    fun messageSwarm(swarm: String, body: String) {
-        val text = body.trim().take(4000)
-        if (text.isEmpty()) return
-        enqueue { queue("swarm.message", null, JSONObject().put("swarm_id", swarm).put("body", text)) }
-    }
     fun searchThreads(query: String, more: Boolean = false) {
         val trimmed = query.trim().take(300)
         searchQuery = trimmed
@@ -2164,9 +2325,9 @@ class LiveClient(app: Application,
                     main.post {
                         remReady = info.getBoolean("rem_ready"); remoteControl = allowed; desktopControl = full
                         if (!allowed) approvals = emptyList()
-                        if (!full) { desktopViews = emptyMap(); desktopBusy = emptySet(); desktopDigests.clear(); mediaProxy = false; fileLinks = false; attachmentFiles = false; workflows = null; workflowRuns = null; workflowTriggers = null; workflowTriggerApproval = null; workflowFailures = null; workflowTests = null; runFailure = null; sourceControl = null; sourceControlHistory = null; fileExplorer = null; workflowNotice = null
-                            richResults = false; previews = emptyMap(); previewRequested.clear(); reviewRetry = false; runPause = false; remDraft = ""; threadReadSync = false; threadPurgeSync = false; remAlerts = null; remAlertFilter = null; remAlertWorkflow = null; desktopBrowser = null; desktopPosts = null
-                            remSearch = RemSearchState(); remEarlier = emptyList(); remEarlierCount = null; remEarlierTickets = emptyMap(); remHistoryBusy = false; remHistoryError = "" }
+                        if (!full) { desktopViews = emptyMap(); desktopBusy = emptySet(); kanbanQueue.clear(); kanbanChanges = emptyList(); kanbanSendingRequest = null; remReadingNow = false; readNowRequest = null; remHomeSent = null; desktopDigests.clear(); mediaProxy = false; fileLinks = false; attachmentFiles = false; workflows = null; workflowRuns = null; workflowTriggers = null; workflowTriggerApproval = null; workflowFailures = null; workflowTests = null; runFailure = null; sourceControl = null; sourceControlHistory = null; fileExplorer = null; workflowNotice = null
+                            richResults = false; previews = emptyMap(); previewRequested.clear(); reviewRetry = false; runPause = false; remDraft = ""; threadReadSync = false; threadPurgeSync = false; threadEditFork = false; remAlerts = null; remAlertFilter = null; remAlertWorkflow = null; desktopBrowser = null; desktopPosts = null
+                            remSearch = RemSearchState(); remEarlier = emptyList(); remEarlierCount = null; remEarlierTickets = emptyMap(); remEarlierExtras = emptyList(); remHistoryBusy = false; remHistoryError = "" }
                     }
                 }
             }
@@ -2180,6 +2341,11 @@ class LiveClient(app: Application,
                 payload.keys().forEach { merged.put(it, payload.get(it)) }
                 updated.put(merged.put("thread_id", thread).put("can_create", previous?.optBoolean("can_create") ?: false))
                 next.put("threads", updated)
+                // The desktop took this phone's edit: the edited message and its replies go here too.
+                val outbox = next.optJSONArray("outbox") ?: JSONArray()
+                (0 until outbox.length()).map { JSONObject(outbox.getString(it)) }
+                    .firstOrNull { it.optString("request_id") == request && it.optString("type") == "thread.edit" }
+                    ?.let { edit -> local = LiveHistory.cutFrom(local, thread, edit.getJSONObject("payload").getString("message_id"), request) }
                 ThreadActivity.keepRead(next, thread, previous?.optString("updated_at"), merged.optString("updated_at"))
             }
             "catalog.snapshot" -> next.put("catalog", payload)
@@ -2229,26 +2395,10 @@ class LiveClient(app: Application,
             "fleet.snapshot" -> next.put("fleet", payload.toString())
             "desktop.result" -> receiveDesktop(next, request, payload)
             "approval.snapshot" -> {
-                val list = payload.getJSONArray("approvals")
-                val parsed = (0 until list.length()).map { list.getJSONObject(it) }.map { a ->
-                    val options = a.optJSONArray("options")?.let { o -> (0 until o.length()).map(o::getString) }.orEmpty()
-                    Approval(a.getString("approval_id"), a.getString("action_digest"), a.getString("source"), a.getString("title"),
-                        a.getString("summary"), a.getString("requested_at"), a.getBoolean("instruction_required"),
-                        options, a.optString("reply", "none"))
-                }
+                val parsed = parseApprovals(payload.getJSONArray("approvals"))
                 val fresh = parsed.any { seenApprovals.add(it.id) }
                 if (fresh) LiveNotifications.showApproval(getApplication())
                 main.post { approvals = parsed; approvalsLoaded = true }
-            }
-            "swarm.snapshot" -> {
-                val list = payload.getJSONArray("swarms")
-                val parsed = (0 until list.length()).map { list.getJSONObject(it) }.map { w ->
-                    Swarm(w.getString("swarm_id"), w.getString("title"), w.getString("status"), w.getString("detail"),
-                        w.optString("project_name"), w.optInt("progress"),
-                        w.optJSONArray("agents")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) }.map { SwarmAgent(it.getString("name"), it.getString("state")) } },
-                        w.optJSONArray("messages")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) }.map { SwarmMessage(it.getString("sender"), it.getString("body"), it.getString("created_at")) } })
-                }
-                main.post { swarms = parsed; swarmsLoaded = true }
             }
         }
         val pending = next.optJSONArray("outbox") ?: JSONArray()
@@ -2278,6 +2428,11 @@ class LiveClient(app: Application,
         sendViewedRead(viewed, viewedBefore)
         startLinkDownloads()
         if (type == "thread.snapshot" && (0 until pending.length()).any { JSONObject(pending.getString(it)).let { e -> e.optString("request_id") == request && e.optString("type") == "thread.create" } }) main.post { createdThread = event.getString("thread_id") }
+        // A fork opens like a new thread; an edit's thread is read again so its history pages line up.
+        if (type == "thread.snapshot") forkNotes.remove(request)?.let { note -> publishStatus(note); main.post { createdThread = event.getString("thread_id") } }
+        if (type == "error") forkNotes.remove(request)
+        if (type == "thread.snapshot" && (0 until pending.length()).any { JSONObject(pending.getString(it)).let { e -> e.optString("request_id") == request && e.optString("type") == "thread.edit" } })
+            event.getString("thread_id").let { thread -> enqueue { if (connection != null) requestHistory(thread, null) } }
         if (type == "sync.snapshot" && payload.has("next_threads_offset") && !payload.isNull("next_threads_offset")) requestSync(payload.getLong("next_threads_offset"))
         if (type == "error") {
             val original = (0 until pending.length()).map { JSONObject(pending.getString(it)) }.firstOrNull { it.optString("request_id") == request }
@@ -2328,7 +2483,7 @@ class LiveClient(app: Application,
                 trace.keys().asSequence().associateWith { trace.getString(it) },
                 (0 until attached.length()).map { attached.getJSONObject(it).let { a -> Attachment(a.getString("id"), a.getString("name"), a.getLong("size")) } },
                 p.optBoolean("running"), if (p.has("durationMs")) p.getLong("durationMs") else null, p.optString("completedAt"), p.optBoolean("truncated"),
-                if (p.has("startedAt")) p.getLong("startedAt") else null)
+                if (p.has("startedAt")) p.getLong("startedAt") else null, m.has("source_id"))
         } } }
         val fileObject = saved.optJSONObject("files") ?: JSONObject()
         val fileList = fileObject.keys().asSequence().map { id -> fileObject.getJSONObject(id).let { file ->
@@ -2388,3 +2543,13 @@ class LiveClient(app: Application,
     }
     override fun onCleared() { stopped = true; imports.cancel(); queuedImports.toList().forEach { if (queuedImports.remove(it)) it.close() }; reconnect = false; activeCandidate?.close(); connection?.close(); wifi.close(); tailscale.close(); store.close(); super.onCleared() }
 }
+
+/** The workflow approvals in an approval.snapshot. An older desktop also lists requests of kinds this phone no longer has; they are left out. */
+@androidx.annotation.RequiresApi(29)
+internal fun parseApprovals(list: JSONArray): List<LiveClient.Approval> = (0 until list.length()).map { list.getJSONObject(it) }
+    .filter { it.getString("source") == "workflow" }.map { a ->
+        val options = a.optJSONArray("options")?.let { o -> (0 until o.length()).map(o::getString) }.orEmpty()
+        LiveClient.Approval(a.getString("approval_id"), a.getString("action_digest"), a.getString("source"), a.getString("title"),
+            a.getString("summary"), a.getString("requested_at"), a.getBoolean("instruction_required"),
+            options, a.optString("reply", "none"))
+    }

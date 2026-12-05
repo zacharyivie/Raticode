@@ -10,7 +10,7 @@ A resumed provider session already holds the instructions and editor context it 
 time, so a turn that doesn't resend them records those parts as not sent.
 
 Rem's own tool-free calls (chat replies, answers to workers, conversation decisions, task
-updates, self-work planning and organization request reviews) are recorded the same way
+updates and self-work planning) are recorded the same way
 under a ``call`` kind. Their parts are the fixed rules, the rules for that call, each
 top-level record of the prompt's JSON (``payload_sizes``) and what a lookup, read or
 repair added before the next ask. They have no session, so every part is always sent.
@@ -20,7 +20,9 @@ because the reply wasn't the requested JSON, a repair of fields that didn't vali
 an ask after a read or lookup. A call whose answer still couldn't be used is marked
 failed. Re-asks and failures are counted per call kind, so a prompt that often needs a
 second ask stands out. Each call also keeps the version of its fixed rules
-(``rules_version``), so the counts split by version show what a rules change did.
+(``rules_version``), so the counts split by version show what a rules change did, and
+which fields of its answer didn't validate (``answer_faults``): locations and error
+types only, each marked when code fixed it without asking again.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -77,10 +80,13 @@ REM_CALLS: dict[str, str] = {
     "self_work_fit": "Self-work objective check",
     "self_work_stop": "Self-work stop check",
     "objective_ideas": "Ask Rem for a project's objectives",
-    "organization": "Organization request review",
+    "route": "Picking which Rem answers",
 }
 # Kinds no longer recorded, still named in the records kept from before (KEEP_DAYS).
-RETIRED_CALLS: dict[str, str] = {"self_work": "Self-work checks (before they were split)"}
+RETIRED_CALLS: dict[str, str] = {
+    "self_work": "Self-work checks (before they were split)",
+    "organization": "Organization request review",
+}
 # Every kind a kept record can name: what views read; new records take REM_CALLS only.
 CALL_LABELS: dict[str, str] = {**REM_CALLS, **RETIRED_CALLS}
 # Why one of Rem's calls was asked. A re-ask (REASKS) corrects an answer that couldn't be
@@ -115,11 +121,10 @@ REM_CALL_LABELS: dict[str, str] = {
     "workspace.knowledge": "Second Brain notes",
     "workspace.workflows": "Workflows",
     "workspace.running_threads": "Running threads",
-    "workspace.organizations": "Organizations",
     "decisions": "Decisions",
     "waiting_decisions": "Decisions waiting for the user",
     "self_work": "Self-work state",
-    "organization_requests": "Organization requests",
+    "worktree_setups": "Worktree setups waiting",
     "delegated_context": "Delegation background",
     "receipts": "Tool receipts",
     "dialogue": "Task conversation",
@@ -152,6 +157,81 @@ def rules_version(system: str) -> str | None:
     if not system:
         return None
     return hashlib.sha256(system.encode("utf-8")).hexdigest()[:RULES_VERSION_CHARS]
+
+
+# Which fields of an answer didn't validate, kept per call (``answer_faults``): each
+# field's location and pydantic error type, never the value or the answer's text.
+MAX_FAULTS = 20
+# The location of a fault in the answer as a whole, such as a missing question.
+WHOLE_ANSWER = "(answer)"
+_FAULT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_FAULT_TYPE = re.compile(r"^[a-z_]{1,64}$")
+
+
+def fault_location(loc: Any) -> str:
+    """A validation error's location as dotted text, such as ``suggestions.2``.
+
+    Field names and list indexes only: a key the model made up is kept when it looks like
+    a field name and shown as ``?`` otherwise, so no answer text is ever stored. An empty
+    location is the answer as a whole (WHOLE_ANSWER).
+    """
+    parts = []
+    for part in loc if isinstance(loc, (list, tuple)) else ():
+        if isinstance(part, int) and not isinstance(part, bool):
+            parts.append(str(part))
+        elif isinstance(part, str) and _FAULT_KEY.match(part):
+            parts.append(part)
+        else:
+            parts.append("?")
+    return ".".join(parts) or WHOLE_ANSWER
+
+
+def answer_faults(errors: Any, fixed: AbstractSet[int] = frozenset()) -> list[dict[str, Any]]:
+    """What a ValidationError's ``errors()`` says was wrong, without any input values.
+
+    ``fixed`` holds the indexes of the errors code repaired without asking again.
+    """
+    return stored_faults(
+        [
+            {
+                "loc": fault_location(error.get("loc")),
+                "type": str(error.get("type") or ""),
+                "fixed": index in fixed,
+            }
+            for index, error in enumerate(errors if isinstance(errors, list) else [])
+            if isinstance(error, dict)
+        ]
+    )
+
+
+def stored_faults(faults: Any) -> list[dict[str, Any]]:
+    """The faults worth keeping: well-formed, each location and type once, at most
+    MAX_FAULTS. A fault code fixed and one it didn't are kept apart."""
+    kept: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, bool]] = set()
+    for fault in faults if isinstance(faults, list) else []:
+        if not isinstance(fault, dict):
+            continue
+        loc, kind, fixed = fault.get("loc"), fault.get("type"), fault.get("fixed") is True
+        if not isinstance(loc, str) or not isinstance(kind, str) or not _FAULT_TYPE.match(kind):
+            continue
+        if loc != WHOLE_ANSWER and not all(_FAULT_KEY.match(p) or p == "?" for p in loc.split(".")):
+            continue
+        if (loc, kind, fixed) in seen:
+            continue
+        seen.add((loc, kind, fixed))
+        kept.append({"loc": loc, "type": kind, "fixed": fixed})
+    return kept[:MAX_FAULTS]
+
+
+def _faults(row: Any) -> list[dict[str, Any]]:
+    """The faults saved with a call; none for a call saved before faults were kept."""
+    if "faults" not in row.keys() or not row["faults"]:
+        return []
+    try:
+        return stored_faults(json.loads(row["faults"]))
+    except (TypeError, ValueError):
+        return []
 
 
 def estimate_tokens(chars: int) -> int:
@@ -376,6 +456,7 @@ def _turn_view(row: Any) -> dict[str, Any]:
                 "attempt_label": ATTEMPTS[_attempt(row)],
                 "failed": bool(row["failed"]),
                 "rules_version": row["rules_version"],
+                "faults": _faults(row),
             }
             if call
             else {}
@@ -580,7 +661,8 @@ def rem_calls(
     by the fixed rules they were sent with, newest rules first: each version's calls,
     re-asks (``re_asked``), failures and when it was first and last seen. ``current``
     marks the version of the kind's newest call. Calls with no fixed rules, and those
-    recorded before versions were, count under the version None.
+    recorded before versions were, count under the version None. Its ``faults`` count
+    the fields that didn't validate (_fault_counts).
     """
     from gofer.core.usage_ledger import usage_db
 
@@ -604,9 +686,14 @@ def rem_calls(
             (*args, limit),
         ).fetchall()
         counted = db.execute(_VERSION_COUNTS.format(where=where), args).fetchall()
+        faulted = db.execute(
+            f"SELECT call, faults FROM usage_turn_context WHERE {where} "  # noqa: S608
+            "AND faults IS NOT NULL",
+            args,
+        ).fetchall()
     return {
         "call_count": sum(int(row["calls"]) for row in counted if row["call"] in CALL_LABELS),
-        "by_kind": _by_kind(counted),
+        "by_kind": _by_kind(counted, faulted),
         "calls": [_turn_view(row) for row in rows],
         "kinds": dict(REM_CALLS),
         "estimate": ESTIMATE_NOTE,
@@ -671,10 +758,31 @@ def _current_version(versions: list[dict[str, Any]]) -> dict[str, Any] | None:
     return {key: value for key, value in current.items() if key != "current"}
 
 
-def _by_kind(counted: list[Any]) -> list[dict[str, Any]]:
-    """Per call kind, most calls first: calls, re-asks, failures, each attempt kind and
-    the same counts per rules version (_versions)."""
+def _fault_counts(faulted: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    """Per call kind, each field that didn't validate, most often first: how many calls
+    got it wrong (``calls``) and how many of those code fixed without asking again."""
+    found: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    for row in faulted:
+        if row["call"] not in CALL_LABELS:
+            continue
+        for fault in _faults(row):
+            entry = found.setdefault(row["call"], {}).setdefault(
+                (fault["loc"], fault["type"]),
+                {"loc": fault["loc"], "type": fault["type"], "calls": 0, "fixed": 0},
+            )
+            entry["calls"] += 1
+            entry["fixed"] += fault["fixed"]
+    return {
+        call: sorted(entries.values(), key=lambda e: (-e["calls"], e["loc"], e["type"]))
+        for call, entries in found.items()
+    }
+
+
+def _by_kind(counted: list[Any], faulted: list[Any]) -> list[dict[str, Any]]:
+    """Per call kind, most calls first: calls, re-asks, failures, each attempt kind, the
+    same counts per rules version (_versions) and which fields failed (_fault_counts)."""
     versions = _versions(counted)
+    faults = _fault_counts(faulted)
     kinds: dict[str, dict[str, Any]] = {}
     for row in counted:
         call = row["call"]
@@ -690,6 +798,7 @@ def _by_kind(counted: list[Any]) -> list[dict[str, Any]]:
                 "failed": 0,
                 "attempts": dict.fromkeys(ATTEMPTS, 0),
                 "versions": versions.get(call, []),
+                "faults": faults.get(call, []),
             },
         )
         attempt = _attempt(row)

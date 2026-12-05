@@ -62,10 +62,10 @@ export const reactSyntaxRules = [
 
 // The browser's own confirm, alert and prompt boxes block the whole window, can't
 // name the action on their button and look nothing like Raticode. Screens ask with
-// ConfirmDialog (useConfirm) or the Organizations ConfirmButton instead. Tests may
+// ConfirmDialog (useConfirm) instead. Tests may
 // still stub these, so the rule skips test files.
 const nativeDialogMessage =
-  "Ask in Raticode's own dialog: useConfirm from components/ConfirmDialog.jsx (or ConfirmButton from OrganizationConfirm.jsx), not the browser's native box.";
+  "Ask in Raticode's own dialog: useConfirm from components/ConfirmDialog.jsx, not the browser's native box.";
 export const nativeDialogRules = {
   "no-restricted-properties": [
     "error",
@@ -130,6 +130,7 @@ export default [
       "benchmarks/*.{js,cjs}",
       "browser-tests/run-*.cjs",
       "build-resources/*.cjs",
+      "dev/*.cjs",
       "electron/**/*.{cjs,js}",
     ],
     languageOptions: {
@@ -139,7 +140,8 @@ export default [
     },
   },
   {
-    files: ["browser-tests/studio-preload-mock.cjs"],
+    // public/startup-theme.js runs in the window's page before the app.
+    files: ["browser-tests/studio-preload-mock.cjs", "public/*.js"],
     languageOptions: {
       globals: {
         ...globals.browser,

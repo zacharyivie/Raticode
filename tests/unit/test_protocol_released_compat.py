@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
-from gofer.devices.application import _VALIDATOR
+from gofer.devices.application import _VALIDATOR, retired_organizations_request
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_application import event
 
@@ -54,9 +54,6 @@ PHONE_SENDS = frozenset(
         "file.status",
         "fleet.request",
         "request.cancel",
-        "swarm.control",
-        "swarm.message",
-        "swarm.request",
         "sync.request",
         "thread.context.update",
         "thread.create",
@@ -65,6 +62,13 @@ PHONE_SENDS = frozenset(
         "thread.search.request",
     }
 )
+# What the released phone app sends for features Raticode removed. The current schema
+# no longer has them, so the desktop answers each as unsupported and the session goes on
+# (test_device_remote_control.test_an_older_phones_swarm_requests_are_answered_unsupported).
+RETIRED_PHONE_SENDS = frozenset({"swarm.control", "swarm.message", "swarm.request"})
+# Organizations was removed too, but its requests were desktop.read and desktop.action
+# ops, so they are picked out by retired_organizations_request instead and answered
+# "Organizations was removed" (test_device_desktop_control).
 
 
 def _released() -> Path:
@@ -255,6 +259,8 @@ def test_a_released_phone_message_still_passes_the_desktop_validator() -> None:
     for stem, record in _fixtures(RELEASED):
         if stem in NAMED_SCHEMAS or record["type"] not in PHONE_SENDS:
             continue
+        if retired_organizations_request(record):
+            continue
         checked.append(stem)
         error = next(iter(_VALIDATOR.iter_errors(record)), None)
         if error is not None:
@@ -269,6 +275,33 @@ def test_a_released_phone_message_still_passes_the_desktop_validator() -> None:
 def test_every_phone_message_type_is_one_the_released_schema_knows() -> None:
     known = set(_load(RELEASED / "event.schema.json")["properties"]["type"]["enum"])
     assert PHONE_SENDS <= known
+
+
+def test_retired_phone_messages_are_ones_the_released_phone_sends_and_the_desktop_dropped() -> None:
+    released = set(_load(RELEASED / "event.schema.json")["properties"]["type"]["enum"])
+    current = set(_load(CURRENT / "event.schema.json")["properties"]["type"]["enum"])
+    assert RETIRED_PHONE_SENDS <= released - current
+    assert not RETIRED_PHONE_SENDS & PHONE_SENDS
+
+
+def test_the_released_phones_organizations_requests_are_all_retired() -> None:
+    # Every request the released phone sends for Organizations is one the desktop picks
+    # out, and the current schema no longer takes any of them.
+    retired = [
+        stem
+        for stem, record in _fixtures(RELEASED)
+        if stem not in NAMED_SCHEMAS and retired_organizations_request(record)
+    ]
+    assert "desktop.read.organizations-note" in retired
+    assert "desktop.action.organizations-worker" in retired
+    assert "desktop.action.kanban-ticket" in retired  # An organization ticket.
+    for stem, record in _fixtures(RELEASED):
+        if stem in retired and record["type"] in PHONE_SENDS:
+            op = record["payload"]["op"]
+            if op.startswith("organizations."):
+                assert not _VALIDATOR.is_valid(record), stem
+    for _, record in _fixtures(CURRENT):
+        assert not retired_organizations_request(record)
 
 
 def test_every_gated_field_is_still_in_the_current_schema() -> None:

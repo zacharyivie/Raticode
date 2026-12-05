@@ -170,7 +170,12 @@ def search_messages(
     for seq, body in db.execute(sql, args):
         message = json.loads(body)
         fields = _fields(message)
-        if not _matches(fields, terms) or _duplicate_notice(db, message):
+        # The chat leaves out a request edited and sent again, and its cancelled note.
+        if (
+            not _matches(fields, terms)
+            or message.get("replaced_by")
+            or _duplicate_notice(db, message)
+        ):
             continue
         total += 1
         if before is not None and seq >= before:

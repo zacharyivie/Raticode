@@ -4,7 +4,6 @@ project's decided integration branch (``branch.integration``); there is no built
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -17,19 +16,13 @@ from gofer.ui.rem_home_landing import (
     contains,
     landing_feedback,
     landing_opted_out,
+    move_onto,
     unlanded_branches,
 )
 from gofer.ui.rem_home_models import worktree_skill
+from tests.helpers.git import git
 from tests.unit.test_rem_home import home, recipe, wait_run  # noqa: F401
 from tests.unit.test_rem_thread_parity import skill, thread_defaults
-
-IDENTITY = ["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"]
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *IDENTITY, *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
 
 
 def repository(tmp_path: Path) -> Path:
@@ -176,6 +169,11 @@ def test_any_worktree_skill_keeps_rem_from_making_its_own_worktree(
     assert worktree_skill(resources) == "using-git-worktrees"
 
 
+def worker_makes_the_worktree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raticode couldn't make the change worktree, so the worker follows the skill itself."""
+    monkeypatch.setattr(RemHome, "_landing_worktree", lambda self, run: None)
+
+
 def decide_branch(home: RemHome, project: Path, branch: str = "dev") -> None:  # noqa: F811
     """The user's confirmed landing branch for the project."""
     home.change_decisions(
@@ -255,7 +253,9 @@ def worker_source(project: Path, tmp_path: Path, *, land_on_repair: bool):
 def test_rem_sends_an_unlanded_branch_back_and_succeeds_once_it_lands(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    worker_makes_the_worktree(monkeypatch)
     project = repository(tmp_path)
     home.configure({"provider": "claude_code", "resources": thread_defaults(tmp_path)})
     decide_branch(home, project)
@@ -282,6 +282,7 @@ def test_a_landing_branch_without_the_checked_commit_gets_a_repair_naming_both(
 ):
     """Raticode's check proved one commit; the landing branch must contain it, or the work
     that landed isn't the work that was checked."""
+    worker_makes_the_worktree(monkeypatch)
     project = repository(tmp_path)
     stray = git(project, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "never landed")
     assert not contains(project, "dev", stray)
@@ -315,7 +316,9 @@ def test_a_landing_branch_without_the_checked_commit_gets_a_repair_naming_both(
 def test_rem_never_reports_success_for_work_that_stays_off_dev(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    worker_makes_the_worktree(monkeypatch)
     project = repository(tmp_path)
     home.configure({"provider": "claude_code", "resources": thread_defaults(tmp_path)})
     decide_branch(home, project)
@@ -394,7 +397,9 @@ def test_a_projects_first_task_finds_its_landing_branch_and_waits_for_the_user(
 def test_with_auto_mode_rem_decides_the_landing_branch_itself_and_holds_work_to_it(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    worker_makes_the_worktree(monkeypatch)
     project = repository(tmp_path)
     with home.store.connect() as db:
         home.store.set_setting(db, "self_work", {"enabled": True, "auto_approve_proposals": True})
@@ -417,7 +422,9 @@ def test_with_auto_mode_rem_decides_the_landing_branch_itself_and_holds_work_to_
 def test_a_project_that_lands_on_main_is_held_to_main(
     home: RemHome,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    worker_makes_the_worktree(monkeypatch)
     project = tmp_path / "repo"
     project.mkdir()
     git(project, "init", "-q", "-b", "main")
@@ -503,3 +510,46 @@ def test_backend_git_in_agent_folders_runs_no_repository_programs(tmp_path, monk
     rem_threads._git_worktrees(repo)
 
     assert not marker.exists()
+
+
+def test_moving_a_branch_onto_dev_never_rebases_another_branch_its_head_names(
+    tmp_path: Path,
+) -> None:
+    """A worker can check out another branch, such as main, in its own worktree. Moving
+    the task's branch onto dev runs outside the worker's sandbox, so it must not rebase
+    whatever branch HEAD names instead."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "dev")
+    (repo / "a").write_text("a\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "branch", "main")
+    worktree = tmp_path / "task"
+    git(repo, "worktree", "add", "-q", "-b", "task", str(worktree), "dev")
+    (worktree / "t").write_text("t\n")
+    git(worktree, "add", "-A")
+    git(worktree, "commit", "-qm", "task work")
+    git(repo, "checkout", "-q", "main")
+    (repo / "m").write_text("m\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "main only")
+    git(repo, "checkout", "-q", "dev")
+    (repo / "d").write_text("d\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "dev moved")
+    main, task = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "task")
+    # Inside its sandbox the worker changes only its own worktree's HEAD.
+    git(worktree, "checkout", "-q", "main")
+
+    moved = move_onto({"repository": str(repo), "checkout": str(worktree), "branch": "task"}, "dev")
+
+    assert moved["outcome"] == "error"
+    assert "not its own branch task" in moved["detail"]
+    assert git(repo, "rev-parse", "main") == main
+    assert git(repo, "rev-parse", "task") == task
+    # Back on its own branch, the same move works.
+    git(worktree, "checkout", "-q", "task")
+    moved = move_onto({"repository": str(repo), "checkout": str(worktree), "branch": "task"}, "dev")
+    assert moved["outcome"] == "moved"
+    assert git(repo, "rev-parse", "main") == main

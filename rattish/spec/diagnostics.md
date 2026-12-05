@@ -108,7 +108,8 @@ point into a `.rattish` file.
 | `RATTISH_LOOP_BODY_CONCURRENCY_LIMITED` | warning | A loop allows more overlapping iterations than a direct body node's own `max-concurrency`, so the body runs fewer iterations at once than the loop limit suggests. |
 | `RATTISH_BINDING_LITERAL_LOOKS_LIKE_REFERENCE` | warning | A bare binding value starts like a reference (`node.`, `input.`, …) but does not parse as one, so it lowers to literal text. |
 | `RATTISH_INVALID_TERMINAL` | error | A terminal conflicts with routes or failure policy. |
-| `RATTISH_INVALID_BREAK_TARGET` | error | Break does not name a reachable Loop in its activation lineage. |
+| `RATTISH_INVALID_BREAK_TARGET` | error | Break's `loop` field does not name a Loop node. |
+| `RATTISH_UNREACHABLE_BREAK` | error | No chain of routes leads from the named Loop to the Break node, so the break never runs inside that loop. |
 | `RATTISH_INVALID_BREAK_ROUTE` | error | A Break node declares an outgoing route. |
 
 ## Workflow composition and lowering

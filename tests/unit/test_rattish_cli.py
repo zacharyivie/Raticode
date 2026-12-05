@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import tomllib
 from pathlib import Path
+from typing import Any, cast
 
+import pytest
+import typer
 from typer.testing import CliRunner
 
 from gofer.cli.main import app
@@ -492,3 +495,39 @@ Node echo:
     )
     assert resume.exit_code == 1
     assert "Run 'x' was not found." in resume.output
+
+
+def test_rattish_resume_exits_2_when_the_resumed_run_has_invalid_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gofer.cli.commands.rattish import execute_rattish_resume
+    from gofer.rattish import run_service
+
+    source = tmp_path / "workflow.rattish"
+    source.write_text(_read_file_source(), encoding="utf-8")
+    data_dir = tmp_path / "app-data"
+    failed = runner.invoke(
+        app, ["rattish", "run", str(source), "--format", "json", "--data-dir", str(data_dir)]
+    )
+    assert failed.exit_code == 1, failed.output
+    saved = json.loads(failed.stdout)
+    resumed: list[str] = []
+
+    async def resume_with_invalid_inputs(
+        source_path: Path, document: dict[str, Any], **options: Any
+    ) -> run_service.RattishRunResult:
+        resumed.append(document["run_id"])
+        return run_service.RattishRunResult(
+            document={**document, "run_id": "resumed", "status": "invalid_inputs"},
+            path=Path(saved["artifact_path"]),
+            compiled=cast(Any, None),
+            preflight=cast(Any, None),
+        )
+
+    monkeypatch.setattr(run_service, "resume_rattish_run", resume_with_invalid_inputs)
+    with pytest.raises(typer.Exit) as exited:
+        execute_rattish_resume(source, saved["run"]["run_id"], data_dir=data_dir)
+
+    assert exited.value.exit_code == 2
+    assert resumed == [saved["run"]["run_id"]]
+    assert "run resumed invalid_inputs" in capsys.readouterr().out

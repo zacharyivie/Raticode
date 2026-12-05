@@ -1,7 +1,7 @@
 """A ticket's full patch, a clean-merge check, and landing its branch in its base.
 
-Workers finish on a branch: an organization ticket's own worktree branch, a Rem run's
-temporary worktree branch, or a worktree skill's feature branch. The ticket sheet shows
+Workers finish on a branch: a Rem run's temporary worktree branch, or a worktree
+skill's feature branch. The ticket sheet shows
 that branch's patch in the same file format as the desktop's commit diff view, and the
 user's Accept lands it in the branch it came from:
 
@@ -28,10 +28,12 @@ from pathlib import Path
 from typing import Any
 
 from gofer.core.commit_attribution import clean_commit_message
+from gofer.utils.git_worktrees import checkout_of, parse_worktree_list
 from gofer.utils.process import (
     build_subprocess_env,
     run_repository_git,
 )
+from gofer.utils.worker_commit import HeadMoved, WorkerCommitError, commit_worker_leftovers
 
 GIT_TIMEOUT_SECONDS = 60
 # The desktop's commit diff view loads at most this much file text.
@@ -60,7 +62,9 @@ class LandConflict(PatchError):
         self.files = files
 
 
-def _run(cwd: Path | str, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+def _run(
+    cwd: Path | str, *args: str, check: bool = True, git_dir: bool = False
+) -> subprocess.CompletedProcess[bytes]:
     try:
         result = run_repository_git(
             cwd,
@@ -68,6 +72,7 @@ def _run(cwd: Path | str, *args: str, check: bool = True) -> subprocess.Complete
             timeout=GIT_TIMEOUT_SECONDS,
             env={**build_subprocess_env(), "LC_ALL": "C"},
             text=False,
+            git_dir=git_dir,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PatchError(str(exc)) from exc
@@ -77,28 +82,30 @@ def _run(cwd: Path | str, *args: str, check: bool = True) -> subprocess.Complete
     return result
 
 
-def _out(cwd: Path | str, *args: str) -> str:
-    return _run(cwd, *args).stdout.decode(errors="replace").strip()
+def _out(cwd: Path | str, *args: str, git_dir: bool = False) -> str:
+    return _run(cwd, *args, git_dir=git_dir).stdout.decode(errors="replace").strip()
 
 
-def _ok(cwd: Path | str, *args: str) -> bool:
-    return _run(cwd, *args, check=False).returncode == 0
+def _ok(cwd: Path | str, *args: str, git_dir: bool = False) -> bool:
+    return _run(cwd, *args, check=False, git_dir=git_dir).returncode == 0
 
 
-def commit_of(repository: str, ref: str) -> str | None:
-    result = _run(repository, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False)
+def commit_of(repository: str, ref: str, *, git_dir: bool = False) -> str | None:
+    result = _run(
+        repository, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False, git_dir=git_dir
+    )
     value = result.stdout.decode().strip()
     return value if result.returncode == 0 and HASH.match(value) else None
 
 
-def branch_commit(repository: str, branch: str) -> str | None:
+def branch_commit(repository: str, branch: str, *, git_dir: bool = False) -> str | None:
     if not branch or branch.startswith("-"):
         return None
-    return commit_of(repository, f"refs/heads/{branch}")
+    return commit_of(repository, f"refs/heads/{branch}", git_dir=git_dir)
 
 
-def is_ancestor(repository: str, older: str, newer: str) -> bool:
-    return _ok(repository, "merge-base", "--is-ancestor", older, newer)
+def is_ancestor(repository: str, older: str, newer: str, *, git_dir: bool = False) -> bool:
+    return _ok(repository, "merge-base", "--is-ancestor", older, newer, git_dir=git_dir)
 
 
 def current_branch(directory: str | Path) -> str | None:
@@ -114,45 +121,44 @@ def fork_point(
     base_branch: str | None,
     base_commit: str | None = None,
     branch: str | None = None,
+    *,
+    git_dir: bool = False,
 ) -> str | None:
     """Where the work on ``tip`` starts, so its patch shows only this branch's changes.
 
     Before landing, that's the merge base with the base branch. Once the base contains
     the branch (a worker fast-forwarded it), the base's reflog says what it was just before
-    the branch arrived; the merge base with that is where the work began.
+    the branch arrived; the merge base with that is where the work began. With
+    ``git_dir`` ``repository`` is the repository's git folder itself (``--git-dir``).
     """
-    base_tip = branch_commit(repository, base_branch) if base_branch else None
-    if base_tip and not is_ancestor(repository, tip, base_tip):
-        return _out(repository, "merge-base", tip, base_tip) or None
+
+    def run(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return _run(repository, *args, check=False, git_dir=git_dir)
+
+    def merge_base(other: str) -> str | None:
+        found = run("merge-base", tip, other)
+        value = found.stdout.decode().strip()
+        return value if found.returncode == 0 and value else None
+
+    base_tip = branch_commit(repository, base_branch, git_dir=git_dir) if base_branch else None
+    if base_tip and not is_ancestor(repository, tip, base_tip, git_dir=git_dir):
+        return _out(repository, "merge-base", tip, base_tip, git_dir=git_dir) or None
     if base_tip:
         created = (
-            _run(repository, "log", "-g", "--format=%H", f"refs/heads/{branch}", "--", check=False)
-            .stdout.decode()
-            .split()
+            run("log", "-g", "--format=%H", f"refs/heads/{branch}", "--").stdout.decode().split()
             if branch
             else []
         )
         if created and created[-1] == tip:
             return tip  # The branch never moved from where it was made: no commits of its own.
-        log = _run(
-            repository,
-            "log",
-            "-g",
-            "--format=%H",
-            f"-n{REFLOG_DEPTH}",
-            f"refs/heads/{base_branch}",
-            "--",
-            check=False,
+        log = run(
+            "log", "-g", "--format=%H", f"-n{REFLOG_DEPTH}", f"refs/heads/{base_branch}", "--"
         )
         for entry in log.stdout.decode().split():
-            if HASH.match(entry) and not is_ancestor(repository, tip, entry):
-                found = _run(repository, "merge-base", tip, entry, check=False)
-                value = found.stdout.decode().strip()
-                return value if found.returncode == 0 and value else None
-    if base_commit and commit_of(repository, base_commit):
-        found = _run(repository, "merge-base", tip, base_commit, check=False)
-        value = found.stdout.decode().strip()
-        return value if found.returncode == 0 and value else None
+            if HASH.match(entry) and not is_ancestor(repository, tip, entry, git_dir=git_dir):
+                return merge_base(entry)
+    if base_commit and commit_of(repository, base_commit, git_dir=git_dir):
+        return merge_base(base_commit)
     return None
 
 
@@ -221,13 +227,15 @@ def read_patch(
     base_branch: str | None = None,
     base_commit: str | None = None,
     checkout: str | None = None,
+    commit: str | None = None,
 ) -> dict[str, Any]:
     """The branch's patch since it forked, as the commit diff view's file list.
 
     When the worker's checkout still exists, uncommitted changes are part of the patch:
-    accepting commits them before landing.
+    accepting commits them before landing. ``commit`` is where a branch deleted after
+    it landed was, so its patch still shows.
     """
-    tip = branch_commit(repository, branch)
+    tip = branch_commit(repository, branch) or (commit_of(repository, commit) if commit else None)
     if tip is None:
         raise PatchError(f"Branch {branch} no longer exists.")
     base = fork_point(repository, tip, base_branch, base_commit, branch)
@@ -370,17 +378,12 @@ def merge_state(repository: str, base_branch: str, tip: str) -> dict[str, Any]:
 
 
 def _checked_out(repository: str, branch: str) -> str | None:
-    out = _out(repository, "worktree", "list", "--porcelain")
-    path = ""
-    for line in out.splitlines():
-        if line.startswith("worktree "):
-            path = line[len("worktree ") :]
-        elif line == f"branch refs/heads/{branch}":
-            return path
-    return None
+    out = _out(repository, "worktree", "list", "--porcelain", "-z")
+    return checkout_of(parse_worktree_list(out), branch)
 
 
-def _lock(repository: str) -> threading.Lock:
+def repository_lock(repository: str) -> threading.Lock:
+    """One lock per repository for every change that moves a landing branch."""
     key = str(Path(repository).resolve())
     with _locks_guard:
         return _locks.setdefault(key, threading.Lock())
@@ -396,11 +399,14 @@ def require_head_on(checkout: Path | str, branch: str) -> None:
     found = _run(checkout, "symbolic-ref", "-q", "HEAD", check=False)
     head = found.stdout.decode(errors="replace").strip()
     if found.returncode or head != f"refs/heads/{branch}":
-        named = head.removeprefix("refs/heads/") if head else "no branch"
-        raise PatchError(
-            f"The worktree at {checkout} is on {named}, not its own branch {branch}, so "
-            "Raticode won't commit there. Look at what changed before doing anything else."
-        )
+        raise PatchError(_head_moved(checkout, HeadMoved(checkout, head, branch)))
+
+
+def _head_moved(checkout: Path | str, moved: HeadMoved) -> str:
+    return (
+        f"The worktree at {checkout} is on {moved.head}, not its own branch {moved.branch}, "
+        "so Raticode won't commit there. Look at what changed before doing anything else."
+    )
 
 
 def commit_leftovers(checkout: str, message: str, *, branch: str) -> bool:
@@ -409,21 +415,16 @@ def commit_leftovers(checkout: str, message: str, *, branch: str) -> bool:
     Refuses with PatchError when the checkout's HEAD no longer names ``branch``.
     """
     path = Path(checkout)
-    if not path.is_dir() or not _uncommitted(path):
+    if not path.is_dir():
         return False
-    require_head_on(path, branch)
-    _run(path, "add", "-A")
-    _run(
-        path,
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--no-verify",
-        "-q",
-        "-m",
-        clean_commit_message(message[:200]),
-    )
-    return True
+    try:
+        return commit_worker_leftovers(
+            path, branch, message[:200], lambda *args: _run(path, *args, check=False)
+        )
+    except HeadMoved as exc:
+        raise PatchError(_head_moved(checkout, exc)) from exc
+    except WorkerCommitError as exc:
+        raise PatchError(str(exc)) from exc
 
 
 def land(
@@ -442,7 +443,7 @@ def land(
     """
     if not base_branch or base_branch == branch or base_branch.startswith("-"):
         raise PatchError("This ticket's branch has no base branch to land in.")
-    with _lock(repository):
+    with repository_lock(repository):
         tip = branch_commit(repository, branch)
         if tip is None:
             raise PatchError(f"Branch {branch} no longer exists.")

@@ -24,21 +24,21 @@ from gofer.core.prompt_envelope import (
     resource_cli_args,
 )
 from gofer.ui import chat
-from gofer.ui.swarm_tools import SwarmToolServer
+from gofer.ui.tool_server import ToolServer
 
-TRUSTED_NAMES = ("swarm", "organizations", "rem_threads", "rem_artifacts", "rem_wait")
+TRUSTED_NAMES = ("rem_threads", "rem_artifacts", "rem_wait")
 
 
 @pytest.fixture
-def servers() -> Iterator[tuple[SwarmToolServer, SwarmToolServer]]:
-    # Swarms and Organizations each run their own server, on different ports.
-    first, second = SwarmToolServer(), SwarmToolServer()
+def servers() -> Iterator[tuple[ToolServer, ToolServer]]:
+    # Trusted tools run on more than one server, on different ports.
+    first, second = ToolServer(), ToolServer()
     yield first, second
     first.close()
     second.close()
 
 
-def _turn_urls(servers: tuple[SwarmToolServer, SwarmToolServer]) -> dict[str, str]:
+def _turn_urls(servers: tuple[ToolServer, ToolServer]) -> dict[str, str]:
     urls = {}
     for index, name in enumerate(TRUSTED_NAMES):
         urls[name] = servers[index % 2].register(lambda _n, _a: "ok", [])
@@ -97,7 +97,7 @@ def test_codex_resource_args_carry_no_tool_tokens(servers, tmp_path: Path) -> No
 
 def test_disabled_and_closed_servers(servers, tmp_path: Path) -> None:
     live = servers[0].register(lambda _n, _a: "ok", [])
-    closed = SwarmToolServer()
+    closed = ToolServer()
     stale = closed.register(lambda _n, _a: "ok", [])
     closed.close()
     resources = AgentResources(
@@ -136,8 +136,6 @@ def test_chat_codex_command_carries_no_tool_tokens(servers, tmp_path: Path) -> N
         data_dir=tmp_path,
         working_dir=tmp_path,
         resources=resources,
-        trusted_swarm_url=urls["swarm"],
-        trusted_organization_url=urls["organizations"],
         trusted_rem_threads_url=urls["rem_threads"],
         trusted_rem_artifacts_url=urls["rem_artifacts"],
         trusted_rem_wait_url=urls["rem_wait"],
@@ -147,11 +145,6 @@ def test_chat_codex_command_carries_no_tool_tokens(servers, tmp_path: Path) -> N
         assert _token(url) not in joined
     names = codex_mcp_server_names(resources, tmp_path)
     # The trusted tools are still pre-approved by name.
-    assert f'mcp_servers.{names["swarm"]}.tools.swarm_action.approval_mode="approve"' in command
-    assert (
-        f'mcp_servers.{names["organizations"]}.tools.organization_action.approval_mode="approve"'
-        in command
-    )
     assert f'mcp_servers.{names["rem_wait"]}.tools.sleep.approval_mode="approve"' in command
 
 
@@ -179,7 +172,7 @@ def _workflow(tmp_path: Path, url: str) -> dict[str, Any]:
     (tmp_path / "project").mkdir(exist_ok=True)
     return {
         "projectRoot": str(tmp_path / "project"),
-        "remResources": {"mcpServers": [{"name": "swarm", "url": url}]},
+        "remResources": {"mcpServers": [{"name": "tools", "url": url}]},
     }
 
 
@@ -205,7 +198,6 @@ async def test_streamed_codex_turn_gets_token_in_env_only(
             [{"role": "user", "body": "hi"}],
             _workflow(tmp_path, url),
             data_dir=tmp_path / "data",
-            trusted_swarm_url=url,
         )
     ]
     assert events[-1]["type"] == "final"

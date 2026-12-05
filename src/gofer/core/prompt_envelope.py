@@ -248,7 +248,7 @@ def resource_index(resources: AgentResources) -> str:
     return json.dumps(entries, ensure_ascii=False)
 
 
-# Raticode's own tool servers (gofer.ui.swarm_tools) authorize each turn with a token,
+# Raticode's own tool servers (gofer.ui.tool_server) authorize each turn with a token,
 # either as the URL path or as a Bearer header. They record their loopback host here
 # so command builders can tell their URLs from user-configured MCP servers.
 _tool_server_hosts: set[str] = set()

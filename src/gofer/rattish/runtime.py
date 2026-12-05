@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import anyio
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
@@ -41,6 +41,7 @@ from gofer.core.approvals import (
     NotificationAdapter,
     wait_for_decision,
 )
+from gofer.core.command_slots import slice_environment
 from gofer.core.http import (
     RETRY_AFTER_MAX_SECONDS,
     RETRY_AFTER_STATUSES,
@@ -57,6 +58,7 @@ from gofer.core.json_types import NUMBER_TYPES, json_equal, json_type
 from gofer.core.llm_prompts import common_llm_task_prompt
 from gofer.core.network_policy import NetworkPolicyViolation, validate_http_request_url
 from gofer.core.provider_profiles import (
+    ProfileSubscription,
     ResolvedProviderSettings,
     resolve_provider_settings,
     validate_provider_settings,
@@ -504,87 +506,8 @@ async def execute_node(
             else:
                 with anyio.fail_after(timeout_ms / 1000):
                     handled = await handler(effective_node, context, bindings)
-    except approved_files.ApprovedFileChanged as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo("configuration", approved_files.CHANGED_CODE, str(exc), exc.details()),
-        )
-    except shells.ShellUnavailableError as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "configuration", "RATTISH_RUNTIME_SHELL_UNAVAILABLE", str(exc), exc.details
-            ),
-        )
-    except TimeoutError as exc:
-        timeout_ms = node["execution"]["timeout_ms"]
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "timeout",
-                "RATTISH_TIMEOUT",
-                str(exc) or "Node timed out.",
-                {"scope": "node", "timeout_ms": timeout_ms},
-            ),
-        )
-    except (OSError, UnicodeError) as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "filesystem",
-                "RATTISH_RUNTIME_FILESYSTEM_ERROR",
-                str(exc),
-                {"exception": type(exc).__name__},
-            ),
-        )
-    except BindingExpressionTypeError as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "configuration",
-                "RATTISH_RUNTIME_PREDICATE_TYPE_MISMATCH",
-                str(exc),
-                {"node_id": node["id"], "binding": exc.binding, **exc.mismatch.details()},
-            ),
-        )
-    except BindingSourceMissingError as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "configuration",
-                "RATTISH_RUNTIME_CONFIGURATION_ERROR",
-                str(exc),
-                {"exception": "ValueError", **exc.details},
-            ),
-        )
-    except (LookupError, ValueError) as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "configuration",
-                "RATTISH_RUNTIME_CONFIGURATION_ERROR",
-                str(exc),
-                {"exception": type(exc).__name__},
-            ),
-        )
     except Exception as exc:
-        handled = HandlerResult(
-            False,
-            {},
-            RuntimeErrorInfo(
-                "internal",
-                "RATTISH_RUNTIME_INTERNAL_ERROR",
-                str(exc) or f"{type(exc).__name__} raised without a message.",
-                {"exception": type(exc).__name__},
-            ),
-        )
+        handled = HandlerResult(False, {}, _node_error(exc, node))
 
     if bindings.sensitive_values:
         handled = HandlerResult(
@@ -593,29 +516,8 @@ async def execute_node(
             _redact_runtime_error(handled.error, bindings.sensitive_values),
         )
 
-    if handled.success:
-        try:
-            validation_error = next(
-                Draft202012Validator(node["output"]["schema"], registry=Registry()).iter_errors(
-                    handled.output
-                ),
-                None,
-            )
-        except (Unresolvable, RecursionError):
-            validation_error = ValidationError(
-                "Output schema cannot be resolved locally or is recursive"
-            )
-        if validation_error is not None:
-            handled = HandlerResult(
-                False,
-                {},
-                RuntimeErrorInfo(
-                    "output_validation",
-                    "RATTISH_RUNTIME_OUTPUT_INVALID",
-                    validation_error.message,
-                    {"path": list(validation_error.absolute_path)},
-                ),
-            )
+    if handled.success and (output_error := _output_error(node, handled.output)) is not None:
+        handled = HandlerResult(False, {}, output_error)
 
     if handled.success and cached is None and cache_entry is not None and result_cache is not None:
         try:
@@ -639,6 +541,84 @@ async def execute_node(
         handled.error,
         cached_at=cached.created_at if cached is not None and handled.success else None,
         notices=handled.notices if cached is None else (),
+    )
+
+
+def _output_error(node: Mapping[str, Any], output: Any) -> RuntimeErrorInfo | None:
+    """The error for a successful step's output that its contract's schema rejects."""
+    try:
+        validation_error = next(
+            Draft202012Validator(node["output"]["schema"], registry=Registry()).iter_errors(output),
+            None,
+        )
+    except (Unresolvable, RecursionError):
+        validation_error = ValidationError(
+            "Output schema cannot be resolved locally or is recursive"
+        )
+    if validation_error is None:
+        return None
+    return RuntimeErrorInfo(
+        "output_validation",
+        "RATTISH_RUNTIME_OUTPUT_INVALID",
+        validation_error.message,
+        {"path": list(validation_error.absolute_path)},
+    )
+
+
+def _node_error(exc: Exception, node: Mapping[str, Any]) -> RuntimeErrorInfo:
+    """The node error for an exception its step raised.
+
+    The checks run in order: a TimeoutError is an OSError, and a UnicodeError and a
+    BindingSourceMissingError are ValueErrors, so each is matched before the broader kind.
+    """
+    if isinstance(exc, approved_files.ApprovedFileChanged):
+        return RuntimeErrorInfo(
+            "configuration", approved_files.CHANGED_CODE, str(exc), exc.details()
+        )
+    if isinstance(exc, shells.ShellUnavailableError):
+        return RuntimeErrorInfo(
+            "configuration", "RATTISH_RUNTIME_SHELL_UNAVAILABLE", str(exc), exc.details
+        )
+    if isinstance(exc, TimeoutError):
+        return RuntimeErrorInfo(
+            "timeout",
+            "RATTISH_TIMEOUT",
+            str(exc) or "Node timed out.",
+            {"scope": "node", "timeout_ms": node["execution"]["timeout_ms"]},
+        )
+    if isinstance(exc, (OSError, UnicodeError)):
+        return RuntimeErrorInfo(
+            "filesystem",
+            "RATTISH_RUNTIME_FILESYSTEM_ERROR",
+            str(exc),
+            {"exception": type(exc).__name__},
+        )
+    if isinstance(exc, BindingExpressionTypeError):
+        return RuntimeErrorInfo(
+            "configuration",
+            "RATTISH_RUNTIME_PREDICATE_TYPE_MISMATCH",
+            str(exc),
+            {"node_id": node["id"], "binding": exc.binding, **exc.mismatch.details()},
+        )
+    if isinstance(exc, BindingSourceMissingError):
+        return RuntimeErrorInfo(
+            "configuration",
+            "RATTISH_RUNTIME_CONFIGURATION_ERROR",
+            str(exc),
+            {"exception": "ValueError", **exc.details},
+        )
+    if isinstance(exc, (LookupError, ValueError)):
+        return RuntimeErrorInfo(
+            "configuration",
+            "RATTISH_RUNTIME_CONFIGURATION_ERROR",
+            str(exc),
+            {"exception": type(exc).__name__},
+        )
+    return RuntimeErrorInfo(
+        "internal",
+        "RATTISH_RUNTIME_INTERNAL_ERROR",
+        str(exc) or f"{type(exc).__name__} raised without a message.",
+        {"exception": type(exc).__name__},
     )
 
 
@@ -709,25 +689,48 @@ def _with_provider_choice(node: Mapping[str, Any], choice: Mapping[str, Any]) ->
     }
 
 
-async def _agent_handler(
-    node: Mapping[str, Any], context: RuntimeContext, bindings: ResolvedBindings
-) -> HandlerResult:
-    configuration = node["configuration"]
+class _ProviderStep(NamedTuple):
+    """A provider-backed step's provider, found installed, with its checked settings."""
+
+    resolution: Mapping[str, Any]
+    subscription_id: ProfileSubscription
+    subscription: Subscription
+    settings: ResolvedProviderSettings
+
+
+def _provider_step(
+    node: Mapping[str, Any], context: RuntimeContext, no_resolution_message: str
+) -> _ProviderStep | HandlerResult:
+    """The step's provider and settings, or the failed result when it isn't installed.
+
+    Settings that can't be resolved or fail validation raise, as before.
+    """
     resolution = node["resolutions"]["provider"]
     if resolution is None:
-        raise ValueError("Agent IR has no provider resolution.")
+        raise ValueError(no_resolution_message)
     subscription_id = runtime_subscription_id(resolution["provider_id"])
     subscription = context.subscriptions.get(subscription_id)
     if subscription is None or not subscription.is_available():
         return HandlerResult(False, "", _provider_not_installed(resolution))
     settings = resolve_provider_settings(
         agent_subscription=subscription_id,
-        profile_name=configuration["profile"],
+        profile_name=node["configuration"]["profile"],
         operation_model=resolution["model"],
         operation_effort=resolution["effort"],
         data_dir=context.data_dir,
     )
     validate_provider_settings(settings)
+    return _ProviderStep(resolution, subscription_id, subscription, settings)
+
+
+async def _agent_handler(
+    node: Mapping[str, Any], context: RuntimeContext, bindings: ResolvedBindings
+) -> HandlerResult:
+    configuration = node["configuration"]
+    provider = _provider_step(node, context, "Agent IR has no provider resolution.")
+    if isinstance(provider, HandlerResult):
+        return provider
+    resolution, subscription_id, subscription, settings = provider
 
     working_dir = project_path(context.project_root, configuration["working_dir"])
     prompt_path = (
@@ -803,7 +806,7 @@ async def _agent_handler(
     prompt_suffix = structured_output_instruction(output_schema) if structured else None
     memory = _load_agent_memory(node["id"], configuration["memory"], context)
     # The sandbox may leave empty mount points in the folder Claude Code starts in.
-    with agent_sandbox.mount_stub_cleanup(sandbox):
+    async with agent_sandbox.mount_stub_cleanup(sandbox):
         result = await Agent(agent_config, subscription).run(
             {},
             prompt_override=prompt_override,
@@ -1779,6 +1782,9 @@ def _rem_origin(node: Mapping[str, Any], context: RuntimeContext) -> Any:
         run_id=context.run_id,
         node_id=str(node["id"]),
         name=context.workflow_name,
+        # A webhook body or a watched file may reach the node's text (rem_home tells Rem
+        # or the task's worker so).
+        started_by=_outside_trigger_kinds(context.trigger_events),
     )
 
 
@@ -1848,7 +1854,6 @@ async def _rem_prompt_handler(
             _rem_origin(node, context),
             prompt,
             allow_actions=allow_actions,
-            outside_input=outside,
         )
     except rem_workflow.RemWorkflowError as exc:
         return HandlerResult(False, {}, _rem_error(exc))
@@ -1922,21 +1927,10 @@ async def _common_llm_task_handler(
     node: Mapping[str, Any], context: RuntimeContext, bindings: ResolvedBindings
 ) -> HandlerResult:
     configuration = node["configuration"]
-    resolution = node["resolutions"]["provider"]
-    if resolution is None:
-        raise ValueError("Common LLM task IR has no provider resolution.")
-    subscription_id = runtime_subscription_id(resolution["provider_id"])
-    subscription = context.subscriptions.get(subscription_id)
-    if subscription is None or not subscription.is_available():
-        return HandlerResult(False, "", _provider_not_installed(resolution))
-    settings = resolve_provider_settings(
-        agent_subscription=subscription_id,
-        profile_name=configuration["profile"],
-        operation_model=resolution["model"],
-        operation_effort=resolution["effort"],
-        data_dir=context.data_dir,
-    )
-    validate_provider_settings(settings)
+    provider = _provider_step(node, context, "Common LLM task IR has no provider resolution.")
+    if isinstance(provider, HandlerResult):
+        return provider
+    resolution, subscription_id, subscription, settings = provider
     agent_config = AgentConfig(
         agent_id=node["id"],
         subscription=subscription_id,
@@ -2607,13 +2601,14 @@ async def _bash_handler(
     node: Mapping[str, Any], context: RuntimeContext, bindings: ResolvedBindings
 ) -> HandlerResult:
     configuration = node["configuration"]
-    environment = dict(configuration["env"])
+    # Like agent steps, command steps run in Raticode's memory-limited slice.
+    environment = {**slice_environment(), **configuration["env"]}
     environment.update(bindings.environment)
     working_dir = configuration["working_dir"]
     cwd = (
         context.project_root
         if working_dir is None
-        else _resolve_project_path(context.project_root, working_dir)
+        else project_path(context.project_root, working_dir)
     )
     timeout_ms = node["execution"]["timeout_ms"]
     limit = context.max_subprocess_output_bytes
@@ -2657,7 +2652,7 @@ async def _read_file_handler(
 ) -> HandlerResult:
     _ = bindings
     configuration = node["configuration"]
-    path = _resolve_project_path(context.project_root, configuration["path"])
+    path = project_path(context.project_root, configuration["path"])
     content = read_text_limited(
         path,
         encoding=configuration["encoding"],
@@ -2978,8 +2973,9 @@ async def _script_handler(
     bindings: ResolvedBindings,
 ) -> HandlerResult:
     configuration = node["configuration"]
-    script_path = _resolve_project_path(context.project_root, configuration["script_path"])
-    environment = dict(configuration["env"])
+    script_path = project_path(context.project_root, configuration["script_path"])
+    # Like agent steps, command steps run in Raticode's memory-limited slice.
+    environment = {**slice_environment(), **configuration["env"]}
     environment.update(bindings.environment)
     timeout_ms = node["execution"]["timeout_ms"]
     # A triggered run that needs approval checks the script first (``approved_files``).
@@ -3512,10 +3508,6 @@ def _error_document(error: RuntimeErrorInfo) -> dict[str, Any]:
         "message": error.message,
         "details": error.details,
     }
-
-
-def _resolve_project_path(project_root: Path, authored_path: str) -> Path:
-    return project_path(project_root, authored_path)
 
 
 def _environment_value(value: Any) -> str:

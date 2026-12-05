@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Dialog } from "./Dialog.jsx";
 
-// The modal form of the Organizations ConfirmButton: the same props and the same
-// "Keep as is", so a question reads alike inline and in a dialog. The confirm
+// Raticode's own confirm box. "Keep as is" is the default cancel label. The confirm
 // button names the action, and the cancel button starts focused so Enter changes nothing.
 export function ConfirmDialog({ label, confirmLabel, cancelLabel = "Keep as is", message, danger = false, onConfirm, onCancel }) {
   const messageId = useId();

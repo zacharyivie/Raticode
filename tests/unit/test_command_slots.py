@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from gofer.core.command_slots import (
     write_settings,
 )
 from gofer.utils.process import env_with_executable_on_path
+from tests.helpers.unix_sockets import skip_without_unix_sockets
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="command slots are POSIX only")
 
@@ -550,15 +552,34 @@ def test_sandboxed_commands_skip_the_scope_they_cannot_create(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(command_slots, "_user_bus_reachable", lambda path: True)
+    # This process runs inside a sandboxed turn.
+    monkeypatch.setenv(command_slots.SANDBOX_ENV, "1")
     command = ["bash", "-c", "echo ready"]
     env = {command_slots.SLICE_ENV: command_slots.SLICE, command_slots.SANDBOX_ENV: "1"}
     assert command_slots.scoped_command(command, env) == command
+
+
+def test_the_backend_starts_a_sandboxed_turn_inside_the_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sandbox setting in the turn's environment is for the turn, not the backend.
+
+    From 0.6.2 every sandboxed Claude Code turn started outside raticode.slice, so its
+    memory and the files it wrote in /tmp escaped the slice's swap limit (30 Nov 2026).
+    """
+    monkeypatch.setattr(command_slots, "_user_bus_reachable", lambda path: True)
+    monkeypatch.delenv(command_slots.SANDBOX_ENV, raising=False)
+    command = ["claude", "--print"]
+    env = {command_slots.SLICE_ENV: command_slots.SLICE, command_slots.SANDBOX_ENV: "1"}
+    assert command_slots.scoped_command(command, env) == [*command_slots.scope_prefix(), *command]
 
 
 def test_commands_skip_the_scope_when_the_user_bus_is_out_of_reach(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     command_slots._user_bus_reachable.cache_clear()
+    # Outside a sandbox, so the socket itself is what's out of reach.
+    monkeypatch.setattr(command_slots, "inside_own_process_namespace", lambda *a: False)
     created: list[object] = []
 
     def no_sockets(*args: object, **kwargs: object) -> None:
@@ -758,10 +779,10 @@ def test_run_caps_commands_only_inside_raticodes_slice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _no_memory_pressure(monkeypatch)
-    calls: list[int | None] = []
+    calls: list[tuple[int | None, bool]] = []
 
-    def run_child(argv, env, *, limit=None, notify=None):
-        calls.append(limit)
+    def run_child(argv, env, *, limit=None, scoped=True, notify=None):
+        calls.append((limit, scoped))
         return 0
 
     monkeypatch.setattr(command_slots, "_run_child", run_child)
@@ -775,7 +796,7 @@ def test_run_caps_commands_only_inside_raticodes_slice(
     assert command_slots.run("test", ["pytest"]) == 0
     monkeypatch.setenv(command_slots.SLICE_ENV, command_slots.SLICE)
     assert command_slots.run("test", ["pytest"]) == 0
-    assert calls == [None, int(16 * 1024**3 * command_slots.COMMAND_MEMORY_SHARE)]
+    assert calls == [(None, False), (int(16 * 1024**3 * command_slots.COMMAND_MEMORY_SHARE), True)]
 
 
 def test_a_queued_command_runs_without_its_own_scope_when_the_user_bus_is_out_of_reach(
@@ -783,10 +804,10 @@ def test_a_queued_command_runs_without_its_own_scope_when_the_user_bus_is_out_of
 ) -> None:
     # systemd-run --user can't start a scope then, and the command would never run.
     _no_memory_pressure(monkeypatch)
-    calls: list[int | None] = []
+    calls: list[tuple[int | None, bool]] = []
 
-    def run_child(argv, env, *, limit=None, notify=None):
-        calls.append(limit)
+    def run_child(argv, env, *, limit=None, scoped=True, notify=None):
+        calls.append((limit, scoped))
         return 0
 
     monkeypatch.setattr(command_slots, "_run_child", run_child)
@@ -798,7 +819,8 @@ def test_a_queued_command_runs_without_its_own_scope_when_the_user_bus_is_out_of
     monkeypatch.delenv(command_slots.SANDBOX_ENV, raising=False)
     monkeypatch.setattr(os, "nice", lambda _n: 0)
     assert command_slots.run("test", ["pytest"]) == 0
-    assert calls == [None]
+    # The command is still capped: Raticode measures its process tree instead.
+    assert calls == [(int(16 * 1024**3 * command_slots.COMMAND_MEMORY_SHARE), False)]
 
 
 def test_command_watch_stops_a_runaway_command_itself_and_says_why() -> None:
@@ -943,6 +965,42 @@ def test_leftovers_of_finished_turns_are_reclaimed_only_when_memory_is_short(
     }
 
 
+def test_a_leftover_daemon_with_children_of_its_own_is_reclaimed(tmp_path: Path) -> None:
+    """A scope from 11 Nov 2026 kept 3 processes for 19 days while swap was full."""
+    cgroup, proc = tmp_path / "slice", tmp_path / "proc"
+    cgroup.mkdir()
+    proc.mkdir()
+    _process(proc, 876, 1, "systemd")
+    _process(proc, 500, 1, "python3")  # Raticode's backend
+    # A browser an agent left running, with tabs it started itself.
+    _process(proc, 40, 876, "chrome")
+    _process(proc, 41, 40, "chrome")
+    _process(proc, 42, 41, "chrome")
+    _scope(cgroup, "run-p39-i4.scope", [40, 41, 42], 220 * 1024**2)
+    # A running turn whose provider started a child: still not left over.
+    _process(proc, 10, 500, "claude")
+    _process(proc, 11, 10, "node")
+    _scope(cgroup, "run-p9-i5.scope", [10, 11], 1024**3)
+    # A process whose parent can't be read is never judged left over.
+    _scope(cgroup, "run-p59-i6.scope", [60], 1024**2)
+    scopes = {scope.name: scope.leftover for scope in command_slots.slice_scopes(cgroup, proc)}
+    assert scopes == {
+        "run-p39-i4.scope": True,
+        "run-p59-i6.scope": False,
+        "run-p9-i5.scope": False,
+    }
+    stopped: list[str] = []
+
+    def stop(unit: str) -> bool:
+        stopped.append(unit)
+        return True
+
+    name = command_slots.reclaim_leftovers(
+        cgroup, reason="swap is 100% full", proc_root=proc, stop=stop, log=lambda line: None
+    )
+    assert name == "run-p39-i4.scope" and stopped == [name]
+
+
 def test_memory_is_critical_on_low_free_memory_or_nearly_full_swap() -> None:
     total = 32 * 1024**3
     assert command_slots.memory_critical(available=16 * 1024**3, total=total, swap=0.3) is None
@@ -991,3 +1049,106 @@ def test_unreadable_resource_limits_warn_once_and_a_missing_file_is_quiet(
     warnings = [r.getMessage() for r in caplog.records if r.levelno == std_logging.WARNING]
     assert len(warnings) == 1
     assert warnings[0].startswith("Ignoring unreadable resource limits in")
+
+
+# Commands that can't get a scope of their own --------------------------------------
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process namespaces")
+def test_a_queued_command_runs_inside_a_process_namespace_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Raticode's credential mask starts unsandboxed provider CLIs in a process namespace
+    # of their own. The user bus still connects there, but systemd-run fails ("Failed to
+    # connect to user scope bus via local transport: No data available"), so every
+    # queued test or build failed before it started.
+    import socket
+
+    skip_without_unix_sockets()
+    _no_memory_pressure(monkeypatch)
+    # A socket path is at most 108 bytes; one relative to the working folder isn't.
+    monkeypatch.chdir(tmp_path)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind("bus")
+    listener.listen()
+    monkeypatch.setattr(command_slots, "inside_own_process_namespace", lambda *a: True)
+    monkeypatch.setenv(command_slots.ROOT_ENV, str(tmp_path / "slots"))
+    monkeypatch.setenv(command_slots.SLICE_ENV, command_slots.SLICE)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=bus")
+    monkeypatch.delenv(command_slots.HELD_ENV, raising=False)
+    monkeypatch.delenv(command_slots.SANDBOX_ENV, raising=False)
+    marker = tmp_path / "ran"
+    command_slots._user_bus_reachable.cache_clear()
+    try:
+        code = command_slots.run(
+            "test", [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"]
+        )
+    finally:
+        listener.close()
+        command_slots._user_bus_reachable.cache_clear()
+    assert code == 0
+    assert marker.exists()
+
+
+def test_process_namespace_check_reads_who_owns_process_one(tmp_path: Path) -> None:
+    (tmp_path / "1").mkdir()
+    # Inside a sandbox this account started, process 1 is its own.
+    assert command_slots.inside_own_process_namespace(tmp_path) is (os.getuid() != 0)
+    # Unreadable counts as inside: Raticode then never asks systemd for a scope.
+    assert command_slots.inside_own_process_namespace(tmp_path / "missing") is True
+
+
+def _proc_entry(root: Path, pid: int, parent: int, name: str, **files: str) -> None:
+    folder = root / str(pid)
+    folder.mkdir()
+    (folder / "stat").write_text(f"{pid} ({name}) S {parent} {pid} {pid} 0 -1\n")
+    for file, text in files.items():
+        (folder / file).write_text(text)
+
+
+def test_process_tree_usage_adds_up_a_command_and_everything_below_it(tmp_path: Path) -> None:
+    _proc_entry(tmp_path, 10, 1, "sh", smaps_rollup="Rss: 900 kB\nPss: 100 kB\nSwapPss: 50 kB\n")
+    # A name with ") " in it must not confuse the parent field.
+    _proc_entry(tmp_path, 11, 10, "odd) S 99", status="VmRSS:\t20 kB\nVmSwap:\t5 kB\n")
+    _proc_entry(tmp_path, 12, 11, "node", smaps_rollup="Pss: 1 kB\n")
+    _proc_entry(tmp_path, 13, 1, "other", smaps_rollup="Pss: 4000 kB\n")
+    assert command_slots.process_tree(10, tmp_path) == [10, 11, 12]
+    assert command_slots.process_tree_usage(10, tmp_path) == (150 + 25 + 1) * 1024
+    assert command_slots.process_tree_usage(11, tmp_path) == 26 * 1024
+    assert command_slots.process_tree_usage(99, tmp_path) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_command_without_its_own_scope_is_stopped_with_everything_it_started(
+    tmp_path: Path,
+) -> None:
+    # In a sandboxed or masked turn the command has no scope to measure. Without a
+    # watch on its processes, a runaway test grew the whole turn until the kernel's
+    # limit on Raticode's slice pushed the desktop into swap.
+    pid_file = tmp_path / "child.pid"
+    script = f"sleep 60 & echo $! > {shlex.quote(str(pid_file))}; wait"
+    messages: list[str] = []
+    started = time.monotonic()
+    code = command_slots._run_child(
+        ["sh", "-c", script],
+        dict(os.environ),
+        limit=1,
+        scoped=False,
+        notify=messages.append,
+        watch_seconds=1.0,
+    )
+    assert time.monotonic() - started < 30
+    assert code == 128 + signal.SIGTERM
+    assert "Raticode stopped" in messages[0]
+    child = int(pid_file.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            break
+        if state == "Z":
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the command's own child kept running")

@@ -1,4 +1,4 @@
-"""What the workflow, organization, swarm, Second Brain and system commands share.
+"""What the workflow, Second Brain and system commands share.
 
 They are thin clients of the backend's HTTP API (the one the desktop window and the
 phone use), built on :mod:`gofer.cli.client`: the same backend discovery, JSON
@@ -14,6 +14,7 @@ import sys
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -21,7 +22,14 @@ from typing import Any, NoReturn
 import typer
 
 from gofer.cli import client_options as opts
-from gofer.cli.client import ApiClient, CliError, CommandResult, ExitCode, Output
+from gofer.cli.client import (
+    ApiClient,
+    CliError,
+    CommandResult,
+    ExitCode,
+    Output,
+    parse_duration,
+)
 
 
 class Backend:
@@ -106,6 +114,20 @@ def invalid(current: Session, message: str) -> NoReturn:
     raise typer.Exit(int(ExitCode.USAGE))
 
 
+@contextmanager
+def refusals(current: Session) -> Iterator[None]:
+    """Print a CliError raised before :func:`finish` as the usual envelope and exit.
+
+    For checks that must run before anything else, such as ``require_user`` ahead of a
+    prompt or an input check; outside ``finish`` the error would escape as a traceback.
+    """
+    try:
+        yield
+    except CliError as exc:
+        Output(current.command, current.output).error(exc)
+        raise typer.Exit(int(exc.exit_code)) from None
+
+
 def finish(
     current: Session,
     call: Callable[[Backend, Output], Any],
@@ -146,20 +168,15 @@ def read_json_file(current: Session, path: Path) -> Any:
 def write_private_text(path: Path, text: str) -> None:
     """Write an exported file readable only by this account (0600), never via a symlink.
 
-    Exports of settings and organizations can name MCP servers, folders and accounts,
-    and a home folder other accounts can list is common.
+    Exports of settings can name MCP servers, folders and accounts, and a home folder
+    other accounts can list is common.
     """
-    write_private_bytes(path, text.encode("utf-8"))
-
-
-def write_private_bytes(path: Path, data: bytes) -> None:
-    """``write_private_text`` for bytes, such as an organization's package ZIP."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "wb") as handle:
         if sys.platform != "win32":
             os.fchmod(handle.fileno(), 0o600)
-        handle.write(data)
+        handle.write(text.encode("utf-8"))
 
 
 def write_json_file(path: Path, document: Any) -> None:
@@ -182,7 +199,7 @@ def parse_assignments(current: Session, values: list[str] | None) -> dict[str, A
 
 def duration(current: Session, value: str | None, default: float) -> float:
     try:
-        parsed = opts.timeout_value(value)
+        parsed = parse_duration(value)
     except CliError as exc:
         invalid(current, exc.message)
     return default if parsed is None else parsed

@@ -14,3 +14,20 @@ export function browserChromeShortcutAction(event, platform = "", { scoped = fal
   if (!binding || (!scoped && !binding.outsideBrowser)) return "";
   return binding.action;
 }
+
+// Windows with a web tab on show. Its toolbar listens there for the keys it also takes
+// from elsewhere in the window (outsideBrowser), such as Ctrl+R to reload the page.
+const windowsShowingBrowser = new Map();
+
+export function markBrowserShown(hostWindow) {
+  windowsShowingBrowser.set(hostWindow, (windowsShowingBrowser.get(hostWindow) ?? 0) + 1);
+  return () => {
+    const count = (windowsShowingBrowser.get(hostWindow) ?? 1) - 1;
+    if (count > 0) windowsShowingBrowser.set(hostWindow, count);
+    else windowsShowingBrowser.delete(hostWindow);
+  };
+}
+
+export function browserShownIn(hostWindow) {
+  return windowsShowingBrowser.has(hostWindow);
+}

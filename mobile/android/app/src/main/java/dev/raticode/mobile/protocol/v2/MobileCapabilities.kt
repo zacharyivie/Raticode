@@ -13,7 +13,7 @@ object MobileCapabilities {
 
     fun validateIncomingType(type: String) {
         require(type in setOf("chat.accepted", "chat.message", "request.status", "thread.snapshot",
-            "thread.search.snapshot", "thread.history.snapshot", "catalog.snapshot", "sync.snapshot", "fleet.snapshot", "swarm.snapshot", "approval.required", "approval.snapshot",
+            "thread.search.snapshot", "thread.history.snapshot", "catalog.snapshot", "sync.snapshot", "fleet.snapshot", "approval.required", "approval.snapshot",
             "file.offer", "file.request", "file.chunk", "file.status", "error", "job.status", "desktop.result")) { "Unsupported mobile event or worker request" }
     }
 }

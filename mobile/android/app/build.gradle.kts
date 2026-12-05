@@ -113,9 +113,13 @@ android {
     sourceSets.getByName("test").resources.directories.add("../protocol/probes/public-test-identities")
     // Board rule cases the desktop's frontend tests read too, so both apps answer them the same way.
     sourceSets.getByName("test").resources.directories.add("../protocol/probes/kanban-cases")
+    // Phone-link frame refusals the desktop's tests/unit/test_device_framing.py reads too.
+    sourceSets.getByName("test").resources.directories.add("../protocol/probes/frame-cases")
     sourceSets.getByName("test").kotlin.srcDir("src/testShared/java")
     sourceSets.getByName("androidTest").kotlin.srcDir("src/testShared/java")
     sourceSets.getByName("androidTest").assets.srcDir("../protocol/probes/public-test-identities")
+    // The desktop's recorded answers (posts-list.json and others), read the same way by unit and emulator tests.
+    sourceSets.getByName("androidTest").resources.directories.add("src/test/resources/desktop")
     if (hasReleaseSigning) {
         signingConfigs.create("release") {
             storeFile = file(releaseSigning.getValue("RATICODE_RELEASE_STORE_FILE")!!)
@@ -147,6 +151,12 @@ configurations.configureEach {
     resolutionStrategy.eachDependency {
         if (requested.group == "androidx.lifecycle") useVersion(libs.versions.lifecycle.get())
     }
+}
+
+// Some unit tests read the manifests themselves, such as the check that the update receiver isn't exported. Without
+// this, Gradle would call them up to date after a manifest change and skip them.
+tasks.withType<Test>().configureEach {
+    inputs.files(fileTree("src") { include("*/AndroidManifest.xml") }).withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 dependencies {

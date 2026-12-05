@@ -15,17 +15,28 @@ sealed interface ChatLink {
 
 /**
  * The message a link came from. [kind] is `rem` for Rem's chat (no thread), `thread` for a
- * shared thread and `rem_thread` for a Rem work thread. [messageId] is the desktop's message ID.
+ * shared thread, `rem_thread` for a Rem work thread and `ticket` for a ticket's Evidence.
+ * [messageId] is the desktop's message ID, or for `ticket` the file's ID in the Evidence.
  */
-data class LinkSource(val kind: String, val threadId: String?, val messageId: String) {
+data class LinkSource(val kind: String, val threadId: String?, val messageId: String,
+                      /** For `ticket`, the ticket's address (`ticket_id`, and `scope` rem for older desktops) sent with the file's ID. */
+                      val ticket: Map<String, String> = emptyMap()) {
     init {
         require(kind in KINDS && messageId.isNotEmpty() && messageId.length <= 200)
-        require((kind == "rem") == (threadId == null))
+        require((kind == "rem" || kind == "ticket") == (threadId == null))
+        require((kind == "ticket") == ticket.isNotEmpty())
     }
     companion object {
-        val KINDS = setOf("rem", "thread", "rem_thread")
+        val KINDS = setOf("rem", "thread", "rem_thread", "ticket")
         /** Null when the message can't be named to the desktop; its file links are then shown but not fetched. */
         fun of(kind: String, threadId: String?, messageId: String): LinkSource? = runCatching { LinkSource(kind, threadId, messageId) }.getOrNull()
+        /**
+         * A file in a ticket's Evidence, named by its ID there. The desktop opens only a file that ticket's workers
+         * linked, with the same link; null when the ticket or file can't be named.
+         */
+        fun evidence(ticketId: String, fileId: String): LinkSource? =
+            if (ticketId.isBlank() || ticketId.length > 128) null
+            else runCatching { LinkSource("ticket", null, fileId, mapOf("ticket_id" to ticketId, "scope" to "rem")) }.getOrNull()
     }
 }
 

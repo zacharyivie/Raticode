@@ -72,6 +72,8 @@ KNOWN = {
     "agy": {
         "--add-dir", "--agent", "--conversation", "--disable-slash-commands", "--effort",
         "--input-format", "--model", "--output-format", "--help", "--version",
+        # agy conversations clean (agy 1.5.24).
+        "--yes",
     },
 }  # fmt: skip
 # Short options each CLI takes, and whether they take a value.
@@ -92,7 +94,7 @@ FLAGS = {
     "--disable-project-configs", "--thinking", "--fork", "--no-subagents",
     "--disable-web-search", "--disable-slash-commands", "--dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox", "--stream-partial-output", "--help",
-    "--version", "--allow-all-tools", "--disable-builtin-mcps",
+    "--version", "--allow-all-tools", "--disable-builtin-mcps", "--yes",
 }  # fmt: skip
 # Options that take one or more values up to the next option (clap/commander arrays).
 MULTI = {
@@ -201,6 +203,19 @@ def claude_stream_input(stdin: str) -> tuple[str, int]:
             continue
         if not isinstance(content, list):
             refuse("Error parsing streaming input line: content must be text or blocks")
+        # The API takes four cache marks a request, and Claude Code 2.1.319 adds three
+        # of its own (two in the system prompt, one on its environment note).
+        marks = [block for block in content if "cache_control" in block]
+        if len(marks) > 1:
+            refuse(
+                "API Error: 400 A maximum of 4 blocks with cache_control may be provided. "
+                f"Found {len(marks) + 3}."
+            )
+        for block in marks:
+            if block["cache_control"] != {"type": "ephemeral"}:
+                refuse("API Error: 400 cache_control: unexpected value")
+            if block.get("type") == "text" and not block.get("text"):
+                refuse("API Error: 400 cache_control cannot be set for empty text blocks")
         for block in content:
             if block.get("type") == "text" and isinstance(block.get("text"), str):
                 texts.append(block["text"])
@@ -494,6 +509,14 @@ def main() -> None:
     args = sys.argv[1:]
     log = os.environ.get("FAKE_PROVIDER_LOG")
     record: dict[str, Any] = {"name": NAME, "args": args, "cwd": os.getcwd()}
+    if NAME == "agy" and args[:2] == ["conversations", "clean"]:
+        # Deletes saved conversations by ID; without --yes the real one asks first.
+        options, positional = parse(args[2:])
+        record["forgot"] = positional
+        if log:
+            with open(log, "a", encoding="utf-8") as out:
+                out.write(json.dumps(record) + "\n")
+        sys.exit(0 if "--yes" in options and positional else 1)
     try:
         prompt, system, images, record = run(args)
     except Refused as exc:
@@ -509,6 +532,12 @@ def main() -> None:
     if prompt == "version":
         print(f"{NAME} 0.0.0-fake")
         return
+    # Where the CLI's commands would put temp files, and a file left there, so tests can
+    # check that a turn's temp folder goes away with the turn.
+    record["tmpdir"] = os.environ.get("TMPDIR")
+    if os.environ.get("FAKE_PROVIDER_LEAVE_TEMP") and record["tmpdir"]:
+        with open(os.path.join(record["tmpdir"], "left-by-provider"), "w") as left:
+            left.write("x")
     if log:
         with open(log, "a", encoding="utf-8") as out:
             out.write(json.dumps(record) + "\n")

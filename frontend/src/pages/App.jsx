@@ -17,7 +17,7 @@ import { snapshotRemResources } from "../lib/remResources.js";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Bot, ShieldAlert } from "lucide-react";
 import { autoLayoutWorkflow } from "../lib/workflowLayout.js";
-import { adoptRemProjects, connectRemHome, onRemOpenedProjects, setRemHomeContext } from "../lib/remHomeStore.js";
+import { adoptRemProjects, connectRemHome, onRemOpenedProjects, setRemFilter, setRemHomeContext, showRemGroup } from "../lib/remHomeStore.js";
 import { openKanbanTicket, readBoardTickets } from "../lib/remKanban.js";
 import { setBackgroundNotices } from "../lib/backgroundNotices.js";
 const DagCanvas = lazy(() => import("../components/DagCanvas.jsx"));
@@ -25,7 +25,7 @@ const RunPreviewDialog = lazy(() => import("../components/RunPreviewDialog.jsx")
 import { CreateWorkflowDialog, ExportWorkflowDialog } from "../components/WorkflowDialogs.jsx";
 import { WorkflowSidebar } from "../components/WorkflowSidebar.jsx";
 import { EmptyWorkspace, WorkflowHealthPanel } from "../components/EmptyWorkspace.jsx";
-import { GlobalToolbar, RemSidePane, TextZoomBar, TopBar } from "../components/AppChrome.jsx";
+import { CompactPaneCover, GlobalToolbar, RemSidePane, TextZoomBar, TopBar } from "../components/AppChrome.jsx";
 import { AboutRaticodeDialog } from "../components/AboutRaticodeDialog.jsx";
 import { Dialog } from "../components/Dialog.jsx";
 import { LifecycleDialog } from "../components/LifecycleDialog.jsx";
@@ -38,10 +38,10 @@ const KanbanWorkspace = lazy(() => import("../components/KanbanWorkspace.jsx"));
 const SocialPostsWorkspace = lazy(() => import("../components/SocialPostsWorkspace.jsx"));
 const WorkflowRunsView = lazy(() => import("../components/WorkflowRunsView.jsx"));
 const WorkflowShortcutDialog = lazy(() => import("../components/WorkflowShortcutDialog.jsx"));
-const OrganizationHome = lazy(() => import("../components/OrganizationHome.jsx"));
 const SecondBrainWorkspace = lazy(() => import("../components/SecondBrainWorkspace.jsx"));
 const RemHomeWorkspace = lazy(() => import("../components/RemHomeWorkspace.jsx"));
-const SwarmWorkspace = lazy(() => import("../components/SwarmWorkspace.jsx"));
+const RemSettingsPane = lazy(() => import("../components/RemSettingsPane.jsx"));
+const RemConversations = lazy(() => import("../components/RemConversations.jsx"));
 const CodeWorkspace = lazy(() => import("../components/CodeWorkspace.jsx"));
 const BrowserWindowHost = lazy(() => import("../components/BrowserWindowHost.jsx"));
 import { applyCodeFilesystemChange } from "../lib/codeEditorSessions.js";
@@ -51,6 +51,7 @@ const CommandPalette = lazy(() => import("../components/CommandPalette.jsx"));
 const WhatsNewDialog = lazy(() => import("../components/WhatsNewDialog.jsx"));
 import { commandSlotSettings, defaultSettingsSnapshot } from "../lib/settings.js";
 import { VOICE_COMMAND_ID, requestVoiceDictation } from "../lib/voiceShortcut.js";
+import { windowTitle } from "../lib/windowTitle.js";
 import { EDITOR_CONTENT, WORKFLOW_RUNS_CONTENT, initialMainContent, pluginAvailable, pluginEnabled, pluginHasPane, resolveMainContent, resolvePluginActivity } from "../lib/plugins.js";
 import { ViewCrashBoundary } from "../components/AppCrashBoundary.jsx";
 import { createPortal } from "react-dom";
@@ -62,7 +63,7 @@ import { useAppUpdates } from "../lib/useAppUpdates.js";
 import { DOCUMENTATION_URL, TROUBLESHOOTING_URL, appDetails, openHelpLink, openReportProblem } from "../lib/issueReport.js";
 import { useWhatsNew } from "../lib/whatsNew.js";
 import { useDevicesAndDictation } from "../lib/useDevicesAndDictation.js";
-import { browserChromeOwnsShortcut, useBrowserTabs, withoutAgentBrowserTabs } from "../lib/useBrowserTabs.js";
+import { browserChromeOwnsShortcut, shownBrowserTakesShortcut, useBrowserTabs, withoutAgentBrowserTabs } from "../lib/useBrowserTabs.js";
 import { initialWorkflowParameters } from "../lib/workflowRunSetup.js";
 import { exactWorkflowRunStopPath, workflowRunProblems, workflowRunSummary } from "../lib/workflowRuns.js";
 import { askRemAboutDiagnostic, askRemAboutRunFailure, shownRunId } from "../lib/askRemAboutFailure.js";
@@ -72,6 +73,7 @@ import { WORKFLOW_RUNS_EVENT, openWorkflowRuns, reviewRecord, runningRunsBeforeL
 import { PALETTE_COMMAND_ID, QUICK_OPEN_COMMAND_ID, actionPaletteItems, keybindingPaletteItems, loadRecentIds, paletteGivesWay, quickOpenItems, rememberRecentId } from "../lib/commandPalette.js";
 import { PAUSED_TEXT, triggersApi } from "../lib/rattishTriggers.js";
 import { apiUrl } from "../lib/api.js";
+import { emptyRunLog, runLogFromRun } from "../lib/runLogState.js";
 import { ChatPane } from "../components/ChatPane.jsx";
 import { archiveAllConversations, chatThreadIndex, loadAllChatThreads, loadChatThread, reportArchiveError } from "../lib/chatThreads.js";
 import { assistantMarkdownSourcePath, mergeRecentProjects, projectNameFromPath } from "../lib/projects.js";
@@ -91,7 +93,6 @@ const DEFAULT_RETENTION_SETTINGS = {
   keepFailedDays: 30,
   keepLast: 100,
 };
-const RUN_LOG_TAIL_BYTES = 64 * 1024;
 const RATTISH_ANALYSIS_DELAY_MS = 300;
 
 export function prefersReducedMotion() {
@@ -252,8 +253,6 @@ export default function App() {
   const [activeProjectRoot, setActiveProjectRoot] = useState(initialStudioSession.projectRoot);
   const activeProjectRootRef = useRef(activeProjectRoot);
   activeProjectRootRef.current = activeProjectRoot;
-  const [selectedSwarm, setSelectedSwarm] = useState(null);
-  const [selectedOrganization, setSelectedOrganization] = useState(null);
   const [studioView, setStudioView] = useState(initialStudioSession.view || settings.general.defaultView);
   const [, setCodeEditorOpened] = useState(
     (initialStudioSession.view || settings.general.defaultView) === "code",
@@ -313,7 +312,7 @@ export default function App() {
   // sidebar switches plugins, so Rem's conversation stays visible while the
   // sidebar shows source control or workflows. Clicking Rem or Second Brain in
   // the rail opens its home, and clicking File explorer brings back the file and
-  // browser tabs; Swarms and Organizations show their workspace once one is opened.
+  // browser tabs.
   const [requestedMainContent, setMainContent] = useState(() => initialEditorSession?.mainContent || initialMainContent(requestedSidebarActivity));
   const mainContent = resolveMainContent(settings.plugins, requestedMainContent);
   const remHomeOpen = mainContent === "rem";
@@ -384,7 +383,7 @@ export default function App() {
       const roots = new Set(projects.map(project => project.root));
       const threads = loadAllChatThreads().filter(thread => thread.scopeMode === "global" || roots.has(thread.projectRoot))
         .map(thread => ({ id: thread.id, title: thread.title, projectRoot: thread.projectRoot, updatedAt: thread.updatedAt, archived: thread.archived }));
-      return { provider: settings.assistant.provider || "codex", model: settings.assistant.model || "cli-default", effort: settings.assistant.effort || "", chat_provider: settings.assistant.chatProvider || "", chat_model: settings.assistant.chatModel || "", chat_effort: settings.assistant.chatEffort || "", provider_accounts: settings.assistant.providerAccounts || {}, projects, resources: selection, brain, conversation_archive_root: memory.archiveFolder || "", report_theme: reportThemeContext(memory), workspace_snapshot: { threads }, browser_target: settings.browser.agentBrowser, swarm_access: settings.assistant.swarmAccessEnabled !== false, command_slots: commandSlotSettings(settings.assistant), kanban_board: kanbanBoardOn };
+      return { provider: settings.assistant.provider || "codex", model: settings.assistant.model || "cli-default", effort: settings.assistant.effort || "", chat_provider: settings.assistant.chatProvider || "", chat_model: settings.assistant.chatModel || "", chat_effort: settings.assistant.chatEffort || "", provider_accounts: settings.assistant.providerAccounts || {}, projects, resources: selection, brain, conversation_archive_root: memory.archiveFolder || "", report_theme: reportThemeContext(memory), workspace_snapshot: { threads }, browser_target: settings.browser.agentBrowser, command_slots: commandSlotSettings(settings.assistant), kanban_board: kanbanBoardOn };
     });
     return () => setRemHomeContext(null);
   }, [settings.assistant, settings.memory, settings.browser.agentBrowser, activeProjectRoot, recentProjectRoots, kanbanBoardOn]);
@@ -401,14 +400,17 @@ export default function App() {
   // The workflow whose "Add shortcut…" dialog is open.
   const [shortcutWorkflow, setShortcutWorkflow] = useState(null);
   const [activeCodeDocumentState, setActiveCodeDocumentState] = useState(null);
-  const { projectPaneVisible, setProjectPaneVisible, assistantPaneVisible, setAssistantPaneVisible, closeCompactPane } = useResponsivePanes(settings.layout);
+  const { compact, projectPaneVisible, setProjectPaneVisible, assistantPaneVisible, setAssistantPaneVisible, closeCompactPane } = useResponsivePanes(settings.layout);
   const [assistantFocusRequest, setAssistantFocusRequest] = useState(0);
   // With Rem's chat in the side pane, asking about code or opening a thread
   // brings threads forward until the person goes back to Rem.
   const [threadsRequested, setThreadsRequested] = useState(false);
+  // One Rem's settings, opened with the gear at the top of Rem's chat: they take the threads'
+  // place in the side pane while the Rem plugin is open, until the back arrow.
+  const [remSettingsOpen, setRemSettingsOpen] = useState(false);
   useEffect(() => {
-    const openRem = () => { setThreadsRequested(true); setAssistantPaneVisible(true); setAssistantFocusRequest(current => current + 1); };
-    const showThread = () => { setThreadsRequested(true); setAssistantPaneVisible(true); };
+    const openRem = () => { setRemSettingsOpen(false); setThreadsRequested(true); setAssistantPaneVisible(true); setAssistantFocusRequest(current => current + 1); };
+    const showThread = () => { setRemSettingsOpen(false); setThreadsRequested(true); setAssistantPaneVisible(true); };
     const showTask = () => { setThreadsRequested(false); setAssistantPaneVisible(true); };
     window.addEventListener("gofer:rem-context", openRem);
     window.addEventListener("gofer:rem-open-thread", showThread);
@@ -433,6 +435,43 @@ export default function App() {
   // hidden: in the side pane with that layout, otherwise in the main area.
   const remChatRef = useRef({});
   remChatRef.current = { visible: remHomeOpen || sidePaneShowsRem, sidePane: remPaneLayout, showMain: () => showMainContent("rem") };
+  // The tray's Open what needs you (background-tray.cjs): Rem's home, with the side
+  // pane's task list on its Needs you group.
+  const openRemNeedsYouRef = useRef(null);
+  // The gear in Rem's chat, a Rem's row in Settings › Rem › Rems, the board's Self-work
+  // settings or the Providers page's self-work Change: the Rem plugin with that Rem's settings
+  // in the side pane. A Rem named here is picked for the chat and the side pane too, as
+  // clicking its picture does. With the Rem plugin off, self-work still runs, so the settings
+  // still open in the side pane, beside whatever the main area shows.
+  const openRemSettingsRef = useRef(null);
+  openRemSettingsRef.current = remId => {
+    if (typeof remId === "string" && remId) setRemFilter(remId);
+    setSettingsOpen(false);
+    if (remPluginOn) showMainContent("rem");
+    setRemSettingsOpen(true);
+    setAssistantPaneVisible(true);
+  };
+  useEffect(() => {
+    const open = event => openRemSettingsRef.current?.(event?.detail?.remId);
+    window.addEventListener("raticode:open-rem-settings", open);
+    return () => window.removeEventListener("raticode:open-rem-settings", open);
+  }, []);
+  // Leaving the Rem plugin puts the threads back. With the plugin off, the pane stays until
+  // its back arrow or a thread opens.
+  useEffect(() => { if (remPluginOn && !remHomeOpen) setRemSettingsOpen(false); }, [remHomeOpen, remPluginOn]);
+  const remSettingsShown = remSettingsOpen && (remHomeOpen || !remPluginOn);
+  // While the Rem plugin fills the main area, the side pane lists the conversation threads of
+  // its chat, until the person asks for Rem threads (opening a thread or the Rem threads
+  // button there) and again each time Rem is opened.
+  const sidePaneShowsConversations = remHomeOpen && remPluginOn && !threadsRequested && !remSettingsShown;
+  openRemNeedsYouRef.current = () => {
+    if (!remPluginOn) return;
+    setSettingsOpen(false);
+    setSidebarActivity("rem");
+    setProjectPaneVisible(true);
+    showMainContent("rem");
+    showRemGroup("attention");
+  };
   useEffect(() => {
     const showTask = () => { setSidebarActivity("rem"); setProjectPaneVisible(true); };
     const showMessage = () => {
@@ -459,8 +498,6 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("gofer:rem-thread-attach-files", { detail: { paths, files, draft } }));
         return;
       }
-      setSelectedSwarm(null);
-      setSelectedOrganization(null);
       setSidebarActivity("rem");
       setMainContent("rem");
       setThreadsRequested(false);
@@ -527,21 +564,7 @@ export default function App() {
       }
     }
   }, [runStatesById, workflows, recordWorkflowRun]);
-  const [logState, setLogState] = useState({
-    loading: false,
-    error: "",
-    text: "",
-    path: null,
-    nodeOutputs: null,
-    nodeOutputsTruncated: false,
-    nodeOutputsMaxBytes: null,
-    usageSummary: null,
-    runEvents: [],
-    runNodes: {},
-    runs: [],
-    selectedRunId: null,
-    worktree: null,
-  });
+  const [logState, setLogState] = useState(emptyRunLog);
   const [approvalState, setApprovalState] = useState({
     approvals: [],
     error: "",
@@ -573,13 +596,23 @@ export default function App() {
   const runWorkflowNowRef = useRef(null);
   const workflowPaneWidth = settings.layout.workflowPaneWidth;
   const chatPaneWidth = settings.layout.assistantPaneWidth;
-  const activeWorkflow = workflows.find(item => item.id === activeWorkflowId);
+  // In a compact window the one open side pane lies over the main view (CompactPaneCover).
+  const compactPane = !compact ? "" : projectPaneVisible && pluginHasPane(sidebarActivity) ? "project" : assistantPaneVisible ? "assistant" : "";
+  const activeWorkflow =workflows.find(item => item.id === activeWorkflowId);
   const browsingWorkspace = activeWorkspaceForProject(workflows, undefined, activeProjectRoot) ?? projectWorkspace(activeProjectRoot);
-  const swarmProjectRoot = browsingWorkspace?.projectRoot || activeProjectRoot || "";
-  const swarmOpen = mainContent === "swarms" && samePath(selectedSwarm?.projectRoot, swarmProjectRoot);
-  const organizationOpen = mainContent === "organizations" && Boolean(selectedOrganization);
-  const editorContentOpen = !remHomeOpen && !secondBrainOpen && !swarmOpen && !organizationOpen && !kanbanOpen && !postsOpen && !browserContentOpen && !workflowRunsOpen;
+  const editorContentOpen = !remHomeOpen && !secondBrainOpen && !kanbanOpen && !postsOpen && !browserContentOpen && !workflowRunsOpen;
   const codeWorkspaceWorkflow = workflows.find(item => samePath(item.sourcePath, activeCodePath)) ?? activeWorkflow ?? browsingWorkspace;
+  // Electron copies document.title to the window's title: main.js doesn't handle page-title-updated.
+  const shownTitle = windowTitle({
+    mainContent: editorContentOpen ? EDITOR_CONTENT : mainContent,
+    studioView,
+    codePath: activeCodePath,
+    codeDirty: Boolean(activeCodeDocumentState?.dirty) && samePath(activeCodeDocumentState?.path, activeCodePath),
+    browserTab: Boolean(browserTabs[activeCodePath]),
+    workflowName: activeWorkflow?.name || workflowTabs[activeCodePath]?.name || "",
+    projectRoot: activeProjectRoot,
+  });
+  useEffect(() => { document.title = shownTitle; }, [shownTitle]);
   // Rem's chat looks the same in the main area and in the side pane.
   const remHomeProps = {
     onOpenLink: href => void openMarkdownFileLink(href),
@@ -739,6 +772,7 @@ export default function App() {
       if (action === "view.code") changeStudioViewRef.current?.("code");
       if (action === "view.toggleProjectPane") setProjectPaneVisible((current) => !current);
       if (action === "view.toggleAssistantPane") setAssistantPaneVisible((current) => !current);
+      if (action === "view.reloadWindow") window.location.reload();
       // Dictate into the chat box in use, or show Rem and dictate there.
       if (action === VOICE_COMMAND_ID) void requestVoiceDictation({ reveal: () => setAssistantPaneVisible(true) });
       if (action === "terminal.new") window.dispatchEvent(new CustomEvent("gofer:new-terminal"));
@@ -788,6 +822,7 @@ export default function App() {
         "view.code",
         "view.toggleProjectPane",
         "view.toggleAssistantPane",
+        "view.reloadWindow",
         "workflow.run",
         VOICE_COMMAND_ID,
       ]) {
@@ -795,6 +830,9 @@ export default function App() {
         // While the palette is open, only its own keys act. Its keys give way to a
         // focused terminal or code editor, which keep them.
         if (paletteKey ? paletteGivesWay(event.target) : paletteOpenRef.current) continue;
+        // Ctrl+R is the shell's reverse search and the code editor's own key, and a web
+        // tab on show reloads only its page with it.
+        if (commandId === "view.reloadWindow" && (paletteGivesWay(event.target) || shownBrowserTakesShortcut(event))) continue;
         const segments = settingBinding(settings, commandId).split(" ").filter(Boolean);
         if (segments.length > 1) {
           if (matchesKeybinding(event, segments[0])) {
@@ -857,6 +895,7 @@ export default function App() {
       if (command?.action === "assistant-pane-toggle") runShortcutAction("view.toggleAssistantPane");
       // The macOS menu bar's Help menu runs the same items as the window's Help menu.
       if (command?.action === "help-menu" && /^help\.[A-Za-z]+$/.test(command.item ?? "")) runGlobalMenuActionRef.current?.(command.item);
+      if (command?.action === "rem-needs-you") openRemNeedsYouRef.current?.();
     });
     const unsubscribeOpenTab = window.goferBrowser?.onOpenTab?.((request) => {
       // A link from a web tab opens in a new tab of the same browser.
@@ -934,13 +973,9 @@ export default function App() {
     }
   }, [activeWorkflowId, workflows, codeOpenPaths, workflowTabs, documentSession, graphHistoryChanged]);
 
-  // Leaving a swarm or organization closes it, so its sidebar row is no longer
-  // marked open.
   function showMainContent(next) {
     setMainContent(next);
     if (next === "rem") setThreadsRequested(false);
-    if (next !== "swarms") setSelectedSwarm(null);
-    if (next !== "organizations") setSelectedOrganization(null);
   }
 
   function showEditorContent() {
@@ -952,8 +987,6 @@ export default function App() {
     if (!target?.id) return;
     if (!background) {
       setMainContent(EDITOR_CONTENT);
-      setSelectedSwarm(null);
-      setSelectedOrganization(null);
     }
     const path = `workflow-graph:${encodeURIComponent(target.id)}`;
     setWorkflowTabs(current => ({ ...current, [path]: { kind: "workflow", workflowId: target.id,
@@ -1135,6 +1168,31 @@ export default function App() {
     window.addEventListener(TERMINAL_OPEN_FILE_EVENT, openFromTerminal);
     return () => window.removeEventListener(TERMINAL_OPEN_FILE_EVENT, openFromTerminal);
   }, [confirmAction]);
+
+  // A link in the file explorer. Listing gave it no access, so it opens like a
+  // terminal link: the outside-the-project question is about where it really leads,
+  // and the window gets access only after yes. A folder link asks to open a project.
+  async function openExplorerLink(path, options = {}) {
+    try {
+      const info = await window.goferDesktop?.workspace?.getPathInfo?.(path);
+      if (info?.isDirectory) {
+        await openLinkedCodeFile(path, { fromLink: true });
+        return;
+      }
+      await openTerminalFileLink({ path }, {
+        confirm: confirmAction,
+        open: (target, linkOptions) => openLinkedCodeFile(target, { ...linkOptions, preview: options.preview === true }),
+        projectRoots: [activeProjectRootRef.current],
+        resolve: resolveLinkPath,
+        source: "file explorer",
+      });
+    } catch (error) {
+      setTopBarNotice({
+        type: "error",
+        message: error instanceof Error ? error.message : "Could not open the linked file",
+      });
+    }
+  }
 
   async function openRecentCodeFile(path) {
     await openLinkedCodeFile(path, { preview: false, recent: true });
@@ -2147,21 +2205,7 @@ export default function App() {
 
   useEffect(() => {
     if (!activeWorkflow?.id && !pinnedRun) {
-      setLogState({
-        loading: false,
-        error: "",
-        text: "",
-        path: null,
-        nodeOutputs: null,
-        nodeOutputsTruncated: false,
-        nodeOutputsMaxBytes: null,
-        usageSummary: null,
-        runEvents: [],
-        runNodes: {},
-        runs: [],
-        selectedRunId: null,
-        worktree: null,
-      });
+      setLogState(emptyRunLog());
       setApprovalState({ approvals: [], error: "", loading: false });
       return;
     }
@@ -2296,21 +2340,9 @@ export default function App() {
         setLogState(current => ({ ...current, loading: false }));
         return;
       }
-      if (!pinnedRunRef.current && activeWorkflowIdRef.current === workflow.id) setLogState({
-        loading: false,
-        error: "",
-        text: payload.run?.logText ?? "",
-        path: payload.run?.logPath ?? null,
-        nodeOutputs: payload.run?.nodeOutputs ?? null,
-        nodeOutputsTruncated: Boolean(payload.run?.nodeOutputsTruncated),
-        nodeOutputsMaxBytes: payload.run?.nodeOutputsMaxBytes ?? null,
-        usageSummary: payload.run?.usageSummary ?? payload.run?.usage ?? null,
-        runEvents: payload.run?.runEvents ?? [],
-        runNodes: payload.run?.runNodes ?? {},
-        runs: logState.runs,
-        selectedRunId: null,
-        worktree: payload.run?.worktree ?? null,
-      });
+      if (!pinnedRunRef.current && activeWorkflowIdRef.current === workflow.id) {
+        setLogState(runLogFromRun(payload.run, logState.runs));
+      }
       if (!payload.run?.success) {
         setTopBarNotice({
           type: "error",
@@ -2533,21 +2565,7 @@ export default function App() {
         return;
       }
       setRunState({ running: false, workflowId, error: "", result: payload.run });
-      setLogState({
-        loading: false,
-        error: "",
-        text: payload.run?.logText ?? "",
-        path: payload.run?.logPath ?? null,
-        nodeOutputs: payload.run?.nodeOutputs ?? null,
-        nodeOutputsTruncated: Boolean(payload.run?.nodeOutputsTruncated),
-        nodeOutputsMaxBytes: payload.run?.nodeOutputsMaxBytes ?? null,
-        usageSummary: payload.run?.usageSummary ?? payload.run?.usage ?? null,
-        runEvents: payload.run?.runEvents ?? [],
-        runNodes: payload.run?.runNodes ?? {},
-        runs: logState.runs,
-        selectedRunId: null,
-        worktree: payload.run?.worktree ?? null,
-      });
+      setLogState(runLogFromRun(payload.run, logState.runs));
       setTopBarNotice({ type: "success", message: "Workflow run resumed" });
       loadWorkflows({ silent: true });
       loadRunLogs(workflowId);
@@ -2891,23 +2909,7 @@ export default function App() {
           : current,
       );
       setLogState((current) =>
-        activeWorkflow?.id === workflow.id
-          ? {
-              loading: false,
-              error: "",
-              text: "",
-              path: null,
-              nodeOutputs: null,
-              nodeOutputsTruncated: false,
-              nodeOutputsMaxBytes: null,
-              usageSummary: null,
-              runEvents: [],
-              runNodes: {},
-              runs: [],
-              selectedRunId: null,
-              worktree: null,
-            }
-          : current,
+        activeWorkflow?.id === workflow.id ? emptyRunLog() : current,
       );
 
       const response = await fetch(
@@ -3197,7 +3199,7 @@ export default function App() {
             <p className="text-base font-semibold">Unable to render the graph</p>
             <p className="mt-2 text-sm text-muted">The workflow definition is invalid. Open the workflow to correct it, or ask Rem to help.</p>
             <div className="mt-4 flex flex-wrap justify-center gap-2">
-              <button type="button" className="rounded-md bg-brand px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand" onClick={() => editWorkflowFile(target)}>Open workflow</button>
+              <button type="button" className="rounded-md bg-brand-solid px-4 py-2 text-sm font-medium text-on-brand hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand" onClick={() => editWorkflowFile(target)}>Open workflow</button>
               <button type="button" className="rounded-md border border-line px-4 py-2 text-sm font-medium hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand" onClick={() => window.dispatchEvent(new CustomEvent("gofer:rem-context", { detail: {
                 mode: "ask", autoSend: true, projectRoot: target.projectRoot, path: target.sourcePath,
                 version: "Current workflow source, including unsaved edits",
@@ -3322,6 +3324,7 @@ export default function App() {
     if (action === "view.zoomIn") setTextZoom((current) => nextTextZoom(current, 1));
     if (action === "view.zoomOut") setTextZoom((current) => nextTextZoom(current, -1));
     if (action === "view.resetZoom") setTextZoom(100);
+    if (action === "view.reloadWindow") window.location.reload();
     if (action === "help.documentation") openHelpLink(DOCUMENTATION_URL);
     if (action === "help.troubleshooting") openHelpLink(TROUBLESHOOTING_URL);
     if (action === "help.keyboardShortcuts") requestSettingsCategory("keybindings");
@@ -3589,7 +3592,13 @@ export default function App() {
         onToggleTheme={() => changeSetting("appearance.theme", theme === "dark" ? "light" : "dark")}
         onMenuAction={runGlobalMenuAction}
       />
-      <div className="studio-panes flex h-full min-h-0 min-w-0 flex-1 overflow-hidden" data-project-side={settings.layout.projectPaneSide} data-assistant-side={settings.layout.assistantPaneSide}>
+      <div className="studio-panes relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden" data-project-side={settings.layout.projectPaneSide} data-assistant-side={settings.layout.assistantPaneSide} data-compact-pane={compactPane || undefined}>
+      <CompactPaneCover
+        pane={compactPane}
+        side={compactPane === "project" ? settings.layout.projectPaneSide : settings.layout.assistantPaneSide}
+        width={compactPane === "project" ? workflowPaneWidth : chatPaneWidth}
+        onClose={closeCompactPane}
+      />
       {<WorkflowSidebar
         activity={sidebarActivity}
         // Browser has no side pane: the rail stays, and the browser fills the main area.
@@ -3618,10 +3627,7 @@ export default function App() {
         onDeleteWorkflow={deleteWorkflow}
         onDuplicateWorkflow={duplicateWorkflow}
         onAddWorkflowShortcut={typeof window !== "undefined" && window.goferDesktop?.workflowShortcuts ? setShortcutWorkflow : null}
-        onCodeFileOpen={(...args) => { openCodeFile(...args); closeCompactPane(); }}
-        selectedSwarmId={samePath(selectedSwarm?.projectRoot, swarmProjectRoot) ? selectedSwarm.id : null}
-        onOpenOrganization={(id) => { setSidebarActivity("organizations"); showMainContent("organizations"); setSelectedOrganization({ id }); closeCompactPane(); }}
-        selectedOrganizationId={selectedOrganization ? selectedOrganization.id : null}
+        onCodeFileOpen={(path, options) => { if (options?.link) void openExplorerLink(path, options); else openCodeFile(path, options); closeCompactPane(); }}
         onOpenSecondBrain={() => { setSidebarActivity("second-brain"); showMainContent("second-brain"); closeCompactPane(); }}
         onOpenKanban={() => { setSidebarActivity("kanban"); showMainContent("kanban"); closeCompactPane(); }}
         onOpenPosts={() => { setSidebarActivity("posts"); showMainContent("posts"); closeCompactPane(); }}
@@ -3632,7 +3638,6 @@ export default function App() {
         onOpenBrowser={() => { showBrowserContent(); closeCompactPane(); }}
         remHomeOpen={remHomeOpen}
         remProjectOptions={remHomeProps.projectOptions}
-        onOpenSwarm={(id, agentId) => { setSidebarActivity("swarms"); showMainContent("swarms"); setSelectedSwarm({ id, agentId, projectRoot: swarmProjectRoot }); closeCompactPane(); }}
         activeCodePath={activeCodePath}
         onCloseCodeFile={() => rattishEditorRef.current?.closeActive?.()}
         onCodeFilesystemChange={handleCodeFilesystemChange}
@@ -3671,14 +3676,14 @@ export default function App() {
               <div role="alert" aria-label="Locked phone" className="flex shrink-0 items-center gap-2 border-b border-red-300 bg-red-50 px-3 py-1.5 text-xs text-ink dark:bg-red-950 dark:text-red-100">
                 <ShieldAlert aria-hidden="true" className="shrink-0 text-red-700 dark:text-red-300" size={14} />
                 <span className="min-w-0 flex-1">{phoneLockNotice(phoneLocks)}</span>
-                <button className="rounded-md bg-brand px-2.5 py-1 font-semibold text-white hover:opacity-90" type="button" onClick={() => { setSettingsCategory("devices"); setSettingsOpen(true); }}>Review</button>
+                <button className="rounded-md bg-brand-solid px-2.5 py-1 font-semibold text-on-brand hover:opacity-90" type="button" onClick={() => { setSettingsCategory("devices"); setSettingsOpen(true); }}>Review</button>
               </div>
             ) : null}
             {!browserContentOpen && hiddenBrowserApproval ? (
               <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-ink dark:bg-amber-950 dark:text-amber-100">
                 <Bot aria-hidden="true" className="shrink-0 text-amber-800" size={14} />
                 <span className="min-w-0 flex-1">{hiddenBrowserApproval.agentLabel} needs your approval to {hiddenBrowserApproval.label || "continue"} in “{hiddenBrowserApproval.title}”.</span>
-                <button className="rounded-md bg-brand px-2.5 py-1 font-semibold text-white hover:opacity-90" type="button" onClick={() => { showBrowserContent(); setActiveBrowserPath(hiddenBrowserApproval.path); }}>Review</button>
+                <button className="rounded-md bg-brand-solid px-2.5 py-1 font-semibold text-on-brand hover:opacity-90" type="button" onClick={() => { showBrowserContent(); setActiveBrowserPath(hiddenBrowserApproval.path); }}>Review</button>
               </div>
             ) : null}
             {(workflowTabs[activeCodePath] || activeCodePath === activeWorkflow?.sourcePath) && rattishEditorState?.recoveryWarning ? (
@@ -3686,13 +3691,11 @@ export default function App() {
                 <strong>Draft recovery: </strong>{rattishEditorState.recoveryWarning}
               </div>
             ) : null}
-        {organizationOpen ? <ViewCrashBoundary name="Organizations" resetKey={selectedOrganization.id}><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading organization...</p>}><OrganizationHome key={selectedOrganization.id} rootPath={swarmProjectRoot} projectOptions={recentProjectRoots} organizationId={selectedOrganization.id} defaults={settings.assistant} memorySettings={settings.memory} onSelect={id => setSelectedOrganization({ id })} onClose={() => setSelectedOrganization(null)} /></Suspense></ViewCrashBoundary> : null}
         {secondBrainOpen ? <ViewCrashBoundary name="Second Brain"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading Second Brain...</p>}><SecondBrainWorkspace assistant={settings.assistant} memorySettings={settings.memory} onClose={showEditorContent} /></Suspense></ViewCrashBoundary> : null}
         {kanbanOpen ? <ViewCrashBoundary name="Kanban"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading the board...</p>}><KanbanWorkspace /></Suspense></ViewCrashBoundary> : null}
         {postsOpen ? <ViewCrashBoundary name="Posts"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading posts...</p>}><SocialPostsWorkspace /></Suspense></ViewCrashBoundary> : null}
         {workflowRunsOpen ? <ViewCrashBoundary name="Workflow runs"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading workflow runs...</p>}><WorkflowRunsView request={workflowRunsRequest} onAskRem={run => askRemAboutRunFailure({ workflowId: run.workflowId, runId: run.id })} onOpenRun={run => void reviewWorkflowRun(reviewRecord(run))} onClose={showEditorContent} /></Suspense></ViewCrashBoundary> : null}
         {remHomeOpen ? <RemSlot host={remHost} /> : null}
-        {swarmOpen ? <ViewCrashBoundary name="Swarms" resetKey={`${swarmProjectRoot}:${selectedSwarm.id}`}><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading swarm...</p>}><SwarmWorkspace projectPaths={mergeRecentProjects(activeProjectRoot ? [activeProjectRoot] : [], recentProjectRoots).map(root => pathValue(lastWorktreeByProject, root) || root)} selectedAgentId={selectedSwarm.agentId} defaults={settings.assistant} key={`${swarmProjectRoot}:${selectedSwarm.id}`} rootPath={swarmProjectRoot} swarmId={selectedSwarm.id} onSelect={(id) => setSelectedSwarm({ id, projectRoot: swarmProjectRoot })} onClose={() => setSelectedSwarm(null)} /></Suspense></ViewCrashBoundary> : null}
         <div className={`${editorContentOpen ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
             {!workflowTabs[activeCodePath] && (activeCodePath || sidebarActivity !== "workflows") && topBarNotice?.message ? (
               <div role={topBarNotice.type === "error" ? "alert" : "status"} className="shrink-0 border-b border-line bg-surface px-3 py-2 text-xs text-ink break-words">
@@ -3921,11 +3924,30 @@ export default function App() {
           <RemSlot host={remHost} />
         </RemSidePane>
       </div> : null}
-      {/* Threads stay mounted while Rem fills the side pane, so their drafts survive. */}
-      <div className={assistantPaneVisible && !sidePaneShowsRem ? "contents" : "hidden"} aria-hidden={!assistantPaneVisible || sidePaneShowsRem}>
+      {remSettingsShown && assistantPaneVisible ? <RemSidePane
+          width={chatPaneWidth}
+          onResizeStart={(event) => startPaneResize(event, { max: 520, min: 300, width: chatPaneWidth, onResize: (width) => changeSetting("layout.assistantPaneWidth", width) })}
+          onResizeKeyDown={(event) => handlePaneResizeKeyDown(event, { defaultValue: 380, max: 520, min: 300, onResize: (width) => changeSetting("layout.assistantPaneWidth", width), width: chatPaneWidth })}
+        >
+          <ViewCrashBoundary name="Rem settings"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading Rem settings...</p>}>
+            <RemSettingsPane onBack={() => setRemSettingsOpen(false)} onAddRem={() => remHomeProps.onOpenSettings({ selectors: ["#settings-rems-add", "#settings-rems"] })} />
+          </Suspense></ViewCrashBoundary>
+        </RemSidePane> : null}
+      {sidePaneShowsConversations && assistantPaneVisible ? <RemSidePane
+          width={chatPaneWidth}
+          onResizeStart={(event) => startPaneResize(event, { max: 520, min: 300, width: chatPaneWidth, onResize: (width) => changeSetting("layout.assistantPaneWidth", width) })}
+          onResizeKeyDown={(event) => handlePaneResizeKeyDown(event, { defaultValue: 380, max: 520, min: 300, onResize: (width) => changeSetting("layout.assistantPaneWidth", width), width: chatPaneWidth })}
+        >
+          <ViewCrashBoundary name="Conversations"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading conversations...</p>}>
+            <RemConversations onShowThreads={() => setThreadsRequested(true)} />
+          </Suspense></ViewCrashBoundary>
+        </RemSidePane> : null}
+      {/* Threads stay mounted while Rem fills the side pane, a Rem's settings or the conversations show there, so their drafts survive. */}
+      <div className={assistantPaneVisible && !sidePaneShowsRem && !remSettingsShown && !sidePaneShowsConversations ? "contents" : "hidden"} aria-hidden={!assistantPaneVisible || sidePaneShowsRem || remSettingsShown || sidePaneShowsConversations}>
         <ViewCrashBoundary name="Threads" resetKey={assistantPaneVisible && !sidePaneShowsRem} className="border-l border-line" style={{ flex: "none", width: chatPaneWidth }}>
         <ChatPane
           onShowRem={remPaneLayout && !remHomeOpen && threadsRequested ? () => setThreadsRequested(false) : undefined}
+          onShowConversations={remHomeOpen && remPluginOn && threadsRequested ? () => setThreadsRequested(false) : undefined}
           composerFocusRequest={assistantFocusRequest}
           memorySettings={settings.memory}
           agentBrowser={settings.browser.agentBrowser}
@@ -3934,7 +3956,6 @@ export default function App() {
           archiveRetention={settings.general.archivedThreadRetention}
           audioInputDeviceId={settings.devices.audioInputId}
           recentProjectRoots={recentProjectRoots}
-          swarmProjectPaths={mergeRecentProjects(activeProjectRoot ? [activeProjectRoot] : [], recentProjectRoots).map(root => pathValue(lastWorktreeByProject, root) || root)}
           width={chatPaneWidth}
           activeWorkflowId={activeWorkflow?.id}
           activeProjectRoot={activeProjectRoot}
@@ -4356,13 +4377,10 @@ export function workflowResumeRequest(
   };
 }
 
-// A run's log comes as its tail; `details` adds node outputs and run events.
+// `details` adds node outputs and run events to a selected run's log.
 export function workflowLogUrls(workflowId, runId = null, { details = false } = {}) {
   const encodedWorkflowId = encodeURIComponent(workflowId);
-  const selectedParams = new URLSearchParams({
-    tailBytes: String(RUN_LOG_TAIL_BYTES),
-    details: details ? "1" : "0",
-  });
+  const selectedParams = new URLSearchParams({ details: details ? "1" : "0" });
   return {
     latest: apiUrl(`/workflows/${encodedWorkflowId}/logs/latest`),
     selected: runId
@@ -4439,6 +4457,7 @@ export function useResponsivePanes(layout = {}) {
     });
   }, []);
   return {
+    compact,
     projectPaneVisible: compact ? compactPane === "project" : desktopProjectVisible,
     assistantPaneVisible: compact ? compactPane === "assistant" : desktopAssistantVisible,
     setProjectPaneVisible,

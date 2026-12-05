@@ -12,22 +12,20 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 const {
   RATICODE_HOME_URL,
   browserCommandRequiresOwnerFocus,
-  browserContentZoomFactor,
   browserLoadUrl,
-  browserSessionShortcutAction,
   canOpenInExternalBrowser,
   normalizeBrowserUrl,
 } = require("./browser-utils.cjs");
 const policyRules = require("./browser-policy.cjs");
 const { NETWORK_PATH_ERROR, isNetworkPath } = require("./security.cjs");
-const { FirefoxContents } = require("./firefox-contents.cjs");
-const { PAGE_AGENT } = require("./agent-browser.cjs");
-const { ChromiumContents, isInternalPage: isChromiumInternalPage } = require("./chromium-contents.cjs");
+const { isInternalPage: isChromiumInternalPage } = require("./chromium-contents.cjs");
 const { addonSlugFromUrl, createFirefoxManager } = require("./firefox-manager.cjs");
-const { watchMedia } = require("./browser-media.cjs");
 const { createBrowserContextMenu } = require("./browser-context-menu.cjs");
 const { createPreviewGuard } = require("./browser-preview-guard.cjs");
 const { createBrowserDownloads } = require("./browser-downloads.cjs");
+const { createBrowserAgentTabs } = require("./browser-agent-tabs.cjs");
+const { GOOGLE_REJECTED, createBrowserStreamTabs } = require("./browser-stream-tabs.cjs");
+const { MAX_PAGE_STATE_CHARS, createBrowserGuest } = require("./browser-guest.cjs");
 const {
   acceptLanguageList,
   createClientHints,
@@ -38,17 +36,11 @@ const {
 
 const {
   PARTITIONS,
-  allowPageTab,
-  clampZoom,
-  classifyLoadError,
   cookieMatchesSite,
   hostOf,
-  isCertificateErrorCode,
-  nextZoomLevel,
   permissionDecision,
   permissionKeys,
   permissionLabel,
-  popupDecision,
   remSiteAllowed,
   sanitizeBrowserPolicy,
   securityState,
@@ -58,20 +50,14 @@ const {
 } = policyRules;
 
 const PROMPT_TIMEOUT_MS = 2 * 60 * 1000;
-// Google's "Couldn't sign you in · This browser or app may not be secure" page.
-const GOOGLE_REJECTED = /^https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/rejected/i;
-const PAGE_CONTEXT_WORLD_ID = 1918;
+// Ask Rem reads the page in world 1918 (browser-agent-tabs.cjs) and a file
+// from another app notes clicked links in world 1921 (browser-guest.cjs).
 const UA_SAMPLE_WORLD_ID = 1919;
-// Where a file from another app (scripts off) notes the link the user clicked.
-const LINK_CLICK_WORLD_ID = 1921;
-// A clicked link's navigation follows its click within moments.
-const LINK_CLICK_MS = 3000;
 // The offline preview profile's only way out: a proxy on the discard port,
 // loopback included, so routes the request guard can't see (WebRTC over TCP,
-// preconnect hints, WebTransport) lead nowhere. WebRTC there may use only
-// proxied routes, which turns its UDP off.
+// preconnect hints, WebTransport) lead nowhere. browser-guest.cjs keeps
+// WebRTC there to proxied routes.
 const OFFLINE_PROXY = Object.freeze({ mode: "fixed_servers", proxyRules: "http://127.0.0.1:9", proxyBypassRules: "<-loopback>" });
-const OFFLINE_WEBRTC_POLICY = "disable_non_proxied_udp";
 
 // The path a file: URL names on this computer, or "" for anything else. A
 // network share (file://server/share/page.html) is refused before any path or
@@ -84,44 +70,13 @@ function localFilePath(value) {
   try { file = fileURLToPath(url); } catch { return ""; }
   return isNetworkPath(file) ? "" : file;
 }
-const LINK_CLICK_RECORDER = `(() => {
-  if (window.__raticodeLinkClick) return true;
-  const state = window.__raticodeLinkClick = { url: "", at: 0 };
-  const record = (event) => {
-    if (!event.isTrusted || (event.type === "click" && event.button !== 0) || (event.type === "auxclick" && event.button !== 1)) return;
-    const anchor = event.composedPath().find((node) => node && (node.tagName === "A" || node.tagName === "AREA"));
-    if (!anchor || anchor.hasAttribute("download")) return;
-    state.url = String(anchor.href || "");
-    state.at = Date.now();
-  };
-  window.addEventListener("click", record, true);
-  window.addEventListener("auxclick", record, true);
-  return true;
-})()`;
-const LINK_CLICK_TAKE = `(() => {
-  const state = window.__raticodeLinkClick;
-  if (!state || !state.url) return null;
-  const taken = { url: state.url, age: Date.now() - state.at };
-  state.url = "";
-  return taken;
-})()`;
 const HIGH_ENTROPY_FIELDS = ["architecture", "bitness", "formFactors", "fullVersionList", "model", "platformVersion", "uaFullVersion", "wow64"];
 // Client hint headers only apply to potentially trustworthy URLs.
 const CLIENT_HINT_URLS = ["https://*/*", "wss://*/*", "http://localhost/*", "http://127.0.0.1/*", "http://*.localhost/*", "ws://localhost/*", "ws://127.0.0.1/*"];
 const MAX_RESTORED_ENTRIES = 25;
-const MAX_PAGE_STATE_CHARS = 16 * 1024;
 // Where a view lays its page out until the studio says where it is on screen.
 const DEFAULT_VIEW_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 const VIEW_DETACH_GRACE_MS = 3000;
-const USER_INPUT_TYPES = new Set(["mouseDown", "keyDown", "rawKeyDown", "touchStart", "gestureTap", "char"]);
-
-// The page reports the element it was right-clicked on; keep a bounded copy.
-function contextElement(payload) {
-  if (!payload || typeof payload !== "object") return null;
-  const limits = { tag: 40, path: 500, role: 100, label: 500, alt: 500, title: 500, href: 2000, src: 2000, text: 8000, html: 8000 };
-  const element = Object.fromEntries(Object.entries(limits).map(([key, limit]) => [key, typeof payload[key] === "string" ? payload[key].slice(0, limit) : ""]));
-  return element.tag ? element : null;
-}
 
 // Matches browser_owner() in src/gofer/ui/browser_tools.py.
 function remOwnerForThread(threadId) {
@@ -178,6 +133,23 @@ function createBrowserSessions({
   let policy = sanitizeBrowserPolicy({});
   // Browsers that run without a window and stream their tabs, by engine name.
   const streamEngines = Object.fromEntries(Object.entries({ ...chromium, firefox, chrome, gecko }).filter(([, engine]) => engine));
+  // Before the Firefox settings, the menu, Rem's tabs and downloads, which
+  // take its functions; it reaches theirs only once a tab streams.
+  const {
+    streamEngine, tabStreamEngine, isStreamed, engineLabel, engineStatus, createStreamContents, firefoxViewAction,
+    streamStopped, firefoxStopped, streamSignInWindow, firefoxSignInWindow, signInAddress, reviveStreamTabs, reviveFirefoxTabs,
+  } = createBrowserStreamTabs({
+    getPolicy: () => policy,
+    sessions, streamEngines, nativeImage, clipboard, dialog, getMainWindow, log, platform,
+    closeSession, liveContents, emitState,
+    configure: (session) => configure(session),
+    syncZoom: (session) => syncZoom(session),
+    openPageLink: (session, value, options) => openPageLink(session, value, options),
+    showMessage: (options) => showMessage(options),
+    closeAgentTab: (session) => closeAgentTab(session),
+    firefoxDownloadBegan: (session, details) => firefoxDownloadBegan(session, details),
+    firefoxDownloadEnded: (details, session) => firefoxDownloadEnded(details, session),
+  });
   // Firefox settings, extensions and importing (Settings > Browser).
   const firefoxManager = firefox ? createFirefoxManager({
     engine: firefox,
@@ -211,20 +183,44 @@ function createBrowserSessions({
   } = createBrowserContextMenu({
     Menu, app, clipboard, dialog, shell, getMainWindow, log, store,
     getPolicy: () => policy,
-    liveContents, isStreamed, engineLabel, openPageLink, reload, emitCommand, emitState, emitLibraryChanged,
+    liveContents, isStreamed, engineLabel, emitCommand, emitState, emitLibraryChanged,
+    openPageLink: (session, value, options) => openPageLink(session, value, options),
+    reload: (session, hard, recover) => reload(session, hard, recover),
   });
   const {
     installPreviewRequestGuard, remoteBlockedCount, remoteContentAllowed, previewBelongsOnline, setPreviewRemote, previewMayRead,
   } = createPreviewGuard({
-    profile, sessions, store, liveContents, emitState, reload, moveToProfile, sessionState, localFilePath, resolvePreviewPath,
+    profile, sessions, store, liveContents, emitState, moveToProfile, sessionState, localFilePath, resolvePreviewPath,
+    reload: (session, hard, recover) => reload(session, hard, recover),
   });
-  // After the menu: it takes takePendingSaveAs from there.
+  const {
+    openAgentTab, agentTabs, allAgentTabs, closeAgentTab, recordAgentActivity, confirmAgent, detachAgent,
+    shareWithRem, stopSharing, shareGeckoTab, geckoSharedTabs, notifyGeckoShared, geckoSharedAction, pageContext,
+  } = createBrowserAgentTabs({
+    sessions, prompts, prompt, settlePrompt, promptsFor, sanitizePromptResponse,
+    streamEngines, streamEngine, engineLabel, gecko, getMainWindow, onGeckoShared,
+    baseSession, createView, createStreamContents, closeSession, registerOwnerCleanup, liveContents, emitState, emitCommand,
+    remOwnerForThread,
+  });
+  // After the menu and Rem's tabs: it takes takePendingSaveAs and
+  // recordAgentActivity from them.
   const {
     handleDownload, forgetPrivateDownloads, removeStrayQuarantine, downloadAction, downloadApps, firefoxDownloadBegan, firefoxDownloadEnded,
   } = createBrowserDownloads({
     getPolicy: () => policy,
     sessions, store, log, app, shell, getMainWindow, openWith, quarantineDir,
     recordAgentActivity, sessionForContents, liveContents, takePendingSaveAs, engineLabel,
+  });
+  // Last: it takes the stream tabs', menu's and preview guard's functions.
+  // Those factories reach configure, syncZoom, openPageLink and reload
+  // through the functions passed to them above, once a tab exists.
+  const {
+    configure, hardenGuest, reload, toggleDevTools, openPageLink, openBlockedPopup, changePageZoom, ownerZoom, syncZoom, historyEntries,
+  } = createBrowserGuest({
+    getPolicy: () => policy,
+    sessions, childWindows, prompts, settlePrompt, profileKind, store, dialog, getMainWindow, log, platform,
+    liveContents, isStreamed, emitState, emitCommand, emitMedia, run, navigate, showContextMenu, print,
+    localFilePath, previewMayRead, previewBelongsOnline, moveToProfile, siteOf, updateSiteOf, certificateExceptionFor, hostZoomFactor,
   });
 
   // ---------------------------------------------------------------------------
@@ -652,11 +648,6 @@ function createBrowserSessions({
     return { entries, index };
   }
 
-  // Until a view is set up it may not open anything.
-  function hardenGuest(guest) {
-    guest.setWindowOpenHandler(() => ({ action: "deny" }));
-  }
-
   // ---------------------------------------------------------------------------
   // Views
   //
@@ -902,497 +893,6 @@ function createBrowserSessions({
   }
 
   // ---------------------------------------------------------------------------
-  // Guest wiring
-
-  function configure(session) {
-    const contents = session.contents;
-    const update = () => emitState(session);
-    if (profileKind(session) === "preview") {
-      // WebRTC may use only proxied routes, and the offline profile's proxy leads nowhere.
-      try { contents.setWebRTCIPHandlingPolicy?.(OFFLINE_WEBRTC_POLICY); } catch (error) { log("warn", `Could not limit WebRTC in a preview: ${error.message}`); }
-    }
-    if (session.kind === "preview" && session.external) {
-      // A file from another app runs no scripts, so Raticode's preload doesn't
-      // either; a script world of Raticode's own notes the links the user clicks.
-      contents.on("dom-ready", () => {
-        void Promise.resolve()
-          .then(() => contents.executeJavaScriptInIsolatedWorld(LINK_CLICK_WORLD_ID, [{ code: LINK_CLICK_RECORDER }]))
-          .catch(() => { /* Then no link in this page opens a Browser tab. */ });
-      });
-    }
-    contents.on("input-event", (_event, input) => {
-      if (USER_INPUT_TYPES.has(input?.type)) session.lastUserInputAt = Date.now();
-    });
-    contents.on("found-in-page", (_event, result) => {
-      if (result.requestId !== session.findRequestId) return;
-      session.findResult = { matches: result.matches, activeMatchOrdinal: result.activeMatchOrdinal, finalUpdate: result.finalUpdate };
-      update();
-    });
-    contents.on("did-start-navigation", (event, _url, legacySameDocument, legacyMainFrame) => {
-      const mainFrame = event?.isMainFrame ?? legacyMainFrame;
-      const sameDocument = event?.isSameDocument ?? legacySameDocument;
-      if (!mainFrame || sameDocument) return;
-      // Prompts belong to the page that asked.
-      for (const [requestId, pending] of prompts) {
-        if (pending.session === session && pending.kind === "permission") settlePrompt(requestId, null);
-      }
-    });
-    contents.on("did-start-loading", () => {
-      session.error = "";
-      session.loadError = null;
-      session.crashed = null;
-      session.findResult = null;
-      session.findRequestId = null;
-      update();
-    });
-    contents.on("did-stop-loading", update);
-    contents.on("did-navigate", (_event, url) => {
-      // Back and forward skip will-navigate: a file in the wrong profile moves now.
-      if (session.kind === "preview" && /^file:/i.test(String(url))) setImmediate(() => moveToMatchingProfile(session, url));
-      session.favicon = "";
-      session.localNavigation = String(url).startsWith("file:");
-      if (!session.certificateErrorPending) session.certificateError = null;
-      session.certificateErrorPending = false;
-      session.certificateException = certificateExceptionFor(url);
-      session.blockedPopups = [];
-      applySiteZoom(session, url);
-      recordHistory(session, url);
-      update();
-    });
-    contents.on("did-navigate-in-page", (_event, url, isMainFrame) => {
-      if (isMainFrame) recordHistory(session, url);
-      update();
-    });
-    contents.on("page-title-updated", (_event, title) => {
-      if (session.kind === "user" && !session.privateBrowsing) store.updateTitle(contents.getURL(), title);
-      update();
-    });
-    contents.on("page-favicon-updated", (_event, favicons) => {
-      session.favicon = Array.isArray(favicons) ? String(favicons.find((item) => /^(?:https?:|data:image\/)/i.test(String(item))) || "") : "";
-      update();
-    });
-    contents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) return;
-      session.error = `${errorDescription}: ${validatedUrl}`;
-      session.loadError = { code: errorCode, url: validatedUrl, ...classifyLoadError(errorCode, errorDescription) };
-      if (isCertificateErrorCode(errorCode) && !session.certificateError) {
-        session.certificateError = { url: validatedUrl, host: hostOf(validatedUrl), error: errorDescription };
-      }
-      update();
-    });
-    contents.on("render-process-gone", (_event, details) => {
-      // Raticode ended a stuck page to reload it (reload's recover): reload it
-      // now that its page process is gone, without reporting a crash.
-      if (session.reloadWhenGone) {
-        const hard = session.reloadWhenGone === "hard";
-        session.reloadWhenGone = "";
-        reload(session, hard);
-        return;
-      }
-      session.crashed = { reason: details?.reason || "crashed" };
-      session.error = `Browser renderer stopped: ${session.crashed.reason}`;
-      update();
-    });
-    contents.on("unresponsive", () => { session.unresponsive = true; update(); });
-    // A page's own full screen (a video's button): the view fills its window,
-    // and the window goes full screen as it did for webview tabs.
-    contents.on("enter-html-full-screen", () => {
-      session.fullscreen = true;
-      const window = session.viewWindow;
-      if (window && !window.isDestroyed() && !window.isFullScreen?.()) {
-        session.fullscreenWindow = window;
-        window.setFullScreen?.(true);
-      }
-      update();
-    });
-    contents.on("leave-html-full-screen", () => {
-      session.fullscreen = false;
-      const window = session.fullscreenWindow;
-      session.fullscreenWindow = null;
-      if (window && !window.isDestroyed() && window.isFullScreen?.()) window.setFullScreen?.(false);
-      update();
-    });
-    contents.on("responsive", () => { session.unresponsive = false; update(); });
-    contents.on("audio-state-changed", (event) => {
-      session.audible = typeof event?.audible === "boolean" ? event.audible : contents.isCurrentlyAudible();
-      update();
-    });
-    session.mediaWatch = watchMedia(contents, {
-      audible: () => session.audible === true,
-      muted: () => session.muted === true,
-      onChange: () => emitMedia(session.owner),
-    });
-    // Pages with unsaved work ask before leaving, as in any browser.
-    contents.on("will-prevent-unload", (event) => {
-      if (session.agent && !session.agent.shared) { event.preventDefault(); return; }
-      const owner = getMainWindow();
-      const choice = dialog.showMessageBoxSync(owner && !owner.isDestroyed() ? owner : undefined, {
-        type: "question",
-        buttons: ["Leave", "Stay"],
-        defaultId: 1,
-        cancelId: 1,
-        message: "Leave this site?",
-        detail: "Changes you made may not be saved.",
-      });
-      if (choice === 0) event.preventDefault();
-    });
-    const guardNavigation = (event, url) => {
-      if (!isAllowedNavigation(session, url)) event.preventDefault();
-    };
-    contents.on("will-navigate", (event, url) => {
-      if (handOffPreviewNavigation(session, url)) event.preventDefault();
-      else if (moveToMatchingProfile(session, url)) event.preventDefault();
-      else guardNavigation(event, url);
-    });
-    contents.on("will-redirect", guardNavigation);
-    contents.on("ipc-message", (event, channel, payload) => {
-      if (event.senderFrame !== contents.mainFrame) return;
-      if (channel === "gofer:browser-link-clicked") {
-        openPageLink(session, payload?.url, { background: payload?.disposition === "background" });
-      }
-      if (channel === "gofer:browser-zoom" && (payload?.direction === 1 || payload?.direction === -1)) {
-        changePageZoom(session, payload.direction);
-      }
-      if (channel === "gofer:browser-context-element") session.contextElement = contextElement(payload);
-      if (channel === "gofer:browser-navigation" && payload?.action === "back" && contents.navigationHistory.canGoBack()) {
-        contents.navigationHistory.goBack();
-      }
-    });
-    contents.on("before-input-event", (event, input) => {
-      const action = browserSessionShortcutAction(session, input, platform);
-      if (!action) return;
-      if (action === "stop-loading") {
-        if (!contents.isLoading()) return;
-        event.preventDefault();
-        contents.stop();
-        return;
-      }
-      event.preventDefault();
-      runShortcut(session, action);
-    });
-    contents.setWindowOpenHandler((details) => openWindow(session, details));
-    contents.on("did-create-window", (window) => hardenChildWindow(session, window));
-    contents.on("context-menu", (_event, params) => showContextMenu(session, params));
-  }
-
-  function runShortcut(session, action) {
-    const contents = liveContents(session);
-    if (!contents) return;
-    if (action === "chord-pending") return;
-    if (action.startsWith("command:")) {
-      emitCommand(session, "application-shortcut", { commandId: action.slice("command:".length) });
-      return;
-    }
-    switch (action) {
-      case "reload": reload(session, false); return;
-      case "reload-hard": reload(session, true); return;
-      case "back": if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack(); return;
-      case "forward": if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward(); return;
-      case "home": void navigate(session, policy.homepage || RATICODE_HOME_URL); return;
-      case "zoom-in": changePageZoom(session, 1); return;
-      case "zoom-out": changePageZoom(session, -1); return;
-      case "zoom-reset": changePageZoom(session, 0); return;
-      case "toggle-devtools": toggleDevTools(session); return;
-      case "print": void print(session); return;
-      default: emitCommand(session, action);
-    }
-  }
-
-  // recover: the tab's page stopped answering and its owner chose to start it
-  // again. A stuck page can't reload itself, so its page process is ended
-  // first and the page reloads once it's gone (render-process-gone), keeping
-  // the back/forward list (see browserRecovery.js).
-  function reload(session, hard, recover = false) {
-    const contents = liveContents(session);
-    if (!contents) return;
-    if (recover && session.unresponsive && !isStreamed(contents) && typeof contents.forcefullyCrashRenderer === "function") {
-      session.unresponsive = false;
-      session.reloadWhenGone = hard ? "hard" : "soft";
-      contents.forcefullyCrashRenderer();
-      return;
-    }
-    // A failed load leaves nothing to reload; retry its address instead.
-    const failed = session.loadError?.url || (!contents.getURL() || contents.getURL() === "about:blank" ? session.initialUrl : "");
-    session.crashed = null;
-    session.loadError = null;
-    if (failed && failed !== "about:blank") {
-      void run(session, () => contents.loadURL(failed));
-      return;
-    }
-    if (hard) contents.reloadIgnoringCache(); else contents.reload();
-  }
-
-  function toggleDevTools(session) {
-    const contents = liveContents(session);
-    if (!contents || isStreamed(contents)) return;
-    if (contents.isDevToolsOpened()) contents.closeDevTools();
-    else contents.openDevTools({ mode: "detach" });
-  }
-
-  function isAllowedNavigation(session, value) {
-    let url;
-    try { url = new URL(value); } catch { return false; }
-    if (session.agent && !session.agent.shared) {
-      if (url.protocol === "about:" || url.protocol === "blob:") return true;
-      return remSiteAllowed(url.toString(), policy);
-    }
-    if (["http:", "https:", "about:", "blob:"].includes(url.protocol)) return true;
-    // App links such as mailto: continue to Chromium, which asks the user first.
-    if (policyRules.EXTERNAL_PROTOCOLS.has(url.protocol) && session.kind === "user") return true;
-    if (url.protocol !== "file:" || session.kind !== "preview") return false;
-    const file = localFilePath(url);
-    return Boolean(file) && previewMayRead(session, file);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Links, tabs and popups
-
-  function userActivated(session) {
-    return Date.now() - session.lastUserInputAt <= policyRules.USER_ACTIVATION_MS;
-  }
-
-  // A preview never turns into a website in its own profile, and only a link
-  // the user really clicked opens one in a Browser tab. A click anywhere else,
-  // or a key press, doesn't let the page's scripts (or a meta refresh) send
-  // the user to an address that carries what the page read off.
-  // - A page that runs scripts: Raticode's preload hands clicked links over
-  //   before any navigation starts, so every navigation to a website here is
-  //   the page's own and goes nowhere.
-  // - A file from another app (scripts off, so no preload): Raticode's own
-  //   script world noted the link the user clicked; only that address opens.
-  function handOffPreviewNavigation(session, value) {
-    if (session.kind !== "preview") return false;
-    if (!/^(?:https?|wss?):/i.test(String(value ?? ""))) return false;
-    openIfClickedLink(session, value, {});
-    return true;
-  }
-
-  function openIfClickedLink(session, value, { background = false }) {
-    const blocked = () => log("warn", "Blocked a local preview from opening a website on its own.");
-    const contents = liveContents(session);
-    if (!session.external || !contents || typeof contents.executeJavaScriptInIsolatedWorld !== "function") {
-      blocked();
-      return;
-    }
-    void Promise.resolve()
-      .then(() => contents.executeJavaScriptInIsolatedWorld(LINK_CLICK_WORLD_ID, [{ code: LINK_CLICK_TAKE }]))
-      .then((clicked) => {
-        if (clickedLinkMatches(clicked, value)) openPageLink(session, value, { background });
-        else blocked();
-      }, blocked);
-  }
-
-  function clickedLinkMatches(clicked, value) {
-    if (!clicked || typeof clicked.url !== "string" || !(Number(clicked.age) >= 0 && Number(clicked.age) <= LINK_CLICK_MS)) return false;
-    try { return new URL(clicked.url).href === new URL(String(value)).href; } catch { return false; }
-  }
-
-  // A preview's file opens in the profile its remote-content choice says, so
-  // a page moving within its folder can't carry the online profile with it.
-  function moveToMatchingProfile(session, value) {
-    if (session.kind !== "preview" || session.external || !session.view) return false;
-    const file = localFilePath(value);
-    if (!file || !isAllowedNavigation(session, value)) return false;
-    const online = previewBelongsOnline(session, file);
-    if ((session.online === true) === online) return false;
-    setImmediate(() => moveToProfile(session, online, String(value)));
-    return true;
-  }
-
-  function openPageLink(session, value, { background = false } = {}) {
-    if (session.owner.isDestroyed()) return;
-    let url;
-    try { url = new URL(value); } catch { return; }
-    if (url.protocol === "file:") {
-      // Local previews hand links to the studio, which checks the destination's
-      // own path grant and reports missing files. Never grant remote pages this route.
-      if (session.kind !== "preview" || !/^file:/i.test(liveContents(session)?.getURL() || "")) return;
-      // A link to a network share isn't a file on this computer.
-      if (!localFilePath(url)) return;
-      // A file from another app stays scripts-off through its own links, including
-      // one back to itself, so a click can't reopen it (or a sibling) with scripts on.
-      session.owner.send("gofer:browser-open-file", { href: url.toString(), fromPage: true, ...(session.external ? { external: true } : {}) });
-      return;
-    }
-    if (!["http:", "https:"].includes(url.protocol)) return;
-    if (!allowPageTab(session)) {
-      log("warn", "Blocked a burst of new tabs from one page.");
-      return;
-    }
-    // Pages and Rem never take the user's view; only user clicks may.
-    const foreground = !background && !session.agent && userActivated(session);
-    session.owner.send("gofer:browser-open-tab", { url: url.toString(), background: !foreground, engine: session.engine || "raticode", ...(session.privateBrowsing ? { private: true } : {}) });
-  }
-
-  function openWindow(session, details = {}) {
-    const contents = liveContents(session);
-    if (!contents) return { action: "deny" };
-    if (session.kind === "preview") {
-      // Only a link the user clicked opens a tab from a local file, never its
-      // scripts, even right after a click (see handOffPreviewNavigation).
-      openIfClickedLink(session, details.url, { background: details.disposition === "background-tab" });
-      return { action: "deny" };
-    }
-    const origin = siteKey(contents.getURL());
-    const decision = popupDecision({
-      url: details.url,
-      disposition: details.disposition,
-      features: details.features,
-      postBody: details.postBody,
-      agent: Boolean(session.agent && !session.agent.shared),
-      lastUserInputAt: session.lastUserInputAt,
-      popupsAllowed: siteOf(session, origin).popups === "allow",
-    });
-    if (decision.kind === "same-tab") {
-      // loadURL skips will-navigate, so Rem's site rules are checked here.
-      if (!isAllowedNavigation(session, details.url)) {
-        log("warn", "Blocked a page from opening a site Rem may not open.");
-        return { action: "deny" };
-      }
-      void run(session, () => contents.loadURL(details.url));
-      return { action: "deny" };
-    }
-    if (decision.kind === "blocked") {
-      session.blockedPopups = [...session.blockedPopups, { url: String(details.url || "about:blank").slice(0, 2048) }].slice(-5);
-      emitState(session);
-      return { action: "deny" };
-    }
-    if (decision.kind === "tab") {
-      openPageLink(session, details.url, { background: decision.background });
-      return { action: "deny" };
-    }
-    if (decision.kind === "window") {
-      const owner = getMainWindow();
-      return {
-        action: "allow",
-        outlivesOpener: false,
-        overrideBrowserWindowOptions: {
-          width: decision.width,
-          height: decision.height,
-          autoHideMenuBar: true,
-          backgroundColor: "#ffffff",
-          ...(owner && !owner.isDestroyed() ? { parent: owner } : {}),
-          webPreferences: {
-            contextIsolation: true,
-            nodeIntegration: false,
-            sandbox: true,
-            webSecurity: true,
-            allowRunningInsecureContent: false,
-          },
-        },
-      };
-    }
-    return { action: "deny" };
-  }
-
-  // Sign-in popups keep window.opener, but nothing else: no further popups,
-  // web-only navigation, and the site's origin always in the title bar.
-  function hardenChildWindow(session, window) {
-    childWindows.set(window, session);
-    window.once("closed", () => childWindows.delete(window));
-    window.setMenuBarVisibility(false);
-    const contents = window.webContents;
-    const title = () => {
-      if (window.isDestroyed()) return;
-      const host = hostOf(contents.getURL());
-      window.setTitle(`${host || "Sign in"} — ${contents.getTitle() || "Raticode"}`);
-    };
-    contents.on("page-title-updated", (event) => { event.preventDefault(); title(); });
-    contents.on("did-navigate", title);
-    contents.setWindowOpenHandler(({ url }) => {
-      openPageLink(session, url, { background: false });
-      return { action: "deny" };
-    });
-    const guard = (event, url) => {
-      if (!/^(?:https?:|about:blank|blob:)/i.test(String(url))) event.preventDefault();
-    };
-    contents.on("will-navigate", guard);
-    contents.on("will-redirect", guard);
-  }
-
-  function openBlockedPopup(session, index) {
-    const popup = session.blockedPopups[Number(index)];
-    if (!popup) return;
-    session.blockedPopups = session.blockedPopups.filter((_item, position) => position !== Number(index));
-    if (/^https?:/i.test(popup.url)) session.owner.send("gofer:browser-open-tab", { url: popup.url, background: false, engine: session.engine || "raticode", ...(session.privateBrowsing ? { private: true } : {}) });
-    emitState(session);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Zoom
-
-  function applySiteZoom(session, url) {
-    const origin = siteKey(url);
-    session.pageZoomFactor = clampZoom(origin ? siteOf(session, origin).zoom || 1 : 1);
-    syncZoom(session);
-  }
-
-  function changePageZoom(session, direction) {
-    const contents = liveContents(session);
-    if (!contents) return;
-    session.pageZoomFactor = direction === 0 ? 1 : nextZoomLevel(session.pageZoomFactor, direction);
-    const origin = siteKey(contents.getURL());
-    if (origin && session.kind !== "rem") updateSiteOf(session, origin, { zoom: session.pageZoomFactor === 1 ? null : session.pageZoomFactor });
-    syncZoom(session);
-    emitState(session);
-  }
-
-  function ownerZoom(event) {
-    const ownerZoomFactor = event.sender.getZoomFactor();
-    for (const session of sessions.values()) {
-      if (session.ownerId !== event.sender.id) continue;
-      // A tab in the Browser's own window keeps that window's zoom.
-      const zoom = hostZoomFactor(session, session.lastPlace?.host);
-      if (session.ownerZoomFactor === zoom) continue;
-      session.ownerZoomFactor = zoom;
-      syncZoom(session);
-    }
-    return { zoomFactor: ownerZoomFactor };
-  }
-
-  function syncZoom(session) {
-    const contents = liveContents(session);
-    if (!contents) return;
-    // Firefox and Chrome lay the page out smaller instead; the studio's own
-    // zoom already reaches them through the view's pixel ratio.
-    if (isStreamed(contents)) {
-      contents.setPageZoom(session.pageZoomFactor);
-      return;
-    }
-    contents.setZoomFactor(browserContentZoomFactor(session.ownerZoomFactor, session.pageZoomFactor));
-  }
-
-  // ---------------------------------------------------------------------------
-  // History
-
-  function recordHistory(session, url) {
-    // A shared Gecko tab's history is Firefox's own.
-    if (session.kind !== "user" || session.privateBrowsing || session.geckoShared || !/^https?:/i.test(String(url))) return;
-    const key = String(url).split("#", 1)[0];
-    if (key === session.lastRecordedUrl) return;
-    session.lastRecordedUrl = key;
-    store.recordVisit({ url, title: liveContents(session)?.getTitle() || "", typed: session.pendingTyped });
-    session.pendingTyped = false;
-  }
-
-  function historyEntries(session) {
-    const contents = liveContents(session);
-    if (!contents) return { entries: [], index: 0 };
-    const nav = contents.navigationHistory;
-    const entries = typeof nav.getAllEntries === "function"
-      ? nav.getAllEntries()
-      : Array.from({ length: nav.length() }, (_item, index) => nav.getEntryAtIndex(index));
-    return {
-      index: typeof nav.getActiveIndex === "function" ? nav.getActiveIndex() : entries.length - 1,
-      entries: entries.map((entry) => ({
-        url: String(entry?.url ?? ""),
-        title: String(entry?.title ?? ""),
-        ...(typeof entry?.pageState === "string" && entry.pageState.length <= MAX_PAGE_STATE_CHARS ? { pageState: entry.pageState } : {}),
-      })),
-    };
-  }
-
-  // ---------------------------------------------------------------------------
   // Permissions
 
   async function requestPermission(contents, permission, details, kind) {
@@ -1550,443 +1050,6 @@ function createBrowserSessions({
       if (chosen) callback(chosen); else callback();
     });
     return true;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Rem
-
-  // The browser Rem asked for, or the default from Settings > Browser. Rem
-  // uses Raticode (gecko) only when it asks for it and the user lets it.
-  function agentStreamEngine(requested) {
-    const wanted = requested === "chromium" ? "raticode" : requested;
-    if (wanted === "gecko") {
-      if (!gecko) throw new Error("Rem can't use Raticode (gecko) in this version of Raticode.");
-      if (!gecko.status().enabled) throw new Error(gecko.offMessage || "Turn on \"Let Rem use Raticode (gecko)\" in Settings > Browser.");
-      return "gecko";
-    }
-    if (wanted === "raticode") return "";
-    if (typeof wanted === "string" && wanted) {
-      if (!streamEngines[wanted] || wanted === "gecko") throw new Error(`Rem can't open tabs in ${engineLabel(wanted)}. Use chromium, gecko, firefox, chrome or edge.`);
-      return wanted;
-    }
-    return streamEngine();
-  }
-
-  function openAgentTab({ agent, label, engine: requested = "" }) {
-    const mainWindow = getMainWindow();
-    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
-      throw new Error("The Raticode window is closed. Open Raticode and retry.");
-    }
-    const owner = mainWindow.webContents;
-    const streamed = agentStreamEngine(requested);
-    if (streamed === "gecko") {
-      const found = gecko.status();
-      if (!found.executable || found.problem) throw new Error(found.problem || "Firefox was not found, so Raticode (gecko) can't start. Use browser: \"chromium\".");
-    } else if (streamed && !streamEngines[streamed].status().available) {
-      const name = engineLabel(streamed);
-      throw new Error(`${name} is the default browser in Settings > Browser, but it is not installed. Ask the user to install ${name} or choose Raticode (chromium) as the default browser.`);
-    }
-    const session = baseSession({ id: crypto.randomUUID(), owner, kind: "rem", url: "about:blank", agent: { id: agent, label, shared: false } });
-    sessions.set(session.id, session);
-    registerOwnerCleanup(owner);
-    if (streamed) createStreamContents(session, streamed);
-    else {
-      try {
-        createView(session);
-      } catch (error) {
-        sessions.delete(session.id);
-        throw error;
-      }
-    }
-    owner.send("gofer:browser-agent-open", { id: session.id, label, partition: PARTITIONS.rem, engine: streamed || "raticode" });
-    return session;
-  }
-
-  function agentTabs(agent) {
-    return [...sessions.values()].filter((item) => item.agent?.id === agent);
-  }
-
-  function allAgentTabs() {
-    return [...sessions.values()].filter((item) => item.agent);
-  }
-
-  function closeAgentTab(session) {
-    if (session.agent?.shared) {
-      stopSharing(session);
-      return;
-    }
-    closeSession(session);
-    if (!session.owner.isDestroyed()) session.owner.send("gofer:browser-agent-close", { id: session.id });
-  }
-
-  function recordAgentActivity(session, entry) {
-    session.agentLog = [...(session.agentLog || []), entry].slice(-50);
-    emitState(session);
-  }
-
-  function confirmAgent(session, details) {
-    emitCommand(session, "rem-approval", { label: details.label });
-    return prompt(session, "rem-confirm", {
-      action: String(details.action || ""),
-      label: String(details.label || "").slice(0, 200),
-      url: String(details.url || "").slice(0, 2048),
-      agentLabel: session.agent?.label || "Rem",
-    }).then((response) => response === "approve");
-  }
-
-  function detachAgent(session) {
-    const contents = liveContents(session);
-    try { if (contents?.debugger.isAttached()) contents.debugger.detach(); } catch { /* Already detached. */ }
-    try { contents?.setBackgroundThrottling(true); } catch { /* View closed. */ }
-    for (const [requestId, item] of prompts) {
-      if (item.session === session && item.kind === "rem-confirm") settlePrompt(requestId, null);
-    }
-    session.agent = null;
-    session.agentPaused = false;
-    session.agentDialog = null;
-  }
-
-  function shareWithRem(session, threadId, label = "Rem") {
-    if (session.kind !== "user" || session.privateBrowsing) throw new Error("Only your regular web tabs can be shared with Rem.");
-    if (typeof threadId !== "string" || !threadId.trim()) throw new Error("Choose a Rem thread to share this tab with.");
-    if (session.agent) throw new Error("This tab is already shared with Rem.");
-    session.agent = { id: remOwnerForThread(threadId.trim()), label: String(label || "Rem").slice(0, 60), shared: true };
-    session.agentUsedAt = Date.now();
-    session.agentLog = [{ action: "shared", detail: "You shared this tab", at: Date.now() }];
-    emitState(session);
-  }
-
-  function stopSharing(session) {
-    if (!session.agent) return;
-    // A shared Gecko tab has no Raticode tab of its own: Rem lets go of it,
-    // and it stays open in Gecko's window.
-    if (session.geckoShared) {
-      detachAgent(session);
-      closeSession(session);
-      return;
-    }
-    detachAgent(session);
-    emitState(session);
-  }
-
-  // ---------------------------------------------------------------------------
-  // The user's Raticode (gecko) tab, shared with Rem
-  //
-  // Gecko is Firefox's own window, so its tabs aren't Raticode tabs. The user
-  // shares the one in front; Rem drives it like a shared Raticode (chromium)
-  // tab, with the same approvals, until the user stops sharing, closes it, or
-  // Gecko stops. Private windows can't be shared (see gecko-control.cjs).
-  async function shareGeckoTab(owner, threadId, label = "Rem") {
-    if (!gecko) throw new Error("Raticode (gecko) is not available in this version of Raticode.");
-    if (typeof threadId !== "string" || !threadId.trim()) throw new Error("Choose a Rem thread to share this tab with.");
-    if (!gecko.status().enabled) throw new Error("Turn on \"Let Rem use Raticode (gecko)\" in Settings > Browser > Raticode (gecko) first.");
-    const found = await gecko.shareableTab();
-    if ([...sessions.values()].some((item) => item.geckoShared === found.context)) throw new Error("This Gecko tab is already shared with Rem.");
-    const session = baseSession({
-      id: crypto.randomUUID(),
-      owner,
-      kind: "user",
-      url: found.url,
-      agent: { id: remOwnerForThread(threadId.trim()), label: String(label || "Rem").slice(0, 60), shared: true },
-    });
-    session.geckoShared = found.context;
-    session.agentUsedAt = Date.now();
-    session.agentLog = [{ action: "shared", detail: "You shared this Gecko tab", at: Date.now() }];
-    sessions.set(session.id, session);
-    registerOwnerCleanup(owner);
-    const contents = createStreamContents(session, "gecko", { adopt: found.context });
-    try {
-      await contents.ready;
-    } catch (error) {
-      closeSession(session);
-      throw error;
-    }
-    notifyGeckoShared();
-    return { id: session.id, url: contents.getURL() || found.url, title: contents.getTitle() || found.title || "" };
-  }
-
-  function geckoSharedTabs() {
-    return [...sessions.values()].filter((item) => item.geckoShared && item.agent).map((session) => {
-      const contents = liveContents(session);
-      return {
-        id: session.id,
-        url: contents?.getURL() || session.initialUrl || "",
-        title: contents?.getTitle() || "",
-        agent: { label: session.agent.label, shared: true, paused: session.agentPaused, dialog: session.agentDialog || null, log: (session.agentLog || []).slice(-20) },
-        prompts: promptsFor(session),
-      };
-    });
-  }
-
-  function notifyGeckoShared() {
-    try { onGeckoShared(geckoSharedTabs()); } catch { /* A window is closing. */ }
-  }
-
-  // The controls for a shared Gecko tab, from whichever window shows Gecko.
-  function geckoSharedAction(options = {}) {
-    const session = typeof options.id === "string" ? sessions.get(options.id) : null;
-    if (!session?.geckoShared) throw new Error("That Gecko tab isn't shared with Rem anymore.");
-    switch (options.command) {
-      case "stop":
-        stopSharing(session);
-        break;
-      case "pause":
-        session.agentPaused = options.paused === true;
-        recordAgentActivity(session, { action: session.agentPaused ? "paused" : "resumed", detail: "by you", at: Date.now() });
-        break;
-      case "respond": {
-        const pending = prompts.get(String(options.requestId || ""));
-        if (!pending || pending.session !== session) throw new Error("That request has already been answered.");
-        settlePrompt(String(options.requestId), sanitizePromptResponse(pending.kind, options.response));
-        break;
-      }
-      default:
-        throw new Error(`Unknown action for a shared Gecko tab: ${options.command || "missing"}`);
-    }
-    return geckoSharedTabs();
-  }
-
-  // Ask Rem: the page's address, title, selection and readable text.
-  async function pageContext(session, selection = "") {
-    const contents = liveContents(session);
-    if (!contents) throw new Error("Browser view is unavailable.");
-    let text = "";
-    let pageSelection = selection;
-    try {
-      // The same reader as Rem's page snapshots, so text the page hides
-      // (transparent, covered, off the page) doesn't reach Rem this way either.
-      const result = await Promise.race([
-        contents.executeJavaScriptInIsolatedWorld(PAGE_CONTEXT_WORLD_ID, [{
-          code: `${PAGE_AGENT};__raticodeAgent("readable", { max: 40000 })`,
-        }]),
-        new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
-      ]);
-      const read = result?.value || {};
-      text = `${read.hidden ? "[hidden text skipped]\n" : ""}${String(read.text || "")}`;
-      pageSelection = pageSelection || String(read.selection || "");
-    } catch { /* Some pages refuse scripts; the address still helps. */ }
-    return { url: contents.getURL(), title: contents.getTitle(), selection: pageSelection.slice(0, 20000), text };
-  }
-
-  // ---------------------------------------------------------------------------
-  // Firefox and Chrome modes: tabs streamed from a browser without a window
-
-  // The chosen web browser when it is one that streams, otherwise "".
-  function streamEngine() {
-    const name = policy.engine;
-    return name !== "raticode" && streamEngines[name] ? name : "";
-  }
-
-  // The streamed browser a new tab asked for: "" for Raticode (chromium) and
-  // for Raticode (gecko), whose window the studio places itself. A request
-  // without a browser, from a window older than per-tab browsers, gets the
-  // default from Settings > Browser.
-  function tabStreamEngine(requested) {
-    if (typeof requested !== "string" || !requested) return streamEngine();
-    if (requested === "raticode" || requested === "gecko") return "";
-    if (streamEngines[requested]) return requested;
-    throw new Error(`${engineLabel(requested)} is not available in this version of Raticode.`);
-  }
-
-  // A session or tab contents that streams from Firefox or Chrome.
-  function isStreamed(item) {
-    const name = item?.engine;
-    // Only Rem's Gecko tabs are sessions here; the user's Gecko tab never is.
-    return Boolean(name && name !== "raticode" && streamEngines[name]);
-  }
-
-  function engineLabel(name) {
-    if (name === "firefox") return "Firefox";
-    if (!name || name === "raticode") return "Raticode (chromium)";
-    if (name === "gecko") return "Raticode (gecko)";
-    return streamEngines[name]?.browser?.name || String(name);
-  }
-
-  // Whether each browser that can stream tabs is installed, by engine name.
-  function engineStatus() {
-    const missing = { available: false, executable: "", running: false };
-    const status = { firefox: missing, chrome: missing, edge: missing };
-    for (const [name, engine] of Object.entries(streamEngines)) if (name !== "gecko") status[name] = engine.status();
-    return status;
-  }
-
-  function createStreamContents(session, name, { adopt = "" } = {}) {
-    const engine = streamEngines[name];
-    const Contents = name === "firefox" || name === "gecko" ? FirefoxContents : ChromiumContents;
-    const contents = new Contents({
-      engine,
-      ...(adopt ? { adopt } : {}),
-      kind: session.kind === "rem" ? "rem" : "user",
-      nativeImage,
-      clipboard: { writeText: (text) => clipboard.writeText(text) },
-      log,
-      platform,
-    });
-    if (session.agent && !session.agent.shared) {
-      // Rem's own tabs check page navigations against its site rules, and
-      // start with copies of the sign-ins the user shares.
-      contents.guardNavigation = true;
-      const sites = [...policy.remSignInSites];
-      contents.ready = contents.ready.then(() => engine.mirrorSignIns(sites).catch((error) => {
-        log("warn", `Could not share sign-ins with Rem's ${engineLabel(name)} tabs: ${error.message}`);
-      }));
-      contents.ready.catch(() => {});
-    }
-    // A shared tab already shows its page.
-    if (adopt) contents.url = session.initialUrl || contents.url;
-    session.engine = name;
-    session.contents = contents;
-    session.pendingSrc = "";
-    contents.once("destroyed", () => closeSession(session));
-    configure(session);
-    configureStream(session);
-    syncZoom(session);
-    return contents;
-  }
-
-  // Firefox tabs name their events firefox-*, Chrome tabs stream-*.
-  function configureStream(session) {
-    const contents = session.contents;
-    const prefix = contents.eventPrefix || "firefox";
-    const send = (channel, payload) => {
-      if (sessions.get(session.id) === session && !session.owner.isDestroyed()) session.owner.send(channel, { ...payload, id: session.id });
-    };
-    contents.on(`${prefix}-frame`, (frame) => send("gofer:browser-frame", frame));
-    for (const kind of ["cursor", "select", "highlight", "focus"]) {
-      contents.on(`${prefix}-${kind}`, (details = {}) => send("gofer:browser-firefox", { ...details, kind }));
-    }
-    contents.on(`${prefix}-ready`, () => emitState(session));
-    contents.on(`${prefix}-open-tab`, ({ url }) => openPageLink(session, url));
-    contents.on(`${prefix}-dialog`, (details) => void answerFirefoxDialog(session, contents, details));
-    contents.on(`${prefix}-file-dialog`, (details) => void chooseFirefoxFiles(session, contents, details));
-    contents.on(`${prefix}-download-begin`, (details) => firefoxDownloadBegan(session, details));
-    contents.on(`${prefix}-download-end`, (details) => firefoxDownloadEnded(details, session));
-  }
-
-  function firefoxViewAction(session, contents, options) {
-    if (!isStreamed(contents)) throw new Error("This tab does not stream.");
-    switch (options.action) {
-      case "firefox-view":
-        clearTimeout(session.detachTimer);
-        contents.setView({ width: options.width, height: options.height, scale: options.scale }, options.visible === true);
-        return { ok: true };
-      case "firefox-input":
-        contents.handleInput(options.events);
-        return { ok: true };
-      case "frame-ack":
-        contents.ackFrame(options.seq);
-        return { ok: true };
-      case "view-detached":
-        contents.setView(null, false);
-        // Closing Rem's tab in the studio removes its view. A remount
-        // attaches again within moments; otherwise the tab is gone.
-        if (session.agent && !session.agent.shared) {
-          clearTimeout(session.detachTimer);
-          session.detachTimer = setTimeout(() => { if (sessions.get(session.id) === session) closeAgentTab(session); }, 3000);
-          session.detachTimer.unref?.();
-        }
-        return { ok: true };
-      default:
-        throw new Error(`Unknown browser action: ${options.action}`);
-    }
-  }
-
-  // Firefox shows no dialogs of its own without a window, so Raticode asks.
-  async function answerFirefoxDialog(session, contents, details) {
-    // Rem answers dialogs in its own tabs with browser_handle_dialog.
-    if (session.agent && !session.agent.shared) return;
-    // A shared Gecko tab's dialog shows in Gecko's own window, where the user
-    // answers it, or Rem does with browser_handle_dialog.
-    if (session.geckoShared) return;
-    const host = hostOf(contents.getURL()) || "This page";
-    let accept = true;
-    let text;
-    if (details.type === "alert") {
-      await showMessage({ type: "info", message: `${host} says`, detail: details.message, buttons: ["OK"] });
-    } else if (details.type === "beforeunload") {
-      accept = await showMessage({ type: "question", buttons: ["Leave", "Stay"], defaultId: 1, cancelId: 1, message: "Leave this site?", detail: "Changes you made may not be saved." }) === 0;
-    } else {
-      const prompt = details.type === "prompt";
-      const detail = prompt
-        ? `${details.message}\n\n${engineLabel(session.engine)} tabs cannot type an answer here. OK sends ${details.defaultValue ? `the suggested answer "${details.defaultValue}"` : "an empty answer"}.`
-        : details.message;
-      accept = await showMessage({ type: "question", message: `${host} says`, detail, buttons: ["OK", "Cancel"], defaultId: 0, cancelId: 1 }) === 0;
-      if (prompt) text = details.defaultValue || "";
-    }
-    if (liveContents(session) === contents) await contents.answerDialog(accept, text).catch(() => {});
-  }
-
-  async function chooseFirefoxFiles(session, contents, details) {
-    // Rem attaches files with browser_file_upload, which checks its folders.
-    if (!details.element || session.agent && !session.agent.shared) return;
-    const owner = getMainWindow();
-    const options = { title: "Choose files to upload", properties: details.multiple ? ["openFile", "multiSelections"] : ["openFile"] };
-    try {
-      const result = owner && !owner.isDestroyed() ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
-      if (result.canceled || !result.filePaths?.length || liveContents(session) !== contents) return;
-      await contents.setFiles(details.element, result.filePaths);
-    } catch (error) {
-      log("warn", `Could not attach files in ${/^[aeiou]/i.test(engineLabel(session.engine)) ? "an" : "a"} ${engineLabel(session.engine)} tab: ${error.message}`);
-    }
-  }
-
-  // Firefox or Chrome stopped. Its tabs stay open and start it again when reloaded.
-  function streamStopped(name, reason = `${engineLabel(name)} stopped`) {
-    for (const session of [...sessions.values()]) {
-      // A shared Gecko tab ends with Gecko; the user shares it again.
-      if (session.geckoShared && session.engine === name) closeSession(session);
-      else if (session.engine === name) liveContents(session)?.markDead(reason);
-    }
-  }
-
-  function firefoxStopped(reason = "Firefox stopped") {
-    streamStopped("firefox", reason);
-  }
-
-  // Google, and some other sites, refuse to sign in while Firefox or Chrome
-  // is under remote control. Both tell every page they are automated while
-  // Raticode controls them, so the user signs in in a normal window on the
-  // same profile instead. The tabs come back when that window closes.
-  async function streamSignInWindow(name, url) {
-    const engine = streamEngines[name];
-    if (!engine) throw new Error(`${engineLabel(name)} is not available in this version of Raticode.`);
-    if (engine.signingIn) return { alreadyOpen: true };
-    streamStopped(name, `${engineLabel(name)} is open in a window for signing in. Close that window to come back here`);
-    return engine.openSignInWindow(url);
-  }
-
-  function firefoxSignInWindow(url) {
-    return streamSignInWindow("firefox", url);
-  }
-
-  // Where to sign in from a tab: Google's sign-in page after its refusal,
-  // otherwise the page the tab shows. The address goes on the browser's
-  // command line, which other accounts on this computer can read, so the
-  // page's query string and fragment are left off.
-  function signInAddress(contents) {
-    const current = contents.getURL();
-    if (!GOOGLE_REJECTED.test(current)) return /^https?:/i.test(current) ? policyRules.addressWithoutQuery(current) : "https://accounts.google.com/";
-    const earlier = contents.navigationHistory.getAllEntries().map((entry) => entry.url).reverse().find((url) => /^https?:/i.test(url) && hostOf(url) !== "accounts.google.com");
-    return earlier && /(?:^|\.)(?:google\.[a-z.]+|youtube\.com)$/i.test(hostOf(earlier))
-      ? `https://accounts.google.com/ServiceLogin?continue=${encodeURIComponent(policyRules.addressWithoutQuery(earlier))}`
-      : "https://accounts.google.com/";
-  }
-
-  // After Raticode restarts Firefox or Chrome, its tabs reopen their pages.
-  async function reviveStreamTabs(name) {
-    const engine = streamEngines[name];
-    if (!engine) return;
-    const waiting = [];
-    for (const session of sessions.values()) {
-      const contents = liveContents(session);
-      if (session.engine === name && contents?.dead) waiting.push(contents.reloadPage(false).catch(() => {}));
-    }
-    if (!waiting.length && streamEngine() === name) await engine.ensure().catch((error) => log("warn", `${engineLabel(name)} did not start again: ${error.message}`));
-    await Promise.all(waiting);
-  }
-
-  function reviveFirefoxTabs() {
-    return reviveStreamTabs("firefox");
   }
 
   // ---------------------------------------------------------------------------

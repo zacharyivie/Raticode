@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, u
 import { ArrowDown, Check, ChevronDown, ChevronUp, Copy, ExternalLink, FileText, MessageSquare, Reply, X } from "lucide-react";
 import ChatSources from "./ChatSources.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
+import { HtmlInlinePreview, HtmlPreviewToggle, isHtmlFile } from "./HtmlPreview.jsx";
 import { openRemThread, retryRemReview, runRemTaskNow, suggestMessage } from "../lib/remHomeStore.js";
 import { replyToRemMessage } from "../lib/remComposer.js";
 import { artifactLine, collapseLimits, resultActions, checksSummary, elapsedLabel, messageCopyText, referenceLines, replyMeta, replyTarget, runSteps, shouldCollapse, stepText } from "../lib/remRich.js";
@@ -94,7 +95,8 @@ export function MessageDetails({ details, fileMentions = null, tickets = null, o
   </details>;
 }
 
-// What a finished task produced: checks, saved reports and the web pages it used.
+// What a finished task produced: checks, saved reports (an HTML one with a Preview that
+// unfolds its page under its row) and the web pages it used.
 export function ResultCard({ result, body, onOpenLink }) {
   if (!result) return null;
   const checks = checksSummary(result.checks);
@@ -102,22 +104,35 @@ export function ResultCard({ result, body, onOpenLink }) {
   return <section className="rem-result" aria-label={`Result: ${result.title}`}>
     {checks ? <p className="rem-result-checks" data-tone={checks.tone}><span aria-hidden="true">{checks.symbol}</span> {checks.text}</p> : null}
     {artifacts.length ? <ul className="rem-result-files" aria-label="Saved files">
-      {artifacts.map(artifact => <li key={artifact.path}>
-        <span className="rem-result-thumb" data-kind={artifact.kind} aria-hidden="true"><FileText size={18} /></span>
-        <span className="rem-result-file">
-          <strong title={artifact.name}>{artifact.title || artifact.name}</strong>
-          <small>{artifactLine(artifact)}</small>
-        </span>
-        <button type="button" className="rem-result-open" onClick={() => onOpenLink?.(artifact.path)} aria-label={`Open ${artifact.title || artifact.name}`}>
-          <ExternalLink size={13} aria-hidden="true" />Open
-        </button>
-      </li>)}
+      {artifacts.map(artifact => <ResultFile key={artifact.path} artifact={artifact} onOpenLink={onOpenLink} />)}
     </ul> : null}
     {result.sources?.length ? <ChatSources body={body} sources={result.sources} /> : null}
     {result.thread_id && !artifacts.length ? <button type="button" className="rem-quiet-button rem-result-thread" onClick={() => openRemThread(result.thread_id)}>
       <MessageSquare size={13} aria-hidden="true" />Open thread
     </button> : null}
   </section>;
+}
+
+// One saved file. An HTML report starts folded; its page is read only once Preview opens it.
+function ResultFile({ artifact, onOpenLink }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const label = artifact.title || artifact.name;
+  const page = isHtmlFile(artifact);
+  return <li data-html-file-row={page ? (open ? "open" : "folded") : undefined}>
+    <span className="rem-result-thumb" data-kind={artifact.kind} aria-hidden="true"><FileText size={18} /></span>
+    <span className="rem-result-file">
+      <strong title={artifact.name}>{label}</strong>
+      <small>{artifactLine(artifact)}</small>
+    </span>
+    <span className="rem-result-buttons">
+      {page ? <HtmlPreviewToggle open={open} onToggle={() => setOpen(value => !value)} name={artifact.name} controls={panelId} className="rem-result-open" /> : null}
+      <button type="button" className="rem-result-open" title="Open in editor" onClick={() => onOpenLink?.(artifact.path)} aria-label={`Open ${label}`}>
+        <ExternalLink size={13} aria-hidden="true" />Open
+      </button>
+    </span>
+    {page && open ? <HtmlInlinePreview attachment={artifact} id={panelId} onOpenLink={onOpenLink} /> : null}
+  </li>;
 }
 
 // Open report, Retry review and Run again under the newest update about a finished task.

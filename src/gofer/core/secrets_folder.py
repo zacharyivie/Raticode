@@ -6,8 +6,6 @@ as systemd's ``$CREDENTIALS_DIRECTORY`` (the default when systemd sets it) or Do
 keychain can't give it to them:
 
 - ``jev-key``: the Jev classifier key.
-- ``org-secret-ACCOUNT``: an Organizations secret or webhook secret, where ACCOUNT is
-  the secret reference's account with each ``/`` written as ``.``.
 - ``usage-PROVIDER-FIELD`` or ``usage-PROVIDER-PROFILE-FIELD``: a usage reporting
   credential, such as ``usage-openai_api-admin_api_key``.
 - ``workflow-secret-NAME``: the value Rattish ``secret["NAME"]`` reads when the keychain
@@ -27,7 +25,6 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,11 +34,9 @@ CREDENTIALS_DIRECTORY_ENV = "CREDENTIALS_DIRECTORY"
 SECRETS_DIR_OPTION = "--secrets-dir"
 MAX_SECRET_BYTES = 64 * 1024
 JEV_KEY_FILE = "jev-key"
-ORG_SECRET_PREFIX = "org-secret-"
 USAGE_PREFIX = "usage-"
 WORKFLOW_SECRET_PREFIX = "workflow-secret-"
 _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
-_ACCOUNT_PART = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _PART = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 
 SAVE_HINT = (
@@ -193,41 +188,6 @@ def folder_file_names() -> list[str]:
         return []
 
 
-def keychain_then_folder(
-    read_keychain: Callable[[], str | None], file_name: str | None
-) -> str | None:
-    """A keychain read that falls back to the secrets folder file [file_name].
-
-    The keychain wins when it has a value. When it can't be reached, or has nothing, the
-    folder file is used. With neither, the keychain's own error is raised again (or None
-    is returned when the keychain simply had no entry).
-    """
-    error: Exception | None = None
-    try:
-        value = read_keychain()
-    except Exception as exc:
-        value, error = None, exc
-    if value:
-        return value
-    folder_value = read_folder_secret(file_name) if file_name else None
-    if folder_value is not None:
-        return folder_value
-    if error is not None:
-        raise error
-    return value
-
-
-def org_secret_file(account: str) -> str | None:
-    """The file an Organizations secret account reads, or None for an account that can't
-    be a file name. ``/`` becomes ``.``, which accounts may not otherwise contain, so two
-    accounts never share a file."""
-    parts = account.split("/")
-    if not all(_ACCOUNT_PART.fullmatch(part) for part in parts):
-        return None
-    name = ORG_SECRET_PREFIX + ".".join(parts)
-    return name if _FILE_NAME.fullmatch(name) else None
-
-
 def usage_secret_file(provider: str, profile: str | None, field: str) -> str | None:
     parts = [provider, *([profile] if profile else []), field]
     if not all(_PART.fullmatch(part) for part in parts):
@@ -310,12 +270,6 @@ def secret_features(keychain: bool | None = None) -> list[SecretFeature]:
     features: list[SecretFeature] = []
     for feature_id, label, files, need in (
         ("jev", "Jev classifier key", [n for n in names if n == JEV_KEY_FILE], JEV_KEY_FILE),
-        (
-            "organization_secrets",
-            "Organizations secrets and webhook secrets",
-            [n for n in names if n.startswith(ORG_SECRET_PREFIX)],
-            ORG_SECRET_PREFIX + "ACCOUNT",
-        ),
         (
             "usage_credentials",
             "Usage reporting credentials",

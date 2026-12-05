@@ -209,3 +209,16 @@ test('a write that fails during a later update is retried with that update', asy
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(saves[1].written, ['reply', 'next']);
 });
+
+test('a phone edit cuts the cached thread at the edited message and keeps what came before', () => {
+  const f = fixture();
+  const history = ['ask-1', 'reply-1', 'ask-2', 'reply-2'].map(id => ({ id, role: id.startsWith('ask') ? 'user' : 'assistant', body: id }));
+  f.cache.hydrate('thread', history, { recent: true, device: true });
+  f.cache.cut('thread', 'ask-2');
+  f.cache.hydrate('thread', [{ id: 'edit', role: 'user', body: 'Edited' }], { recent: true, device: true });
+  assert.deepEqual(f.snapshot.thread.map(m => m.id), ['ask-1', 'reply-1', 'edit']);
+  // A message already gone, or a thread not loaded here, changes nothing.
+  f.cache.cut('thread', 'ask-2');
+  f.cache.cut('other', 'ask-2');
+  assert.deepEqual(f.snapshot.thread.map(m => m.id), ['ask-1', 'reply-1', 'edit']);
+});

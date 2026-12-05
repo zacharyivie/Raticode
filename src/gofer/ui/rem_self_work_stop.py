@@ -12,7 +12,9 @@ judgment is conservative: only "met" when the records clearly show it; a missing
 unclear one or a failed call is "not met", and a failed call is tried again later. It runs
 after a self-work task finishes (once for any number finishing together, never twice for one
 task), and on an idle tick only when the records it reads have changed, at most every
-``IDLE_EVERY``.
+``IDLE_EVERY``. A condition that only asks for named tickets to be done ("REM-205 to REM-212
+are done") is answered "not met" in code while one of them is open, with no model call; once
+they are all Done, the model judges it as any other (``open_named_tickets``).
 
 The latest time is resolved like a window's end (``rem_self_work_windows.resolve``): in the
 user's time zone, refused when it has passed, a clock change skips it or it happens twice.
@@ -37,8 +39,10 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from gofer.ui import rem_self_work_windows as windows
+from gofer.ui import rems
 from gofer.ui.rem_home_models import ACTIVE, ClockTime
 from gofer.ui.rem_objectives import SETTING as OBJECTIVES_SETTING
+from gofer.ui.rem_ticket_activity import STATUS_LABELS
 from gofer.utils.instants import stored_instant
 
 SETTING = "self_work_stop"
@@ -61,6 +65,42 @@ TICKET_RANGE = re.compile(
     r"\bREM-(\d{1,6})\s*(?:to|through|thru|until|-|–|—|\.\.)\s*(?:REM-)?(\d{1,6})\b",
     re.IGNORECASE,
 )
+
+# A condition made only of ticket keys and these words asks that every ticket it names is
+# done, so code answers "not met" while one is open, without asking the model.
+DONE_WORDS = frozenset(
+    {"done", "finish", "finished", "complete", "completed", "closed", "resolved"}
+)
+FILLER_WORDS = frozenset(
+    {
+        "all",
+        "and",
+        "are",
+        "be",
+        "been",
+        "both",
+        "each",
+        "every",
+        "get",
+        "gets",
+        "has",
+        "have",
+        "in",
+        "is",
+        "marked",
+        "moved",
+        "the",
+        "ticket",
+        "tickets",
+        "to",
+        "you",
+    }
+)
+# Words that let a condition be met some other way; the model always judges those.
+CHOICE_WORDS = frozenset({"or", "either", "unless"})
+# Words, and any character that isn't a letter, a space or a list separator.
+CONDITION_TOKEN = re.compile(r"[a-z]+|[^a-z\s,.;&]")
+OPEN_SHOWN = 3
 
 ENDED_BY_CONDITION = "done_when"
 ENDED_BY_FALLBACK = "no_later_than"
@@ -99,7 +139,8 @@ class Judgment(BaseModel):
 
 
 def read(db: sqlite3.Connection) -> dict[str, Any]:
-    row = db.execute("SELECT body FROM settings WHERE key=?", (SETTING,)).fetchone()
+    """The stop condition of the Rem this thread acts for (``rems.acting_as``)."""
+    row = db.execute("SELECT body FROM settings WHERE key=?", (rems.scoped(SETTING),)).fetchone()
     stored = json.loads(row[0]) if row else {}
     stored.setdefault("revision", 0)
     stored.setdefault("condition", "")
@@ -111,7 +152,10 @@ def write(db: sqlite3.Connection, record: dict[str, Any]) -> None:
     record["judged_runs"] = list(record.get("judged_runs") or [])[-JUDGED_RUNS:]
     db.execute(
         "INSERT OR REPLACE INTO settings VALUES(?,?)",
-        (SETTING, json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)),
+        (
+            rems.scoped(SETTING),
+            json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        ),
     )
 
 
@@ -438,29 +482,6 @@ def for_report(record: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def report_line(stop: dict[str, Any] | None, clock: datetime) -> str:
-    """The line a self-work report adds about its stop condition."""
-    if not stop or not stop.get("condition"):
-        if stop and stop.get("no_later_than"):
-            end = stored_instant(stop["no_later_than"])
-            if end:
-                return (
-                    "Its latest stop time was "
-                    f"{windows.when_label(end, str(stop.get('timezone') or 'UTC'), clock)}."
-                )
-        return ""
-    evidence = str(stop.get("evidence") or "")
-    if stop.get("met"):
-        return f"Stop condition met: “{stop['condition']}”." + (
-            f" Evidence: {evidence}" if evidence else ""
-        )
-    if stop.get("checked"):
-        return f"Stop condition not met yet: “{stop['condition']}”." + (
-            f" Last check: {evidence}" if evidence else ""
-        )
-    return f"Stop condition not checked yet: “{stop['condition']}”."
-
-
 # Judging it ---------------------------------------------------------------------------
 
 
@@ -473,6 +494,46 @@ def ticket_numbers(condition: str) -> list[int]:
             numbers.extend(range(first, last + 1))
     numbers.extend(int(m.group(1)) for m in TICKET_KEY.finditer(condition))
     return list(dict.fromkeys(numbers))[:NAMED_TICKETS]
+
+
+def all_done_condition(condition: str) -> bool:
+    """Whether a condition only asks that the tickets it names are done.
+
+    True for "REM-205 to REM-212 are done" or "REM-3 and REM-9 are complete": ticket keys and
+    ranges, at least one done-type word, and otherwise only the small words of
+    ``FILLER_WORDS``. Anything else, such as "or", "either", "unless", "not", a number or
+    another kind of record, leaves it to the model.
+    """
+    if not ticket_numbers(condition):
+        return False
+    rest = TICKET_KEY.sub(" ", TICKET_RANGE.sub(" ", condition)).lower()
+    words = CONDITION_TOKEN.findall(rest)
+    if CHOICE_WORDS & set(words) or not DONE_WORDS & set(words):
+        return False
+    return all(word in DONE_WORDS or word in FILLER_WORDS for word in words)
+
+
+def open_named_tickets(condition: str, found: dict[str, Any]) -> Judgment | None:
+    """Code's own "not met" while a ticket an all-done condition names is still open.
+
+    None when the model has to judge: the condition isn't only about named tickets being
+    done (``all_done_condition``), or every named ticket is done. Code never answers "met".
+    """
+    if not all_done_condition(condition):
+        return None
+    named = [t for t in found.get("named_tickets") or [] if isinstance(t, dict)]
+    still_open = [t for t in named if t.get("status") != "done"]
+    if not still_open:
+        return None
+    parts = [
+        f"{t.get('key')} is "
+        + STATUS_LABELS.get(str(t.get("status")), str(t.get("status") or "not on the board"))
+        for t in still_open[:OPEN_SHOWN]
+    ]
+    if len(still_open) > OPEN_SHOWN:
+        parts.append(f"{len(still_open) - OPEN_SHOWN} more are still open")
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return Judgment(met=False, evidence=f"Not met: {listed}."[:MAX_EVIDENCE])
 
 
 def _self_started(run: dict[str, Any]) -> bool:
@@ -573,7 +634,9 @@ def records(db: sqlite3.Connection, record: dict[str, Any], clock: datetime) -> 
         -RUNS_SHOWN:
     ]
     found["your_tasks_since_set"] = [run_short(r) for r in runs if not _self_started(r)][-10:]
-    row = db.execute("SELECT body FROM settings WHERE key=?", (OBJECTIVES_SETTING,)).fetchone()
+    row = db.execute(
+        "SELECT body FROM settings WHERE key=?", (rems.scoped(OBJECTIVES_SETTING),)
+    ).fetchone()
     listed = (
         [i for i in (json.loads(row[0]).get("items") or []) if isinstance(i, dict)] if row else []
     )

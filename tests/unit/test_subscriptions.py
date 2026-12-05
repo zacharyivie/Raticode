@@ -7,15 +7,27 @@ from pathlib import Path
 import pytest
 
 from gofer.core.provider_profiles import ResolvedProviderSettings
+from gofer.rattish.provider_runtime import default_provider_subscriptions
 from gofer.subscriptions import base, claude_code, codex
 from gofer.subscriptions.claude_code import ClaudeCodeSubscription
 from gofer.subscriptions.codex import CodexSubscription
+from gofer.subscriptions.registry import provider_subscriptions
 
 
 @pytest.fixture(autouse=True)
 def use_unresolved_provider_binaries(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(claude_code, "resolve_provider_executable", lambda _provider: None)
     monkeypatch.setattr(codex, "resolve_provider_executable", lambda _provider: None)
+
+
+def test_rattish_runs_get_the_registry_runtimes_new_on_each_call() -> None:
+    first = default_provider_subscriptions()
+    second = default_provider_subscriptions()
+    registry = provider_subscriptions()
+    assert {key: type(value) for key, value in first.items()} == {
+        key: type(value) for key, value in registry.items()
+    }
+    assert all(first[key] is not second[key] for key in first)
 
 
 def test_claude_code_command_basic(monkeypatch) -> None:

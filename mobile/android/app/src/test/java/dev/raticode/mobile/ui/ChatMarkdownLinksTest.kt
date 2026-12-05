@@ -43,7 +43,7 @@ class ChatMarkdownLinksTest {
     }
 
     @Test fun plainPathsAndAutolinksAreLinked() {
-        val text = render("Swarms: /home/doonk/reports/x.html and <https://example.com>")
+        val text = render("Reports: /home/doonk/reports/x.html and <https://example.com>")
         assertEquals(listOf("/home/doonk/reports/x.html", "https://example.com"), text.links().map { it.first })
     }
 

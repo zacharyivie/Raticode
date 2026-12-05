@@ -31,7 +31,7 @@ import kotlinx.coroutines.delay
 
 /**
  * Usage › Computers: each computer Raticode can run work on, with its worker limit and load, and, on a desktop that
- * says so, where Rem and each organization run.
+ * says so, where Rem runs.
  */
 @RequiresApi(29)
 @Composable
@@ -75,7 +75,7 @@ internal fun ComputersPage(client: LiveClient, onBack: () -> Unit) {
     }
 }
 
-/** Rem's and each organization's strategy and assigned computers; a change goes to the desktop with `computers.place`. */
+/** Rem's strategy and assigned computers; a change goes to the desktop with `computers.place`. */
 @Composable
 internal fun PlacementRows(view: PlacementView, busy: Boolean, error: String?, onPlace: (org.json.JSONObject) -> Unit) {
     // A manual pick not sent yet, by consumer: manual waits for at least one computer.
@@ -106,8 +106,7 @@ internal fun PlacementRows(view: PlacementView, busy: Boolean, error: String?, o
     }
     LazyColumn(Modifier.fillMaxSize().testTag("placements"), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Note("Work starts on your computer for now. A paired desktop takes work only when you pick Run there on waiting work, " +
-                "or through an organization's fleet execution target. A computer can be picked for two organizations, or Rem and an organization, only when both mark it shared.")
+            Note("Work starts on your computer for now. A paired desktop takes work only when you pick Run there on waiting work.")
         }
         items(view.consumers, key = { it.consumer }) { p ->
             val strategy = if (p.consumer in manual) "manual" else p.strategy
@@ -221,7 +220,7 @@ private fun LimitStepper(c: Computer, busy: Boolean, onLimit: (Int) -> Unit) {
         Column(Modifier.weight(1f)) {
             Text("Worker limit", style = MaterialTheme.typography.bodyLarge)
             Text(if (shown == 0) "Auto picks ${c.defaultMaxThreads ?: "a number"} from this computer's cores and memory."
-                else "How many Rem tasks, self-work, phone turns, organization workers, swarm turns and work from other desktops run at once.",
+                else "How many Rem tasks, self-work, phone turns and work from other desktops run at once.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         FilledTonalIconButton(onClick = { pending = (shown - 1).coerceAtLeast(0) }, enabled = !busy && shown > 0,

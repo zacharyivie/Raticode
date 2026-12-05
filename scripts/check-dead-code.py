@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Fail when a function, class, constant, export, module, dependency, CSS class or script is unused.
 
-The check looks for twelve kinds of unused code:
+The check looks for thirteen kinds of unused code:
 
 - module-level functions, classes and methods in ``src/gofer`` whose names appear
   nowhere except on the line that defines them
 - UPPER_CASE module-level constants in ``src/gofer`` (an assignment or an annotated
   assignment such as ``LIMIT = 5`` or ``NAMES: tuple[str, ...] = ...``) whose names
   appear nowhere except in that assignment
+- private lowercase module-level names in ``src/gofer`` (``_cache = {}`` or
+  ``_lock: threading.Lock = ...``) whose names appear nowhere else in ``src/gofer``
+  or ``tests``. A test that reads or patches one counts as a use, so these never
+  print with ``(only tests use it)``.
 - names exported from ``frontend/src`` and ``frontend/electron`` (test files left
   out) with ``export function``, ``export const`` or ``export class`` whose names
   appear nowhere except in that declaration
@@ -53,7 +57,7 @@ The check looks for twelve kinds of unused code:
   which define the routes, left out): a ``#action`` key by its quoted action, a path by its last two
   literal segments (``workflows/${id}/logs`` for ``GET /api/workflows/*/logs/*``). A
   leading ``api`` counts as written, since ``apiUrl`` adds it, and the apps' request
-  helpers may write the two segments as separate path pieces (`` `/swarms${path}` ``
+  helpers may write the two segments as separate path pieces (`` `/jobs${path}` ``
   and ``"/start"``). These print with ``(route nothing calls)``. A route whose path
   doesn't start with ``/api/`` prints with ``(route outside /api/)`` unless it's
   allowlisted: its calls look the same as calls to its ``/api`` twin, since
@@ -180,6 +184,9 @@ OWN_FILE_EXPORT = "(export only its own file uses)"
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # A module constant's name: capitals, digits and underscores, with at least one capital.
 CONSTANT_NAME = re.compile(r"_*[A-Z][A-Z0-9_]*")
+PRIVATE_NAME = re.compile(r"_[a-z][a-z0-9_]*")
+# Where a private module name counts as read.
+PRIVATE_USE_PATHS = ("src/gofer/", "tests/")
 EXPORT = re.compile(
     r"^[ \t]*export[ \t]+(?:async[ \t]+)?(?:function\*?|const|let|var|class)[ \t]+"
     r"([A-Za-z_$][\w$]*)",
@@ -352,8 +359,9 @@ def _skipped_python_name(node: ast.AST) -> bool:
     )
 
 
-def _constant_names(node: ast.stmt) -> list[str]:
-    """UPPER_CASE names a module-level assignment binds, ``A = B = 1`` and ``A, B = 1, 2`` too."""
+def _constant_names(node: ast.stmt, pattern: re.Pattern[str] = CONSTANT_NAME) -> list[str]:
+    """Names matching ``pattern`` (UPPER_CASE by default) a module-level assignment binds,
+    ``A = B = 1`` and ``A, B = 1, 2`` too."""
     if isinstance(node, ast.Assign):
         targets = node.targets
     elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -364,21 +372,23 @@ def _constant_names(node: ast.stmt) -> list[str]:
     for target in targets:
         items = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
         names += [
-            item.id
-            for item in items
-            if isinstance(item, ast.Name) and CONSTANT_NAME.fullmatch(item.id)
+            item.id for item in items if isinstance(item, ast.Name) and pattern.fullmatch(item.id)
         ]
     return names
+
+
+def _python_modules(root: Path) -> Iterator[tuple[str, ast.Module]]:
+    for path in sorted((root / "src/gofer").rglob("*.py")):
+        if SKIP_DIRS & set(path.relative_to(root).parts):
+            continue
+        relative = path.relative_to(root).as_posix()
+        yield relative, ast.parse(path.read_text(encoding="utf-8"), filename=relative)
 
 
 def python_definitions(root: Path) -> list[Finding]:
     """Module-level functions, classes and constants, and the methods of those classes."""
     found: list[Finding] = []
-    for path in sorted((root / "src/gofer").rglob("*.py")):
-        if SKIP_DIRS & set(path.relative_to(root).parts):
-            continue
-        relative = path.relative_to(root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+    for relative, tree in _python_modules(root):
         definition = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         for node in tree.body:
             end = node.end_lineno or node.lineno
@@ -616,6 +626,26 @@ def unused_frontend_dependencies(root: Path, files: Mapping[str, str]) -> list[F
             line = _line_of(text, f'"{section}"', name)
             found.append(Finding(FRONTEND_MANIFEST, line, name, DEPENDENCY_UNUSED))
     return found
+
+
+def python_private_names(root: Path) -> list[Finding]:
+    """Private lowercase names module-level assignments bind, such as ``_cache = {}``."""
+    return [
+        Finding(relative, node.lineno, name, end=node.end_lineno or node.lineno)
+        for relative, tree in _python_modules(root)
+        for node in tree.body
+        for name in _constant_names(node, PRIVATE_NAME)
+    ]
+
+
+def unread_private_names(privates: Sequence[Finding], files: Mapping[str, str]) -> list[Finding]:
+    """Private module names written down nowhere in ``src/gofer`` or ``tests`` but where
+    they're assigned. A test that reads one counts, so none of these is test-only."""
+    counts = _word_counts(
+        text for path, text in files.items() if path.startswith(PRIVATE_USE_PATHS)
+    )
+    assigned = Counter(finding.name for finding in privates)
+    return [finding for finding in privates if counts[finding.name] <= assigned[finding.name]]
 
 
 def _word_counts(texts: Iterable[str]) -> Counter[str]:
@@ -984,7 +1014,7 @@ def unused_bridge(files: Mapping[str, str]) -> list[Finding]:
 
 
 def _path_piece(segment: str, *, more: bool) -> re.Pattern[str]:
-    """A string that is ``/segment`` or starts a path with it: ``"/start"``, `` `/swarms${path}` ``.
+    """A string that is ``/segment`` or starts a path with it: ``"/start"``, `` `/jobs${path}` ``.
 
     The string ends, or goes on with a query or a ``${...}`` part, right after the
     segment; with ``more`` (a ``*`` segment follows in the route) it may go on with ``/``.
@@ -1007,8 +1037,8 @@ def route_call(route: str) -> RouteCall:
     A ``#action`` key needs its action quoted: ``POST /api/devices#pair`` needs
     ``"pair"``. A path needs its last two literal segments written together
     (``workflows/${id}/logs`` for ``GET /api/workflows/*/logs/*``), or, in the apps' own
-    code, each as a path piece a request helper joins (`` `/swarms${path}` `` and
-    ``"/start"`` for ``POST /api/swarms/*/start``). A leading ``api`` segment counts as
+    code, each as a path piece a request helper joins (`` `/jobs${path}` `` and
+    ``"/start"`` for ``POST /api/jobs/*/start``). A leading ``api`` segment counts as
     written, since ``apiUrl`` adds it: ``GET /api/session`` needs ``api/session`` or
     ``"/session"``.
     """
@@ -1270,6 +1300,11 @@ def find_unused(root: Path) -> list[Finding]:
     unused += [
         finding
         for finding in exports_only_their_file_uses(exports, files)
+        if (finding.path, finding.name) not in unreported
+    ]
+    unused += [
+        finding
+        for finding in unread_private_names(python_private_names(root), files)
         if (finding.path, finding.name) not in unreported
     ]
     unused += unimported_modules(files, modules)

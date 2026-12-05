@@ -12,6 +12,20 @@ for name in ("FORCE_COLOR", "CLICOLOR_FORCE", "PY_COLORS", "TTY_COMPATIBLE"):
     os.environ.pop(name, None)
 os.environ["NO_COLOR"] = "1"
 os.environ["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
+# A worktree turn's git writes new objects to a quarantine folder (git_quarantine). The
+# suite's own repositories keep theirs in their own .git folder, as tests expect.
+for name in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+    os.environ.pop(name, None)
+# Its git wrapper goes too, so the suite's git is the real one: tests that build a turn's
+# git environment, or run git by its full path, expect that.
+from gofer.utils.git_quarantine import WRAPPER_ENV, is_wrapper_folder
+
+os.environ.pop(WRAPPER_ENV, None)
+os.environ["PATH"] = os.pathsep.join(
+    entry
+    for entry in os.environ.get("PATH", "").split(os.pathsep)
+    if not (entry and is_wrapper_folder(entry))
+)
 
 import json
 import shutil
@@ -107,7 +121,7 @@ def host_independent_worker_room() -> Iterator[None]:
     """New workers see a computer with free memory and no CPU or memory pressure.
 
     Every start waits while the host is short of memory (command_slots.memory_hold),
-    and swarm turns and incoming work claim against a limit lowered by the host's
+    and incoming work claims against a limit lowered by the host's
     pressure (computers.local_room_limit), so a busy test machine would hold workers
     back. Tests of either set their own readings. Set and restored directly, like
     ``fake_cli_arguments``.

@@ -111,6 +111,15 @@ export function createConversationCache({ load, save, changed, maxInactive = 4, 
       } else entries.set(id, { messages: combined, persisted: combined, dirty: false });
       publish();
     },
+    // A phone edit replaced the thread from this message; storage is already cut.
+    cut(id, messageId) {
+      const entry = entries.get(id);
+      const index = entry ? entry.messages.findIndex(message => String(message.id) === String(messageId)) : -1;
+      if (index < 0) return;
+      entry.messages = entry.messages.slice(0, index);
+      if (!entry.dirty) entry.persisted = entry.messages;
+      publish();
+    },
     activate(ids) { protectedIds = new Set(ids); publish(); },
     update(id, next) {
       const current = get(id);

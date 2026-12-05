@@ -10,12 +10,16 @@ with the same reach, plus a ``deny`` (no reading, no writing) for every folder i
 ``gofer.core.agent_credentials``. Measured with Codex 0.156 on Linux: a denied folder
 inside a writable one can't be listed, read or written, a denied folder that doesn't
 exist yet can't be created, and ``.git``, ``.codex`` and ``.agents`` in writable folders
-stay read-only as before.
+stay read-only as before. Codex applies that ``.git`` rule to every writable folder under
+any permission policy, to a linked worktree's ``.git`` file as well as a folder
+(codex-rs ``protocol/src/permissions.rs``), so the profile adds no rule of its own for it.
 
-Turns nobody watches (self-work and reviews) go further: the rest of the data folder is
-read-only to their commands, apart from their scratch folder, the command-slot
-``activity`` and ``queue`` folders and a working folder inside the data folder. That is
-what a sandboxed Claude Code turn may write there (``claude_sandbox.sandbox_settings``).
+The rest of the data folder is read-only to a Rem turn's commands, watched or not, apart
+from its scratch folder, the command-slot ``activity`` and ``queue`` folders and a working
+folder inside the data folder. That is what a sandboxed Claude Code turn may write there
+(``claude_sandbox.sandbox_settings``); a watched turn may write the skills folder too
+(``chat._codex_data_writes``). So no turn can approve a worktree setup, plant a git
+quarantine record or change the usage ledger, Rem's database or the settings.
 
 Codex uses its older sandbox settings, ignoring a profile, whenever a loaded config sets
 ``sandbox_mode``. Such commands are left as they were and ``legacy_reason`` says why.
@@ -164,14 +168,111 @@ def _toml(value: Any) -> str:
     return json.dumps(value)
 
 
-def step_denied_paths() -> list[Path]:
-    """Home credential stores an unattended workflow step's commands can't read either.
+def step_denied_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
+    """What an unattended Codex turn's or workflow step's commands can't reach either.
 
-    The same list Claude Code steps hide (``agent_credentials.HOME_SECRET_PATHS``).
+    The home credential stores Claude Code steps hide
+    (``agent_credentials.HOME_SECRET_PATHS``), a headless backend's owner token
+    (``agent_credentials.data_secret_files``), and the user's session sockets, as
+    write-limited turns and MCP servers lose them: the folders of the session and system
+    buses, the SSH and GPG agents and the display
+    (``credential_mask.session_socket_folders``), each agent or bus socket outside them
+    (``credential_mask.session_socket_files``), and the X cookie file when it's outside
+    them. On Linux Codex's sandbox mounts an empty folder over each denied folder, so a
+    command can't connect to a socket that was in it, and an empty file over a denied
+    socket (or, past the profile's one file, over it for the whole Codex process:
+    ``split_denied``).
     """
-    from gofer.core.agent_credentials import HOME_SECRET_PATHS
+    from gofer.core.agent_credentials import HOME_SECRET_PATHS, data_secret_files
+    from gofer.core.credential_mask import session_socket_files, session_socket_folders, x_cookie
 
-    return [Path(os.path.expanduser(path)) for path in HOME_SECRET_PATHS]
+    sockets = session_socket_folders(environ)
+    cookie = x_cookie(environ)
+    if cookie is not None and any(cookie.is_relative_to(folder) for folder in sockets):
+        cookie = None
+    return [
+        *(Path(os.path.expanduser(path)) for path in HOME_SECRET_PATHS),
+        *data_secret_files(),
+        *sockets,
+        *session_socket_files(environ),
+        *([cookie] if cookie is not None else []),
+    ]
+
+
+def session_bus_file(environ: Mapping[str, str] | None = None) -> Path | None:
+    """The session bus socket ``step_denied_paths`` denies as a file, if it does."""
+    from gofer.core.credential_mask import bus_socket_paths, session_socket_files
+
+    environ = os.environ if environ is None else environ
+    named = {
+        Path(os.path.realpath(path))
+        for path in bus_socket_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", ""))
+        if os.path.isabs(path)
+    }
+    return next((path for path in session_socket_files(environ) if path in named), None)
+
+
+# cli_auth_credentials_store values with which Codex may read its own sign-in from the
+# keyring, through the session bus.
+_KEYRING_STORES = frozenset({"keyring", "auto"})
+
+
+def _config_value(value: str) -> Any:
+    """The value of a ``-c key=value`` override; Codex reads one that isn't TOML as text."""
+    raw = value.split("=", 1)[1] if "=" in value else ""
+    try:
+        return tomllib.loads(f"v = {raw}")["v"]
+    except tomllib.TOMLDecodeError:
+        return raw.strip()
+
+
+def keyring_sign_in(
+    command: list[str],
+    *,
+    codex_home: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether Codex may keep its own sign-in in the keyring (``cli_auth_credentials_store``)."""
+    for value in reversed(_config_values(command)):
+        if _config_key(value) == "cli_auth_credentials_store":
+            return _config_value(value) in _KEYRING_STORES
+    if "--ignore-user-config" in command:
+        return False
+    environ = os.environ if environ is None else environ
+    home = codex_home or Path(environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    return data.get("cli_auth_credentials_store") in _KEYRING_STORES
+
+
+def session_environment(
+    command: list[str], env: Mapping[str, str], *, codex_home: Path | None = None
+) -> dict[str, str]:
+    """``env`` for a Codex command whose commands lose the session sockets (``step_denied_paths``).
+
+    The variables naming those sockets (``credential_mask.SESSION_SOCKET_ENV``) are left
+    out (``UNSET_ENV``), so tools don't go looking for them. When Codex may keep its own
+    sign-in in the keyring, the Codex process keeps the session bus address it reads it
+    through; its commands still can't reach the bus, whose folder the profile denies. A
+    command Raticode's profile doesn't guard (full access, older settings) is left as it is.
+    """
+    from gofer.core.credential_mask import SESSION_SOCKET_ENV, inner_command
+    from gofer.utils.process import UNSET_ENV
+
+    result = dict(env)
+    if not is_guarded(inner_command(command)):
+        return result
+    keyring = keyring_sign_in(
+        inner_command(command), codex_home=codex_home, environ={**os.environ, **env}
+    )
+    names = [
+        name for name in SESSION_SOCKET_ENV if not (keyring and name == "DBUS_SESSION_BUS_ADDRESS")
+    ]
+    unset = [*result.get(UNSET_ENV, "").split(), *names]
+    result[UNSET_ENV] = " ".join(dict.fromkeys(unset))
+    return result
 
 
 def existing_denied(paths: Iterable[Path]) -> list[Path]:
@@ -212,14 +313,16 @@ def split_denied(
     codex_home: Path | None = None,
     environ: Mapping[str, str] | None = None,
     platform: str | None = None,
+    needed: Path | None = None,
 ) -> tuple[list[Path], list[Path]]:
     """The denied paths Codex's profile can hold, and the files left for credential_mask.
 
     The profile keeps every folder and one file. Codex reads its own sign-in
     (``auth.json`` in its home) itself, so only the profile can keep it from Codex's
     commands while Codex still signs in; that file stays in the profile when it's
-    denied. The other files are covered for the whole Codex process instead, which
-    doesn't read them.
+    denied. Otherwise ``needed``, a denied file Codex itself uses (the session bus
+    socket when it keeps its sign-in in the keyring), stays in the profile. The other
+    files are covered for the whole Codex process instead, which doesn't read them.
     """
     paths = list(denied)
     if not (platform or sys.platform).startswith("linux"):
@@ -228,7 +331,11 @@ def split_denied(
     home = codex_home or Path(environ.get("CODEX_HOME") or Path.home() / ".codex")
     own = Path(os.path.abspath(home / "auth.json"))
     files = [path for path in paths if not path.is_dir()]
-    kept = [path for path in files if Path(os.path.abspath(path)) == own] or files[:1]
+    kept = (
+        [path for path in files if Path(os.path.abspath(path)) == own]
+        or [path for path in files if needed is not None and path == needed]
+        or files[:1]
+    )
     kept = kept[:PROFILE_FILE_LIMIT]
     return [path for path in paths if path.is_dir() or path in kept], [
         path for path in files if path not in kept
@@ -250,13 +357,18 @@ def limited_data_writes(
 
     Inside the data folder a turn writes only ``data_writable`` and its own working
     folder when that is in there (a Rem task with no project works in
-    ``rem-work/<task>``). Other added folders inside it lose their write access, as a
+    ``rem-work/<task>``). A thread with no project works in the data folder itself,
+    which stays read-only. Other added folders inside it lose their write access, as a
     sandboxed Claude Code turn's added folders do.
     """
     data = _absolute(data_dir)
     outside = [path for path in writable if not _absolute(path).is_relative_to(data)]
     inside = [_absolute(path) for path in data_writable]
-    if working_dir is not None and _absolute(working_dir).is_relative_to(data):
+    if (
+        working_dir is not None
+        and _absolute(working_dir) != data
+        and _absolute(working_dir).is_relative_to(data)
+    ):
         inside.append(_absolute(working_dir))
     return outside, list(dict.fromkeys(inside))
 
@@ -268,17 +380,27 @@ def filesystem_rules(
     denied: Iterable[Path] = (),
     read_only: Path | None = None,
     read_only_writable: Iterable[Path] = (),
+    code: Iterable[Path] = (),
+    workspace_writable: bool = True,
+    readable: Iterable[Path] = (),
 ) -> dict[str, Any]:
     """The profile's filesystem table: what ``mode`` allowed, minus every denied folder.
 
     ``read_only`` is a folder, Raticode's data folder, that stays readable but not
     writable even inside a writable one, apart from the narrower folders in
     ``read_only_writable``. Codex applies the most specific entry, so a turn's working
-    folder at or below it must be in ``read_only_writable`` to stay writable.
+    folder below it must be in ``read_only_writable`` to stay writable. On a tie write
+    beats read, so a working folder that is the data folder itself is left out
+    (``workspace_writable`` False) to keep it read-only.
+    ``code`` are Raticode's own code folders inside writable ones
+    (``trusted_code.protected_code``), which stay read-only.
+    ``readable`` are folders the turn reads by name, such as a reviewer's own run's
+    evidence folder (``chat._review_evidence``): readable, never writable, in either mode.
     """
     rules: dict[str, Any] = {":root": "read"}
     if mode == "workspace-write":
-        rules[":workspace_roots"] = {".": "write"}
+        if workspace_writable:
+            rules[":workspace_roots"] = {".": "write"}
         rules[":tmpdir"] = "write"
         rules[":slash_tmp"] = "write"
         for path in writable:
@@ -287,6 +409,10 @@ def filesystem_rules(
             rules[str(_absolute(read_only))] = "read"
             for path in read_only_writable:
                 rules[str(_absolute(path))] = "write"
+        for path in code:
+            rules[str(_absolute(path))] = "read"
+    for path in readable:
+        rules[str(_absolute(path))] = "read"
     for path in denied:
         # More specific entries win, so a denied folder inside a writable one stays shut.
         rules[str(path)] = "deny"
@@ -301,6 +427,9 @@ def profile_config(
     network: bool = False,
     read_only: Path | None = None,
     read_only_writable: Iterable[Path] = (),
+    code: Iterable[Path] = (),
+    workspace_writable: bool = True,
+    readable: Iterable[Path] = (),
 ) -> dict[str, Any]:
     """The config entries that select the profile, as dotted keys and values."""
     return {
@@ -311,6 +440,9 @@ def profile_config(
             denied=denied,
             read_only=read_only,
             read_only_writable=read_only_writable,
+            code=code,
+            workspace_writable=workspace_writable,
+            readable=readable,
         ),
         f"permissions.{PROFILE}.network.enabled": network and mode == "workspace-write",
     }
@@ -323,6 +455,8 @@ def credential_guard(
     codex_home: Path | None = None,
     extra_denied: Iterable[Path] = (),
     data_writable: Iterable[Path] | None = None,
+    read_only_paths: Iterable[Path] = (),
+    readable: Iterable[Path] = (),
     platform: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> list[str]:
@@ -335,6 +469,10 @@ def credential_guard(
     With ``data_writable`` (a list, even an empty one) and ``data_dir``, the data folder
     is read-only to a writing turn's commands apart from those folders and a working
     folder inside it: the same places a sandboxed Claude Code turn may write.
+    ``read_only_paths`` stay readable but not writable even inside a writable folder,
+    such as a worktree's shared git objects folder (``gofer.utils.git_quarantine``).
+    ``readable`` stay readable but not writable in either sandbox mode, such as a
+    reviewer's own run's evidence folder.
     """
     if not ENABLED or len(command) < 2 or is_guarded(command):
         return command
@@ -386,23 +524,38 @@ def credential_guard(
     if reason:
         logger.warning("Codex keeps its own sandbox settings: %s", reason)
         return command
+    # Codex reads a keyring sign-in through the session bus, so a bus socket denied as a
+    # file stays in the profile: covering it for the whole process would cut Codex off.
+    keyring = keyring_sign_in(command, codex_home=codex_home, environ=environ)
     denied, outside = split_denied(
         existing_denied([*credential_folders(data_dir), *(Path(p) for p in extra_denied)]),
         codex_home=codex_home,
         environ=environ,
         platform=platform,
+        needed=session_bus_file(environ) if keyring else None,
     )
     read_only: Path | None = None
     read_only_writable: list[Path] = []
+    workspace_writable = True
+    cwd = _flags(command).get("--cd") or _flags(command).get("-C")
+    workspace = Path(cwd) if cwd else Path.cwd()
     if data_writable is not None and data_dir is not None:
-        cwd = _flags(command).get("--cd") or _flags(command).get("-C")
         writable, read_only_writable = limited_data_writes(
             writable,
             data_dir=data_dir,
             data_writable=data_writable,
-            working_dir=Path(cwd) if cwd else Path.cwd(),
+            working_dir=workspace,
         )
         read_only = data_dir
+        workspace_writable = _absolute(workspace) != _absolute(data_dir)
+    code: list[Path] = []
+    if mode == "workspace-write":
+        # Raticode's own code in the workspace (a source checkout as the project) stays
+        # read-only: the hook and the backend run it outside the sandbox.
+        from gofer.core.trusted_code import protected_code
+
+        code = protected_code([workspace, *writable, *read_only_writable])
+        code += [_absolute(path) for path in read_only_paths]
     config = profile_config(
         mode,
         writable=writable,
@@ -410,6 +563,9 @@ def credential_guard(
         network=network,
         read_only=read_only,
         read_only_writable=read_only_writable,
+        code=code,
+        workspace_writable=workspace_writable,
+        readable=readable,
     )
     inserted: list[str] = []
     for key, value in config.items():

@@ -279,14 +279,15 @@ export async function linkInsideProject(resolvedPath, roots, resolve = async pat
 // the terminal belongs to, is opened only after the person agrees. The question is
 // about where the link really leads: resolve() follows symlinks and grants nothing,
 // so a project file that links to ~/.ssh/id_ed25519 asks before anything opens.
-export async function openTerminalFileLink(target, { confirm, open, projectRoots = [], resolve = async path => path }) {
+// The file explorer opens its links the same way, with source "file explorer".
+export async function openTerminalFileLink(target, { confirm, open, projectRoots = [], resolve = async path => path, source = "terminal" }) {
   if (!target?.path) return false;
   const path = await resolve(target.path) || target.path;
   const roots = [...projectRoots, target.projectRoot];
   if (!await linkInsideProject(path, roots, resolve) && !await confirm({
     message: path === target.path
-      ? `Open "${path}"?\n\nA terminal link points to this file, which is outside the open project.`
-      : `Open "${path}"?\n\nA terminal link to "${target.path}" leads to this file, which is outside the open project.`,
+      ? `Open "${path}"?\n\nA ${source} link points to this file, which is outside the open project.`
+      : `Open "${path}"?\n\nA ${source} link to "${target.path}" leads to this file, which is outside the open project.`,
     confirmLabel: "Open file",
   })) return false;
   await open(path, {

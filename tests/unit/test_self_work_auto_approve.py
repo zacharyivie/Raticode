@@ -32,9 +32,6 @@ from tests.unit.test_rem_kanban import (
 from tests.unit.test_rem_kanban import (
     linked as linked,
 )
-from tests.unit.test_rem_kanban import (
-    org as org,
-)
 
 RESEARCH = "Research new features for project"
 
@@ -89,7 +86,9 @@ def timeline(home: RemHome, item: dict[str, Any]) -> list[dict[str, Any]]:
     comments: list[dict[str, Any]] = home.kanban.timeline(
         {"ticket_id": item["ticket_id"], "scope": "rem"}
     )["comments"]
-    return comments
+    # The first entry always says who created the ticket; the tests here read what follows.
+    assert comments[0]["kind"] == "created"
+    return comments[1:]
 
 
 # Off by default ----------------------------------------------------------------------
@@ -258,7 +257,7 @@ def test_only_a_confirmed_user_change_turns_it_on(board):
 
 
 def test_the_phone_needs_the_confirmation_too(linked):
-    _, _, _, send, home, _, _, _ = linked
+    _, _, _, send, home, _ = linked
     refused = send(
         "desktop.action",
         "selfwork.settings",

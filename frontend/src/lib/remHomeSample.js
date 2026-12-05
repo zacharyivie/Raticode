@@ -117,7 +117,7 @@ function messages() {
     { id: "m-6", role: "rem", created_at: ago(14), body: "Started a research thread. I'll check its sources before calling it done.", work: { task_id: "task-sync-research", run_id: "run-sync-1", thread_id: "thread-sync-worker" } },
     { id: "m-7", role: "user", created_at: ago(8), body: "Also the scheduler test keeps flaking, fix it?" },
     { id: "m-8", role: "rem", created_at: ago(7), body: "Yep. Done when it passes 20 runs in a row.", work: { task_id: "task-flaky-test", run_id: "run-flaky-1", thread_id: "thread-flaky-worker" } },
-    { id: "m-9", role: "user", created_at: ago(1), body: "What's running?" },
+    { id: "m-9", role: "user", created_at: ago(1), read_at: ago(1), body: "What's running?" },
     { id: "m-10", role: "rem", created_at: ago(1), body: "Two things. The sync research is being checked, and the test fix is on its second pass.", suggestions: ["How long will the sync research take?", "Show me the flaky test"], meta: { provider: "claude_code", model: "claude-sonnet-5-5", seconds: 3.1 } },
   ];
 }
@@ -171,9 +171,17 @@ function waitingMessages() {
 
 export function remHomeScene(scene = "busy") {
   const conversation = { id: "rem-supervisor", provider: "claude_code", model: "claude-opus-5-5", turn_state: scene === "replying" ? "replying" : "idle", turn_label: scene === "replying" ? "Reading earlier messages" : null };
+  // Rem is still reading the newest message, so the replying scene shows Cancel beside the progress line.
+  if (scene === "replying") conversation.pending = "m-11";
   if (scene === "empty") return { conversation, messages: [], tasks: [] };
   if (scene === "waiting") return { conversation, messages: waitingMessages(), tasks: waitingTasks() };
   if (scene === "replying") return { conversation, messages: [...messages(), { id: "m-11", role: "user", created_at: ago(0), body: "Remind me Friday to send the release notes." }], tasks: tasks() };
+  // Three Rems: Rem runs the sync research, Cody fixes the flaky test, Pax is idle.
+  if (scene === "rems") {
+    const rems = [{ id: "rem", name: "Rem", picture: "rem", default: true }, { id: "cody-f70f", name: "Cody", picture: "teal" }, { id: "pax-9f00", name: "Pax", picture: "amber" }];
+    const owned = servingObjectives(tasks()).map(task => (task.id === "task-flaky-test" ? { ...task, rem_id: "cody-f70f" } : task));
+    return { conversation, messages: messages(), tasks: owned, objectives: sampleObjectives(), decisions: sampleDecisions(), rems };
+  }
   return { conversation, messages: messages(), tasks: servingObjectives(tasks()), objectives: sampleObjectives(), decisions: sampleDecisions() };
 }
 

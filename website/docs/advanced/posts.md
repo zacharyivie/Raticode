@@ -229,7 +229,7 @@ How approval works:
 - Every option a post sends is on its card: a LinkedIn link preview title and who can see the post, a Discord thread, a video or Patreon title. Raticode doesn't accept options that no screen shows, so a LinkedIn link preview carries only its title, never a hidden description.
 - The publisher checks the approval again at the moment it sends. If you edit or cancel a post while it's about to go out, it isn't sent. While a send is actually in flight, **Cancel** is refused with "A send is in progress. Try again in a moment."
 - Once any part of a post has gone out, the post can't change: an edit is refused with "Part of this post already went out, so it can't change."
-- Telling Rem "okay" in chat doesn't approve a post, even though it can approve Organizations requests. Self-work's **auto-approve proposals** never applies to posts.
+- Telling Rem "okay" in chat doesn't approve a post. Self-work's **auto-approve proposals** never applies to posts.
 - On a paired phone with **Use Raticode from this phone** on, **More › Posts** shows the same queue and takes the same decisions, each with a second tap. That is still your approval, pinned to the version the phone showed. The phone doesn't show media or options such as titles, so for a post that has them the confirmation warns that part of the post isn't shown on the phone. See [Social posts on the phone](../mobile/workspace.md#social-posts).
 
 ## Templates
@@ -311,7 +311,7 @@ Every blank needs a value. Platforms in the template with no enabled account are
 
 `Raticode social list`, `Raticode social show ID`, `Raticode social accounts`, `Raticode social templates` and `Raticode social times --for x,linkedin` read the queue, accounts, templates and suggested times. There is no command to approve or publish.
 
-Limits on each source: 10 open proposals at a time and 20 a day. Rem's chat, all of Rem's tasks (self-work included) and Organizations workers count as one source, `rem`. The CLI counts as `cli`, or as the name you give with `--source NAME`; inside a Rem turn it counts as `rem`. A proposal that repeats an open one from the same source is refused.
+Limits on each source: 10 open proposals at a time and 20 a day. Rem's chat, and all of Rem's tasks (self-work included) count as one source, `rem`. The CLI counts as `cli`, or as the name you give with `--source NAME`; inside a Rem turn it counts as `rem`. A proposal that repeats an open one from the same source is refused.
 
 ## When posts go out
 

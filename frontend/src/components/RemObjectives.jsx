@@ -1,10 +1,12 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, MoreHorizontal, Pencil, Plus, Sparkles, Trash2 } from "lucide-react";
-import { askRemObjectives, changeRemObjectives, loadMoreProjectObjectives, loadMoreRemObjectives } from "../lib/remHomeStore.js";
-import { ASK_REM_TITLE, OBJECTIVE_CRITERIA_MAX, OBJECTIVE_TEXT_MAX, askLine, draftChange, effortValue, moreToLoad, objectiveDetails, objectivesCount, projectSections, runningByObjective, splitObjectives, staleCount, threadsLine } from "../lib/remObjectives.js";
+import { askRemObjectives, changeObjectivesOf, changeRemObjectives, loadMoreProjectObjectives, loadMoreRemObjectives, loadObjectivesOf } from "../lib/remHomeStore.js";
+import { useRemSelfWork } from "../lib/remKanban.js";
+import { ASK_REM_TITLE, NO_OBJECTIVES, OBJECTIVE_CRITERIA_MAX, OBJECTIVE_TEXT_MAX, askLine, draftChange, effortValue, moreToLoad, objectiveDetails, objectivesCount, projectSections, runningByObjective, splitObjectives, staleCount, threadsLine } from "../lib/remObjectives.js";
 import { RemMenu } from "./RemHomeParts.jsx";
 import { ProjectPicker } from "./RemMemoryPanel.jsx";
 import SteadySpinner from "./SteadySpinner.jsx";
+import { RemBadge } from "./RemStrip.jsx";
 
 const OPEN_KEY = "raticode.rem.objectivesOpen";
 // Each project's section remembers whether it is open, by the project's folder.
@@ -24,6 +26,14 @@ const ObjectiveProjects = createContext([]);
 // How Ask Rem starts for a project, by folder: the side pane's store by default; Settings >
 // Rem sends it and reads the list again. Throws the backend's reason.
 const ObjectiveAsk = createContext(askRemObjectives);
+// The added Rem these objectives belong to, by name, so Ask names it; "" for Rem.
+const ObjectiveOwner = createContext("");
+// The Rem whose name tag each row shows while there are several Rems, or null; a row from
+// every Rem's list carries its own (``item.rem``).
+const ObjectiveBadge = createContext(null);
+// Whether the list holds every Rem's objectives at once: adding, Ask and level of effort
+// then wait until one Rem is picked, since they belong to one Rem.
+const EveryRem = createContext(false);
 
 function storedOpen() {
   try { return window.localStorage?.getItem(OPEN_KEY) !== "closed"; } catch { return true; }
@@ -62,7 +72,11 @@ function ObjectiveForm({ item = null, project = "", onDone }) {
 // finish line and, once done, how it was met show underneath. Enter and Space are handled here, with the browser's own click turned off,
 // so a key press toggles it once; Escape closes it.
 function ObjectiveRow({ item, running, scope = "", stale = false, expanded = false, onToggle }) {
-  const changeObjectives = useContext(ObjectiveChanges);
+  const sendChange = useContext(ObjectiveChanges);
+  const listBadge = useContext(ObjectiveBadge);
+  const badge = item.rem || listBadge;
+  // Every Rem's list sends a row's change to the Rem it belongs to.
+  const changeObjectives = change => sendChange(change, item);
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const detailsId = `rem-objective-details-${item.id}`;
@@ -87,7 +101,7 @@ function ObjectiveRow({ item, running, scope = "", stale = false, expanded = fal
     <button type="button" className="rem-objective-text" aria-expanded={expanded} aria-controls={expanded ? detailsId : undefined}
       onClick={() => onToggle(!expanded)} onKeyDown={onKeyDown}>
       <span>{item.text}</span>
-      {running ? <small>{running} {running === 1 ? "task" : "tasks"} on it</small> : null}
+      {running || badge ? <small className="rem-objective-meta">{badge ? <RemBadge rem={badge} /> : null}{running ? <span>{running} {running === 1 ? "task" : "tasks"} on it</span> : null}</small> : null}
     </button>
     <RemMenu label={`${item.text} actions`} className="rem-objective-menu" trigger={<MoreHorizontal size={14} />} items={[
       { label: "Edit", icon: Pencil, onSelect: () => setEditing(true) },
@@ -130,7 +144,13 @@ function StaleFold({ count, open, onToggle, rows, more = null }) {
 // The self-work objectives above Rem's tasks: a small checklist that folds away. Rem sets
 // them when self-work starts and keeps working toward them; the user can change any of it.
 // Newest first, open above done; what earlier sessions finished is stale and folds away below.
-export default function RemObjectives({ objectives, tasks, projects = [], onEffort = null }) {
+// [owner] names an added Rem whose objectives these are; [onChange] then sends each change
+// for that Rem, and every page is loaded at once (no Load more). [onAsk] sends a project's
+// Ask Rem for that Rem too.
+// [badge] is the Rem whose name tag each row shows while there are several Rems. [everyone]
+// marks every Rem's objectives in one list, each row tagged with its own Rem (``item.rem``)
+// and sent there by [onChange]; it has no Add, Ask, level of effort or Show more.
+export default function RemObjectives({ objectives, tasks, projects = [], onEffort = null, owner = "", onChange = null, onAsk = null, badge = null, everyone = false }) {
   const [open, setOpen] = useState(storedOpen);
   const [adding, setAdding] = useState(false);
   const [staleOpen, setStaleOpen] = useState(false);
@@ -149,26 +169,27 @@ export default function RemObjectives({ objectives, tasks, projects = [], onEffo
     setOpen(next);
     try { window.localStorage?.setItem(OPEN_KEY, next ? "open" : "closed"); } catch { /* the choice just isn't kept */ }
   };
-  return <ObjectiveProjects.Provider value={pickable(projects)}><section className="rem-side-group rem-side-objectives" aria-label="Objectives">
+  const section = <EveryRem.Provider value={everyone}><ObjectiveBadge.Provider value={badge}><ObjectiveProjects.Provider value={pickable(projects)}><section className="rem-side-group rem-side-objectives" aria-label={owner ? `${owner}'s objectives` : "Objectives"} data-every-rem={everyone || undefined}>
     <div className="rem-side-group-head">
       <button type="button" className="rem-side-group-heading" aria-expanded={open} onClick={() => toggle(!open)}
         title="Goals that guide Rem's self-work for the whole session. Rem works toward them; check one off when it's done.">
         {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-        <span>Objectives</span><small>{objectivesCount(objectives)}</small>
+        <span>{owner ? `${owner}'s objectives` : "Objectives"}</span><small>{objectivesCount(objectives)}</small>
       </button>
-      <button type="button" className="rem-side-icon rem-objectives-add" aria-label="Add objective" title="Add objective" onClick={() => { toggle(true); setAdding(true); }}><Plus size={13} /></button>
+      {everyone ? null : <button type="button" className="rem-side-icon rem-objectives-add" aria-label="Add objective" title="Add objective" onClick={() => { toggle(true); setAdding(true); }}><Plus size={13} /></button>}
     </div>
     {open ? <>
       {current.length ? <ul className="rem-objectives">{current.map(item => <ObjectiveRow key={item.id} {...rowProps(item)} running={running.get(item.id) || 0} />)}</ul>
-        : adding ? null : <p className="rem-objectives-empty">{stales ? "None for this session yet." : "None yet. When self-work starts with none, Rem writes its own, each with a finish line."}</p>}
+        : adding ? null : <p className="rem-objectives-empty">{stales ? "None for this session yet." : everyone ? "None yet. When self-work starts with none, each Rem writes its own, each with a finish line." : `None yet. When self-work starts with none, ${owner || "Rem"} writes its own, each with a finish line.`}</p>}
       {adding ? <ObjectiveForm onDone={() => setAdding(false)} /> : null}
-      {moreCurrent ? <LoadMore onLoad={loadMoreRemObjectives} /> : null}
+      {moreCurrent && !onChange ? <LoadMore onLoad={loadMoreRemObjectives} /> : null}
       {stales ? <StaleFold count={stales} open={staleOpen} onToggle={setStaleOpen}
         rows={stale.map(item => <ObjectiveRow key={item.id} {...rowProps(item)} stale running={0} />)}
-        more={moreStale ? <LoadMore onLoad={loadMoreRemObjectives} /> : null} /> : null}
-      <ProjectObjectivesList objectives={objectives} projects={projects} running={running} onEffort={onEffort} />
+        more={moreStale && !onChange ? <LoadMore onLoad={loadMoreRemObjectives} /> : null} /> : null}
+      <ProjectObjectivesList objectives={objectives} projects={projects} running={running} onEffort={onEffort} onChange={onChange} onAsk={onAsk} owner={owner} />
     </> : null}
-  </section></ObjectiveProjects.Provider>;
+  </section></ObjectiveProjects.Provider></ObjectiveBadge.Provider></EveryRem.Provider>;
+  return onChange ? <ObjectiveChanges.Provider value={onChange}>{section}</ObjectiveChanges.Provider> : section;
 }
 
 // The projects an edit can move an objective to: Rem's enabled ones, by folder.
@@ -212,6 +233,7 @@ function EffortField({ name, value, max = 100, onCommit }) {
 // shows here too; this window's own press shows at once and keeps a refusal until the next.
 function AskRem({ section }) {
   const ask = useContext(ObjectiveAsk);
+  const who = useContext(ObjectiveOwner) || "Rem";
   const [local, setLocal] = useState(null);
   const line = askLine(section.ask, local);
   const press = async () => {
@@ -220,14 +242,14 @@ function AskRem({ section }) {
       await ask(section.root);
       setLocal(null);
     } catch (failure) {
-      setLocal({ error: `Couldn't ask Rem. ${failure?.message || ""}`.trim() });
+      setLocal({ error: `Couldn't ask ${who}. ${failure?.message || ""}`.trim() });
     }
   };
   return <div className="rem-project-ask" data-state={line.busy ? "asking" : section.ask?.state || undefined}>
     <button type="button" className="rem-project-ask-button" disabled={line.busy} onClick={() => void press()}
-      title={ASK_REM_TITLE} aria-label={`Ask Rem for ${section.name} objectives`}>
+      title={who === "Rem" ? ASK_REM_TITLE : ASK_REM_TITLE.replace(/^Rem /, `${who} `)} aria-label={`Ask ${who} for ${section.name} objectives`}>
       {line.busy ? <SteadySpinner size={12} className="rem-spin" aria-hidden="true" /> : <Sparkles size={12} aria-hidden="true" />}
-      <span>{line.busy ? "Asking Rem…" : "Ask Rem"}</span>
+      <span>{line.busy ? `Asking ${who}…` : `Ask ${who}`}</span>
     </button>
     {line.text ? <p className="rem-project-ask-line" role={line.tone === "error" ? "alert" : "status"} data-tone={line.tone}>{line.text}</p> : null}
   </div>;
@@ -239,6 +261,7 @@ function AskRem({ section }) {
 // per project. A long list pages with Show more, one project at a time.
 function ProjectObjectives({ section, running, onEffort }) {
   const loadPage = useContext(ProjectPages);
+  const everyone = useContext(EveryRem);
   const [open, setOpen] = useState(() => storedProjectOpen(PROJECT_OPEN_KEY, section.root));
   const [staleOpen, setStaleOpen] = useState(() => storedProjectOpen(PROJECT_STALE_OPEN_KEY, section.root));
   const [adding, setAdding] = useState(false);
@@ -259,17 +282,18 @@ function ProjectObjectives({ section, running, onEffort }) {
         {open ? <ChevronDown size={11} aria-hidden="true" /> : <ChevronRight size={11} aria-hidden="true" />}
         <span className="rem-project-name">{section.name}</span>
         {count ? <small>{count}</small> : null}
-        <small className="rem-project-share" title={`Level of effort ${section.effort_percent}%: ${threadsLine(section)} now`}>{section.effort_percent}% · {threadsLine(section)}</small>
+        {everyone ? <small className="rem-project-share" title={`Every Rem working in ${section.name}: ${threadsLine(section)} now`}>{threadsLine(section)}</small>
+          : <small className="rem-project-share" title={`Level of effort ${section.effort_percent}%: ${threadsLine(section)} now`}>{section.effort_percent}% · {threadsLine(section)}</small>}
       </button>
-      <button type="button" className="rem-side-icon rem-objectives-add" aria-label={`Add objective to ${section.name}`} title={`Add an objective for ${section.name} only`}
-        onClick={() => { toggle(true); setAdding(true); }}><Plus size={13} /></button>
+      {everyone ? null : <button type="button" className="rem-side-icon rem-objectives-add" aria-label={`Add objective to ${section.name}`} title={`Add an objective for ${section.name} only`}
+        onClick={() => { toggle(true); setAdding(true); }}><Plus size={13} /></button>}
     </div>
     {open ? <div className="rem-project-body">
-      {onEffort ? <EffortField name={section.name} value={section.effort_percent} onCommit={percent => onEffort(section.root, percent)} /> : null}
+      {onEffort && !everyone ? <EffortField name={section.name} value={section.effort_percent} onCommit={percent => onEffort(section.root, percent)} /> : null}
       {current.length ? <ul className="rem-objectives">{current.map(item => <ObjectiveRow key={item.id} {...rowProps(item)} scope={section.root} running={running.get(item.id) || 0} />)}</ul>
-        : adding ? null : <p className="rem-objectives-empty">None of its own. The global objectives above steer it; add one here for {section.name} only.</p>}
+        : adding ? null : <p className="rem-objectives-empty">{everyone ? `No Rem has objectives for ${section.name} only. Pick a Rem above to add one.` : `None of its own. The global objectives above steer it; add one here for ${section.name} only.`}</p>}
       {adding ? <ObjectiveForm project={section.root} onDone={() => setAdding(false)} /> : null}
-      <AskRem section={section} />
+      {everyone ? null : <AskRem section={section} />}
       {moreCurrent ? more : null}
       {stales ? <StaleFold count={stales} open={staleOpen} onToggle={toggleStale}
         rows={stale.map(item => <ObjectiveRow key={item.id} {...rowProps(item)} scope={section.root} stale running={0} />)}
@@ -281,13 +305,54 @@ function ProjectObjectives({ section, running, onEffort }) {
 // The child sections under Objectives, one per project Rem works in on its own. Settings > Rem
 // shows the same, with its changes sent straight to the backend (``onChange``); its list is
 // the self-work view's first page of each project, so longer lists page in the side pane.
-export function ProjectObjectivesList({ objectives, projects = [], running = null, onEffort = null, onChange = null, onAsk = null }) {
+// [owner] names the added Rem whose projects these are; "" for Rem.
+export function ProjectObjectivesList({ objectives, projects = [], running = null, onEffort = null, onChange = null, onAsk = null, owner = "" }) {
   const sections = projectSections(objectives, projects);
   const counts = running || new Map();
   if (!sections.length) return null;
-  const list = <ObjectiveProjects.Provider value={pickable(projects)}><div className="rem-project-objectives-list">
+  const list = <ObjectiveOwner.Provider value={owner}><ObjectiveProjects.Provider value={pickable(projects)}><div className="rem-project-objectives-list">
     {sections.map(section => <ProjectObjectives key={section.root} section={section} running={counts} onEffort={onEffort} />)}
-  </div></ObjectiveProjects.Provider>;
+  </div></ObjectiveProjects.Provider></ObjectiveOwner.Provider>;
   const asked = onAsk ? <ObjectiveAsk.Provider value={onAsk}>{list}</ObjectiveAsk.Provider> : list;
   return onChange ? <ObjectiveChanges.Provider value={onChange}><ProjectPages.Provider value={null}>{asked}</ProjectPages.Provider></ObjectiveChanges.Provider> : asked;
+}
+
+// An added Rem's own objectives, as Rem's: its global ones and a section for each of its own
+// projects, with their levels of effort and Ask. The side pane shows them while its picture
+// is picked at the top of Rem's chat, and Settings › Rem › Rems under its row. Read from the
+// backend with its id every few seconds; each change goes straight there with that id, so
+// it never touches another Rem's list. [onError] says why a change was refused.
+export function AddedRemObjectives({ rem, tasks = [], onError, badge = null }) {
+  const [objectives, setObjectives] = useState(NO_OBJECTIVES);
+  const own = useRemSelfWork(rem.id);
+  const latest = useRef(rem.id);
+  latest.current = rem.id;
+  const load = useCallback(async () => {
+    const asked = rem.id;
+    try {
+      const view = await loadObjectivesOf(asked);
+      if (latest.current === asked && Array.isArray(view?.items)) setObjectives(view);
+    } catch { /* the next poll tries again */ }
+  }, [rem.id]);
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+  const change = async next => {
+    try {
+      const view = await changeObjectivesOf(rem.id, next, objectives.revision ?? 0);
+      if (Array.isArray(view?.items)) setObjectives(view);
+      return view ?? true;
+    } catch (failure) {
+      onError?.(`Couldn't change ${rem.name}'s objectives: ${failure.message}`);
+      return null;
+    }
+  };
+  const ask = async root => { await own.askObjectives(root); await load(); };
+  const effort = async (root, percent) => {
+    if (!(await own.setEffort(root, percent))) onError?.(`Couldn't change ${rem.name}'s level of effort: its self-work settings changed meanwhile or the computer refused it. Check it and try again.`);
+  };
+  const mine = useMemo(() => tasks.filter(task => (task.rem_id || "rem") === rem.id), [tasks, rem.id]);
+  return <RemObjectives objectives={objectives} tasks={mine} owner={rem.name} onChange={change} projects={own.view?.projects || []} onEffort={effort} onAsk={ask} badge={badge} />;
 }

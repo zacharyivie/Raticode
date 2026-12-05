@@ -1,6 +1,6 @@
 """A fixed-time cron schedule runs once on the day clocks go back, wherever it is saved.
 
-Triggers, Rem's Custom cron tasks and organization routines read one shared table of
+Triggers and Rem's Custom cron tasks read one shared table of
 cases. A time that happens twice runs once, at the first, as cron(8) and Rem's Daily
 tasks do. Schedules with ``*`` or ``*/N`` in the minute or hour keep running in both real
 hours. The day clocks go forward stays as it was.
@@ -14,7 +14,6 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from gofer.rattish.triggers import occurrences_between, parse_cron, preview_cron
-from gofer.ui.organization_operations import next_occurrence as routine_next
 from gofer.ui.rem_home_models import Schedule
 from gofer.ui.rem_task_workflow import trigger_schedule
 from gofer.utils.cron_times import fixed_time, next_cron_time
@@ -117,9 +116,6 @@ def test_every_cron_path_reads_clock_changes_the_same_way(
 
     task = Schedule(kind="cron", cron=expression, timezone=timezone)
     assert walk(task.next, start, until) == want
-
-    routine = {"id": "nightly", "cron": expression, "timezone": timezone}
-    assert walk(lambda at: routine_next(routine, at), start, until) == want
 
 
 def test_a_repeated_time_runs_once_at_the_first() -> None:

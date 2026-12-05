@@ -14,7 +14,7 @@ Jev is TypeSafe's hosted classifier. It reads some text and answers one question
 
 To try it, copy the [Jev demo](../starters/jev-demo.md) starter with `Raticode rattish create --from jev-demo --project .`. It asks one yes/no and one multiple-choice question about a message and routes on each label and score. Starters are new in 0.5.5.
 
-Jev is a classification provider, not a coding provider. It doesn't write text or run tools, so Rem's model picker, Organizations workers and [agent](../nodes/agent.md) nodes don't list it.
+Jev is a classification provider, not a coding provider. It doesn't write text or run tools, so Rem's model picker and [agent](../nodes/agent.md) nodes don't list it.
 
 ## Save your key
 

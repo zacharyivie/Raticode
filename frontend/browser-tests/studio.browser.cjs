@@ -1,4 +1,4 @@
-/* global requestAnimationFrame, PerformanceObserver, performance, DataTransfer, File, structuredClone, HTMLInputElement, indexedDB, IDBDatabase, localStorage, Storage, Response, ReadableStream, HTMLTextAreaElement, Event, TextEncoder, __dirname, clearTimeout, console, document, getComputedStyle, KeyboardEvent, MouseEvent, process, self, setTimeout, window */
+/* global requestAnimationFrame, PerformanceObserver, performance, DataTransfer, File, HTMLInputElement, indexedDB, IDBDatabase, localStorage, Storage, Response, ReadableStream, HTMLTextAreaElement, Event, TextEncoder, __dirname, clearTimeout, console, document, getComputedStyle, KeyboardEvent, MouseEvent, process, self, setTimeout, window */
 
 require("../electron/tests/background-display.cjs").runInBackgroundDisplay();
 const assert = require("node:assert/strict");
@@ -118,19 +118,21 @@ async function run() {
     await cleanup(0);
     return;
   }
-  if (process.env.GOFER_SWARM_ONLY === "1") {
-    await exerciseSwarms();
-    clearTimeout(timeout);
-    assert.deepEqual(rendererErrors, [], "Renderer must not log errors");
-    console.log("Browser swarm regressions passed.");
-    await cleanup(0);
-    return;
-  }
   if (process.env.GOFER_PALETTE_ONLY === "1") {
+    await exerciseActivityRailKeys();
     await require("./command-palette.browser.cjs")({ windowRef, evaluate, waitFor, pressNativeKey, wait });
     clearTimeout(timeout);
     assert.deepEqual(rendererErrors, [], "Renderer must not log errors");
     console.log("Browser command palette regressions passed.");
+    await cleanup(0);
+    return;
+  }
+  if (process.env.GOFER_COMPACT_ONLY === "1") {
+    await waitFor(() => evaluate(() => Boolean(document.querySelector("[data-assistant-home]"))));
+    const steps = await require("./compact-window.browser.cjs")({ windowRef, evaluate, waitFor, wait, screenshots: process.env.RATICODE_TEST_COMPACT_SCREENSHOTS || "" });
+    clearTimeout(timeout);
+    assert.deepEqual(rendererErrors, [], "Renderer must not log errors");
+    console.log(`Compact window: at 640×480, ${steps.join(", ")} each fit the window with the top bar reachable.`);
     await cleanup(0);
     return;
   }
@@ -1164,477 +1166,20 @@ async function pressNativeKey(keyCode, modifiers = []) {
   await wait(60);
 }
 
-let swarmFixture = {
-  id: "swarm-demo", name: "Release team", charter: "Ship a reviewed, tested release.",
-  agents: [{ id: "lead", name: "Lead", role: "Coordinate and review work", provider: "codex", model: "gpt-5.6-sol", effort: "high", isOrchestrator: true, allowSteering: false }, { id: "builder", name: "Builder", role: "Implement the frontend", provider: "codex", model: "gpt-5.6-luna", effort: "medium", isOrchestrator: false, allowSteering: false }],
-  wakeIntervalSeconds: 60, maxTurns: 100,
-  run: { id: "run-1", state: "paused", createdAt: "2026-09-14T12:00:00Z", turnCount: 8, task: "Prepare the release", revision: 1, agentStates: {}, messages: [{ id: "msg1", senderId: "lead", recipientIds: ["builder"], body: "Build the editor and report validation results.", createdAt: "2026-09-12T12:00:00Z", deliveries: [{ agentId: "builder", state: "uncertain", reason: "Restarted before delivery was confirmed" }] }], events: [], objectives: [{ id: "objective1", title: "Release editor", milestones: [{ id: "m1", title: "Plan", weight: 1, ownerId: "lead", status: "accepted", evidence: "Plan reviewed" }, { id: "m2", title: "Build editor", weight: 3, ownerId: "builder", status: "accepted", evidence: "Tests pass" }, { id: "m3", title: "Review", weight: 1, ownerId: "builder", status: "planned" }] }] },
-};
-swarmFixture.run.agentStates = { lead: { state: "retry_wait", retryAt: 1789574400, retryAttemptId: "lead-retry", consecutiveFailures: 2, error: "Provider unavailable" }, builder: { state: "idle", messages: [{ role: "assistant", body: "Editor implementation passes validation." }], traces: [{ title: "Run tests", text: "npm test passed" }] } };
-swarmFixture.run.messages.push({ id: "lead-message", senderId: "user", recipientIds: ["lead"], body: "Continue coordinating the release.", createdAt: "2026-09-14T12:00:00Z", deliveries: [{ agentId: "lead", state: "queued", executionAttemptId: "lead-retry", reason: "Continuing after 20s backoff" }] });
-swarmFixture.run.digest = { updatedAt: "2026-09-16T16:00:00Z", authorId: "lead", agents: [
-  { agentId: "lead", summary: "Reviewing the release changes" },
-  { agentId: "builder", summary: "Waiting for the final review" },
-] };
-swarmFixture.run.usage = { input_tokens: null, output_tokens: 42 };
-swarmFixture.run.workspace = { mode: "git", path: "/workspace/swarm/integration" };
-swarmFixture.run.attempts = [{ id: "attempt-1", milestoneId: "m3", ownerId: "builder", state: "uncertain", workspace: { path: "/workspace/swarm/attempt-1" }, result: { passed: false, checks: [{ command: ["python", "-m", "pytest"], exitCode: 1, logPath: "/workspace/swarm/check.log" }] } }];
-// Delivery resolution snapshots are objects, unlike objective estimate snapshots.
-swarmFixture.run.events = [
-  { id: "delivery-event", kind: "delivery_resolved", actorId: "user", createdAt: "2026-09-14T12:01:00Z", payload: { before: { agentId: "builder", state: "uncertain" }, after: { agentId: "builder", state: "dismissed" } } },
-  { id: "estimate-event", kind: "objectives_updated", actorId: "lead", createdAt: "2026-09-14T12:02:00Z", payload: { before: [], after: structuredClone(swarmFixture.run.objectives) } },
-  { id: "invalid-estimate-event", kind: "objectives_updated", actorId: "lead", createdAt: "2026-09-14T12:03:00Z", payload: { before: {}, after: {} } },
-];
-swarmFixture.run.configuration = { agents: structuredClone(swarmFixture.agents) };
-swarmFixture.history = [{ ...structuredClone(swarmFixture.run), id: "prior-run", task: "Previous release", state: "completed" }];
-let swarmMutations = [];
-let releaseSwarmDeliveryResponse;
-
-async function clickSwarmButton(label) {
-  await waitFor(() => evaluate(label => {
-    const button = [...document.querySelectorAll("[aria-label='Swarm workspace'] button")]
-      .find(button => button.textContent === label);
-    if (!button || button.disabled) return false;
-    button.click();
-    return true;
-  }, label), 25, `enabled swarm button: ${label}`);
-}
-
-async function checkSwarmWidths(layoutSelector, longTextSelector = "") {
-  windowRef.setSize(2400, 1000);
-  const originalText = await evaluate(selector => [...document.querySelectorAll(selector || ".no-long-text-fixture")].map(element => {
-    const text = element.textContent;
-    element.textContent = "LongUnbrokenRepositoryOrAgentName".repeat(12);
-    return text;
-  }), longTextSelector);
-  for (const width of [320, 480, 760, 761, 1024, 1920]) {
-    await evaluate(width => {
-      const pane = document.querySelector(".swarm-workspace");
-      pane.style.flex = "none";
-      pane.style.width = `${width}px`;
-    }, width);
-    await wait(60);
-    const result = await evaluate(layoutSelector => {
-      const pane = document.querySelector(".swarm-workspace");
-      const layout = pane.querySelector(layoutSelector);
-      const bounds = pane.getBoundingClientRect();
-      const scrollContainers = [pane, ...pane.querySelectorAll("*")].filter(element => element.getClientRects().length && !element.closest("[hidden]") && /auto|scroll/.test(getComputedStyle(element).overflowX) && !element.matches("input, textarea"));
-      const controls = [...layout.querySelectorAll("input, textarea, select, button")].filter(element => element.getClientRects().length);
-      return {
-        width: pane.clientWidth,
-        layoutWidth: layout.getBoundingClientRect().width,
-        overflow: scrollContainers.filter(element => element.scrollWidth > element.clientWidth + 1).map(element => element.className),
-        outsideControls: controls.filter(element => {
-          const rect = element.getBoundingClientRect();
-          return rect.left < bounds.left - 1 || rect.right > bounds.right + 1;
-        }).map(element => element.getAttribute("aria-label") || element.textContent),
-      };
-    }, layoutSelector);
-    assert.equal(result.width, width, "Test resizes the swarm pane independently of the window");
-    assert.ok(Math.abs(result.layoutWidth - width) <= 16, `${layoutSelector} fills its ${width}px pane`);
-    assert.deepEqual(result.overflow, [], `No horizontal scroll containers at ${width}px`);
-    assert.deepEqual(result.outsideControls, [], `Controls remain inside the ${width}px pane`);
-    if (width === 320 && layoutSelector === ".swarm-setup-layout") {
-      assert.equal(await evaluate(() => {
-        const buttons = [...document.querySelectorAll(".swarm-setup-agent[open] .model-picker-trigger > button")];
-        return buttons.length === 3 && buttons.every(button => button.getBoundingClientRect().height >= 34) && buttons[1].getBoundingClientRect().top >= buttons[0].getBoundingClientRect().bottom;
-      }), true, "Narrow model controls stack into readable rows");
-    }
-  }
-  await evaluate(({ selector, texts }) => {
-    document.querySelectorAll(selector || ".no-long-text-fixture").forEach((element, index) => { element.textContent = texts[index]; });
-    const pane = document.querySelector(".swarm-workspace");
-    pane.style.removeProperty("flex");
-    pane.style.removeProperty("width");
-  }, { selector: longTextSelector, texts: originalText });
-  windowRef.setSize(1440, 900);
-}
-
-async function exerciseSwarms() {
-  await waitFor(() => evaluate(() => [...document.querySelectorAll("[role='button']")].some((button) => button.textContent.includes("Rattish editor"))));
-  await evaluate(() => [...document.querySelectorAll("[role='button']")].find((button) => button.textContent.includes("Rattish editor")).click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector("#sidebar-tab-swarms"))));
+// The activity rail is one tab stop: End, Home and the arrow keys move between its plugins.
+async function exerciseActivityRailKeys() {
+  await waitFor(() => evaluate(() => Boolean(document.querySelector("#sidebar-tab-second-brain"))));
   await evaluate(() => {
     const tab = document.querySelector("#sidebar-tab-workflows");
     tab.focus();
     tab.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
   });
-  // Organizations is an experimental plugin, so Second Brain ends the default rail.
+  // Posts is an experimental plugin, so Second Brain ends the default rail.
   assert.equal(await evaluate(() => document.activeElement.id), "sidebar-tab-second-brain", "End reaches Second Brain from Workflows");
   await evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
-  assert.equal(await evaluate(() => document.activeElement.id), "sidebar-tab-swarms", "ArrowUp reaches Swarms from Second Brain");
+  assert.equal(await evaluate(() => document.activeElement.id), "sidebar-tab-kanban", "ArrowUp reaches Kanban from Second Brain");
   await evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
   assert.equal(await evaluate(() => document.activeElement.id), "sidebar-tab-rem", "Home returns to Rem at the top of the rail");
-  const editorTabs = await evaluate(() => document.querySelector("[aria-label='Editor tabs']").textContent);
-  await evaluate(() => document.querySelector("#sidebar-tab-swarms").click());
-  await waitFor(() => evaluate(() => document.querySelector("#sidebar-panel-swarms").textContent.includes("Release team")));
-  await evaluate(() => [...document.querySelectorAll("#sidebar-panel-swarms button")].find((button) => button.textContent.includes("Release team")).click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector("[aria-label='Message to swarm']"))));
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Agent roster']").textContent.includes("Builder")), true);
-  assert.match(await evaluate(() => document.querySelector("[aria-label='Live overview']").textContent), /Needs attention/);
-  assert.equal(await evaluate(() => document.querySelector(".swarm-board-panel").open), true, "The message board starts open");
-  assert.equal(await evaluate(() => document.querySelector(".swarm-diagnostics").open), false);
-  const dashboardFixture = structuredClone(swarmFixture.run);
-  async function captureDashboard(name, width = 0) {
-    await evaluate(width => {
-      const pane = document.querySelector(".swarm-workspace");
-      pane.style.flex = width ? "none" : "";
-      pane.style.width = width ? `${width}px` : "";
-      document.querySelector(".swarm-scroll").scrollTop = 0;
-    }, width);
-    await wait(120);
-    const rect = await evaluate(() => {
-      const bounds = document.querySelector(".swarm-workspace").getBoundingClientRect();
-      return { x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) };
-    });
-    fs.writeFileSync(`/tmp/raticode-dashboard-${name}.png`, (await windowRef.webContents.capturePage(rect)).toPNG());
-  }
-  await captureDashboard("attention");
-  await captureDashboard("attention-narrow", 320);
-  swarmFixture.run.state = "running";
-  swarmFixture.run.agentStates = { lead: { state: "idle" }, builder: { state: "working", milestoneId: "m3" } };
-  swarmFixture.run.attempts = [];
-  swarmFixture.run.objectives[0].milestones[2].status = "working";
-  await evaluate(() => window.dispatchEvent(new Event("gofer:swarms-changed")));
-  await waitFor(() => evaluate(() => document.querySelector("[aria-label='Live overview'] h2").textContent === "Work in progress"));
-  await captureDashboard("running");
-  await captureDashboard("running-narrow", 320);
-  swarmFixture.run.state = "completed";
-  swarmFixture.run.agentStates.builder.state = "idle";
-  swarmFixture.run.objectives[0].milestones[2].status = "accepted";
-  swarmFixture.run.messages.push({ id: "final-summary", senderId: "lead", recipientIds: [], deliveries: [], body: "Release review passed. All milestones are accepted. Next: review the combined changes and publish when ready.", createdAt: "2026-09-17T12:00:00Z" });
-  await evaluate(() => window.dispatchEvent(new Event("gofer:swarms-changed")));
-  await waitFor(() => evaluate(() => document.querySelector("[aria-label='Live overview'] h2").textContent.includes("All milestones resolved")));
-  await captureDashboard("completed");
-  await captureDashboard("completed-narrow", 320);
-  swarmFixture.run = dashboardFixture;
-  await evaluate(() => {
-    const pane = document.querySelector(".swarm-workspace"); pane.style.flex = ""; pane.style.width = "";
-    window.dispatchEvent(new Event("gofer:swarms-changed"));
-  });
-  await waitFor(() => evaluate(() => document.querySelector("[aria-label='Live overview'] h2").textContent === "Needs attention"));
-
-  await evaluate(() => { document.querySelector(".swarm-board-panel").open = true; document.querySelector(".swarm-diagnostics").open = true; });
-  assert.equal(await evaluate(() => Boolean(document.querySelector("[aria-label='Swarm sections']"))), false, "Dashboard replaces section tabs");
-  const historyRows = await evaluate(() => [...document.querySelectorAll(".swarm-workspace ol li")].map(item => item.textContent));
-  assert.ok(historyRows.some(text => text.includes("delivery resolved") && !text.includes("Progress")), "Delivery audit records must render without interpreting their objects as objectives");
-  assert.ok(historyRows.some(text => text.includes("Progress 0% → 80%") && text.includes("0 → 5 effort points")), "Objective updates retain weighted estimate history");
-
-  assert.match(await evaluate(() => document.querySelector("[aria-label='Execution and verification']").textContent), /Reported tokens\s*Unknown in · 42 out/);
-  await evaluate(() => document.querySelector("[aria-label='Execution and verification'] summary").click());
-  await waitFor(() => evaluate(() => document.querySelector("[aria-label='Execution and verification']").textContent.includes("Exit 1: python -m pytest")));
-  await evaluate(() => {
-    const input = document.querySelector("[aria-label='Execution and verification'] textarea");
-    input.focus();
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, "Prior worker stopped; inspected the saved artifact.");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Keep output for verification").click());
-  await waitFor(() => swarmMutations.some(item => item.path.endsWith("/execution")));
-  assert.equal(swarmMutations.at(-1).body.action, "resolve_attempt");
-  assert.equal(swarmMutations.at(-1).body.attemptId, "attempt-1");
-  await evaluate(() => document.querySelector("[aria-label='Execution and verification'] summary").click());
-  assert.equal(await evaluate(() => document.querySelector(".swarm-history").open), false, "Previous runs start collapsed");
-  await evaluate(() => {
-    const menu = document.querySelector("[aria-label='Lead agent'] .swarm-agent-menu");
-    menu.open = true;
-    menu.querySelector("button").focus();
-    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-  });
-  assert.equal(await evaluate(() => document.activeElement.getAttribute("aria-label")), "Options for Lead", "Escape returns focus to the agent menu trigger");
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Lead agent'] .swarm-agent-menu").open), false);
-
-  assert.equal(await evaluate(() => ["Message board", "Run progress", "Agent roster"].every(label => document.querySelector(`[aria-label="${label}"]`).getBoundingClientRect().height > 0)), true, "Board, progress and agents appear together");
-  await evaluate(() => document.querySelector("[aria-label='Close swarm']").click());
-  await waitFor(() => evaluate(() => !document.querySelector("[aria-label='Swarm workspace']")));
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Editor tabs']").textContent), editorTabs, "Swarm navigation preserves workflow tabs");
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Editor tabs']").getBoundingClientRect().height > 0), true);
-  await evaluate(() => [...document.querySelectorAll("#sidebar-panel-swarms button")].find((button) => button.textContent.includes("Release team")).click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector("[aria-label='Message to swarm']"))));
-
-  await evaluate(() => { document.querySelector(".swarm-board-panel").open = true; });
-  await wait(150);
-  fs.writeFileSync("/tmp/raticode-swarm-active.png", (await windowRef.webContents.capturePage()).toPNG());
-  await clickSwarmButton("Retry message");
-  await waitFor(() => swarmMutations.some((item) => item.path.endsWith("/deliveries")));
-  assert.deepEqual(swarmMutations.at(-1).body, { messageId: "msg1", agentId: "builder", action: "retry", projectRoot: "/workspace/gofer-flow" });
-
-  // Receiving the request does not mean React has finished the mutation.
-  // Hold its response so this disabled interval is covered on every run.
-  try {
-    await waitFor(() => evaluate(() => [...document.querySelectorAll("[aria-label='Swarm workspace'] button")]
-      .find(button => button.textContent === "Retry now")?.disabled));
-  } finally {
-    releaseSwarmDeliveryResponse();
-  }
-  await clickSwarmButton("Retry now");
-  await waitFor(() => swarmMutations.some(item => item.body.messageId === "lead-message"));
-  assert.deepEqual(swarmMutations.at(-1).body, { messageId: "lead-message", agentId: "lead", action: "retry", projectRoot: "/workspace/gofer-flow" });
-
-  await evaluate(() => { document.querySelector(".swarm-objectives").open = true; });
-  assert.equal(await evaluate(() => document.querySelector("progress[aria-label='Overall progress']").value), 80);
-  await clickSwarmButton("Edit milestones");
-  await checkSwarmWidths(".swarm-dashboard", ".swarm-message-content > p");
-  await evaluate(() => {
-    const input = document.querySelector("[aria-label='Milestone 3 weight']");
-    input.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Milestone 3 weight']").value), "", "Weight can be cleared while focused");
-  await evaluate(() => {
-    const input = document.querySelector("[aria-label='Milestone 3 weight']");
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "6");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await wait(50);
-  await evaluate(() => document.querySelector("[aria-label='Milestone 3 weight']").blur());
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Milestone 3 weight']").value), "6");
-  await waitFor(() => evaluate(() => document.querySelector("progress[aria-label='Overall progress']").value === 40));
-  await evaluate(() => { document.querySelector(".swarm-objectives").open = false; });
-  await evaluate(() => { document.querySelector(".swarm-objectives").open = true; });
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Milestone 3 weight']").value), "6", "Milestone drafts survive collapsing objectives");
-  await evaluate(() => [...document.querySelectorAll("[aria-label='Swarm workspace'] button")].find((button) => button.textContent === "Save progress").click());
-  await waitFor(() => swarmMutations.some((item) => item.path.endsWith("/objectives")));
-  assert.equal(swarmMutations.at(-1).body.objectives[0].milestones[2].weight, 6);
-  assert.equal(swarmMutations.at(-1).body.revision, 1);
-  await waitFor(() => evaluate(() => !document.querySelector("[aria-label='Milestone 3 weight']")));
-  await wait(200);
-  await windowRef.webContents.capturePage().then((image) => fs.writeFileSync("/tmp/raticode-swarm-progress.png", image.toPNG()));
-  await evaluate(() => { document.querySelector(".swarm-objectives").open = false; });
-  await evaluate(() => {
-    const input = document.querySelector("[aria-label='Message to swarm']");
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, "Please prioritize review.");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await evaluate(() => [...document.querySelectorAll("[aria-label='Swarm workspace'] button")].find((button) => button.textContent === "Send message").click());
-  await waitFor(() => swarmMutations.some((item) => item.path.endsWith("/messages")));
-  assert.equal(swarmMutations.at(-1).body.body, "Please prioritize review.");
-  assert.equal(await evaluate(() => Boolean(document.querySelector("[aria-label='Team status']"))), false, "Roster replaces duplicate team digest");
-  await evaluate(() => { document.querySelector("[aria-label='Lead agent'] .swarm-agent-details").open = true; });
-  await waitFor(() => evaluate(() => document.querySelector("[aria-label='Lead agent']").textContent.includes("Reviewing the release changes")));
-  await evaluate(() => document.querySelector("button[aria-label='Swarm settings']").click());
-  assert.equal(await evaluate(() => document.querySelector(".swarm-setup-footer button[type='submit']").disabled), true, "An active run locks team edits");
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Team details'] input").disabled), true);
-  assert.equal(await evaluate(() => document.querySelector("[data-swarm-agent='lead']").disabled), true);
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Back to dashboard").click());
-  await evaluate(() => [...document.querySelectorAll("[aria-label='Swarm workspace'] button")].find((button) => button.textContent === "Stop…").click());
-  assert.equal(swarmMutations.some((item) => item.body.action === "stop"), false, "Stop asks for confirmation first");
-  await evaluate(() => [...document.querySelectorAll("[aria-label='Swarm workspace'] button")].find((button) => button.textContent === "Stop and clean up").click());
-  await waitFor(() => swarmMutations.some((item) => item.body.action === "stop"));
-  await evaluate(() => document.querySelector("button[aria-label='Swarm settings']").click());
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Team details'] select").value), "lead");
-  assert.equal(await evaluate(() => document.querySelector('[aria-label="Local Git operations"]').checked), true);
-  assert.equal(await evaluate(() => document.querySelector('[aria-label="Remote branches and pull requests"]').checked), false);
-  await evaluate(() => document.querySelector('[aria-label="Remote branches and pull requests"]').click());
-  await evaluate(() => document.querySelector('[aria-label="Local Git operations"]').click());
-  assert.equal(await evaluate(() => document.querySelector('[aria-label="Remote branches and pull requests"]').checked), false);
-  assert.equal(await evaluate(() => document.querySelector('[aria-label="Remote branches and pull requests"]').disabled), true);
-  await evaluate(() => document.querySelector('[aria-label="Local Git operations"]').click());
-  await evaluate(() => document.querySelector('[aria-label="Remote branches and pull requests"]').click());
-  assert.equal(await evaluate(() => document.querySelector(".swarm-setup-run-options").open), false, "Run limits start collapsed");
-  assert.equal(await evaluate(() => [...document.querySelectorAll(".swarm-setup-agent .swarm-setup-advanced")].every(el => !el.open)), true, "Agent advanced settings start collapsed");
-  assert.equal(await evaluate(() => document.querySelectorAll(".swarm-setup-agent[open]").length), 1, "Only one agent is expanded");
-  await evaluate(() => document.querySelector(".swarm-setup-agent > summary").focus());
-  assert.equal(await evaluate(() => document.activeElement.matches(".swarm-setup-agent > summary")), true, "Agent summary can receive focus");
-  await pressNativeKey("Return");
-  assert.equal(await evaluate(() => document.querySelectorAll(".swarm-setup-agent[open]").length), 0, "Agent summaries support keyboard collapse");
-  await pressNativeKey("Return");
-  assert.equal(await evaluate(() => document.querySelectorAll(".swarm-setup-agent[open]").length), 1);
-  await evaluate(() => {
-    document.querySelector(".swarm-setup-run-options").open = true;
-    document.querySelector(".swarm-setup-agent[open] .swarm-setup-advanced").open = true;
-    document.querySelector(".swarm-setup-agent[open] .swarm-setup-resources").open = true;
-  });
-  await checkSwarmWidths(".swarm-setup-layout", ".swarm-setup-agent-identity strong");
-  await evaluate(() => {
-    document.querySelector(".swarm-setup-run-options").open = false;
-    document.querySelector(".swarm-setup-agent[open] .swarm-setup-advanced").open = false;
-    document.querySelector(".swarm-setup-agent[open] .swarm-setup-resources").open = false;
-  });
-  await wait(200);
-  await windowRef.webContents.capturePage().then((image) => fs.writeFileSync("/tmp/raticode-team-setup-dark.png", image.toPNG()));
-  await evaluate(() => { document.querySelector("main").classList.remove("dark"); document.documentElement.classList.remove("dark"); });
-  await wait(150);
-  fs.writeFileSync("/tmp/raticode-team-setup-light.png", (await windowRef.webContents.capturePage()).toPNG());
-  windowRef.setSize(780, 900);
-  await wait(150);
-  assert.equal(await evaluate(() => { const pane = document.querySelector(".swarm-setup-scroll"); return pane.scrollWidth <= pane.clientWidth; }), true, "Narrow setup does not overflow");
-  assert.equal(await evaluate(() => { const footer = document.querySelector(".swarm-setup-footer").getBoundingClientRect(); return footer.bottom <= window.innerHeight && footer.top > 0; }), true, "Save remains visible on narrow screens");
-  fs.writeFileSync("/tmp/raticode-team-setup-narrow.png", (await windowRef.webContents.capturePage()).toPNG());
-  windowRef.setSize(1440, 900);
-  await evaluate(() => document.documentElement.classList.add("dark"));
-  await evaluate(() => document.querySelector(".swarm-setup-run-options summary").click());
-  for (const [label, value] of [["Concurrent agents", "2"], ["Check interval (seconds)", "90"]]) {
-    await evaluate((label) => {
-      const input = document.querySelector(`[aria-label="${label}"]`);
-      input.focus();
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, label);
-    assert.equal(await evaluate(label => document.querySelector(`[aria-label="${label}"]`).value, label), "", "Numeric drafts can be cleared");
-    await evaluate(async ({ label, value }) => {
-      const input = document.querySelector(`[aria-label="${label}"]`);
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      // Let React commit the draft before the separate synthetic blur event.
-      await new Promise(resolve => requestAnimationFrame(resolve));
-    }, { label, value });
-    await evaluate(label => document.querySelector(`[aria-label="${label}"]`).blur(), label);
-    assert.equal(await evaluate(label => document.querySelector(`[aria-label="${label}"]`).value, label), value);
-  }
-  await evaluate(() => document.querySelector(".swarm-setup-run-options summary").click());
-  await evaluate(() => document.querySelector("[data-swarm-agent='builder']").closest("details").querySelector("summary").click());
-  await evaluate(() => document.querySelector("[data-swarm-agent='builder'] .swarm-setup-advanced summary").click());
-  await evaluate(() => document.querySelector("[data-swarm-agent='builder'] input[type='checkbox']").click());
-  await evaluate(() => document.querySelector("[data-swarm-agent='lead']").closest("details").querySelector("summary").click());
-  await evaluate(() => document.querySelector("[data-swarm-agent='builder']").closest("details").querySelector("summary").click());
-  assert.equal(await evaluate(() => document.querySelector("[data-swarm-agent='builder'] input[type='checkbox']").checked), true, "Switching agents preserves drafts");
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Add agent").click());
-  assert.equal(await evaluate(() => document.querySelectorAll(".swarm-setup-agent").length), 3);
-  assert.equal(await evaluate(() => document.querySelector(".swarm-setup-agent[open] strong").textContent), "New agent");
-  assert.equal(await evaluate(() => document.querySelector(".swarm-setup-footer button[type='submit']").disabled), true, "Incomplete agents cannot be saved");
-  await evaluate(() => document.querySelector(".swarm-setup-agent[open] .swarm-setup-remove").click());
-  assert.equal(await evaluate(() => document.querySelectorAll(".swarm-setup-agent").length), 2);
-  await evaluate(() => {
-    const select = document.querySelector("[aria-label='Team details'] select");
-    select.value = "builder";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  assert.equal(await evaluate(() => document.querySelectorAll(".swarm-setup-agent .swarm-agent-portrait svg").length), 1, "Changing the orchestrator retains exactly one lead");
-  await evaluate(() => {
-    const select = document.querySelector("[aria-label='Team details'] select");
-    select.value = "lead";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await evaluate(() => document.querySelector(".swarm-setup-footer button[type='submit']").click());
-  await waitFor(() => swarmMutations.some(item => item.body.maxConcurrency === 2));
-  assert.equal(swarmMutations.at(-1).body.maxConcurrency, 2);
-  assert.deepEqual(swarmMutations.at(-1).body.gitPermissions, { local: true, remote: true });
-  // Run limits are saved with the team; legacy values fall back to the defaults.
-  assert.equal(swarmMutations.at(-1).body.maxRunSeconds, 8 * 3600);
-  assert.equal(swarmMutations.at(-1).body.maxTurns, 100);
-  assert.equal(swarmMutations.at(-1).body.maxRepairAttempts, 3);
-  assert.equal(swarmMutations.at(-1).body.stallTurnLimit, 6);
-  assert.equal(swarmMutations.at(-1).body.wakeIntervalSeconds, 90);
-  assert.equal(swarmMutations.at(-1).body.agents.find(agent => agent.id === "builder").allowSteering, true);
-  await waitFor(() => evaluate(() => !document.querySelector(".swarm-setup")));
-  await evaluate(() => document.querySelector("[aria-label='Options for Builder']").click());
-  await evaluate(() => document.querySelector("[aria-label='Builder agent'] .swarm-agent-menu button").click());
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Agent settings']").textContent.includes("Builder settings")), true);
-  assert.equal(await evaluate(() => document.querySelectorAll("[aria-label='Agent settings'] fieldset[data-swarm-agent]").length), 1, "Agent menu opens only that agent's settings");
-  await checkSwarmWidths(".swarm-setup-layout", "[aria-label='Agent settings'] .swarm-toolbar h3");
-  await evaluate(() => {
-    const input = document.querySelector("[aria-label='Agent settings'] textarea");
-    input.focus();
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, "Implement and verify the frontend");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.blur();
-  });
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Save agent").click());
-  await waitFor(() => swarmMutations.some(item => item.body.agents?.find(agent => agent.id === "builder")?.role === "Implement and verify the frontend"));
-  assert.equal(swarmMutations.at(-1).body.agents.find(agent => agent.id === "lead").role, "Coordinate and review work", "Saving one agent preserves teammates");
-  await waitFor(() => evaluate(() => !document.querySelector("[aria-label='Agent settings']")));
-  await evaluate(() => { document.querySelector("[aria-label='Builder agent'] .swarm-agent-details").open = true; });
-  await waitFor(() => evaluate(() => document.querySelector("[aria-label='Builder agent']").textContent.includes("Editor implementation passes validation.")));
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Builder agent']").textContent.includes("Editor implementation passes validation.")), true);
-  await evaluate(() => { document.querySelector(".swarm-history").open = true; });
-  await waitFor(() => evaluate(() => document.querySelector(".swarm-history").textContent.includes("Previous release")));
-  await evaluate(() => document.querySelector(".swarm-history-list button").click());
-  await waitFor(() => evaluate(() => document.querySelector(".swarm-run-heading h1").textContent === "Previous release"));
-  assert.equal(await evaluate(() => Boolean(document.querySelector("[aria-label='Message to swarm']"))), false, "Archived board cannot send messages");
-  assert.equal(await evaluate(() => Boolean(document.querySelector(".swarm-agent-menu"))), false, "Archived agents cannot be configured");
-  assert.equal(await evaluate(() => [...document.querySelectorAll("button")].some(button => button.textContent === "Edit milestones")), false, "Archived progress is read only");
-  await evaluate(() => { document.querySelector(".swarm-objectives").open = true; });
-  await checkSwarmWidths(".swarm-dashboard", ".swarm-objectives h4, .swarm-history-list strong");
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Return to current run").click());
-  await waitFor(() => evaluate(() => document.querySelector(".swarm-run-heading h1").textContent === "Prepare the release"));
-  await evaluate(() => { document.querySelector(".swarm-history").open = false; });
-  await evaluate(() => { document.querySelector(".swarm-scroll").scrollTop = 0; });
-  await wait(100);
-  fs.writeFileSync("/tmp/raticode-swarm-dashboard-dark.png", (await windowRef.webContents.capturePage()).toPNG());
-  await evaluate(() => { document.querySelector("main").classList.remove("dark"); document.documentElement.classList.remove("dark"); });
-  await wait(200);
-  fs.writeFileSync("/tmp/raticode-swarm-light.png", (await windowRef.webContents.capturePage()).toPNG());
-  windowRef.setSize(1000, 800);
-  await wait(200);
-  assert.equal(await evaluate(() => { const pane = document.querySelector("[aria-label='Swarm workspace']"); return pane.scrollWidth <= pane.clientWidth; }), true, "Narrow swarm workspace does not overflow horizontally");
-  fs.writeFileSync("/tmp/raticode-swarm-narrow.png", (await windowRef.webContents.capturePage()).toPNG());
-
-  // Saved membership and the stopped run's immutable roster may differ.
-  swarmFixture.agents = swarmFixture.agents.filter(agent => agent.id !== "builder");
-  swarmFixture.run.task = "Review the release. " + "Check the implementation and validation evidence. ".repeat(12);
-  swarmFixture.run.configuration.agents[0].role = "Coordinate the team. " + "Review each change and keep the plan up to date. ".repeat(10);
-  await evaluate(() => document.querySelector("[aria-label='Close swarm']").click());
-  await evaluate(() => [...document.querySelectorAll("#sidebar-panel-swarms button")].find(button => button.textContent.includes("Release team")).click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector("[aria-label='Builder agent']"))));
-  assert.equal(await evaluate(() => Boolean(document.querySelector("[aria-label='Options for Builder']"))), false, "Removed snapshot agents cannot open empty settings");
-  assert.equal(await evaluate(() => document.querySelector(".swarm-run-heading h1").classList.contains("swarm-clamped-text")), true, "Long task prompts keep the dashboard in view");
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Show full task").click());
-  assert.equal(await evaluate(() => document.querySelector(".swarm-run-heading h1").classList.contains("swarm-clamped-text")), false);
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Show less task").click());
-  assert.equal(await evaluate(() => Boolean(document.querySelector("[aria-label='Lead agent'] .swarm-agent-role"))), false, "Role details stay out of compact rows");
-  await evaluate(() => { document.querySelector(".swarm-new-run").open = true; });
-  await evaluate(() => {
-    const input = document.querySelector("#swarm-task");
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, "Review the next release");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Review and start…").click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector("[aria-label='Review before starting']"))));
-  assert.equal(swarmMutations.some(item => item.path.endsWith("/start")), false, "Starting shows the launch review first");
-  await evaluate(() => [...document.querySelectorAll("[aria-label='Review before starting'] button")].find(button => button.textContent === "Start run").click());
-  await waitFor(() => swarmMutations.some(item => item.path.endsWith("/start") && item.body.task === "Review the next release"));
-  await waitFor(() => evaluate(() => document.querySelector(".swarm-run-heading h1").textContent === "Review the next release"));
-  assert.equal(await evaluate(() => document.querySelector("[aria-label='Agent roster']").textContent.includes("Builder")), false, "New run uses the saved team");
-  assert.equal(await evaluate(() => document.querySelector("progress[aria-label='Overall progress']").value), 0, "New run resets progress");
-  assert.equal(await evaluate(() => document.querySelector(".swarm-board-empty").textContent), "No messages yet", "An active run with no messages uses a neutral empty state");
-  assert.equal(await evaluate(() => document.querySelector(".swarm-progress-value").textContent), "Not planned", "An unplanned run does not claim measured completion");
-
-  // The first-run dashboard must keep its draft through settings navigation.
-  swarmFixture.run = null;
-  await evaluate(() => window.dispatchEvent(new Event("gofer:swarms-changed")));
-  await evaluate(() => document.querySelector("[aria-label='Close swarm']").click());
-  await evaluate(() => [...document.querySelectorAll("#sidebar-panel-swarms button")].find(button => button.textContent.includes("Release team")).click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector("#swarm-task"))));
-  assert.equal(await evaluate(() => document.querySelector(".swarm-new-run").open), true);
-  assert.equal(await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Review and start…").disabled), true);
-  assert.equal(await evaluate(() => /mission|Build teamwork|Give your team a task/.test(document.querySelector(".swarm-dashboard").textContent)), false, "The dashboard has no promotional task copy");
-  await evaluate(() => {
-    const input = document.querySelector("#swarm-task");
-    input.focus();
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, "Review the staged changes");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.blur();
-  });
-  await evaluate(() => document.querySelector("[aria-label='Swarm settings']").click());
-  await waitFor(() => evaluate(() => [...document.querySelectorAll("button")].some(button => button.textContent === "Back to dashboard")));
-  await evaluate(() => [...document.querySelectorAll("button")].find(button => button.textContent === "Back to dashboard").click());
-  assert.equal(await evaluate(() => document.querySelector("#swarm-task").value), "Review the staged changes", "Settings preserve the first task draft");
-  assert.equal(await evaluate(() => {
-    const board = document.querySelector(".swarm-board-panel").getBoundingClientRect();
-    const roster = document.querySelector(".swarm-roster").getBoundingClientRect();
-    return roster.top < board.top;
-  }), true, "Narrow layout keeps agents ahead of message history");
-  windowRef.setSize(1800, 1000);
-  await evaluate(() => { document.documentElement.classList.add("dark"); document.querySelector(".swarm-scroll").scrollTop = 0; });
-  await wait(150);
-  fs.writeFileSync("/tmp/raticode-swarm-ready.png", (await windowRef.webContents.capturePage()).toPNG());
-  await evaluate(() => document.querySelector("[aria-label='New swarm']").click());
-  await waitFor(() => evaluate(() => Boolean(document.querySelector(".swarm-setup-footer"))));
-  assert.equal(await evaluate(() => document.querySelector(".swarm-setup-footer button[type='submit']").textContent), "Create swarm");
-  await evaluate(() => {
-    const input = document.querySelector("[aria-label='Team details'] input");
-    input.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "Review team");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await evaluate(() => document.querySelector("[aria-label='Team details'] input").blur());
-  await evaluate(() => document.querySelector(".swarm-setup-footer button[type='submit']").click());
-  await waitFor(() => swarmMutations.some(item => item.path === "/api/swarms" && item.body.name === "Review team"));
-  assert.equal(swarmMutations.at(-1).body.agents.length, 1);
-  assert.equal(swarmMutations.at(-1).body.agents[0].isOrchestrator, true);
-  assert.equal(swarmMutations.at(-1).body.wakeIntervalSeconds, 60, "Hidden run limits retain their defaults on creation");
 }
 
 async function startServer() {
@@ -1642,31 +1187,6 @@ async function startServer() {
     const url = new URL(request.url, "http://127.0.0.1");
     if (url.pathname.startsWith("/api/")) {
       response.setHeader("Access-Control-Allow-Origin", "*");
-      if (url.pathname.startsWith("/api/swarms")) {
-        if (request.method === "GET") {
-          const view = { ...swarmFixture, history: url.searchParams.get("history") === "summary" ? swarmFixture.history.map(({ id, task, state, createdAt }) => ({ id, task, state, createdAt })) : [] };
-          json(response, url.pathname === "/api/swarms" ? { swarms: [swarmFixture] } : url.pathname.endsWith("/history") ? { run: swarmFixture.history.find(run => run.id === url.searchParams.get("runId")) } : { swarm: view }); return;
-        }
-        let body = "";
-        request.on("data", (chunk) => { body += chunk; });
-        request.on("end", () => {
-          const payload = JSON.parse(body);
-          swarmMutations.push({ path: url.pathname, body: payload });
-          if (url.pathname.endsWith("/start")) {
-            swarmFixture.history.push(structuredClone(swarmFixture.run));
-            swarmFixture.run = { id: "run-2", task: payload.task, state: "running", configuration: { agents: structuredClone(swarmFixture.agents) }, messages: [], objectives: [], agentStates: {}, revision: 0 };
-          }
-          if (url.pathname.endsWith("/objectives")) { swarmFixture.run.objectives = payload.objectives; swarmFixture.run.revision += 1; }
-          if (request.method === "PUT") { swarmFixture = { ...swarmFixture, ...payload }; }
-          if (payload.action === "stop") swarmFixture.run.state = "stopped";
-          if (url.pathname.endsWith("/deliveries") && payload.messageId === "msg1" && payload.action === "retry") {
-            releaseSwarmDeliveryResponse = () => json(response, { swarm: swarmFixture });
-            return;
-          }
-          json(response, { swarm: swarmFixture });
-        });
-        return;
-      }
       if (remPerf && url.pathname.startsWith("/api/rem/")) { routeRemPerf(url, response); return; }
       if (busyLoad && require("./busy-load-perf.cjs").routeBusyLoad(busyLoad, url, response, json, request)) return;
       routeApi(url.pathname, response);
@@ -1947,7 +1467,31 @@ function routeApi(pathname, response) {
     json(response, remAuthorsThread);
     return;
   }
+  if (pathname === "/api/rem/kanban") {
+    json(response, kanbanFixture());
+    return;
+  }
   json(response, {});
+}
+
+// The Global board with a ticket in each column, one with a long title and block reason.
+function kanbanFixture() {
+  const ticket = (n, status, extras = {}) => ({ ticket_id: `t-${n}`, scope: "rem", key: `REM-${n}`,
+    title: `Keep the board readable, ticket ${n}`, description: "", status, priority: "medium", assignee_id: "rem", assignee: "Rem", proposed: false,
+    auto_approved: true, proposal_reason: "", duplicate_of: "", created_by: "self_work", created_at: "2026-11-14T11:00:00Z", updated_at: "2026-11-14T11:00:00Z",
+    revision: 1, running: false, paused: "", block_reason: "", summary: "", type: "develop", project_dir: "/workspace/gofer-flow", project: "gofer-flow",
+    backlog_score: 0, skip_reason: "", self_work_scope: "assigned", run_id: "", thread_id: "", branch: "", landed: false, waits_for: [], waiting: false,
+    wait_notice: "", usage: { calls: 3, total_tokens: 120000, unknown_calls: 0, partial_calls: 0 }, ...extras });
+  const tickets = ["backlog", "todo", "in_progress", "in_review", "blocked", "done"].map((status, index) => ticket(index + 1, status));
+  tickets.push(ticket(7, "blocked", { title: "A ticket whose title runs long enough to wrap over several lines of its card on a narrow board",
+    block_reason: "The review left these checks unresolved: run the regression tests again and say which ones failed and why." }));
+  return {
+    version: "v1",
+    board: { tickets, counts: {}, earlier: 0,
+      participants: [{ participant_id: "rem", kind: "rem", name: "Rem", title: "Coordinator", projects: ["/workspace/gofer-flow"], assignable: ["/workspace/gofer-flow"], unavailable: [], hidden_projects: 0, revision: 1 }],
+      projects: [{ root: "/workspace/gofer-flow", name: "gofer-flow", available: true }] },
+    self_work: null,
+  };
 }
 
 function workflowFixture() {

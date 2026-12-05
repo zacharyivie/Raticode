@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from gofer.ui import rem_self_work_windows as windows
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui.rem_home import RemHome, self_work_shortcut
-from gofer.ui.rem_home_models import ClockTime, Recipe, SelfWorkRequest
+from gofer.ui.rem_home_models import ACTIVE, ClockTime, Recipe, SelfWorkRequest
 from gofer.ui.rem_home_store import RemHomeStore
 from gofer.ui.rem_kanban import KanbanRefused
 from tests.unit.test_rem_home import home as home
@@ -232,7 +232,11 @@ def test_a_window_starts_work_at_once_ends_on_time_and_restores_the_switch(board
     assert item["outcome"] == "finished"
     assert item["task_id"] and item["run_id"] and item["thread_id"]
     assert alpha["key"] in data["tickets_moved"]
-    assert "its window ended" in report["body"] and "Finished: “Alpha”" in report["body"]
+    # Numbers only, never what a task did in words: the titles are on the card's list.
+    assert "- Ended: Its window ended" in report["body"] and "Alpha" not in report["body"]
+    shown = {row["key"]: row["value"] for row in data["rows"]}
+    assert shown["finished"] == str(data["counts"]["finished"])
+    assert shown["started"] == str(len(started))
     assert any(n.startswith("Self-work stopped (its window ended)") for n in running_notes(home))
     # Ticking again, or asking, doesn't post the period's report twice.
     for _ in range(3):
@@ -491,6 +495,14 @@ def test_a_window_whose_tasks_just_ended_starts_nothing_before_the_tick_ends_it(
         assert windows.active(windows.read(db), clock.now(), db) is None
 
 
+def quiet(home: RemHome) -> bool:
+    """True when no self-work run is active and one more tick of Rem's loop starts none."""
+    seen = len(self_work_runs(home))
+    tick(home)
+    found = self_work_runs(home)
+    return len(found) == seen and not any(r["state"] in ACTIVE for r in found)
+
+
 def test_turning_self_work_off_reports_once_and_an_empty_period_gets_one_line(board):
     home, _, project = board
     git_ready(project)
@@ -506,6 +518,12 @@ def test_turning_self_work_off_reports_once_and_an_empty_period_gets_one_line(bo
     decide(home, "on2", "turn on self-work", {"action": "enable"})
     clock.to(minutes=16)
     settle(home, "Beta", states=("done",))
+    # Self-work's clock is 16 minutes ahead of the runs' own, so a research pass Beta's freed
+    # thread queued would finish "inside" the period if it ran between the report and the one
+    # built again later. Let self-work go quiet first; a run that ends after the period is
+    # covered from its records in
+    # test_a_rebuilt_report_shows_a_run_that_ended_after_the_period_as_running.
+    until(home, lambda: quiet(home), 30)
     reply = decide(home, "off2", "turn off self-work", {"action": "disable"})
     assert "I posted a report of what self-work did below" in reply
     (report,) = reports(home)
@@ -524,13 +542,106 @@ def test_turning_self_work_off_reports_once_and_an_empty_period_gets_one_line(bo
     assert "Here's what self-work did from" in reply
     again = reports(home)[-1]
     assert again["id"] != report["id"]
+    # Each run reads as it stood when the period ended, so a research pass that finished in
+    # Beta's freed thread after the first report, or an update delivered since, changes no line.
+    assert again["self_work_report"]["items"] == report["self_work_report"]["items"]
 
-    # A research pass started in Beta's freed thread can finish after the first report,
-    # which changes only its own line, so compare the tickets' lines.
-    def tickets(posted: dict[str, Any]) -> list[dict[str, Any]]:
-        return [i for i in posted["self_work_report"]["items"] if i["kind"] != "research"]
 
-    assert tickets(again) == tickets(report)
+def test_a_task_update_delivered_after_self_work_stops_leaves_its_report_alone(
+    board, monkeypatch: pytest.MonkeyPatch
+):
+    """Beta's update is held until self-work is off; the report asked for after it matches."""
+    home, _, project = board
+    git_ready(project)
+    set_options(home, enabled=False, max_threads=1)
+    clock = Clock(home)
+    deliver = home.deliver_outcomes
+    monkeypatch.setattr(home, "deliver_outcomes", lambda **_: None)
+    add(home, "Beta")
+    decide(home, "on", "turn on self-work", {"action": "enable"})
+    clock.to(minutes=16)
+    settle(home, "Beta", states=("done",))
+    # As in the test above: self-work's clock is ahead of the runs' own, so a research pass
+    # ending between the two reports would read as finished inside the period. Go quiet first.
+    until(home, lambda: quiet(home), 30)
+    decide(home, "off", "turn off self-work", {"action": "disable"})
+    (report,) = reports(home)
+    (beta,) = [i for i in report["self_work_report"]["items"] if i["title"] == "Beta"]
+    assert beta["outcome"] == "finished" and "summary" not in beta
+    assert any(e["run_id"] == beta["run_id"] for e in home.store.outbox())
+    # The update is written only now, in words that differ from the run's own recap.
+    late = "Beta's update, written after self-work stopped."
+    monkeypatch.setattr(home, "_outcome_parts", lambda *_: (late, {}))
+    monkeypatch.setattr(home, "deliver_outcomes", deliver)
+    home.deliver_outcomes()
+    assert not any(e["run_id"] == beta["run_id"] for e in home.store.outbox())
+    assert run_of(home, beta["run_id"])["summary_short"] == late
+    reply = decide(
+        home, "ask", "write a report of what you did while self-work ran", {"action": "report"}
+    )
+    assert "Here's what self-work did from" in reply
+    again = reports(home)[-1]
+    assert again["id"] != report["id"]
+    assert again["self_work_report"]["items"] == report["self_work_report"]["items"]
+    assert late not in again["body"]
+
+
+def test_a_rebuilt_report_shows_a_run_that_ended_after_the_period_as_running(home):
+    """Read straight from the run records: what came after ended_at doesn't count."""
+    start = MONDAY
+    end = MONDAY + timedelta(hours=1)
+    after_end = (end + timedelta(minutes=10)).isoformat()
+    inside = (start + timedelta(minutes=30)).isoformat()
+
+    def run(identity: str, state: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "id": identity,
+            "task_id": f"task-{identity}",
+            "occurrence": identity,
+            "state": state,
+            "recipe": {"title": identity},
+            "self_work": {"kind": "task"},
+            "created_at": (start + timedelta(minutes=5)).isoformat(),
+            **fields,
+        }
+
+    with home.store.connect() as db:
+        for record in (
+            run(
+                "ended-in",
+                "succeeded",
+                finished_at=inside,
+                finish_recap="Done.",
+                summary_short="New.",
+            ),
+            # Saved before finish_recap existed: its card recap is all there is.
+            run("old-record", "succeeded", finished_at=inside, summary_short="Saved before."),
+            run("ended-after", "succeeded", finished_at=after_end, finish_recap="Done late."),
+            run("paused-after", "paused", paused={"at": after_end}, summary_short="Paused late."),
+            run(
+                "older-ended-after",
+                "succeeded",
+                created_at=(start - timedelta(hours=1)).isoformat(),
+                finished_at=after_end,
+                finish_recap="Done late.",
+            ),
+        ):
+            home.store.put(db, "runs", record)
+        report = windows.build_report(
+            db, {"id": "p", "started_at": start.isoformat()}, end, windows.default_zone()
+        )
+    lines = {i["run_id"]: i["outcome"] for i in report["items"]}
+    assert lines == {
+        "ended-in": "finished",
+        "old-record": "finished",
+        "ended-after": "running",
+        "paused-after": "running",
+        "older-ended-after": "running",
+    }
+    # No recap of what a run did reaches the report.
+    assert not any("summary" in i or "objective" in i for i in report["items"])
+    counts = report["counts"]
+    assert (counts["finished"], counts["paused"], counts["running"]) == (2, 0, 3)
 
 
 def test_a_report_on_request_while_on_covers_the_period_so_far(board):
@@ -763,7 +874,7 @@ def test_after_the_self_work_window_ends(home: RemHome):
             now,
         )
     task = waiting_task(home, "After self-work", after_self_work=True)
-    assert task["waits_for"] == {"self_work_window": window["id"]}
+    assert task["waits_for"] == {"self_work_window": window["id"], "self_work_rem": "rem"}
     status = view(home, task["id"])["dependency"]
     assert status["state"] == "waiting" and status["reason"].startswith(
         "Waiting for self-work to end"

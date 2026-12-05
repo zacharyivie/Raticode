@@ -157,15 +157,15 @@ class _Board:
     """A board whose ticket revision and lookups the test controls."""
 
     def __init__(self) -> None:
-        self.revision = (0, 0)
+        self.revision = 0
         self.resolved = 0
 
-    def ticket_revision(self, *, organizations: bool) -> tuple[int, int]:
+    def ticket_revision(self) -> int:
         return self.revision
 
     def resolve(self, keys: list[str]) -> dict[str, Any]:
         self.resolved += 1
-        return {"REM-1": {"key": "REM-1", "status": f"todo-{self.revision[0]}"}}
+        return {"REM-1": {"key": "REM-1", "status": f"todo-{self.revision}"}}
 
 
 def test_tickets_and_objectives_change_the_version_without_building_tasks(
@@ -183,7 +183,7 @@ def test_tickets_and_objectives_change_the_version_without_building_tasks(
     assert len(built) == 1 and board.resolved == 1
     assert listed.view()[1] == version and len(built) == 1 and board.resolved == 1
 
-    board.revision = (1, 0)
+    board.revision = 1
     second, changed = listed.view()
     assert changed != version and second["tickets"]["REM-1"]["status"] == "todo-1"
     assert len(built) == 1 and board.resolved == 2

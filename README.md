@@ -32,7 +32,7 @@ The installed command is `Raticode`.
 
 The Android app's source and guides are in [`mobile/android`](mobile/android/README.md). Users install it from the signed APK on its `mobile-vX.Y.Z` GitHub release, linked from the website's download section and [install guide](website/docs/mobile/index.md#install-the-app).
 
-Turn on **Settings > Developer > Feature Preview > Phone and desktop pairing**, then pair a phone from **Settings > Devices**. Each paired phone has its own switches for thread sync, approvals and swarm controls, using Raticode from the phone, and waking the computer. **Unpair** removes a pairing; **Revoke** also blocks the device until **Revoked devices > Remove from revoked list**. See [Raticode Mobile](website/docs/mobile/index.md) for the user guide and [device setup](website/docs/mobile/pairing.md) for developer details.
+Turn on **Settings > Developer > Feature Preview > Phone and desktop pairing**, then pair a phone from **Settings > Devices**. Each paired phone has its own switches for thread sync, approvals, using Raticode from the phone, and waking the computer. **Unpair** removes a pairing; **Revoke** also blocks the device until **Revoked devices > Remove from revoked list**. See [Raticode Mobile](website/docs/mobile/index.md) for the user guide and [device setup](website/docs/mobile/pairing.md) for developer details.
 
 ## Requirements
 
@@ -89,6 +89,11 @@ GOFER_DATA_DIR="$HOME/.local/state/raticode-dev/data/gofer" npm run electron:dev
 If startup reports `concurrently: command not found`, run `nvm use` and
 `npm ci --include=dev` in `frontend`. The launcher needs the local development
 dependencies, including `concurrently`, `wait-on`, Vite, and Electron.
+
+After pulling new changes, run `npm ci --include=dev` in `frontend` again. `npm run dev`
+(and so `npm run electron:dev`) first compares `frontend/node_modules` with
+`package-lock.json` and stops with a list of missing or outdated packages instead of
+starting an app that can't load them.
 
 The dev launcher uses a separate Electron profile at
 `~/.config/raticode-dev` on Linux, so an installed app cannot intercept its launch.
@@ -1054,7 +1059,7 @@ With pairing turned on, desktop selects its outgoing private IPv4 address for th
 
 Confirm a phone in Paired devices to sync your desktop threads and projects by default. Identity, connection details, Unpair and Revoke appear directly under Phone. The phone uses your desktop provider settings and approval policies. Install and authenticate the selected provider on desktop first.
 
-Closing the Raticode window keeps it running in the tray, and phone threads keep syncing. Phones can switch a thread's existing resources on or off. **Allow approvals and swarm controls from this phone**, off by default, lets the phone answer workflow and swarm approvals and pause, resume, stop or message swarms in shared projects. The desktop carries out every action through its own approval and swarm services.
+Closing the Raticode window keeps it running in the tray, and phone threads keep syncing. Phones can switch a thread's existing resources on or off. **Allow workflow approvals**, off by default, lets the phone answer workflow approvals in shared projects. The desktop carries out every answer through its own approval service.
 
 
 ### Shared desktop threads on mobile

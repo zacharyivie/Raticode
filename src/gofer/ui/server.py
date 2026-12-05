@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import copy
 import hashlib
 import hmac
 import json
@@ -34,6 +33,7 @@ from typing import Any, Literal
 from urllib.parse import ParseResult, parse_qs, urlparse
 
 from gofer.core.command_slots import start_leftover_reclaimer
+from gofer.core.heap_release import start_heap_release
 from gofer.core.provider_auth import ProviderAuthSessions
 from gofer.core.provider_capabilities import (
     CLI_PROVIDERS,
@@ -82,6 +82,7 @@ from gofer.ui import (
     rattish_cache,
     rattish_secrets,
     rattish_triggers,
+    rem_chat_replies,
     rem_project_checks,
     system_speech,
     workflow_shortcuts,
@@ -150,7 +151,6 @@ from gofer.ui.chat import (
     ChatChangeError,
     ChatProviderError,
     ensure_local_gofer_cli,
-    provider_payload,
     redo_chat_changes,
     run_workflow_chat,
     stream_workflow_chat,
@@ -185,20 +185,14 @@ from gofer.ui.headless import (
     agent_request_refusal,
 )
 from gofer.ui.link_previews import LinkPreviews, PreviewError, chat_image
-from gofer.ui.organization_auto import rem_reviewer
-from gofer.ui.organization_operations import READ_OPERATIONS
-from gofer.ui.organization_packages import read_directory
-from gofer.ui.organization_store import OrganizationConflict
-from gofer.ui.organizations import OrganizationManager
 from gofer.ui.rem_decisions import DecisionRefused
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import RemConflict
 from gofer.ui.rem_kanban import KanbanRefused, message_ticket_keys, task_ticket_keys
 from gofer.ui.rem_objectives import ObjectiveRefused
-from gofer.ui.rem_thread_listing import desktop_listing
+from gofer.ui.rem_thread_listing import desktop_listing, workflow_listing
 from gofer.ui.routes import ANSWERED, ErrorMap, Mount, RouteRequest, RouteTable
 from gofer.ui.run_failure import RunFailureError
-from gofer.ui.swarms import SwarmManager
 from gofer.ui.temp_cleanup import start_temp_cleanup
 from gofer.ui.workflow_tests import (
     estimate_workflow_tests_payload,
@@ -231,14 +225,28 @@ DEFAULT_DEV_FRONTEND_ORIGINS = {"http://127.0.0.1:5173", "http://localhost:5173"
 # Readable reasons for device refusals the desktop window acts on.
 DEVICE_REFUSAL_MESSAGES = {
     "workspace_history_quota": (
-        "The phone's share of desktop thread history is full (64 MB per phone). Threads "
-        "that don't fit stay off the phone; the others keep syncing."
+        "The phone's 64 MB of desktop thread history is full of newer threads, so this "
+        "one stays on this computer."
     ),
     "workspace_thread_too_large": (
         "A thread is too long to share with the phone (8 MB or 10,000 messages per "
         "thread). It stays off the phone; the others keep syncing."
     ),
+    "device_request_too_large": (
+        "This is larger than the desktop's 10 MB limit, so it wasn't sent to the phone. "
+        "A thread this long stays on this computer; the others keep syncing."
+    ),
+    "workspace_sharing_disabled": (
+        "Thread sync is off for this phone. Turn on Sync desktop threads with this "
+        "phone in Settings › Devices to share threads with it."
+    ),
 }
+# The most a /api/devices request body may hold.
+DEVICE_ACTION_MAX_BODY_BYTES = 10 * 1024 * 1024
+
+
+class DeviceRefusal(ValueError):
+    """A device refusal the server makes itself, with a fixed code like PairingError's."""
 
 
 class RepeatedNotice:
@@ -474,7 +482,7 @@ def library_brain(server: Any, config: Any) -> Any:
 def with_library_brain(server: Any, options: dict[str, Any]) -> dict[str, Any]:
     """Turn options whose Second Brain names only a folder use the library brain there.
 
-    Organization runs and Rem tasks take their setting from stored configuration, which
+    Rem tasks take their setting from stored configuration, which
     keeps the folder as the user saved it; this fills it in for one run.
     """
     workflow = options.get("workflow")
@@ -505,7 +513,7 @@ class GoferUiServer(ThreadingHTTPServer):
 
         Sending work to another desktop would delegate the task again, so Rem
         tasks only read fleet status, like a read-only desktop thread. Self-work
-        runs with nobody watching get neither fleet nor Organizations tools. Every Rem
+        runs with nobody watching get no fleet tools. Every Rem
         task gets the propose-only ``social`` tools; proposals wait for the user.
         """
         from gofer.social.mcp import stream_with_social_tools
@@ -542,47 +550,11 @@ class GoferUiServer(ThreadingHTTPServer):
                 yield event
 
     async def _device_chat_source(self, **options: Any) -> AsyncGenerator[dict[str, Any], None]:
-        """Use the desktop's provider, resource and swarm services for shared turns."""
+        """Use the desktop's provider and resource services for shared turns."""
         options = with_library_brain(self, options)
-        workflow = dict(options.get("workflow") or {})
-        if workflow.get("organizationRun"):
-            async with aclosing(stream_workflow_chat(**options)) as stream:
-                async for event in stream:
-                    yield event
-            return
-        config = workflow.get("remSwarmAccess") or {}
-        project = workflow.get("projectRoot")
-        if config.get("enabled") is not True or not project:
-            async with aclosing(
-                self.organizations.rem_stream(stream_workflow_chat, **options)
-            ) as stream:
-                async for event in stream:
-                    yield event
-            return
-        root = Path(project).resolve(strict=True)
-        if not root.is_relative_to(
-            self.data_dir.resolve()
-        ) and not self.path_grants.covers_canonical(root, str(config.get("grantId") or "")):
-            raise ValueError("desktop_project_grant_expired")
-        with self.swarms.rem_session(
-            root,
-            read_only=options.get("permission_mode") in {"read-only", "plan"}
-            or (workflow.get("remManagedTask") or {}).get("readOnly") is True,
-            workspace_grants=config.get("workspaceGrants") or {},
-        ) as url:
-            resources = dict(workflow.get("remResources") or {})
-            resources["mcpServers"] = [
-                item for item in resources.get("mcpServers", []) if item.get("name") != "swarm"
-            ] + [{"name": "swarm", "type": "http", "url": url}]
-            workflow["remResources"] = resources
-            async with aclosing(
-                self.organizations.rem_stream(
-                    stream_workflow_chat,
-                    **{**options, "workflow": workflow, "trusted_swarm_url": url},
-                )
-            ) as stream:
-                async for event in stream:
-                    yield event
+        async with aclosing(stream_workflow_chat(**options)) as stream:
+            async for event in stream:
+                yield event
 
     def __init__(
         self,
@@ -634,37 +606,28 @@ class GoferUiServer(ThreadingHTTPServer):
         self.path_grant_secret = os.environ.get("GOFER_DESKTOP_GRANT_SECRET", "")
         self.path_grants = DesktopPathGrantStore()
         self.gofer_cli_path = ensure_local_gofer_cli(data_dir)
-        self.swarms = SwarmManager(
-            data_dir,
-            stream=self._swarm_chat_source,
-            resource_limits=self.resource_limits,
-            authorize_workspace=self._authorize_swarm_workspace,
-            max_concurrency=int(os.environ.get("GOFER_SWARM_MAX_CONCURRENCY", "8")),
-        )
 
         from gofer.core.worker_claims import WorkerClaims
 
-        # Every worker that starts on this computer, Rem's, a phone turn's or an
-        # organization's, holds a claim here, taken under one lock against the limit.
+        # Every worker that starts on this computer, Rem's or a phone turn's, holds a
+        # claim here, taken under one lock against the limit.
         self.worker_claims = WorkerClaims()
-        self.organizations = OrganizationManager(
-            data_dir,
-            stream=self._employee_chat_source,
-            swarms=self.swarms,
-            fleet=self.devices,
-            enabled=os.environ.get("RATICODE_EXPERIMENTAL_ORGANIZATIONS") == "1",
-        )
-        self.organizations.placement.claims = self.worker_claims
-        # Swarm turns take their workers from the same claims, on this computer.
-        self.swarms.claims = self.worker_claims
-        self.swarms.computer = lambda: (self._this_computer_id(), self._computer_name())
+        from gofer.ui.organization_retirement import retire_organizations
+
+        # Organizations was removed: export its data once, then delete it, off the
+        # startup path since the export can take a few seconds.
+        threading.Thread(
+            target=retire_organizations,
+            args=(data_dir,),
+            name="retire-organizations",
+            daemon=True,
+        ).start()
 
         if self.devices is not None:
             self.devices.worker_claims = self.worker_claims
             self.devices.computer_id = self._this_computer_id
             self.devices.attach_services(
                 providers=_device_provider_catalog,
-                swarms=self.swarms,
                 data_dir=data_dir,
                 decide_workflow=decide_workflow_approval_payload,
             )
@@ -688,16 +651,7 @@ class GoferUiServer(ThreadingHTTPServer):
         )
         # Reports Rem tasks save into a brain get a report record with how they were made.
         self.rem_home.brain_library = self.second_brains
-        # The global Kanban shows every organization's tickets beside Rem's own.
-        self.rem_home.organizations = self.organizations
-        # Organizations in Auto mode ask Rem's own model to decide their requests.
-        self.organizations.auto_review = rem_reviewer(self.rem_home._current_config, data_dir)
-        organizations = self.organizations
         self.rem_home.placement.claims = self.worker_claims
-        # The Second Brain shows which organization tickets read or quoted a note.
-        self.second_brains.organization_source = lambda: (
-            organizations.store.list_organizations() if organizations.enabled else []
-        )
         from gofer.core.computers import ComputerService
 
         # This computer and its paired desktops, each with its worker limit and load.
@@ -708,12 +662,9 @@ class GoferUiServer(ThreadingHTTPServer):
             running=self._running_workers,
             running_work=lambda: self.worker_claims.running_work(),
             fleet=self._computer_fleet,
-            organizations=lambda: organizations.store.names() if organizations.enabled else [],
         )
-        # Each Rem run's start, and each organization worker's, is placed on a computer
-        # from this registry.
+        # Each Rem run's start is placed on a computer from this registry.
         self.rem_home.placement.computers = self.computers
-        self.organizations.placement.computers = self.computers
         # A research or conversation task pinned to a paired desktop runs there, and
         # tasks paired desktops hand here run as this computer's own Rem tasks.
         self.rem_home.computer_id = self._this_computer_id
@@ -721,7 +672,6 @@ class GoferUiServer(ThreadingHTTPServer):
         if self.devices is not None:
             self.devices.attach_desktop(
                 rem=self.rem_home,
-                organizations=self.organizations,
                 computers=self.computers,
                 usage=lambda **period: _usage_with_accounts(
                     usage_overview(data_dir, **period), data_dir, self.rem_home
@@ -754,111 +704,14 @@ class GoferUiServer(ThreadingHTTPServer):
         return this_computer_id(self.data_dir, self._computer_device_id())
 
     def _running_workers(self) -> dict[str, int]:
-        """Workers running on this computer now: Rem tasks, phone turns, organizations and swarms.
+        """Workers running on this computer now: Rem tasks and phone turns.
 
         Counted from the worker claims every start takes. Paired desktops run nothing
         from here yet, so every claim is a worker on this computer.
         """
         return self.worker_claims.running()
 
-    async def _swarm_chat_source(self, **options: Any) -> AsyncGenerator[dict[str, Any], None]:
-        from gofer.ui.organization_operations import resolve_secrets
-
-        workflow = dict(options.get("workflow") or {})
-        scope = workflow.get("organizationRun")
-        if scope:
-            org = self.organizations.store.get("", scope["organizationId"])
-            if org["runtime"]["state"] != "running" or not any(
-                t["claim"] == scope["parentRunId"] for t in org["runtime"]["tasks"]
-            ):
-                raise ValueError("Organization revoked this swarm run")
-            employee = next(e for e in org["config"]["employees"] if e["id"] == scope["employeeId"])
-            resources = copy.deepcopy(workflow.get("remResources") or {})
-            values = resolve_secrets(org, employee, resources)
-            with self.organizations._lock:
-                self.organizations._secret_values.setdefault(scope["parentRunId"], []).extend(
-                    values
-                )
-            workflow["remResources"] = resources
-        async with aclosing(stream_workflow_chat(**{**options, "workflow": workflow})) as stream:
-            async for event in stream:
-                yield self.organizations._clean(event) if scope else event
-
-    async def _employee_chat_source(self, **options: Any) -> AsyncGenerator[dict[str, Any], None]:
-        from gofer.ui.device_tools import stream_with_fleet_tools
-        from gofer.ui.rem_threads import stream_with_thread_tools
-
-        # The organization's knowledge folder is searched through its library brain.
-        options = with_library_brain(self, options)
-        workflow = dict(options["workflow"])
-        project = Path(workflow["projectRoot"])
-        # Kept in the workflow: a Codex turn may write the ones inside the data folder
-        # (chat._codex_data_writes).
-        workspace_paths = workflow.get("organizationWorkspacePaths", [str(project)])
-        workspace_grants = {}
-        for value in workspace_paths:
-            path = Path(value)
-            if not path.is_dir() or str(path.resolve()) != value:
-                raise ValueError("An organization workspace moved or is no longer available")
-            workspace_grants[value] = self.path_grants.register(path)
-        from gofer.ui.brain_privacy import turn_private_brains
-
-        # Workers reach every workspace through their thread and swarm tools, so none may
-        # be or sit inside a private brain. The turn itself hides or refuses brains
-        # inside its own project (chat._private_brains_in_turn).
-        knowledge = workflow.get("remSecondBrain") or {}
-        library = options.get("library_data_dir") or getattr(self, "data_dir", None)
-        if library is not None:
-            turn_private_brains(
-                workspace_paths,
-                provider={
-                    "id": options.get("provider"),
-                    "profile": options.get("provider_profile"),
-                },
-                data_dir=Path(library),
-                approved=[knowledge.get("root")] if knowledge.get("enabled") else [],
-            )
-        with self.swarms.rem_session(
-            project,
-            read_only=True,
-            workspace_grants=workspace_grants,
-        ) as url:
-            resources = dict(workflow.get("remResources") or {})
-            resources["mcpServers"] = [
-                s for s in resources.get("mcpServers", []) if s["name"] != "swarm"
-            ] + [{"name": "swarm", "type": "http", "url": url}]
-            workflow["remResources"] = resources
-            workflow["remThreads"] = {
-                "projects": [
-                    {"root": value, "name": Path(value).name, "grantId": grant}
-                    for value, grant in workspace_grants.items()
-                ]
-            }
-
-            async def fleet_source(**kwargs: Any) -> AsyncGenerator[dict[str, Any], None]:
-                async with aclosing(
-                    stream_with_fleet_tools(
-                        stream_workflow_chat, self.devices, read_only_override=True, **kwargs
-                    )
-                ) as stream:
-                    async for event in stream:
-                        yield event
-
-            async with aclosing(
-                stream_with_thread_tools(
-                    fleet_source,
-                    **{
-                        **options,
-                        "workflow": workflow,
-                        "trusted_swarm_url": url,
-                        "resource_limits": self.resource_limits,
-                    },
-                )
-            ) as stream:
-                async for event in stream:
-                    yield event
-
-    def _authorize_swarm_workspace(self, path: Path, grant_id: str | None) -> None:
+    def _authorize_workspace(self, path: Path, grant_id: str | None) -> None:
         canonical = _canonical_path_for_containment(path)
         if not (
             _is_path_inside(canonical, _canonical_path_for_containment(self.data_dir))
@@ -940,19 +793,19 @@ class GoferUiServer(ThreadingHTTPServer):
                 continue
             if not root.is_dir() or str(root.resolve()) != str(root):
                 raise ValueError("Rem projects must be canonical existing directories")
-            self._authorize_swarm_workspace(root, project.get("grantId"))
+            self._authorize_workspace(root, project.get("grantId"))
         if project_dir and not any(p["root"] == project_dir for p in projects):
             raise ValueError("Select an approved project for this task")
         if brain.get("enabled"):
             root = Path(str(brain.get("root", "")))
             if not root.is_absolute() or not root.is_dir():
                 raise ValueError("Select an existing Second Brain")
-            self._authorize_swarm_workspace(root, brain.get("grantId"))
+            self._authorize_workspace(root, brain.get("grantId"))
             for identity in brain.get("brainIds", []):
                 registered = self.second_brains.brain(identity)
                 if not registered["settings"].get("allowCloud"):
                     raise ValueError("Second Brain cloud access was revoked")
-                self._authorize_swarm_workspace(
+                self._authorize_workspace(
                     Path(registered["root"]),
                     (brain.get("workspaceGrants") or {}).get(registered["root"]),
                 )
@@ -973,16 +826,9 @@ class GoferUiServer(ThreadingHTTPServer):
         roots = {p["root"] for p in config.get("projects", [])}
         # A project that became a private brain stays out of what Rem sees.
         roots -= set(self._private_rem_projects(config, {}, sorted(roots)))
-        workflows = [
-            {key: workflow.get(key) for key in ("id", "name", "projectRoot", "status", "latestRun")}
-            for workflow in list_workflow_payloads(self.data_dir).get("workflows", [])
-            if workflow.get("projectRoot") in roots
-        ]
-        organizations = [
-            item
-            for item in self.organizations.store.summaries()
-            if not item.get("projectRoots") or roots.intersection(item["projectRoots"])
-        ]
+        workflows = workflow_listing(
+            list_workflow_payloads(self.data_dir).get("workflows", []), roots
+        )
         notes: list[dict[str, Any]] = []
         brain = config.get("brain") or {}
         if brain.get("enabled") and brain.get("root"):
@@ -996,11 +842,14 @@ class GoferUiServer(ThreadingHTTPServer):
             # The Settings > Memory folder is searched through its library brain.
             brain = library_brain(self, brain)
             if brain.get("brainIds"):
+                # The user's message is not a query: pasted file:// paths, quotes or
+                # a stray "-" must never refuse the search and fail the whole reply.
                 hits = self.second_brains.search(
                     {
                         "brainIds": brain["brainIds"],
                         "query": query,
                         "mode": "exact",
+                        "plain": True,
                     }
                 )["hits"]
                 seen: set[str] = set()
@@ -1033,8 +882,6 @@ class GoferUiServer(ThreadingHTTPServer):
         return {
             "at": datetime.now(UTC).isoformat(),
             "workflows": workflows,
-            "swarms": [s for root in roots for s in self.swarms.list(root)],
-            "organizations": organizations,
             "running_threads": self.chat_jobs.active_snapshot(),
             "brains": {
                 "enabled": bool(config.get("brain", {}).get("enabled")),
@@ -1055,9 +902,6 @@ class GoferUiServer(ThreadingHTTPServer):
         generation_jobs = getattr(self, "generation_jobs", None)
         if generation_jobs is not None:
             generation_jobs.close()
-        organizations = getattr(self, "organizations", None)
-        if organizations is not None:
-            organizations.close()
         devices = getattr(self, "devices", None)
         if devices is not None:
             devices.close()
@@ -1075,9 +919,6 @@ class GoferUiServer(ThreadingHTTPServer):
         steering = getattr(self, "chat_steering", None)
         if steering is not None:
             steering.close()
-        swarms = getattr(self, "swarms", None)
-        if swarms is not None:
-            swarms.close()
         super().server_close()
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -1170,8 +1011,6 @@ ROUTES.mount(
 ROUTES.mount(Mount("/api/chat", miss=(404, "Not found")))
 # The MCP tool picker only reads; its old dispatcher answered other methods with 405.
 ROUTES.mount(Mount("/api/rem-resources/mcp-tools", miss=(405, "Method not allowed")))
-# A routine's webhook URL names one organization and one webhook.
-ROUTES.mount(Mount("/api/organization-webhooks", miss=(400, "Invalid organization webhook URL")))
 # Settings, devices, usage, generation jobs and Rattish bundles have no Mount: a request
 # under their paths that no route matches gets _dispatch_request's 404 "Not found".
 _JOB_NOT_STARTED: ErrorMap = (
@@ -1185,11 +1024,6 @@ _JEV_REFUSED: ErrorMap = ((ValueError, "_answer_jev_refused"),)
 
 class RemChatPageGone(Exception):
     """GET /api/rem/history asked for messages the store no longer keeps."""
-
-
-class WebhookRefused(Exception):
-    """An organization webhook delivery was refused: organizations are off, or receive
-    rejected it (signature, timestamp, rate or a disabled routine)."""
 
 
 class GoferUiRequestHandler(BaseHTTPRequestHandler):
@@ -1313,18 +1147,12 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/rem-resources":
                 self._dispatch_rem_resources_request(method)
                 return
-            if parsed.path == "/api/organizations":
-                self._dispatch_organization_request(method)
-                return
             if parsed.path == "/api/social" or parsed.path.startswith("/api/social/"):
                 self._dispatch_social_request(method, parsed)
                 return
-            if parsed.path == "/api/swarms" or parsed.path.startswith("/api/swarms/"):
-                self._dispatch_swarm_request(method)
-                return
             # No table route, Mount or body-action dispatcher covers the path.
             self._send_json({"error": "Not found"}, status=404)
-        except (OrganizationConflict, RemConflict) as exc:
+        except RemConflict as exc:
             self._send_json({"error": str(exc)}, status=409)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             # Usually a request the user or app got wrong. The message can quote the
@@ -1422,9 +1250,18 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         snapshot = service.store.conversation()
         # Full file paths in Rem's text become links, and linked files attachments.
         snapshot["messages"] = with_file_mentions(snapshot["messages"], service.data_dir)
+        # Each group of replies the window touches comes whole, its root summed up.
+        snapshot["reply_extras"] = with_file_mentions(
+            service.store.reply_extras(snapshot["messages"]), service.data_dir
+        )
+        rem_chat_replies.summarize(
+            [*snapshot["messages"], *snapshot["waiting"]], snapshot["reply_extras"]
+        )
         # Board tickets named in chat, as they are now: chat shows these keys as pills,
         # and a renamed or deleted ticket changes the version clients poll.
-        snapshot["tickets"] = service.kanban.resolve(message_ticket_keys(snapshot["messages"]))
+        snapshot["tickets"] = service.kanban.resolve(
+            message_ticket_keys([*snapshot["messages"], *snapshot["reply_extras"]])
+        )
         result = rem_poll_result(
             {**snapshot, "context_ready": service.has_context},
             request.known,
@@ -1453,7 +1290,13 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         except KeyError as exc:
             raise RemChatPageGone() from exc
         page["messages"] = with_file_mentions(page["messages"], service.data_dir)
-        page["tickets"] = service.kanban.resolve(message_ticket_keys(page["messages"]))
+        page["reply_extras"] = with_file_mentions(
+            service.store.reply_extras(page["messages"]), service.data_dir
+        )
+        rem_chat_replies.summarize(page["messages"], page["reply_extras"])
+        page["tickets"] = service.kanban.resolve(
+            message_ticket_keys([*page["messages"], *page["reply_extras"]])
+        )
         return page
 
     @ROUTES.route("GET", "/api/rem/tasks")
@@ -1475,6 +1318,28 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         task = service.store.task_detail(request.params["task_id"], summary=True)
         return {"task": task, "tickets": service.kanban.resolve(task_ticket_keys([task]))}
 
+    @ROUTES.route("GET", "/api/rem/rems")
+    def _rem_rems(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.rems_listing()
+
+    @ROUTES.route("POST", "/api/rem/rems", body=0)
+    def _rem_add_rem(self, request: RouteRequest) -> Any:
+        # Only the user adds a Rem: agent tokens can't write Rem routes.
+        return self.server.rem_home.change_rems("add", request.body or {})
+
+    @ROUTES.route("PATCH", "/api/rem/rems/{rem_id}", body=0)
+    def _rem_edit_rem(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.change_rems(
+            "edit", request.body or {}, request.params["rem_id"]
+        )
+
+    @ROUTES.route("DELETE", "/api/rem/rems/{rem_id}", body=0)
+    def _rem_remove_rem(self, request: RouteRequest) -> Any:
+        body = dict(request.body or {})
+        if "revision" not in body and request.query.get("revision"):
+            body["revision"] = request.query["revision"][0]
+        return self.server.rem_home.change_rems("remove", body, request.params["rem_id"])
+
     @ROUTES.route("GET", "/api/rem/objectives")
     def _rem_objectives(self, request: RouteRequest) -> Any:
         # The first page by default; the side pane asks for more as the user scrolls, and
@@ -1488,7 +1353,9 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("limit and offset are whole numbers.") from None
         # project pages one project's own objectives; without it, the global ones.
         project = request.query.get("project", [None])[0]
-        objectives = self.server.rem_home.self_work.objectives(page_size, page_start, project)
+        # rem_id reads an added Rem's own objectives.
+        self_work = self.server.rem_home.self_work_for(request.query.get("rem_id", [None])[0])
+        objectives = self_work.objectives(page_size, page_start, project)
         return rem_poll_result(objectives, request.known)
 
     @ROUTES.route(
@@ -1497,7 +1364,9 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _rem_change_objectives(self, request: RouteRequest) -> Any:
         # The user's change: agent tokens can't write Rem routes, and Rem's own changes go
         # through its chat decisions and self-work, under Rem's rules.
-        return self.server.rem_home.self_work.change_objectives(request.body or {})
+        body = dict(request.body or {})
+        self_work = self.server.rem_home.self_work_for(body.pop("rem_id", None))
+        return self_work.change_objectives(body)
 
     @ROUTES.route(
         "POST",
@@ -1508,7 +1377,8 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _rem_ask_objectives(self, request: RouteRequest) -> Any:
         # Ask Rem in a project's Objectives section: Rem's model writes three to five
         # objectives for it in the background; the view's ``asking`` shows how it went.
-        return self.server.rem_home.self_work.ask_objectives(request.body or {})
+        body = dict(request.body or {})
+        return self.server.rem_home.self_work_for(body.pop("rem_id", None)).ask_objectives(body)
 
     @ROUTES.route("GET", "/api/rem/threads/{thread_id}")
     def _rem_thread(self, request: RouteRequest) -> Any:
@@ -1591,7 +1461,6 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
 
         return read_notices(
             self.server.rem_home,
-            getattr(self.server, "organizations", None),
             request.query.get("cursor", [""])[0],
             parse_include(request.query.get("include", [""])[0]),
         )
@@ -1666,6 +1535,17 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _rem_forget_memory(self, request: RouteRequest) -> Any:
         return self.server.rem_home.forget_memory(request.params["memory_id"])
 
+    @ROUTES.route("GET", "/api/rem/landing")
+    def _rem_landing(self, request: RouteRequest) -> Any:
+        # Where finished work lands, and whether Raticode lands it (rem_landing).
+        return self.server.rem_home.landing(_optional_query(request.query, "project") or None)
+
+    @ROUTES.route("PUT", "/api/rem/landing", body=0)
+    def _rem_change_landing(self, request: RouteRequest) -> Any:
+        # The user's change: agent tokens can't write Rem routes. A project's branch goes
+        # into its landing branch decision as the user's.
+        return self.server.rem_home.change_landing(request.body or {})
+
     @ROUTES.route("PUT", "/api/rem/memory-mode", body=0)
     def _rem_memory_mode(self, request: RouteRequest) -> Any:
         return self.server.rem_home.memory_mode(request.body or {})
@@ -1673,6 +1553,12 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     @ROUTES.route("POST", "/api/rem/messages/{message_id}/undo-memory")
     def _rem_undo_memory(self, request: RouteRequest) -> Any:
         return self.server.rem_home.undo_memory(request.params["message_id"])
+
+    # Take back under a message Rem hasn't read: it leaves the waiting list, and the answer
+    # carries it back for the message box. Refused once Rem has read it.
+    @ROUTES.route("POST", "/api/rem/messages/{message_id}/take-back", body=0)
+    def _rem_take_back(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.take_back(request.params["message_id"])
 
     @ROUTES.route("GET", "/api/rem/events")
     def _rem_events(self, request: RouteRequest) -> Any:
@@ -1686,6 +1572,38 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     @ROUTES.route("POST", "/api/rem/messages", body=REM_MESSAGE_MAX_BODY_BYTES)
     def _rem_send_message(self, request: RouteRequest) -> Any:
         return self.server.rem_home.submit_message(request.body or {})
+
+    # Keys pressed or dictation listening in Rem's message box: Rem waits to read unread
+    # messages until the user goes quiet (rem_unread). Focus alone never calls this.
+    @ROUTES.route("POST", "/api/rem/typing", body=0)
+    def _rem_typing(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.note_typing(
+            dictating=(request.body or {}).get("dictating") is True
+        )
+
+    # The side pane's conversation threads: pin, rename or mark one read or unread. The
+    # thread is named by its first message; body holds pinned, title and read.
+    @ROUTES.route("POST", "/api/rem/conversation-threads/{root_id}", body=0)
+    def _rem_change_conversation_thread(self, request: RouteRequest) -> Any:
+        body = request.body or {}
+        change: dict[str, Any] = {k: body[k] for k in ("pinned", "title", "read") if k in body}
+        try:
+            thread = self.server.rem_home.store.change_conversation_thread(
+                request.params["root_id"], change
+            )
+        except KeyError:
+            raise ValueError("That conversation thread is no longer in Rem's chat.") from None
+        return {"thread": thread}
+
+    # Read now beside "Waiting for more messages": Rem reads every unread message at once.
+    @ROUTES.route("POST", "/api/rem/read-now", body=0)
+    def _rem_read_now(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.read_now()
+
+    # Cancel beside Rem's progress line: stops a reply Rem is still reading or thinking about.
+    @ROUTES.route("POST", "/api/rem/reply/cancel", body=0)
+    def _rem_cancel_reply(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.cancel_reply(request.body or {})
 
     @ROUTES.route("POST", "/api/rem/reset", body=0)
     def _rem_reset(self, request: RouteRequest) -> Any:
@@ -1772,15 +1690,28 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         return self.server.rem_home.run_there(request.params["run_id"], request.body or {})
 
     # The desktop's global Kanban and self-work controls; the phone's mirror them. Each
-    # change answers with the whole board and self-work view.
+    # change answers with the whole board and self-work view, or, with ?only=self_work as
+    # Settings > Rem asks, with the board's Rems and projects but none of its tickets. A
+    # ticket change sent with ?only=ticket, as the board's own edits are, answers with
+    # that one ticket (null once the board leaves it out), which costs the same on any board.
 
-    def _kanban_view(self) -> dict[str, Any]:
+    def _kanban_view(
+        self, request: RouteRequest | None = None, rem_id: str | None = None
+    ) -> dict[str, Any]:
         service = self.server.rem_home
-        return {"board": service.kanban.board(), "self_work": service.self_work.view()}
+        # ?rem_id= (or a write's rem_id) answers with that added Rem's own self-work, with
+        # its projects, levels of effort and objectives, as Settings › Rem › Rems shows them.
+        if rem_id is None and request is not None:
+            rem_id = request.query.get("rem_id", [None])[0]
+        self_work = service.self_work_for(rem_id).view()
+        if request is not None and request.query.get("only") == ["self_work"]:
+            # Reading every ticket and what its runs used is the slow part of the board.
+            return {"board": service.kanban.participants(), "self_work": self_work}
+        return {"board": service.kanban.board(), "self_work": self_work}
 
     @ROUTES.route("GET", "/api/rem/kanban")
     def _kanban(self, request: RouteRequest) -> Any:
-        return rem_poll_result(self._kanban_view(), request.known)
+        return rem_poll_result(self._kanban_view(request), request.known)
 
     @ROUTES.route("POST", "/api/rem/kanban/timeline", body=0)
     def _kanban_timeline(self, request: RouteRequest) -> Any:
@@ -1797,38 +1728,58 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         body = request.body or {}
         request_id = str(body.get("request_id") or uuid.uuid4())
         actor = "rem" if self._agent_token_name else "user"
-        result = self.server.rem_home.kanban.act(actor, body, request_id)
+        kanban = self.server.rem_home.kanban
+        result = kanban.act(actor, body, request_id)
+        if request.query.get("only") == ["ticket"] and body.get("action") != "create":
+            answer = {"ticket": kanban.ticket(str(body.get("ticket_id")))}
+            return {**answer, "result": result} if body.get("action") == "land" else answer
         # Accept says whether the branch landed or which files conflict.
         if body.get("action") == "land":
-            return {**self._kanban_view(), "result": result}
-        return self._kanban_view()
+            return {**self._kanban_view(request), "result": result}
+        return self._kanban_view(request)
 
     @ROUTES.route("POST", "/api/rem/kanban/participant", body=0)
     def _kanban_participant(self, request: RouteRequest) -> Any:
         self.server.rem_home.kanban.set_participant_projects("user", request.body or {})
-        return self._kanban_view()
+        return self._kanban_view(request)
+
+    @staticmethod
+    def _self_work_rem(request: RouteRequest, body: dict[str, Any]) -> str | None:
+        """The Rem a self-work change is for: the body's rem_id, else ?rem_id=; none is Rem's."""
+        rem_id = body.pop("rem_id", None)
+        return rem_id or request.query.get("rem_id", [None])[0]
 
     @ROUTES.route("PUT", "/api/rem/kanban/settings", body=0)
     def _kanban_settings(self, request: RouteRequest) -> Any:
-        self.server.rem_home.self_work.update_settings(request.body or {})
-        return self._kanban_view()
+        # rem_id changes an added Rem's own self-work settings, such as its projects'
+        # levels of effort; none is Rem's.
+        body = dict(request.body or {})
+        rem_id = self._self_work_rem(request, body)
+        self.server.rem_home.self_work_for(rem_id).update_settings(body)
+        return self._kanban_view(request, rem_id)
 
     @ROUTES.route("POST", "/api/rem/kanban/report/seen", body=0)
     def _kanban_report_seen(self, request: RouteRequest) -> Any:
         self.server.rem_home.self_work.mark_seen((request.body or {}).get("updated_at"))
-        return self._kanban_view()
+        return self._kanban_view(request)
 
     @ROUTES.route("POST", "/api/rem/kanban/window", body=0)
     def _kanban_window(self, request: RouteRequest) -> Any:
-        # A timed self-work window: schedule one, end one at a time, or cancel one.
-        self.server.rem_home.self_work.change_window(request.body or {})
-        return self._kanban_view()
+        # A timed self-work window: schedule one, end one at a time, or cancel one. rem_id
+        # (in the body or the query) acts as that Rem, as its settings pane does.
+        body = dict(request.body or {})
+        rem_id = self._self_work_rem(request, body)
+        self.server.rem_home.self_work_for(rem_id).change_window(body)
+        return self._kanban_view(request, rem_id)
 
     @ROUTES.route("POST", "/api/rem/kanban/stop", body=0)
     def _kanban_stop(self, request: RouteRequest) -> Any:
-        # When self-work stops: the user's condition and latest time, set or cleared.
-        self.server.rem_home.self_work.change_stop(request.body or {})
-        return self._kanban_view()
+        # When self-work stops: the user's condition and latest time, set or cleared, for
+        # the Rem rem_id names (in the body or the query), else Rem's.
+        body = dict(request.body or {})
+        rem_id = self._self_work_rem(request, body)
+        self.server.rem_home.self_work_for(rem_id).change_stop(body)
+        return self._kanban_view(request, rem_id)
 
     # Rem's chat: the routes under Mount("/api/chat") above.
 
@@ -1876,22 +1827,20 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         body = request.body or {}
         self._validate_second_brain(body)
         self._validate_rem_thread_projects(body)
-        with self._rem_swarm_session(body) as (chat_body, swarm_url):
-            return self._run_async(
-                run_workflow_chat(
-                    provider=str(body.get("provider", "codex")),
-                    model=str(body.get("model", "cli-default")),
-                    effort=_optional_body_str(body, "effort"),
-                    permission_mode=_optional_body_str(body, "permissionMode"),
-                    messages=body.get("messages") or [],
-                    conversation_id=body.get("conversationId"),
-                    reset_session=body.get("resetSession") is True,
-                    workflow=chat_body.get("workflow"),
-                    trusted_swarm_url=swarm_url,
-                    data_dir=self._request_data_dir(request.query),
-                    resource_limits=self._resource_limits(),
-                )
+        return self._run_async(
+            run_workflow_chat(
+                provider=str(body.get("provider", "codex")),
+                model=str(body.get("model", "cli-default")),
+                effort=_optional_body_str(body, "effort"),
+                permission_mode=_optional_body_str(body, "permissionMode"),
+                messages=body.get("messages") or [],
+                conversation_id=body.get("conversationId"),
+                reset_session=body.get("resetSession") is True,
+                workflow=body.get("workflow"),
+                data_dir=self._request_data_dir(request.query),
+                resource_limits=self._resource_limits(),
             )
+        )
 
     @ROUTES.route(
         "POST",
@@ -1909,16 +1858,14 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         data_dir = self._request_data_dir(request.query)
         if "conversationId" not in body and "turnId" not in body:
             # Legacy clients retain their request-scoped behavior.
-            with self._rem_swarm_session(body, defer_threads=True) as (chat_body, swarm_url):
-                self._send_stream_headers()
-                self._run_async(self._stream_chat_response(chat_body, data_dir, swarm_url))
+            self._send_stream_headers()
+            self._run_async(self._stream_chat_response(body, data_dir))
             return ANSWERED
 
         def run(emit: Callable[[dict[str, Any]], None]) -> None:
-            # Resource grants and swarm sessions live as long as the job,
-            # independently of its HTTP subscribers.
-            with self._rem_swarm_session(body, defer_threads=True) as (chat_body, swarm_url):
-                asyncio.run(self._stream_chat_response(chat_body, data_dir, swarm_url, emit=emit))
+            # Resource grants live as long as the job, independently of its HTTP
+            # subscribers.
+            asyncio.run(self._stream_chat_response(body, data_dir, emit=emit))
 
         conversation_id = body.get("conversationId", "")
         turn_id = body.get("turnId", "")
@@ -1955,7 +1902,7 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
 
     @ROUTES.route("GET", "/api/chat/providers")
     def _chat_providers(self, request: RouteRequest) -> Any:
-        return provider_payload()
+        return provider_capabilities_payload()
 
     # Steering: steer and stop never wait for an expensive slot (_dispatch_request).
 
@@ -2989,9 +2936,6 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             request.params["workflow_id"],
             request.params["run_id"],
             self._request_data_dir(query),
-            offset=_optional_int_query(query, "offset"),
-            limit=_optional_int_query(query, "limit"),
-            tail_bytes=_optional_int_query(query, "tailBytes"),
             include_details=query.get("details", ["1"])[0] != "0",
         )
         return {"log": log_payload}
@@ -3210,271 +3154,6 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(payload)
 
-    @ROUTES.route(
-        "POST",
-        "/api/organization-webhooks/{organization_id}/{webhook_id}",
-        status=202,
-        errors=((WebhookRefused, 403),),
-    )
-    def _organization_webhook(self, request: RouteRequest) -> Any:
-        """A routine's webhook delivery. _requires_ui_api_auth lets it in without the UI
-        token, so receive checks its signature before anything else reads it.
-
-        The body is read here, after the organizations check, so a delivery while
-        organizations are off gets 403 whatever it sent.
-        """
-        if not self.server.organizations.enabled:
-            raise WebhookRefused("Experimental organizations is disabled")
-        from gofer.ui.organization_webhooks import receive
-
-        self._read_json(limit=65536)
-        try:
-            return receive(
-                self.server.organizations,
-                request.params["organization_id"],
-                request.params["webhook_id"],
-                self.headers,
-                self._raw_body,
-            )
-        except ValueError as exc:
-            raise WebhookRefused(str(exc)) from exc
-
-    def _dispatch_organization_request(self, method: str) -> None:
-        if method not in {"GET", "POST"}:
-            self._send_json({"error": "Method not allowed"}, status=405)
-            return
-        if (
-            method == "GET"
-            and _optional_query(parse_qs(urlparse(self.path).query), "action") == "availability"
-        ):
-            self._send_json(
-                {"result": {"enabled": self.server.organizations.enabled, "experimental": True}}
-            )
-            return
-        if not self.server.organizations.enabled:
-            self._send_json({"error": "Experimental organizations is disabled"}, status=403)
-            return
-        query = parse_qs(urlparse(self.path).query)
-        body = self._read_json(limit=24 * 1024 * 1024) if method == "POST" else {}
-        project = body.get("projectRoot") or _optional_query(query, "projectRoot")
-        project = project or ""
-        if not isinstance(project, str) or (project and not Path(project).is_absolute()):
-            raise ValueError("Project folder must be an absolute path")
-        action = body.get("action") or _optional_query(query, "action") or "list"
-        read_actions = {
-            "list",
-            "read",
-            "history",
-            "events",
-            "export",
-            "help",
-            "providers",
-            "run_events",
-            "audit_verify",
-            "run_input",
-            "knowledge_search",
-            "knowledge_read",
-            "ticket_changes",
-            "ticket_patch",
-            "repository",
-        } | READ_OPERATIONS
-        if method == "GET" and action not in read_actions:
-            raise ValueError("Mutations require POST")
-        if method == "POST" and project:
-            try:
-                self._assert_bundle_path_allowed(
-                    Path(project), body.get("grantId"), must_exist=True
-                )
-            except WorkflowBundleError as exc:
-                self._send_json({"error": str(exc)}, status=403)
-                return
-        params = body.get("params", {})
-        if not isinstance(params, dict):
-            raise ValueError("Expected params object")
-        if action in {"import", "import_preview"}:
-            if params.get("path"):
-                try:
-                    root = self._assert_bundle_path_allowed(
-                        Path(params["path"]), params.get("grantId"), must_exist=True
-                    )
-                except WorkflowBundleError as exc:
-                    self._send_json({"error": str(exc)}, status=403)
-                    return
-                params = {
-                    **{key: value for key, value in params.items() if key != "path"},
-                    "files": read_directory(root),
-                }
-        if action in {"create", "configure"} and isinstance(params.get("config"), dict):
-            # Saved as entered: runs find the folder's library brain each time, so the
-            # stored folder doesn't change and raise a new approval request.
-            self._validate_second_brain(
-                {"workflow": {"remSecondBrain": params["config"].get("remSecondBrain", {})}},
-                fill=False,
-            )
-        if action in {"create", "configure"} and isinstance(params.get("config"), dict):
-            oid = body.get("organizationId") or _optional_query(query, "organizationId")
-            if action == "configure" and not isinstance(oid, str):
-                raise ValueError("organizationId is required")
-            current = (
-                self.server.organizations.store.get(project, str(oid))["config"]
-                if action == "configure"
-                else {}
-            )
-            previous = set(current.get("projectRoots", [])) | {
-                p["workspacePath"] for p in current.get("projects", []) if p.get("workspacePath")
-            }
-            paths = list(params["config"].get("projectRoots", [])) + [
-                p["workspacePath"]
-                for p in params["config"].get("projects", [])
-                if p.get("workspacePath")
-            ]
-            for path in paths:
-                if path in previous:
-                    continue
-                if self._agent_token_name and _is_path_inside(
-                    _canonical_path_for_containment(Path(path)),
-                    _canonical_path_for_containment(self._default_data_dir()),
-                ):
-                    # Folders in Raticode's own data need no grant from the desktop, which
-                    # is for the owner's session; an agent token never hands them out.
-                    self._send_json(
-                        {
-                            "error": "Agent tokens can't give an organization folders inside "
-                            "Raticode's data folder",
-                            "code": "agent_token_forbidden",
-                        },
-                        status=403,
-                    )
-                    return
-                try:
-                    resolved = self._assert_bundle_path_allowed(
-                        Path(path),
-                        body.get("workspaceGrants", {}).get(path),
-                        must_exist=True,
-                    )
-                except WorkflowBundleError as exc:
-                    self._send_json({"error": str(exc)}, status=403)
-                    return
-                if not resolved.is_dir():
-                    raise ValueError("Organization workspaces must be directories")
-        result = self.server.organizations.call(
-            str(Path(project).resolve()) if project else "",
-            # An agent token acts with Rem's authority: consent waits for the owner.
-            f"Rem:token:{self._agent_token_name}" if self._agent_token_name else "user",
-            {
-                "action": action,
-                "organizationId": body.get("organizationId")
-                or _optional_query(query, "organizationId"),
-                "params": params
-                if method == "POST"
-                else {
-                    key: values[0]
-                    for key, values in query.items()
-                    if key not in {"action", "projectRoot", "organizationId"}
-                },
-            },
-        )
-        self._send_json({"result": result})
-
-    def _dispatch_swarm_request(self, method: str) -> None:
-        parsed = urlparse(self.path)
-        query = parse_qs(parsed.query)
-        body = self._read_json() if method in {"POST", "PUT"} else {}
-        project_value = body.get("projectRoot") or _optional_query(query, "projectRoot")
-        if not isinstance(project_value, str) or not project_value.strip():
-            raise ValueError("Choose a project for this swarm.")
-        project = Path(project_value).expanduser()
-        if not project.is_absolute():
-            raise ValueError("The swarm project must be an absolute folder path.")
-        parts = parsed.path.removeprefix("/api/swarms").strip("/").split("/")
-        swarm_id = parts[0]
-        action = parts[1] if len(parts) == 2 else ""
-        if len(parts) > 2:
-            self._send_json({"error": "Not found"}, status=404)
-            return
-        starts_work = method == "POST" and (
-            not swarm_id
-            or action == "start"
-            or (action == "execution" and body.get("action") in {"verify", "integrate"})
-            or (action == "control" and body.get("action") == "resume")
-        )
-        if starts_work:
-            try:
-                project = self._assert_bundle_path_allowed(
-                    project, body.get("grantId"), must_exist=True
-                )
-            except WorkflowBundleError as exc:
-                self._send_json({"error": str(exc)}, status=403)
-                return
-            if not project.is_dir():
-                raise ValueError("Choose an existing project folder.")
-        server = self.server
-        if not isinstance(server, GoferUiServer):
-            raise ValueError("Swarms are unavailable on this server.")
-        manager = server.swarms
-        project_root = str(project.resolve())
-        if method == "GET" and not swarm_id:
-            self._send_json({"swarms": manager.list(project_root)})
-            return
-        if method == "GET" and action == "history":
-            self._send_json(
-                {"run": manager.history_run(project_root, swarm_id, query["runId"][0])}
-                if query.get("runId", [""])[0]
-                else {
-                    "history": manager.history(
-                        project_root, swarm_id, int(_optional_query(query, "offset") or "0")
-                    )
-                }
-            )
-            return
-        if method == "GET" and not action:
-            result = manager.get(
-                project_root,
-                swarm_id,
-                include_history=query.get("history", ["1"])[0] not in {"0", "false"},
-                history_summaries=query.get("history", [""])[0] == "summary",
-                since=query.get("since", [""])[0],
-            )
-        elif method == "POST" and not swarm_id:
-            result = manager.create(project_root, body)
-        elif method == "PUT" and swarm_id and not action:
-            result = manager.update(project_root, swarm_id, body)
-        elif method == "DELETE" and swarm_id and not action:
-            self._send_json(manager.delete(project_root, swarm_id))
-            return
-        elif method == "POST" and action == "start":
-            expected = body.get("expectedConfigurationHash")
-            result = manager.start(
-                project_root,
-                swarm_id,
-                body.get("task", ""),
-                workspace_grants=body.get("workspaceGrants"),
-                expected_configuration_hash=expected if isinstance(expected, str) else None,
-                confirm_full_access=body.get("confirmFullAccess") is True,
-            )
-        elif method == "POST" and action == "control":
-            result = manager.control(
-                project_root,
-                swarm_id,
-                body.get("action", ""),
-                workspace_grants=body.get("workspaceGrants"),
-            )
-        elif method == "POST" and action == "messages":
-            result = manager.message(project_root, swarm_id, body)
-        elif method == "POST" and action == "deliveries":
-            result = manager.resolve_delivery(project_root, swarm_id, body)
-        elif method == "POST" and action == "execution":
-            manager.execution(project_root, swarm_id, body)
-            result = manager.get(project_root, swarm_id, include_history=False)
-        elif method == "POST" and action == "objectives":
-            result = manager.objectives(project_root, swarm_id, body)
-        else:
-            self._send_json({"error": "Not found"}, status=404)
-            return
-        self._send_json({"swarm": result or None})
-
-    # Health, instance proof, computers, devices, previews and the doctor.
-
     @ROUTES.route("GET", "/api/health")
     def _health(self, _request: RouteRequest) -> Any:
         return {"ok": True}
@@ -3556,7 +3235,12 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             return ANSWERED
         body = {}
         try:
-            body = self._read_json(limit=10 * 1024 * 1024)
+            length = self.headers.get("Content-Length") or ""
+            if length.isdigit() and int(length) > DEVICE_ACTION_MAX_BODY_BYTES:
+                # The body stays unread, so this connection can't carry another request.
+                self.close_connection = True
+                raise DeviceRefusal("device_request_too_large")
+            body = self._read_json(limit=DEVICE_ACTION_MAX_BODY_BYTES)
             if body.get("action") == "workspace_exchange":
                 from gofer.ui.device_context import shared_context
 
@@ -3615,7 +3299,8 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             device_action = str(body.get("action") or "unknown")[:64]
             refusal = (
                 str(exc)
-                if type(exc).__name__ == "PairingError" and re.fullmatch(r"[a-z_]{1,64}", str(exc))
+                if type(exc).__name__ in {"PairingError", "DeviceRefusal"}
+                and re.fullmatch(r"[a-z_]{1,64}", str(exc))
                 else ""
             )
             if isinstance(exc, (OSError, sqlite3.Error)):
@@ -4224,54 +3909,13 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         self,
         body: dict[str, Any],
         data_dir: Path,
-        trusted_swarm_url: str | None = None,
         *,
         emit: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         from gofer.ui.device_tools import stream_with_fleet_tools
         from gofer.ui.rem_threads import stream_with_thread_tools
 
-        async def scoped_source(**options: Any) -> AsyncGenerator[dict[str, Any], None]:
-            scoped_body = {**body, "workflow": options.get("workflow")}
-            with self._rem_swarm_session(scoped_body) as (prepared, swarm_url):
-                async with aclosing(
-                    stream_workflow_chat(
-                        **{
-                            **options,
-                            "workflow": prepared.get("workflow"),
-                            "trusted_swarm_url": swarm_url,
-                        }
-                    )
-                ) as stream:
-                    async for event in stream:
-                        yield event
-
         async def thread_stream(**options: Any) -> AsyncGenerator[dict[str, Any], None]:
-            factory = (
-                scoped_source
-                if (options.get("workflow") or {}).get("remThreads")
-                else stream_workflow_chat
-            )
-
-            async def organization_source(
-                **org_options: Any,
-            ) -> AsyncGenerator[dict[str, Any], None]:
-                manager = getattr(self.server, "organizations", None)
-                source = (
-                    manager.rem_stream(
-                        factory,
-                        actor=f"Rem:{body.get('conversationId', 'conversation')}",
-                        management_read_only=options.get("permission_mode")
-                        in {"read-only", "plan"},
-                        **org_options,
-                    )
-                    if manager is not None
-                    else factory(**org_options)
-                )
-                async with aclosing(source) as stream:
-                    async for event in stream:
-                        yield event
-
             async def social_source(
                 **social_options: Any,
             ) -> AsyncGenerator[dict[str, Any], None]:
@@ -4279,7 +3923,7 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
 
                 social = getattr(self.server, "social", None)
                 async with aclosing(
-                    stream_with_social_tools(organization_source, social, **social_options)
+                    stream_with_social_tools(stream_workflow_chat, social, **social_options)
                 ) as social_stream:
                     async for event in social_stream:
                         yield event
@@ -4334,7 +3978,6 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
                 reset_session=body.get("resetSession") is True,
                 fork_from=_optional_body_str(body, "forkedFrom"),
                 workflow=body.get("workflow"),
-                trusted_swarm_url=trusted_swarm_url,
                 data_dir=data_dir,
                 resource_limits=self._resource_limits(),
             )
@@ -4401,46 +4044,6 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
 
     def _request_data_dir(self, _query: dict[str, list[str]]) -> Path:
         return self._default_data_dir()
-
-    @contextmanager
-    def _rem_swarm_session(
-        self, body: dict[str, Any], *, defer_threads: bool = False
-    ) -> Iterator[tuple[dict[str, Any], str | None]]:
-        workflow = body.get("workflow") or {}
-        if defer_threads and workflow.get("remThreads"):
-            yield body, None
-            return
-        config = workflow.get("remSwarmAccess") or {}
-        if config.get("enabled") is not True:
-            yield body, None
-            return
-        project_value = workflow.get("projectRoot")
-        if not project_value:
-            # Project-less conversations stay usable with the global toggle enabled.
-            yield body, None
-            return
-        if not isinstance(project_value, str) or not Path(project_value).is_absolute():
-            raise ValueError("Swarm access requires an absolute project folder")
-        project = self._assert_bundle_path_allowed(
-            Path(project_value), config.get("grantId"), must_exist=True
-        )
-        if not project.is_dir():
-            raise ValueError("Swarm access requires an existing project folder")
-        server = self.server
-        if not isinstance(server, GoferUiServer):
-            raise ValueError("Swarms are unavailable on this server")
-        read_only = body.get("permissionMode") in {"read-only", "plan"}
-        workspace_grants = config.get("workspaceGrants") or {}
-        if not isinstance(workspace_grants, dict):
-            raise ValueError("Workspace grants must be an object")
-        with server.swarms.rem_session(
-            project, read_only=read_only, workspace_grants=workspace_grants
-        ) as url:
-            resources = dict(workflow.get("remResources") or {})
-            resources["mcpServers"] = [
-                item for item in resources.get("mcpServers", []) if item.get("name") != "swarm"
-            ] + [{"name": "swarm", "type": "http", "url": url}]
-            yield {**body, "workflow": {**workflow, "remResources": resources}}, url
 
     def _validate_rem_thread_projects(self, body: dict[str, Any]) -> None:
         config = (body.get("workflow") or {}).get("remThreads") or {}
@@ -4809,7 +4412,15 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             return True
         agent = self._agent_token()
         if agent is not None:
-            refusal = agent_request_refusal(method, path)
+            # Reads are checked by what the table answers them with, so a literal route
+            # added beside a readable {name} route stays closed until it is listed.
+            found = ROUTES.match(method, path)
+            refusal = agent_request_refusal(
+                method,
+                path,
+                route=found.route.path if found and found.route else None,
+                mount=found.mount if found else None,
+            )
             if refusal is not None:
                 self._send_json({"error": refusal, "code": "agent_token_forbidden"}, status=403)
                 return False
@@ -4887,8 +4498,6 @@ def _default_allowed_origins() -> set[str]:
 
 
 def _requires_ui_api_auth(method: str, path: str) -> bool:
-    if method == "POST" and path.startswith("/api/organization-webhooks/"):
-        return False  # Routine HMAC authentication is mandatory in its receiver.
     if method == "OPTIONS" or (method == "GET" and path in {"/api/health", "/api/instance/proof"}):
         return False
     return True
@@ -4964,6 +4573,18 @@ def _sweep_run_worktrees(data_dir: Path) -> None:
         log.warning("Couldn't sweep run worktrees of deleted workflows", exc_info=True)
 
 
+def _sweep_git_mount_stubs(server: GoferUiServer) -> None:
+    """Remove mount points a stopped sandboxed turn left in the projects' ``.git`` folders."""
+    from gofer.ui import claude_sandbox
+    from gofer.ui.rem_kanban import open_project_roots
+
+    try:
+        roots = [Path(root) for root in open_project_roots(server.rem_home._current_config())]
+        claude_sandbox.sweep_git_mount_stubs(roots)
+    except Exception:  # noqa: BLE001 - a clean-up failure must not stop startup
+        log.warning("Couldn't sweep sandbox mount points from project .git folders", exc_info=True)
+
+
 def serve(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -4975,6 +4596,9 @@ def serve(
     secrets_dir: Path | None = None,
 ) -> None:
     configure_backend_logging()
+    # Before Rem reads its runs: large records read then freed go back to the system
+    # instead of staying in the backend's heap until swap holds them.
+    stop_heap_release = start_heap_release()
     # Undo the logging setup if startup fails, such as on a bad secrets folder, so a
     # handler isn't left writing to a stream the caller closes.
     session: HeadlessSession | None = None
@@ -5021,6 +4645,8 @@ def serve(
             session.attach(server, rem_settings)
             for warning, line in headless_support.secret_feature_log_lines():
                 (log.warning if warning else log.info)("%s", line)
+        # Before any turn runs, so none is using them: a turn's commands mount over these.
+        _sweep_git_mount_stubs(server)
         triggers = TriggerEngine(server.data_dir, owner="app", runner=run_triggered_rattish)
         triggers.start()
         stop_usage_refresh = start_background_refresh(server.data_dir)
@@ -5051,6 +4677,7 @@ def serve(
             # Free the data folder's backend lock and the token this start wrote.
             session.close()
         headless_support.release_backend_lock(desktop_lock)
+        stop_heap_release()
         reset_backend_logging()
         raise
     try:
@@ -5064,6 +4691,7 @@ def serve(
 
             configure_secrets_dir(None)
         stop_reclaimer()
+        stop_heap_release()
         stop_temp_cleanup()
         stop_usage_refresh()
         triggers.stop()

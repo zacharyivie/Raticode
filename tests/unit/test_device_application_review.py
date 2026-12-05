@@ -175,7 +175,9 @@ def test_remote_cancel_is_durable_idempotent_and_uses_fresh_sequence(app_peer):
     assert (peer, cancel) in app.queued_remote()
 
 
-def test_managed_job_extension_preserves_lineage_and_reports_usage(app_peer):
+def test_an_older_desktops_organization_job_is_refused_before_dispatch(app_peer):
+    # Organizations was removed, and with it the job.submit field an older desktop's
+    # organization sent its turns with. Such a job is refused; nothing is queued.
     app, peer = app_peer
     thread = str(uuid4())
     context = {"provider": "codex", "model": "cli-default", "project_id": str(uuid4())}
@@ -183,13 +185,10 @@ def test_managed_job_extension_preserves_lineage_and_reports_usage(app_peer):
     request = job(app, thread, context, 0, str(uuid4()))
     lineage = {"organizationId": str(uuid4()), "taskId": str(uuid4()), "parentRunId": str(uuid4())}
     request["payload"]["organization"] = lineage
-    app.handle(peer, request)
+    [reply] = app.handle(peer, request)
+    assert reply["type"] == "error" and reply["payload"]["code"] == "unsupported"
     app.rem_ready = lambda: True
-    claimed = app.claim()
-    assert claimed["event"]["payload"]["organization"] == lineage
-    app.complete(peer, request["request_id"], "result", usage={"cost_usd": 0.3, "total_tokens": 20})
-    statuses = [e for e in app.pending(peer) if e["type"] == "job.status"]
-    assert statuses[-1]["payload"]["usage"]["cost_usd"] == 0.3
+    assert app.claim() is None
 
 
 def test_incremental_sync_always_has_correlated_response(

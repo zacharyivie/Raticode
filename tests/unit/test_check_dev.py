@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -14,6 +15,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.helpers.git import git
+
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 HELPERS = TESTS / "helpers"
@@ -22,6 +25,13 @@ CONTRACT_WORKFLOW = ROOT / ".github/workflows/contract-check.yml"
 # Signs that a test reads the whole repository: the tracked file list (git ls-files,
 # or git grep, which searches the same files) or the CLI parity manifest.
 READS_WHOLE_REPO = re.compile(r"ls-files|[\"']git[\"'],\s*[\"']grep[\"']|cli-parity\.json")
+# A module-level name for src (from this file) or for the installed gofer package.
+SOURCE_TREE = re.compile(
+    r"^\w+\s*=\s*Path\((?:__file__\)(?:\.resolve\(\))?\.parents\[\d\]\s*/\s*[\"']src[\"']"
+    r"|gofer\.__file__\))",
+    re.M,
+)
+WALKS_A_FOLDER = re.compile(r"\.rglob\(|os\.walk\(")
 
 
 @pytest.fixture(scope="module")
@@ -38,7 +48,15 @@ def check_dev() -> Iterator[Any]:
 
 
 def _reads_whole_repo(path: Path) -> bool:
-    return bool(READS_WHOLE_REPO.search(path.read_text(encoding="utf-8")))
+    text = path.read_text(encoding="utf-8")
+    return bool(READS_WHOLE_REPO.search(text)) or _scans_backend_source(text)
+
+
+def _scans_backend_source(text: str) -> bool:
+    """A file that names the backend's source tree and walks a folder, like a test that
+    every module writes files or runs git one way. It checks code no single change imports,
+    so the changed-module tests never pick it."""
+    return bool(SOURCE_TREE.search(text)) and bool(WALKS_A_FOLDER.search(text))
 
 
 def _imported_modules(path: Path) -> set[str]:
@@ -75,8 +93,8 @@ def _listed_files(check_dev: Any) -> set[str]:
 def test_every_repo_wide_test_file_is_in_the_check_dev_list(check_dev: Any) -> None:
     missing = sorted(_repo_wide_test_files() - _listed_files(check_dev))
     assert not missing, (
-        "These test files read git ls-files or docs/cli-parity.json, so they belong in "
-        f"REPO_WIDE_TESTS in scripts/check-dev.py: {missing}"
+        "These test files read git ls-files or docs/cli-parity.json, or walk the backend's "
+        f"source, so they belong in REPO_WIDE_TESTS in scripts/check-dev.py: {missing}"
     )
 
 
@@ -105,7 +123,21 @@ def test_the_list_keeps_the_repo_wide_checks_found_by_nightly_failures(check_dev
         "tests/unit/test_website_mobile_download.py",
         "tests/unit/test_device_protocol.py",
         "tests/unit/test_cli_client.py::test_no_command_accepts_a_credential_on_the_command_line",
+        # 42e4a055 landed a hand-written temp-and-rename in worktree_setup.py that this
+        # guard refuses; nothing the change touched imports the guard's test.
+        "tests/unit/test_file_writes_guard.py",
     } <= set(check_dev.REPO_WIDE_TESTS)
+
+
+def test_the_scan_finds_tests_that_walk_the_backend_source() -> None:
+    # Guards the source-tree pattern the same way the test above guards the git ones.
+    assert {
+        "tests/unit/test_file_writes_guard.py",
+        "tests/unit/test_data_folders.py",
+        "tests/unit/test_git_repository_programs.py",
+        "tests/unit/test_legacy_import_boundary.py",
+        "tests/unit/test_provider_groups.py",
+    } <= _repo_wide_test_files()
 
 
 def _contract_workflow_python() -> tuple[set[str], set[str]]:
@@ -245,39 +277,21 @@ def test_finds_a_virtualenv_python_in_the_checkout(check_dev: Any, tmp_path: Pat
     assert check_dev.find_python(tmp_path, "/opt/py") == "/opt/py"
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            *args,
-        ],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-    )
-
-
 def _branch_changing(tmp_path: Path, changed: str) -> Path:
     """A repository whose branch adds ``changed`` on top of a branch named base."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    git(repo, "init", "-q")
     (repo / "README.md").write_text("start\n")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-q", "-m", "start")
-    _git(repo, "branch", "base")
-    _git(repo, "checkout", "-q", "-b", "work")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-q", "-m", "start")
+    git(repo, "branch", "base")
+    git(repo, "checkout", "-q", "-b", "work")
     path = repo / changed
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("changed\n")
-    _git(repo, "add", changed)
-    _git(repo, "commit", "-q", "-m", "change")
+    git(repo, "add", changed)
+    git(repo, "commit", "-q", "-m", "change")
     return repo
 
 
@@ -349,20 +363,20 @@ def _repo_with(tmp_path: Path, files: dict[str, str], changed: Sequence[str]) ->
     """A repository holding ``files`` whose branch changes ``changed`` on top of base."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    git(repo, "init", "-q")
     for name, text in files.items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text, encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "start")
-    _git(repo, "branch", "base")
-    _git(repo, "checkout", "-q", "-b", "work")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    git(repo, "branch", "base")
+    git(repo, "checkout", "-q", "-b", "work")
     for name in changed:
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"{path.read_text() if path.exists() else ''}# changed\n")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "change")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change")
     return repo
 
 
@@ -482,7 +496,9 @@ def test_changed_module_tests_skip_when_no_source_module_changed(
         check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False), repo, {}
     )
     assert result.passed
-    assert result.skip_reason == "Skipped: no src/gofer Python files changed since base."
+    assert result.skip_reason == (
+        "Skipped: no src/gofer module, test file or test helper changed since base."
+    )
 
 
 def test_changed_module_tests_skip_when_no_test_imports_the_module(
@@ -505,3 +521,400 @@ def test_changed_module_tests_fail_when_the_base_branch_is_unknown(
     result = check_dev.run_check(check, repo, {})
     assert not result.passed
     assert "Couldn't list the files changed since no-such-base" in result.output
+
+
+def test_a_branch_changing_only_a_test_file_runs_that_file(check_dev: Any, tmp_path: Path) -> None:
+    repo = _repo_with(
+        tmp_path,
+        {
+            "tests/unit/test_x.py": "def test_x():\n    pass\n",
+            "tests/unit/test_y.py": "def test_y():\n    pass\n",
+            "tests/unit/helper_x.py": "",
+        },
+        ["tests/unit/test_x.py", "tests/unit/helper_x.py"],
+    )
+    check = check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False)
+    assert check.outcome is None
+    assert _selected(check) == ["tests/unit/test_x.py"]
+
+
+def test_a_deleted_or_repo_wide_test_file_is_not_run_again(check_dev: Any, tmp_path: Path) -> None:
+    repo = _repo_with(
+        tmp_path,
+        {
+            "tests/unit/test_gone.py": "",
+            "tests/unit/test_shared_test_helpers.py": "",
+            "tests/unit/test_kept.py": "",
+        },
+        ["tests/unit/test_shared_test_helpers.py", "tests/unit/test_kept.py"],
+    )
+    git(repo, "rm", "-q", "tests/unit/test_gone.py")
+    git(repo, "commit", "-q", "-m", "remove")
+    check = check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False)
+    assert _selected(check) == ["tests/unit/test_kept.py"]
+
+    git(repo, "rm", "-q", "tests/unit/test_kept.py")
+    git(repo, "commit", "-q", "-m", "remove the other")
+    result = check_dev.run_check(
+        check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False), repo, {}
+    )
+    assert result.passed
+    assert result.skip_reason == (
+        "Skipped: no test file outside REPO_WIDE_TESTS changed or imports a changed module."
+    )
+
+
+def test_a_branch_changing_only_a_test_helper_runs_the_tests_that_import_it(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    helper = "tests/helpers/brain_library.py"
+    repo = _repo_with(
+        tmp_path,
+        {
+            "tests/__init__.py": "",
+            "tests/helpers/__init__.py": "",
+            helper: "def library():\n    return 1\n",
+            "tests/helpers/boards.py": "",
+            "tests/unit/test_from_module.py": (
+                "from tests.helpers.brain_library import library as library\n"
+            ),
+            "tests/unit/test_from_package.py": "from tests.helpers import brain_library\n",
+            "tests/unit/test_import.py": "import tests.helpers.brain_library\n",
+            "tests/unit/test_other_helper.py": "from tests.helpers.boards import act\n",
+            "tests/unit/test_mentions_only.py": '"""Uses brain_library from gofer."""\n',
+            "tests/unit/test_gofer_module.py": "from gofer.ui.brain_library import BrainLibrary\n",
+        },
+        [helper],
+    )
+    check = check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False)
+    assert check.outcome is None
+    assert _selected(check) == [
+        "tests/unit/test_from_module.py",
+        "tests/unit/test_from_package.py",
+        "tests/unit/test_import.py",
+    ]
+    # And the real tests/ tree has that import too.
+    real = check_dev.tests_importing(ROOT, {check_dev.helper_module(helper)})
+    assert "tests/unit/test_brain_agent_tokens.py" in real
+
+
+def test_a_helper_run_as_a_script_selects_the_tests_that_name_its_file(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    helper = "tests/helpers/fake_provider_cli.py"
+    repo = _repo_with(
+        tmp_path,
+        {
+            helper: "",
+            "tests/unit/test_wire.py": 'HELPER = HERE / "helpers" / "fake_provider_cli.py"\n',
+            "tests/unit/test_unrelated.py": "",
+        },
+        [helper],
+    )
+    check = check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False)
+    assert _selected(check) == ["tests/unit/test_wire.py"]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "tests/conftest.py",
+        "tests/helpers/__init__.py",
+        "tests/unit/conftest.py",
+        "mobile/android/conftest.py",
+        # tests/conftest.py loads it as a plugin, so every test runs it.
+        "tests/helpers/serial_tests.py",
+    ],
+)
+def test_a_file_every_test_loads_skips_with_a_pointer_to_the_full_suite(
+    check_dev: Any, tmp_path: Path, changed: str
+) -> None:
+    repo = _repo_with(
+        tmp_path,
+        {
+            "tests/conftest.py": 'pytest_plugins = ["tests.helpers.serial_tests"]\n',
+            "tests/helpers/__init__.py": "",
+            "tests/helpers/serial_tests.py": "",
+            "tests/unit/test_x.py": "",
+            "src/gofer/app/store.py": "",
+            "tests/unit/test_store.py": "from gofer.app import store\n",
+        },
+        [changed, "tests/unit/test_x.py", "src/gofer/app/store.py"],
+    )
+    check = check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False)
+    result = check_dev.run_check(check, repo, {})
+    assert result.passed
+    assert result.skip_reason == (
+        f"Skipped: {changed} changed, which every test loads: {check_dev.FULL_SUITE_RULE}"
+    )
+    lines: list[str] = []
+    assert check_dev.run_all([check], lambda _: result, lines.append) == 0
+    assert lines[0].startswith("SKIP  tests of changed modules")
+
+
+def test_the_shared_helper_scan_is_in_the_repo_wide_list(check_dev: Any) -> None:
+    # It reads every file in tests/unit, so a change anywhere there can fail it.
+    assert "tests/unit/test_shared_test_helpers.py" in check_dev.REPO_WIDE_TESTS
+
+
+def test_only_the_exact_helper_a_conftest_loads_counts_as_loaded_by_every_test(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    repo = _repo_with(
+        tmp_path,
+        {
+            "tests/conftest.py": (
+                'pytest_plugins = ["tests.helpers.serial_tests"]\n'
+                "from tests.helpers import time_limit\n"
+            ),
+            "tests/helpers/serial.py": "",
+            "tests/helpers/time_limit.py": "",
+            "tests/unit/test_serial.py": "from tests.helpers import serial\n",
+        },
+        ["tests/helpers/serial.py"],
+    )
+    # tests.helpers.serial is only a prefix of the plugin's name, so it runs as usual.
+    check = check_dev.changed_module_tests_check(repo, "base", "py", parallel_tests=False)
+    assert check.outcome is None
+    assert _selected(check) == ["tests/unit/test_serial.py"]
+    helpers = {"tests.helpers.time_limit": "tests/helpers/time_limit.py"}
+    assert check_dev.loaded_by_every_test(repo, [], helpers) == ["tests/helpers/time_limit.py"]
+
+
+RUN_TESTS = "frontend/electron/tests/run-tests.cjs"
+POLICY = "frontend/electron/browser-policy.cjs"
+POLICY_TEST = "frontend/electron/tests/browser-policy.test.cjs"
+# A SEPARATE file (real Chrome) that also requires browser-policy.cjs.
+CHROME_TEST = "frontend/electron/tests/chrome-browser.test.cjs"
+
+
+def _frontend_repo(tmp_path: Path, files: dict[str, str], changed: Sequence[str]) -> Path:
+    """A repository with the real run-tests.cjs and ``files`` whose branch changes
+    ``changed``, with a frontend/node_modules folder."""
+    runner = (ROOT / RUN_TESTS).read_text(encoding="utf-8")
+    repo = _repo_with(tmp_path, {RUN_TESTS: runner, **files}, changed)
+    (repo / "frontend/node_modules").mkdir()
+    return repo
+
+
+def _frontend_selected(check: Any) -> list[str]:
+    return [word for word in check.command if word.endswith((".test.mjs", ".test.cjs"))]
+
+
+def test_changing_browser_policy_selects_its_test_and_names_the_separate_one(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    repo = _frontend_repo(
+        tmp_path,
+        {
+            POLICY: "",
+            POLICY_TEST: (ROOT / POLICY_TEST).read_text(encoding="utf-8"),
+            CHROME_TEST: 'const policy = require("../browser-policy.cjs");\n',
+            "frontend/electron/tests/other.test.cjs": 'require("../browser-sessions.cjs");\n',
+        },
+        [POLICY],
+    )
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert check.name == "frontend tests of changed files"
+    assert check.folder == "frontend"
+    assert check.outcome is None
+    assert _frontend_selected(check) == ["electron/tests/browser-policy.test.cjs"]
+    assert check.command[: -len(_frontend_selected(check))] == [
+        "node",
+        *check_dev.FRONTEND_TEST_ARGS,
+    ]
+    assert check.left_out is not None
+    assert "electron/tests/chrome-browser.test.cjs" in check.left_out
+    assert "run npm test in frontend" in check.left_out
+
+    result = check_dev.Result(check, True, 2.0, "ℹ pass 12\n")
+    lines: list[str] = []
+    assert check_dev.run_all([check], lambda _: result, lines.append) == 0
+    assert lines[0].split()[:5] == ["PASS", "frontend", "tests", "of", "changed"]
+    skip_lines = [line for line in lines if line.startswith(f"{check.name}: Skipped: ")]
+    assert len(skip_lines) == 1
+    assert "electron/tests/chrome-browser.test.cjs" in skip_lines[0]
+    assert "npm test" in skip_lines[0]
+    # The real tree has that import too.
+    assert POLICY_TEST in check_dev.frontend_tests_importing(ROOT, {POLICY})
+
+
+def test_a_branch_changing_only_a_separate_test_skips_and_names_it(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    repo = _frontend_repo(tmp_path, {CHROME_TEST: "", POLICY_TEST: ""}, [CHROME_TEST])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    result = check_dev.run_check(check, repo, {})
+    assert result.passed
+    assert result.skip_reason is not None
+    assert "electron/tests/chrome-browser.test.cjs" in result.skip_reason
+    assert "run npm test in frontend" in result.skip_reason
+    assert POLICY_TEST.removeprefix("frontend/") not in check.command
+    lines: list[str] = []
+    assert check_dev.run_all([check], lambda _: result, lines.append) == 0
+    assert lines[0].split()[0] == "SKIP"
+    assert sum("chrome-browser.test.cjs" in line for line in lines) == 1
+
+
+def test_frontend_tests_select_each_import_form_and_changed_tests(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    tests = {
+        "frontend/src/lib/from.test.mjs": 'import { a } from "./store.js";\n',
+        "frontend/src/lib/dynamic.test.mjs": 'const m = await import("./store.js");\n',
+        "frontend/src/lib/bare.test.mjs": "import './store.js';\n",
+        "frontend/src/pages/up.test.mjs": 'import store from "../lib/store.js";\n',
+        "frontend/electron/tests/require.test.cjs": "require('../../src/lib/store.js');\n",
+        "frontend/electron/tests/no-ending.test.cjs": 'require("../main-helper");\n',
+        "frontend/src/lib/similar.test.mjs": 'import x from "./store.json.js";\n',
+        "frontend/src/lib/path-only.test.mjs": 'const file = path.join(dir, "store.js");\n',
+        "frontend/src/lib/package.test.mjs": 'import store from "store.js";\n',
+        "frontend/src/lib/changed.test.mjs": "",
+        "frontend/src/lib/gone.test.mjs": "",
+        # Not test files: a helper that imports the module, and a test with the
+        # other folder's ending.
+        "frontend/src/lib/helper.mjs": 'import "./store.js";\n',
+        "frontend/src/lib/wrong.test.cjs": 'require("./store.js");\n',
+    }
+    files = {"frontend/src/lib/store.js": "", "frontend/electron/main-helper.cjs": "", **tests}
+    changed = [
+        "frontend/src/lib/store.js",
+        "frontend/electron/main-helper.cjs",
+        "frontend/src/lib/changed.test.mjs",
+    ]
+    repo = _frontend_repo(tmp_path, files, changed)
+    git(repo, "rm", "-q", "frontend/src/lib/gone.test.mjs")
+    git(repo, "commit", "-q", "-m", "remove")
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert check.left_out is None
+    assert _frontend_selected(check) == [
+        "electron/tests/no-ending.test.cjs",
+        "electron/tests/require.test.cjs",
+        "src/lib/bare.test.mjs",
+        "src/lib/changed.test.mjs",
+        "src/lib/dynamic.test.mjs",
+        "src/lib/from.test.mjs",
+        "src/pages/up.test.mjs",
+    ]
+
+
+def test_frontend_tests_run_in_frontend_with_the_serial_flags(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    test_file = "frontend/src/lib/sample.test.mjs"
+    repo = _frontend_repo(tmp_path, {test_file: ""}, [test_file])
+    # A stand-in node records where it ran and with which arguments.
+    node = tmp_path / "node"
+    node.write_text('#!/bin/sh\necho "ran $* in $(pwd)"\n')
+    node.chmod(0o755)
+    check = check_dev.frontend_tests_check(repo, "base", str(node))
+    result = check_dev.run_check(check, repo, {"PATH": "/usr/bin:/bin"})
+    assert result.passed, result.output
+    flags = " ".join(check_dev.FRONTEND_TEST_ARGS)
+    assert result.output.strip() == f"ran {flags} src/lib/sample.test.mjs in {repo / 'frontend'}"
+    assert "--test-force-exit" in check_dev.FRONTEND_TEST_ARGS
+    # The flags are npm run test:serial's, plus the force exit.
+    scripts = json.loads((ROOT / "frontend/package.json").read_text(encoding="utf-8"))["scripts"]
+    serial = shlex.split(scripts["test:serial"])
+    assert serial[0] == "node"
+    first_file = next(n for n, word in enumerate(serial) if word.startswith("src/"))
+    serial_flags = serial[1:first_file]
+    assert serial_flags == [a for a in check_dev.FRONTEND_TEST_ARGS if a != "--test-force-exit"]
+
+    failing = tmp_path / "failing-node"
+    failing.write_text("#!/bin/sh\necho 'not ok 1'\nexit 1\n")
+    failing.chmod(0o755)
+    check = check_dev.frontend_tests_check(repo, "base", str(failing))
+    result = check_dev.run_check(check, repo, {"PATH": "/usr/bin:/bin"})
+    assert not result.passed
+    lines: list[str] = []
+    assert check_dev.run_all([check], lambda _: result, lines.append) == 1
+    assert lines[0].startswith("FAIL  frontend tests of changed files")
+
+
+def test_more_than_60_frontend_tests_skip_with_a_pointer_to_the_full_suite(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    count = check_dev.MAX_FRONTEND_TESTS + 1
+    tests = {f"frontend/src/lib/t{n}.test.mjs": 'import "./store.js";\n' for n in range(count)}
+    repo = _frontend_repo(
+        tmp_path, {"frontend/src/lib/store.js": "", **tests}, ["frontend/src/lib/store.js"]
+    )
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "base"), repo, {})
+    assert result.passed
+    assert result.skip_reason is not None
+    assert f"{count} frontend test files" in result.skip_reason
+    assert "AGENTS.md" in result.skip_reason and "full suite" in result.skip_reason
+    assert check_dev.MAX_FRONTEND_TESTS == 60
+
+
+def test_frontend_tests_skip_when_nothing_frontend_changed_or_nothing_matches(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    repo = _branch_changing(tmp_path, "src/gofer/module.py")
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "base"), repo, {})
+    assert result.passed
+    assert result.skip_reason == (
+        "Skipped: no frontend/src or frontend/electron file changed since base."
+    )
+
+    lonely = tmp_path / "lonely"
+    lonely.mkdir()
+    module = "frontend/src/lib/lonely.js"
+    repo = _frontend_repo(lonely, {module: ""}, [module])
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "base"), repo, {})
+    assert result.passed
+    assert result.skip_reason is not None
+    assert "no frontend test file" in result.skip_reason
+
+
+def test_frontend_tests_fail_like_the_lint_when_node_modules_is_missing(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    repo = _branch_changing(tmp_path, "frontend/src/lib/x.test.mjs")
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "base"), repo, {})
+    lint = check_dev.run_check(check_dev.frontend_lint_check(repo, "base"), repo, {})
+    assert not result.passed and not lint.passed
+    assert result.output == lint.output
+    assert "run npm ci in frontend first" in result.output
+
+    unknown = check_dev.frontend_tests_check(repo, "no-such-base")
+    result = check_dev.run_check(unknown, repo, {})
+    assert not result.passed
+    assert "Couldn't list the files changed since no-such-base" in result.output
+
+
+def test_frontend_tests_fail_when_the_separate_list_cant_be_read(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    repo = _branch_changing(tmp_path, "frontend/src/lib/x.test.mjs")
+    (repo / "frontend/node_modules").mkdir()
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "base"), repo, {})
+    assert not result.passed
+    assert "SEPARATE" in result.output
+    (repo / RUN_TESTS).parent.mkdir(parents=True)
+    (repo / RUN_TESTS).write_text("const OTHER = [];\n")
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "base"), repo, {})
+    assert not result.passed
+    assert "Found no SEPARATE list" in result.output
+
+
+def test_the_separate_list_matches_run_tests(check_dev: Any) -> None:
+    separate = check_dev.separate_frontend_tests(ROOT)
+    assert "electron/tests/chrome-signin.test.cjs" in separate
+    assert "electron/git-efficiency.test.cjs" in separate
+    assert all((ROOT / "frontend" / file).is_file() for file in separate)
+    source = (ROOT / RUN_TESTS).read_text(encoding="utf-8")
+    block = source.split("const SEPARATE = [", 1)[1].split("];", 1)[0]
+    assert len(separate) == block.count(".test.cjs")
+
+
+def test_find_node_uses_the_nvmrc_version_when_nvm_has_it(check_dev: Any, tmp_path: Path) -> None:
+    (tmp_path / ".nvmrc").write_text("22.23.4\n")
+    env = {"NVM_DIR": str(tmp_path / "nvm")}
+    assert check_dev.find_node(tmp_path, env) == "node"
+    node = tmp_path / "nvm/versions/node/v22.23.4/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("")
+    assert check_dev.find_node(tmp_path, env) == str(node)
+    assert check_dev.find_node(tmp_path / "no-checkout", env) == "node"

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request as remRequest } from "./remHomeStore.js";
 import { startPolling } from "./refresh.js";
 
-// The global Kanban board: Rem's tickets beside every organization's. The backend owns the
-// tickets and the rules; this only shows them and asks for changes.
+// The global Kanban board of Rem's tickets. The backend owns the tickets and the rules;
+// this only shows them and asks for changes.
 
 export const COLUMNS = Object.freeze([
   ["backlog", "Backlog"],
@@ -25,7 +25,6 @@ export function canDropOn(ticket, column) {
   // A paused ticket keeps its run: moving it to In progress resumes that run, nothing else.
   if (ticket?.paused) return column === "in_progress";
   if (!ticket || ticket.status === column || ticket.running || ticket.proposed) return false;
-  if (ticket.scope === "organization") return ["backlog", "todo", "in_progress"].includes(column) && ticket.status !== "in_review";
   return ["backlog", "todo", "in_progress", "done"].includes(column);
 }
 
@@ -41,20 +40,49 @@ export function moveNotice(ticket, column) {
 // into In review or Blocked, which runs decide. A ticket of unknown scope has no Undo. The phone's
 // Kanban.canUndoMove follows the same rules, and both are tested against
 // mobile/android/protocol/probes/kanban-cases/undo-move.json.
-const UNDO_COLUMNS = { rem: ["backlog", "todo", "done", "cancelled"], organization: ["backlog", "todo"] };
+const UNDO_COLUMNS = { rem: ["backlog", "todo", "done", "cancelled"] };
 export function canUndoMove(ticket, column) {
   return column !== "in_progress" && column !== "running" && !ticket.paused && (UNDO_COLUMNS[ticket.scope] || []).includes(ticket.status);
 }
 
-export function ownerFilters(board) {
-  return [["all", "Everyone"], ["rem", "Rem"], ...(board?.organizations || []).map(org => [org.organization_id, org.name])];
+// Whose tickets the board shows: everyone, or one Rem. An older backend lists only Rem.
+export function ownerFilters(participants = []) {
+  const rems = participants.filter(person => person.kind === "rem" && person.participant_id);
+  return [["all", "Everyone"], ...(rems.length ? rems.map(person => [person.participant_id, person.name || "Rem"]) : [["rem", "Rem"]])];
 }
 
-// Rem and every organization's workers, as people on the board.
+// The Rem a ticket is assigned to: missing means the default Rem.
+export const ticketRem = ticket => ticket?.assignee_rem || "rem";
+
+// The participant a ticket belongs to: the Rem it is assigned to.
 export function participantOf(ticket, participants = []) {
-  if (ticket.scope === "rem") return participants.find(person => person.kind === "rem") || null;
-  return participants.find(person => person.organization_id === ticket.organization_id && person.employee_id === ticket.assignee_id) || null;
+  if (ticket.scope !== "rem") return null;
+  const owner = ticketRem(ticket);
+  return participants.find(person => person.participant_id === owner)
+    || participants.find(person => person.participant_id === "rem")
+    || participants.find(person => person.kind === "rem") || null;
 }
+
+// One Rem on the board, by id: its projects and the revision a change to them needs. The
+// default Rem's row may be named differently by an older backend.
+export const participantFor = (board, remId = "rem") => (remId === "rem" ? defaultParticipant(board)
+  : board?.participants?.find(person => person.participant_id === remId) || null);
+// The default Rem's row in the participants; an older backend may name it differently.
+export const defaultParticipant = (board) => board?.participants?.find(person => person.participant_id === "rem")
+  || board?.participants?.find(person => person.kind === "rem") || null;
+
+// The Assignee menu of an open ticket: every Rem, and whether the ticket can change hands now.
+// A running or paused ticket keeps its Rem until it stops.
+export function assigneeChoices(ticket, participants = []) {
+  const rems = participants.filter(person => person.kind === "rem" && person.participant_id);
+  return {
+    options: rems.map(person => [person.participant_id, person.name || "Rem"]),
+    value: ticketRem(ticket),
+    locked: Boolean(ticket?.running || ticket?.paused || ["done", "cancelled", "in_review"].includes(ticket?.status)),
+  };
+}
+
+export const assignTicket = (ticket, assigneeId) => ({ action: "assign", ticket_id: ticket.ticket_id, scope: ticket.scope, expected_revision: ticket.revision, assignee_id: assigneeId });
 
 export function initials(name = "") {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -93,9 +121,8 @@ export function filterTickets(tickets = [], { owner = "all", query = "", closed 
   const needle = query.trim().toLowerCase();
   return tickets.filter(ticket => {
     if (!closed && ticket.status === "cancelled") return false;
-    if (owner === "rem" && ticket.scope !== "rem") return false;
-    if (owner !== "rem" && owner !== "all" && ticket.organization_id !== owner) return false;
-    if (participant && !(participant.kind === "rem" ? ticket.scope === "rem" : ticket.organization_id === participant.organization_id && ticket.assignee_id === participant.employee_id)) return false;
+    if (owner !== "all" && !(ticket.scope === "rem" && ticketRem(ticket) === owner)) return false;
+    if (participant && !(participant.kind === "rem" && ticket.scope === "rem" && ticketRem(ticket) === (participant.participant_id || "rem"))) return false;
     return !needle || `${ticket.title} ${ticket.key}`.toLowerCase().includes(needle);
   });
 }
@@ -165,7 +192,7 @@ export function selfWorkLimitsLine(settings) {
   const rate = settings.rate_limit_percent ? `at ${settings.rate_limit_percent}% of a rate limit` : "";
   const paced = settings.allowance_mode === "pace";
   const daily = !paced && settings.daily_allowance_percent ? `after ${settings.daily_allowance_percent}% of a weekly allowance in a day` : "";
-  const pace = paced ? `while ahead of a pace line to ${settings.pace_aim_percent || 97}% by the weekly reset` : "";
+  const pace = paced ? `while ahead of a pace line to ${settings.pace_aim_percent || 97}% by the weekly or 5-hour reset` : "";
   if (!tokens && !rate && !daily && !pace) return "No limits: self-work starts new work whenever threads are free.";
   const verb = pace && !tokens && !rate ? "Holds new work" : "Stops starting new work";
   return `${verb} ${[tokens, rate, daily, pace].filter(Boolean).join(" or ")}. Running work finishes normally.`;
@@ -321,7 +348,7 @@ export function savedSwitchNote(view) {
 // turns self-work on and doesn't wait for quiet minutes, with the objectives as they are.
 // Stop turns self-work off and ends a running window. While self-work is on but waits for
 // quiet minutes, startNow is the change that starts it without waiting.
-export function selfWorkToggle(view) {
+export function selfWorkToggle(view, name = "Rem") {
   const settings = view?.settings;
   if (!settings || typeof settings.enabled !== "boolean") return null;
   const on = settings.enabled;
@@ -331,7 +358,7 @@ export function selfWorkToggle(view) {
     detail = [selfWorkLine(view), stop?.active && stop.label ? `${stop.label}.` : ""].filter(Boolean).join(" ");
   } else {
     const next = selfWorkWindows(view)?.upcoming?.[0];
-    detail = `Rem starts on its objectives now and keeps going until you stop it.${next?.label ? ` Next window: ${next.label}.` : ""}`;
+    detail = `${name || "Rem"} starts on its objectives now and keeps going until you stop it.${next?.label ? ` Next window: ${next.label}.` : ""}`;
   }
   const waiting = on && view.state?.mode === "waiting" && Boolean(view.state?.starts_at) && !view.state?.started_now_at;
   return {
@@ -381,8 +408,8 @@ export function autoApproveWarning(view) {
 
 // The projects Rem can be given for self-work, with the ones it has ticked. A project Rem
 // has that is no longer open stays listed, so it can be taken away.
-export function remProjectChoices(board) {
-  const rem = board?.participants?.find(person => person.kind === "rem");
+export function remProjectChoices(board, remId = "rem") {
+  const rem = participantFor(board, remId);
   if (!rem) return [];
   const names = new Map((board.projects || []).map(project => [project.root, project.name]));
   const roots = [...new Set([...rem.assignable, ...rem.projects])];
@@ -397,8 +424,9 @@ export function remProjectChoices(board) {
 
 export const withProject = (projects, root, on) => on ? [...new Set([...projects, root])] : projects.filter(item => item !== root);
 
-// Asks the window to show Settings > Rem, where self-work is set up.
-export const openSelfWorkSettings = () => window.dispatchEvent(new CustomEvent("raticode:open-rem-settings"));
+// Asks the window to show a Rem's settings in the Rem plugin's right pane, where its
+// self-work is set up. Without an id, the pane shows the Rem picked at the top.
+export const openSelfWorkSettings = (remId = "") => window.dispatchEvent(new CustomEvent("raticode:open-rem-settings", { detail: remId ? { remId } : {} }));
 
 // Whether the thread limit the user chose is being capped by Settings > Rem.
 export function cappedThreads(view) {
@@ -442,9 +470,14 @@ export function findRequestedTicket(board, request) {
 let sequence = 0;
 const requestId = () => `kanban-${Date.now().toString(36)}-${(++sequence).toString(36)}`;
 
-const post = (path, method, body) => remRequest(`/kanban${path}`, { method, body });
+// query is "" or ONLY_SELF_WORK, which answers without the board's tickets.
+const post = (path, method, body, query = "") => remRequest(`/kanban${path}${query}`, { method, body });
 
-export const sendTicket = change => post("/ticket", "POST", { request_id: requestId(), ...change });
+// query ONLY_TICKET asks for the changed ticket alone instead of the whole board back.
+export const sendTicket = (change, query = "") => post("/ticket", "POST", { request_id: requestId(), ...change }, query);
+const ONLY_TICKET = "?only=ticket";
+// A change answered with its ticket alone, for runTicket; the edit form saves this way.
+export const ticketOnly = change => sendTicket(change, ONLY_TICKET);
 // One ticket's timeline: its status changes and comments, oldest first.
 export const readTimeline = ticket => post("/timeline", "POST", ticketAddress(ticket));
 export const sendComment = (ticket, body) => sendTicket({ ...ticketAddress(ticket), action: "comment", body });
@@ -455,7 +488,7 @@ export const readPatch = (ticket, branch) => post("/patch", "POST", { ...ticketA
 export const landTicket = (ticket, patch, note = "") => sendTicket({ ...ticketAddress(ticket), action: "land", expected_revision: ticket.revision, patch_revision: patch.revision, branch: patch.branch, ...(note.trim() ? { note: note.trim() } : {}) });
 // Line comments, a note, or a rebase request go back to the ticket's worker.
 export const requestChanges = (ticket, change) => sendTicket({ ...ticketAddress(ticket), action: "request_changes", expected_revision: ticket.revision, ...change });
-const ticketAddress = ticket => ({ ticket_id: ticket.ticket_id, scope: ticket.scope, organization_id: ticket.organization_id || undefined });
+const ticketAddress = ticket => ({ ticket_id: ticket.ticket_id, scope: ticket.scope });
 
 export const STATUS_LABELS = Object.freeze(Object.fromEntries([...COLUMNS, ["cancelled", "Cancelled"]]));
 
@@ -482,17 +515,22 @@ export function visibleEntries(entries = [], expanded = false, keep = 8) {
   return { shown: entries.slice(-keep), hidden: entries.length - keep };
 }
 
+// Who linked an evidence file and when: "Worker · 5 min ago", or "Reviewer · …".
+export function evidenceLine(file, when = "") {
+  return [file?.author || "Worker", when].filter(Boolean).join(" · ");
+}
+
 // "2 of 3 checks passed", for a line above the list of checks.
 export function checksLine(checks = []) {
   if (!checks.length) return "";
   const passed = checks.filter(check => check.result === "pass").length;
   return passed === checks.length ? `${passed === 1 ? "The check" : `All ${passed} checks`} passed` : `${passed} of ${checks.length} checks passed`;
 }
-export const saveParticipant = (person, projects) => post("/participant", "POST", { participant_id: person.participant_id, projects, expected_revision: person.revision });
-export const saveSelfWork = change => post("/settings", "PUT", change);
+export const saveParticipant = (person, projects, query = "") => post("/participant", "POST", { participant_id: person.participant_id, projects, expected_revision: person.revision }, query);
+const saveSelfWork = (change, query = "") => post("/settings", "PUT", change, query);
 // Ends a running self-work window now (its report is posted) or drops one that hasn't started.
-export const cancelSelfWorkWindow = windowId => post("/window", "POST", { action: "cancel", window_id: windowId });
-export const saveSelfWorkStop = change => post("/stop", "POST", change);
+export const cancelSelfWorkWindow = (windowId, query = "") => post("/window", "POST", { action: "cancel", window_id: windowId }, query);
+export const saveSelfWorkStop = (change, query = "") => post("/stop", "POST", change, query);
 export const markReportSeen = updatedAt => post("/report/seen", "POST", { updated_at: updatedAt || undefined });
 
 // The global board's tickets, read once, for quick open.
@@ -502,30 +540,331 @@ export async function readBoardTickets() {
 }
 
 // Keeps one view of the board and self-work current while a surface is open.
-export function useKanban(active = true, interval = 4000) {
-  const [data, setData] = useState(null);
+// Asks the Kanban routes for the self-work view and the board's Rems and projects without
+// the tickets, which are the slow part of a big board. Settings > Rem needs only these.
+const ONLY_SELF_WORK = "?only=self_work";
+
+// Where one Rem's self-work is read and changed: the default Rem's plain, an added Rem's with
+// its id, so its projects, levels of effort, objectives and limits are its own.
+export const selfWorkQuery = (remId = "rem") => (!remId || remId === "rem" ? ONLY_SELF_WORK : `${ONLY_SELF_WORK}&rem_id=${encodeURIComponent(remId)}`);
+// A change for one Rem: an added Rem's carries its id.
+const forRem = (remId, change) => (!remId || remId === "rem" ? change : { ...change, rem_id: remId });
+
+// The last self-work view and board participants any view got, by Rem, so a Rem's settings
+// show at once while their own first request is still out.
+const lastSelfWork = new Map();
+const remember = (result, remId = "rem") => {
+  if (!result?.self_work) return;
+  lastSelfWork.set(remId || "rem", { board: { participants: result.board?.participants || [], projects: result.board?.projects || [] }, self_work: result.self_work });
+};
+
+export function useKanban(active = true, interval = 4000, { only = "", remId = "rem" } = {}) {
+  const selfWorkOnly = only === "self_work";
+  const [data, setData] = useState(() => (selfWorkOnly ? lastSelfWork.get(remId || "rem") || null : null));
   const [error, setError] = useState("");
   const version = useRef("");
+  const latest = useRef(data);
+  // Counts saves started and answered: a poll that was out across one has an older answer.
+  const writes = useRef(0);
   const apply = useCallback(result => {
     if (!result || result.unchanged) return;
     version.current = result.version || "";
+    latest.current = result;
+    if (selfWorkOnly) remember(result, remId);
     setData(result);
     setError("");
-  }, []);
+  }, [selfWorkOnly, remId]);
   const refresh = useCallback(async () => {
-    try { apply(await remRequest("/kanban", { known: version.current })); }
-    catch (failure) { setError(failure.message); }
-  }, [apply]);
+    const before = writes.current;
+    try {
+      const result = await remRequest(`/kanban${selfWorkOnly ? selfWorkQuery(remId) : ""}`, { known: version.current });
+      if (writes.current === before) apply(result);
+    } catch (failure) { if (writes.current === before) setError(failure.message); }
+  }, [apply, selfWorkOnly, remId]);
   useEffect(() => {
     if (!active) return undefined;
     return startPolling(refresh, { interval, immediate: true, label: "the Kanban board" });
   }, [active, interval, refresh]);
   // Every change returns the new board, so the screen doesn't wait for the next poll.
   const run = useCallback(async action => {
-    try { version.current = ""; apply(await action()); return true; }
-    catch (failure) { setError(failure.message); return false; }
+    writes.current += 1;
+    try { const result = await action(); writes.current += 1; version.current = ""; apply(result); return true; }
+    catch (failure) { writes.current += 1; setError(failure.message); return false; }
   }, [apply]);
-  return { board: data?.board || null, selfWork: data?.self_work || null, error, setError, refresh, run };
+  // A change answered with its one ticket (ONLY_TICKET): that ticket replaces its old copy, or
+  // leaves the board when the answer is null. The next poll reads the whole board again.
+  const runTicket = useCallback(async (ticketId, action) => {
+    writes.current += 1;
+    try {
+      const result = await action();
+      writes.current += 1;
+      version.current = "";
+      const now = latest.current;
+      if (now?.board && result && "ticket" in result) {
+        const tickets = result.ticket
+          ? now.board.tickets.map(item => (item.ticket_id === ticketId ? result.ticket : item))
+          : now.board.tickets.filter(item => item.ticket_id !== ticketId);
+        latest.current = { ...now, board: { ...now.board, tickets } };
+        setData(latest.current);
+      } else if (result?.board) apply(result);
+      return result;
+    } catch (failure) { writes.current += 1; throw failure; }
+  }, [apply]);
+  // The newest answer, read when a queued save is sent rather than when it was asked for.
+  const current = useCallback(() => latest.current, []);
+  return { board: data?.board || null, selfWork: data?.self_work || null, error, setError, refresh, run, runTicket, current };
+}
+
+const projectName = root => (root ? String(root).split(/[\\/]/).filter(Boolean).at(-1) || root : "");
+
+// What a change to a ticket shows on its card and sheet before the desktop answers. Fields
+// only the desktop can work out, such as what a ticket waits for, show with its answer.
+export function changePreview(change) {
+  if (change.action === "assign") return { assignee_rem: change.assignee_id, assignee_id: change.assignee_id };
+  if (change.action === "move") return { status: change.column === "running" ? "in_progress" : change.column };
+  if (change.action === "approve") return { proposed: false, status: "todo" };
+  if (change.action === "decline") return { proposed: false, status: "cancelled" };
+  if (change.action !== "edit") return {};
+  const preview = Object.fromEntries(["title", "description", "priority", "type", "done_when"]
+    .filter(field => field in change).map(field => [field, change[field]]));
+  if ("project_dir" in change) Object.assign(preview, { project_dir: change.project_dir || null, project: projectName(change.project_dir) });
+  return preview;
+}
+
+// The board with each change still saving laid over its ticket, oldest first.
+export function pendingTickets(board, pending = []) {
+  if (!board || !pending.length) return board;
+  const changes = new Map();
+  for (const item of pending) changes.set(item.ticket_id, { ...changes.get(item.ticket_id), ...item.preview });
+  return { ...board, tickets: board.tickets.map(ticket => (changes.has(ticket.ticket_id) ? { ...ticket, ...changes.get(ticket.ticket_id), saving: true } : ticket)) };
+}
+
+// What a change does, for the message when it can't be saved: "give REM-12 to Cody".
+export function changeLabel(ticket, change, participants = []) {
+  const key = ticket.key || "this ticket";
+  if (change.action === "assign") {
+    const name = participants.find(person => person.participant_id === change.assignee_id)?.name || change.assignee_id;
+    return `give ${key} to ${name}`;
+  }
+  if (change.action === "move") {
+    if (change.column === "cancelled") return `cancel ${key}`;
+    if (change.column === "in_progress" || change.column === "running") return `start ${key}`;
+    return `move ${key} to ${STATUS_LABELS[change.column] || change.column}`;
+  }
+  if (change.action === "approve") return `approve ${key}`;
+  if (change.action === "decline") return `decline ${key}`;
+  if (change.action === "edit" && "priority" in change && Object.keys(change).every(field => ["action", "ticket_id", "scope", "expected_revision", "priority"].includes(field))) {
+    return `set ${key}'s priority to ${PRIORITIES.find(([value]) => value === change.priority)?.[1] || change.priority}`;
+  }
+  if (change.action === "edit" && "project_dir" in change) return change.project_dir ? `move ${key} to ${projectName(change.project_dir)}` : `take ${key} off its project`;
+  if (change.action === "edit" && "waits_for" in change) return `change what ${key} waits for`;
+  return `change ${key}`;
+}
+
+// The board's changes to its tickets, shown on the click. Saves go one at a time, each sent
+// with the revision the one before it left, so quick changes don't refuse each other. A
+// refused save takes its change and the ones queued after it on that ticket back off the
+// board, and the board says what didn't save and why until the user dismisses it (a poll
+// clears only its own errors). Each answer carries only its ticket; once the last save is
+// answered, the board reads everything else a change touched.
+export function useTicketChanges(kanban) {
+  const { board, runTicket, current, refresh } = kanban;
+  const [pending, setPending] = useState([]);
+  const [failure, setFailure] = useState("");
+  const queue = useRef(null);
+  queue.current ??= saveQueue();
+  // Per ticket, the newest change a refused save took back with it.
+  const dropped = useRef(new Map());
+  const waiting = useRef(0);
+  const send = useCallback((ticket, values) => {
+    const id = ++pendingCount;
+    const ticketId = ticket.ticket_id;
+    setPending(list => [...list, { id, ticket_id: ticketId, preview: changePreview(values) }]);
+    waiting.current += 1;
+    return queue.current(async () => {
+      if ((dropped.current.get(ticketId) || 0) >= id) return null;
+      const now = current()?.board?.tickets.find(item => item.ticket_id === ticketId) || ticket;
+      try {
+        const answer = await runTicket(ticketId, () => ticketOnly({ ...values, ticket_id: ticketId, scope: ticket.scope, expected_revision: now.revision }));
+        return answer?.ticket || { ...now, ...changePreview(values) };
+      } catch (failure) {
+        dropped.current.set(ticketId, pendingCount);
+        setFailure(`Couldn't ${changeLabel(ticket, values, current()?.board?.participants)}, so it's back as it was. ${failure.message}`);
+        return null;
+      }
+    }).finally(() => {
+      setPending(list => list.filter(item => item.id !== id));
+      waiting.current -= 1;
+      if (!waiting.current) void refresh();
+    });
+  }, [current, refresh, runTicket]);
+  const shown = useMemo(() => pendingTickets(board, pending), [board, pending]);
+  return { board: shown, send, failure, dismissFailure: useCallback(() => setFailure(""), []) };
+}
+
+// Changes Settings > Rem sends without the board's tickets, and what a pending one looks like.
+const SENT_ONLY = new Set(["expected_revision", "confirm_auto_approve", "start_now"]);
+const MERGED = new Set(["project_effort", "provider_accounts"]);
+
+// The self-work view with each change still saving laid over it, oldest first, so a switch
+// or number shows the new value at once. Account choices also show in their menu's rows.
+export function pendingSelfWork(view, pending = []) {
+  const changes = pending.map(item => item.settings).filter(Boolean);
+  if (!view?.settings || !changes.length) return view;
+  const settings = { ...view.settings };
+  let accounts = view.accounts;
+  for (const change of changes) {
+    for (const [key, value] of Object.entries(change)) {
+      if (SENT_ONLY.has(key)) continue;
+      settings[key] = MERGED.has(key) ? { ...(settings[key] || {}), ...value } : value;
+      if (key === "provider_accounts" && Array.isArray(accounts)) {
+        accounts = accounts.map(row => (Object.hasOwn(value, row.provider) ? { ...row, choice: value[row.provider] } : row));
+      }
+    }
+  }
+  return { ...view, settings, accounts };
+}
+
+// The board's participants with a Rem's project boxes still saving already ticked or cleared.
+export function pendingBoard(board, pending = [], remId = "rem") {
+  const toggles = pending.map(item => item.project).filter(Boolean);
+  const rem = participantFor(board, remId);
+  if (!rem || !toggles.length) return board;
+  const projects = toggles.reduce((list, [root, on]) => withProject(list, root, on), rem.projects);
+  return { ...board, participants: board.participants.map(person => (person === rem ? { ...person, projects } : person)) };
+}
+
+// Sends queued changes one at a time. Each request is built when its turn comes, from the
+// newest answer, so the second of two quick changes carries the revision the first left
+// instead of the one on screen when it was made (which the backend refuses as a conflict).
+export function saveQueue() {
+  let tail = Promise.resolve();
+  return task => {
+    const done = tail.then(task);
+    tail = done.catch(() => {});
+    return done;
+  };
+}
+
+let pendingCount = 0;
+
+// Settings > Rem's self-work: shows at once (from the last answer any view got, else after
+// one quick request), and a change shows before the backend answers. Saves wait their turn
+// in the background; a refused one puts the control back and says why.
+export function useSelfWorkSettings(remId = "rem", interval = 5000) {
+  const { board, selfWork, error, setError, refresh, run, current } = useKanban(true, interval, { only: "self_work", remId });
+  const [pending, setPending] = useState([]);
+  const queue = useRef(null);
+  queue.current ??= saveQueue();
+  const query = selfWorkQuery(remId);
+  const send = useCallback((entry, request) => {
+    const id = ++pendingCount;
+    setPending(list => [...list, { id, ...entry }]);
+    return queue.current(() => run(() => request(current()))).finally(() => setPending(list => list.filter(item => item.id !== id)));
+  }, [run, current]);
+  const save = useCallback(change => send({ settings: change },
+    now => saveSelfWork(forRem(remId, { ...change, expected_revision: now?.self_work?.settings?.revision }), query)), [send, query, remId]);
+  const setProject = useCallback((root, on) => send({ project: [root, on] }, now => {
+    const rem = participantFor(now?.board, remId);
+    return saveParticipant(rem, withProject(rem.projects, root, on), query);
+  }), [send, query, remId]);
+  // Other self-work changes (a window, when to stop): queued the same way, shown when answered.
+  const act = useCallback(request => send({}, () => request(query)), [send, query]);
+  return { board: pendingBoard(board, pending, remId), selfWork: pendingSelfWork(selfWork, pending), error, setError, refresh, save, setProject, act };
+}
+
+// Each Rem's self-work view, by id, for the side pane: whether it works on its own, its
+// projects with their levels of effort and threads, and its objectives. One request per Rem
+// on each poll; a change answers with that Rem's new view. ``save`` returns true, or why the
+// change was refused.
+export function useRemsSelfWork(remIds = [], { active = true, interval = 5000 } = {}) {
+  const key = remIds.join(" ");
+  const [views, setViews] = useState(() => Object.fromEntries(remIds.filter(id => lastSelfWork.has(id)).map(id => [id, lastSelfWork.get(id).self_work])));
+  const versions = useRef({});
+  const writes = useRef(0);
+  const refresh = useCallback(async () => {
+    const before = writes.current;
+    const ids = key.split(" ").filter(Boolean);
+    const answers = await Promise.all(ids.map(id => remRequest(`/kanban${selfWorkQuery(id)}`, { known: versions.current[id] || "" })
+      .then(result => [id, result], () => [id, null])));
+    if (writes.current !== before) return;
+    const fresh = answers.filter(([, result]) => result && !result.unchanged && result.self_work);
+    if (!fresh.length) return;
+    for (const [id, result] of fresh) { versions.current[id] = result.version || ""; remember(result, id); }
+    setViews(current => ({ ...current, ...Object.fromEntries(fresh.map(([id, result]) => [id, result.self_work])) }));
+  }, [key]);
+  useEffect(() => {
+    if (!active || !key) return undefined;
+    return startPolling(refresh, { interval, immediate: true, label: "the Rems' self-work" });
+  }, [active, interval, refresh, key]);
+  const save = useCallback(async (remId, change) => {
+    writes.current += 1;
+    try {
+      const result = await saveSelfWork(forRem(remId, change), selfWorkQuery(remId));
+      versions.current[remId] = "";
+      if (result?.self_work) { remember(result, remId); setViews(current => ({ ...current, [remId]: result.self_work })); }
+      return true;
+    } catch (failure) { return failure.message || "The computer refused it."; }
+    finally { writes.current += 1; }
+  }, []);
+  return { views, save, refresh };
+}
+
+// One added Rem's own self-work view: its projects with their levels of effort and threads,
+// and its objectives, as Settings › Rem › Rems and the side pane show them. Every change
+// carries its rem_id and the revision the newest answer has; a refused one says why in
+// ``error``. ``objectives`` changes answer with the list only, so the view is read again.
+export function useRemSelfWork(remId, { active = true, interval = 5000 } = {}) {
+  const [view, setView] = useState(null);
+  const [error, setError] = useState("");
+  const version = useRef("");
+  const latest = useRef(null);
+  const writes = useRef(0);
+  const query = selfWorkQuery(remId);
+  const apply = useCallback(result => {
+    if (!result || result.unchanged || !result.self_work) return;
+    version.current = result.version || "";
+    latest.current = result.self_work;
+    setView(result.self_work);
+    setError("");
+  }, []);
+  const refresh = useCallback(async () => {
+    const before = writes.current;
+    try {
+      const result = await remRequest(`/kanban${query}`, { known: version.current });
+      if (writes.current === before) apply(result);
+    } catch (failure) { if (writes.current === before) setError(failure.message); }
+  }, [apply, query]);
+  useEffect(() => {
+    latest.current = null;
+    version.current = "";
+    setView(null);
+    if (!active || !remId) return undefined;
+    return startPolling(refresh, { interval, immediate: true, label: "a Rem's self-work" });
+  }, [active, interval, refresh, remId]);
+  const write = useCallback(async request => {
+    writes.current += 1;
+    try { const result = await request(); return result ?? true; }
+    catch (failure) { setError(failure.message); return null; }
+    finally { writes.current += 1; version.current = ""; }
+  }, []);
+  const changeObjectives = useCallback(async change => {
+    const saved = await write(() => remRequest("/objectives", { method: "POST", body: { ...change, rem_id: remId, expected_revision: latest.current?.objectives?.revision ?? 0 } }));
+    await refresh();
+    return saved;
+  }, [write, refresh, remId]);
+  // Ask Rem for one of this Rem's projects; throws the backend's reason, as the button shows it.
+  const askObjectives = useCallback(async root => {
+    await remRequest("/objectives/ask", { method: "POST", body: { project: root, rem_id: remId } });
+    version.current = "";
+    await refresh();
+  }, [refresh, remId]);
+  const setEffort = useCallback(async (root, percent) => {
+    const result = await write(() => saveSelfWork({ project_effort: { [root]: percent }, rem_id: remId, expected_revision: latest.current?.settings?.revision }, query));
+    if (result?.self_work) apply(result);
+    return result;
+  }, [write, apply, query, remId]);
+  return { view, error, setError, refresh, changeObjectives, askObjectives, setEffort };
 }
 
 // Tickets that wait for other tickets. The backend keeps the list, refuses loops and decides
@@ -565,27 +904,25 @@ export function objectiveLine(ticket) {
 
 // Whether the user can change what this ticket waits for from its sheet.
 export function canEditWaits(ticket) {
-  if (!ticket || ticket.proposed || !OPEN.includes(ticket.status)) return false;
-  // An organization changes a ticket's plan only while it isn't running.
-  return ticket.scope === "rem" || (!ticket.running && !ticket.paused);
+  return Boolean(ticket) && !ticket.proposed && OPEN.includes(ticket.status) && ticket.scope === "rem";
 }
 
 // Tickets this one could wait for: open or done ones with the same owner, not itself and
-// not already listed. Rem's wait for Rem's; an organization's for its own.
+// not already listed.
 export function waitChoices(board, ticket) {
   const listed = new Set((ticket?.waits_for || []).map(item => item.ticket_id));
   return (board?.tickets || [])
     .filter(other => other.ticket_id !== ticket.ticket_id && !listed.has(other.ticket_id)
-      && other.scope === ticket.scope && (other.organization_id || "") === (ticket.organization_id || "")
+      && other.scope === ticket.scope
       && other.status !== "cancelled" && other.key)
     .sort((a, b) => Number(a.key.split("-").at(-1)) - Number(b.key.split("-").at(-1)));
 }
 
 // The edit that replaces what a ticket waits for.
-export const waitsChange = (ticket, ids) => ({ action: "edit", ticket_id: ticket.ticket_id, scope: ticket.scope, organization_id: ticket.organization_id || undefined, expected_revision: ticket.revision, waits_for: ids });
+export const waitsChange = (ticket, ids) => ({ action: "edit", ticket_id: ticket.ticket_id, scope: ticket.scope, expected_revision: ticket.revision, waits_for: ids });
 
 // Rem's own tickets change their plan (title, details, priority, kind, Done when and project)
-// while nothing runs on them, proposals included. An organization's sheet edits its tickets.
+// while nothing runs on them, proposals included.
 export const canEditTicket = ticket => ticket?.scope === "rem" && !ticket.running && !ticket.paused && ["backlog", "todo", "blocked"].includes(ticket.status);
 
 // The kinds of work a Rem ticket can be, in the phone's words. An errand keeps its kind.

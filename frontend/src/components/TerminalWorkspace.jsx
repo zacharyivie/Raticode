@@ -457,7 +457,7 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                       <span className="min-w-0 flex-1 truncate">{group.name}</span>
                     </button>
                   )}
-                  <span className="text-[9px] font-medium text-muted">{group.items.length}</span>
+                  <span className="text-[10px] font-medium text-muted">{group.items.length}</span>
                 </div>
                 {!collapsed ? (
                   <div className="ml-3 border-l border-line py-0.5 pl-1">
@@ -506,7 +506,7 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                           >
                             <TerminalIcon aria-hidden="true" className="shrink-0" size={11} />
                             <span className="min-w-0 flex-1 truncate">{tab.label}</span>
-                            <span className="max-w-[4rem] shrink truncate text-[9px] font-normal text-muted">
+                            <span className="max-w-[4rem] shrink truncate text-[10px] font-normal text-muted">
                               {tab.folderName}
                             </span>
                           </button>
@@ -581,7 +581,7 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                 <Trash2 size={12} />
                 {groupMenu.itemCount ? "Delete group and terminals" : "Delete group"}
               </button>
-              <p className="truncate px-2 pb-1 pt-1 font-mono text-[9px] text-muted" title={groupMenu.projectPath}>
+              <p className="truncate px-2 pb-1 pt-1 font-mono text-[10px] text-muted" title={groupMenu.projectPath}>
                 {groupMenu.projectPath}
               </p>
             </>

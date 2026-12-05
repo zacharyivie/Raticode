@@ -45,6 +45,7 @@ const SEPARATE = [
   "electron/tests/git-preview-security.test.cjs", // 3 s
   "electron/tests/terminal-find.test.cjs", // real Electron, xterm and search addon: 3 s
   "electron/tests/terminal-links.test.cjs", // real Electron and xterm, trusted mouse input: 3 s
+  "electron/tests/main-window-place.test.cjs", // real main.js on Xvfb, started three times
 ];
 
 const NODE_TEST_ARGS = ["--require", "./electron/tests/test-tmp.cjs", "--test", "--experimental-test-isolation=none", "--test-reporter=spec"];

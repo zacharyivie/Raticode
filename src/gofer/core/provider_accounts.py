@@ -38,6 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from gofer.core.provider_groups import ACCOUNT_ADAPTER_ORDER
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import CREDENTIAL_ENV_VARS, UNSET_ENV, without_unset_env
 
@@ -229,8 +230,7 @@ def unregister_adapter(provider: str) -> None:
     _adapters.pop(provider, None)
 
 
-# Built-in adapters list in this order wherever providers are shown; others follow by ID.
-BUILTIN_ORDER = ("claude_code", "codex", "grok")
+BUILTIN_ORDER = ACCOUNT_ADAPTER_ORDER
 
 
 def adapters() -> dict[str, AccountAdapter]:

@@ -63,7 +63,7 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, ParamSpec, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -78,6 +78,7 @@ from gofer.ui import rem_guardrail_retro as retro
 from gofer.ui import rem_objective_fit as objective_fit
 from gofer.ui import rem_objective_ideas as objective_ideas
 from gofer.ui import rem_objectives as objectives_store
+from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_research_start as research_start
 from gofer.ui import rem_self_work_accounts as accounts
 from gofer.ui import rem_self_work_answers as answers
@@ -88,6 +89,8 @@ from gofer.ui import rem_self_work_stop as stops
 from gofer.ui import rem_self_work_windows as windows
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui import rem_ticket_activity as activity
+from gofer.ui import rem_ticket_evidence as evidence
+from gofer.ui import rems
 from gofer.ui.rem_answer_entries import answer_block, label, read_entry
 from gofer.ui.rem_home_models import (
     ACTIVE,
@@ -97,8 +100,9 @@ from gofer.ui.rem_home_models import (
     SelfWorkRequest,
     now,
 )
+from gofer.ui.rem_home_provider import follow_up
 from gofer.ui.rem_home_results import result_card
-from gofer.ui.rem_home_store import NEWEST_RUN, encode, paused_by
+from gofer.ui.rem_home_store import NEWEST_RUN, encode, paused_by, task_start_message
 from gofer.ui.rem_kanban import (
     DEFAULT_SETTINGS,
     MAX_THREADS,
@@ -119,6 +123,7 @@ from gofer.ui.rem_kanban import (
     put_ticket,
     read_tickets,
     rem_assignment,
+    resolve_assignee,
     resolve_waits,
     same_work,
     ticket_ref,
@@ -138,6 +143,7 @@ from gofer.utils.instants import stored_instant
 
 if TYPE_CHECKING:
     from gofer.ui.rem_home import RemHome
+    from gofer.ui.rem_home_store import RemHomeStore
 
 log = logging.getLogger(__name__)
 
@@ -271,7 +277,7 @@ _UNWATCHED_RULES = (
     "Nobody is watching this "
     "run. Work only in this task's project and don't change anything in other projects. "
     "Do not push, publish, deploy, merge into a release branch, send messages outside this "
-    "computer, spend money, change credentials, start or change organizations, or run workflows; "
+    "computer, spend money, change credentials, or run workflows; "
     "git push is blocked here. If finishing needs one of those, do everything else, then stop "
     "and say exactly what is needed. If it needs a decision from the user, work out the "
     "answer you recommend from the project's files and history first, then do everything "
@@ -284,10 +290,6 @@ UNATTENDED = (
 )
 # A task a paired desktop handed over (gofer.ui.rem_remote_tasks) runs under the same rules.
 HANDED_OVER = "\nA paired desktop handed this task over to this computer. " + _UNWATCHED_RULES
-# So does work a paired desktop's organization sent (gofer.ui.device_chat).
-SENT_BY_DESKTOP = (
-    "\nAn organization on a paired desktop sent this work to this computer. " + _UNWATCHED_RULES
-)
 # And any other work a paired desktop sent, such as its Rem's fleet tools.
 SENT_BY_DESKTOP_REM = (
     "\nRem on a paired desktop sent this work to this computer. " + _UNWATCHED_RULES
@@ -298,7 +300,7 @@ PROPOSAL_FORMAT = """End your final message with one fenced ```json block and no
 "why":"evidence for the value","type":"develop|research|maintain",\
 "done_when":["one to three checkable statements that are true once it is done"],\
 "waits_for":["key of a board ticket, or exact title of an earlier proposal in this list"],\
-"objective":"id of the self-work objective it serves",\
+"objective":"id of the self-work objective it serves","impact":3,"relevance":4,\
 "conflicts_with":["ID of a decision under Decisions it would contradict"]}],\
 "duplicates":[{"ticket_id":"exact id","duplicate_of":"exact id","reason":"why"}]}
 Propose at most 5 tickets; only the first 5 are read. Keep title to 160 characters, why to \
@@ -316,7 +318,10 @@ is the finish line \
 the work is reviewed against: each statement names something a reviewer can check, such as \
 a command that passes, a screen that shows a named thing, or a file or setting that exists. \
 Keep each statement to 300 characters. \
-"Works well", "is cleaner" or "is improved" can't be checked and are dropped."""
+"Works well", "is cleaner" or "is improved" can't be checked and are dropped. Score impact \
+(how much it helps the user) and relevance (how well it fits where the project is now, and \
+how much it advances an objective) as whole numbers from 1 to 5; they order the backlog, so \
+a proposal without both waits for a separate ranking."""
 
 IDEAS_FORMAT = """End your final message with one fenced ```json block and nothing after it:
 {"proposals":[{"title":"short name","description":"what to build and how it would work",\
@@ -324,6 +329,12 @@ IDEAS_FORMAT = """End your final message with one fenced ```json block and nothi
 List at most 5 ideas, best first; only the first 5 are read. Keep title to 160 characters, \
 why to 1000 and description to 4000; longer text is cut off there. Use an empty list when you \
 find nothing worth doing."""
+
+
+def ticket_with_project(key: str, ticket: dict[str, Any]) -> str:
+    """A ticket's key with the project it is assigned to, for self-work's start notices."""
+    root = ticket.get("project_dir")
+    return f"{key} (project: {Path(str(root)).name})" if root else f"{key} (no project)"
 
 
 def contradicted(proposal: Any, decided: list[dict[str, Any]]) -> list[str]:
@@ -348,10 +359,16 @@ class Proposal(BaseModel):
     done_when: Annotated[list[Annotated[str, Field(max_length=300)]], Field(max_length=3)] = Field(
         default_factory=list
     )
+    # The research run's own backlog scores (1-5), stored as the new ticket's ranking so a
+    # ranking run isn't needed while it is fresh. Both or neither count.
+    impact: int | None = Field(default=None, ge=1, le=5)
+    relevance: int | None = Field(default=None, ge=1, le=5)
     # IDs of decisions this proposal would contradict; it then never approves itself.
     conflicts_with: Annotated[list[Annotated[str, Field(max_length=64)]], Field(max_length=5)] = (
         Field(default_factory=list)
     )
+    # The id or name of the Rem the ticket is for; empty for the usual one (rems.ticket_owner).
+    assignee_id: str = Field(default="", max_length=100)
 
     @field_validator("done_when", mode="before")
     @classmethod
@@ -495,7 +512,13 @@ def read_ranking(text: str) -> TriageResult | None:
 
 
 # How long each text field of a proposal may be; longer text is cut, not refused.
-PROPOSAL_TEXT = {"title": 160, "description": 4000, "why": 1000, "objective": 64}
+PROPOSAL_TEXT = {
+    "title": 160,
+    "description": 4000,
+    "why": 1000,
+    "objective": 64,
+    "assignee_id": 100,
+}
 # List fields of a proposal: how many entries it keeps and how long each may be.
 PROPOSAL_LISTS = {"waits_for": (10, 200), "done_when": (3, 300), "conflicts_with": (5, 64)}
 # A bad value here loses the proposal; a bad value anywhere else only loses that field, and
@@ -794,11 +817,48 @@ def _pause_order(
 
 PRIORITY_REASON = "Paused so your own work could run first. Rem resumes it on its own."
 
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
+
+
+def _as_own_rem(
+    method: Callable[Concatenate[SelfWork, _Params], _Result],
+) -> Callable[Concatenate[SelfWork, _Params], _Result]:
+    """Run a SelfWork entry point as the Rem it belongs to (``rems.acting_as``).
+
+    Its windows, stop condition and objectives are stored under that Rem's own keys
+    (``rems.scoped``), so a call from another Rem's lane, the API or the phone must never
+    read or change the default Rem's.
+    """
+
+    def acting(self: SelfWork, /, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        with rems.acting_as(self.rem_id):
+            return method(self, *args, **kwargs)
+
+    acting.__name__ = acting.__qualname__ = method.__name__
+    acting.__doc__ = method.__doc__
+    return acting
+
 
 class SelfWork:
-    def __init__(self, home: RemHome, *, clock: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self,
+        home: RemHome,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        rem_id: str = rems.DEFAULT_ID,
+    ) -> None:
         self.home = home
-        self.store = home.store
+        # Each Rem has its own self-work: an added Rem reads and writes its own settings,
+        # objectives and projects (rems.ScopedStore), counts only its own runs and starts
+        # only tickets assigned to it.
+        self.rem_id = rem_id
+        # The view stands in for the store: it has every method, with this Rem's settings.
+        self.store: RemHomeStore = (
+            home.store
+            if rem_id == rems.DEFAULT_ID
+            else cast("RemHomeStore", rems.ScopedStore(home.store, rem_id))
+        )
         self.clock = clock or (lambda: datetime.now(UTC))
         # A restart isn't the user going quiet, so the wait always starts at least now.
         self.started_at = self.clock()
@@ -810,9 +870,7 @@ class SelfWork:
         self._after_reply: list[dict[str, Any]] = []
         # Tasks waiting for nothing else to run; self-work starts nothing new meanwhile.
         self.holding_for: list[str] = []
-        # When self-work last asked for a fresh usage reading for its daily cap.
-        self._asked_reading_at: datetime | None = None
-        # The same, per provider, for the accounts self-work runs on.
+        # When self-work last asked for a fresh usage reading, per provider, for its limits.
         self._asked_accounts: dict[str, datetime] = {}
         # The account the last limit check chose for self-work's next run; None for the
         # default sign-in. Written on each run self-work starts in that pass.
@@ -832,6 +890,9 @@ class SelfWork:
         self._stop_probe_at: datetime | None = None
         # Each project's room for new starts during one pass, by its level of effort.
         self._slots: effort.Slots | None = None
+        # Finished runs of the ledger of turns, read once by id: a finished run's times
+        # don't change, and run records are large.
+        self._turn_runs: dict[str, dict[str, Any]] = {}
         # The user's Ask Rem presses, one project at a time, off the request's thread.
         self.ideas = objective_ideas.ObjectiveIdeas(self)
 
@@ -863,7 +924,7 @@ class SelfWork:
     def limit(self, settings: dict[str, Any]) -> int:
         """The thread limit: max_threads, capped at this computer's worker limit.
 
-        Organization workers and phone turns share that worker limit, so the tick also
+        Phone turns and work other desktops send share that worker limit, so the tick also
         caps new starts at the room Rem's computers have now (``_computer_room``); a
         ticket moved to In progress then gets a worker instead of waiting for one.
         """
@@ -899,11 +960,44 @@ class SelfWork:
     def tick(self) -> None:
         self.batch = uuid4().hex
         try:
-            self._tick()
+            with rems.acting_as(self.rem_id):
+                self._tick()
         finally:
             self.batch = None
 
+    def as_own(self, target: Callable[..., Any]) -> Callable[..., None]:
+        """``target`` run as this self-work's Rem, for a background thread.
+
+        A new thread starts with no acting Rem, which is the default Rem: an added Rem's
+        objective check, planner or stop check would otherwise write and record as Rem's.
+        """
+
+        def acting(*args: Any) -> None:
+            with rems.acting_as(self.rem_id):
+                target(*args)
+
+        return acting
+
+    def display_name(self) -> str:
+        """The name of the Rem this self-work belongs to, as messages show it."""
+        if self.rem_id == rems.DEFAULT_ID:
+            return rems.DEFAULT_NAME
+        with self.home.store.read() as db:
+            found = rems.find(db, self.home.store, self.rem_id)
+        return str((found or {}).get("name") or rems.DEFAULT_NAME)
+
+    def _mine(self, item: dict[str, Any]) -> bool:
+        """Whether a run or ticket is this Rem's: a missing owner is the default Rem's."""
+        owner = item.get("assignee_rem") if "assignee_rem" in item else item.get("rem_id")
+        return str(owner or rems.DEFAULT_ID) == self.rem_id
+
     def _current_runs(self, db: sqlite3.Connection) -> list[dict[str, Any]]:
+        # Max threads is each Rem's own; the computers' room counts everyone's workers.
+        return [run for run in self._everyones_runs(db) if self._mine(run)]
+
+    @staticmethod
+    def _everyones_runs(db: sqlite3.Connection) -> list[dict[str, Any]]:
+        """Every Rem's runs that are running or paused now."""
         states = sorted(ACTIVE | {"paused"})
         return [
             json.loads(row[0])
@@ -938,14 +1032,17 @@ class SelfWork:
         The user's work counts against the thread limit ahead of self-work. When both
         together go over it, self-work makes way, exactly as many runs as the excess:
         one for each task of the user's that doesn't fit, none while a thread is free.
+        Pace to reset, the daily cap and each project's level of effort only hold back
+        new self-work starts; none of them makes running self-work pause.
 
-        The computer's real load counts too: organization workers and phone turns share
-        its worker limit, so a user's run can wait for a worker while self-work is under
-        its own limit. Then self-work makes way for each of the user's runs waiting for a
-        worker (Rem's admission records them in the worker claims) that the free workers
-        on Rem's computers, counted live from the claims, and the ``freeing`` workers of
-        runs already pausing or stopping don't cover. Waiting organization starts never
-        take the freed worker first: the claims hold them back for the user's run.
+        The computer's worker limit counts too: phone turns and work other desktops send
+        share it, so a user's run can wait for a worker while self-work is under its own
+        limit. Then self-work makes way for each of the user's runs waiting for a worker
+        (Rem's admission records them in the worker claims) that the free workers under
+        the worker limits of Rem's computers, counted live from the claims, and the
+        ``freeing`` workers of runs already pausing or stopping don't cover. CPU or memory
+        pressure alone never pauses self-work (``_waiting_for_workers``). The claims hold the
+        freed worker back for the user's run.
 
         The lowest priority goes first (``_pause_order``). It stops like a Stop would and
         settles as paused, with its thread, session and worktree kept. A run already pausing
@@ -1002,8 +1099,11 @@ class SelfWork:
         """How many of the user's runs wait for a worker that Rem's computers don't have.
 
         The user's runs Rem's admission found waiting for a worker, less the workers
-        free on Rem's computers now (every consumer counted live from the claims).
-        Without a fresh reading of the computers nobody can start, so nothing is owed.
+        free under the worker limits of Rem's computers now (every consumer counted live
+        from the claims). A computer that only holds new starts back for CPU or memory
+        pressure still has its workers free: pausing self-work is for a full worker limit,
+        and a run waiting out the load starts once it eases. Without a fresh reading of
+        the computers nobody can start, so nothing is owed.
         """
         placement = self.home.placement
         waits = set(placement.claims.waiting_runs())
@@ -1018,7 +1118,7 @@ class SelfWork:
         snapshot = placement.snapshot(int(workers))
         if snapshot is None:
             return 0
-        return max(0, waiting - snapshot.room())
+        return max(0, waiting - snapshot.free_workers())
 
     def _resume_priority(
         self,
@@ -1094,6 +1194,7 @@ class SelfWork:
                 self.store.set_setting(db, "self_work", settings)
         return changed, self.view()
 
+    @_as_own_rem
     def begin_now(self, db: sqlite3.Connection, clock: datetime) -> bool:
         """Start self-work now, not after 15 quiet minutes; returns whether it was off.
 
@@ -1114,6 +1215,7 @@ class SelfWork:
             self.store.set_setting(db, "self_work_state", state)
         return was_off
 
+    @_as_own_rem
     def apply_chat(
         self,
         db: sqlite3.Connection,
@@ -1448,6 +1550,60 @@ class SelfWork:
             tail += f" {count(paused, 'self-work task')} paused."
         return " ".join(part for part in (lead, *notes, tail.strip()) if part)
 
+    def _daily_use(self, db: sqlite3.Connection, clock: datetime) -> dict[str, Any] | None:
+        """This Rem's self-work's use of each allowance today, or None when it can't be read.
+
+        ``used`` is the percent of the allowance its next task runs on, ``named`` that
+        allowance ("work's weekly allowance", "the Codex weekly allowance"), ``reading`` its
+        newest reading and ``also`` the line about the other accounts it used today.
+        ``items`` lists every account, that one first, each with its ``key``, ``provider``,
+        ``account`` name ("" for the default sign-in), ``used``, ``named`` and ``reading``.
+        """
+        data = self.home.data_dir
+        try:
+            place = windows.zone(None)
+            state = self.store.setting(db, daily.STATE_KEY)
+            config = self_work_config(
+                self.store.setting(db, "config"), self_work_choices(stored_settings(db, self.store))
+            )
+            sub, reading, name, key, provider = self._daily_account(state, config, clock, place)
+            used = daily.used_today(sub, clock, place)
+            others = accounts.used_today(state, clock, place)
+            items = [
+                {
+                    "key": key,
+                    "provider": provider,
+                    "account": name,
+                    "used": used,
+                    "named": daily.allowance(name, reading, provider),
+                    "reading": reading,
+                }
+            ]
+            for other, provider_of, name_of, used_of in others:
+                if other == key:
+                    continue
+                found = daily.read_weekly(data, provider_of, other.partition("|")[2])
+                items.append(
+                    {
+                        "key": other,
+                        "provider": provider_of,
+                        "account": name_of,
+                        "used": used_of,
+                        "named": daily.allowance(name_of, found, provider_of),
+                        "reading": found,
+                    }
+                )
+            also = daily.others_text(accounts.others(state, key, clock, place))
+        except (OSError, sqlite3.Error, ValueError, TypeError, windows.WindowRefused):
+            return None
+        return {
+            "used": used,
+            "named": items[0]["named"],
+            "reading": reading,
+            "also": also,
+            "items": items,
+        }
+
     def _daily_line(self, db: sqlite3.Connection, clock: datetime) -> str:
         """Today's use of the weekly allowance in a sentence, or "" with no cap and no use.
 
@@ -1456,18 +1612,10 @@ class SelfWork:
         allowance" as before accounts.
         """
         cap = pacing.daily_cap(stored_settings(db, self.store))
-        try:
-            place = windows.zone(None)
-            state = self.store.setting(db, daily.STATE_KEY)
-            config = self_work_config(
-                self.store.setting(db, "config"), self_work_choices(stored_settings(db, self.store))
-            )
-            sub, reading, name, key = self._daily_account(state, config, clock, place)
-            used = daily.used_today(sub, clock, place)
-            also = daily.others_text(accounts.others(state, key, clock, place))
-        except (OSError, sqlite3.Error, ValueError, TypeError, windows.WindowRefused):
+        use = self._daily_use(db, clock)
+        if use is None:
             return "Couldn't read today's usage for the daily cap." if cap else ""
-        named = daily.allowance(name, reading)
+        used, named, reading, also = use["used"], use["named"], use["reading"], use["also"]
         if not cap:
             return (
                 f"Today self-work used about {daily.percent_text(used)} of {named}.{also}"
@@ -1482,28 +1630,66 @@ class SelfWork:
             line += " There's no current usage reading, so it starts nothing new for now."
         return line
 
+    def _daily_stat(self, db: sqlite3.Connection, clock: datetime) -> dict[str, Any] | None:
+        """The report's "Allowance used today" row, for this Rem's own accounts only.
+
+        "13% of the Codex weekly allowance", one part per account its self-work used today
+        ("…; 2% of work's weekly allowance"), the one its next task runs on first. With a
+        daily cap each part adds the cap, and that account shows even at 0%. None when
+        there is nothing to show. ``accounts`` gives the same parts as data.
+        """
+        cap = pacing.daily_cap(stored_settings(db, self.store))
+        use = self._daily_use(db, clock)
+        if use is None:
+            return None
+        items = [
+            item
+            for index, item in enumerate(use["items"])
+            if item["used"] > 0 or (cap and index == 0)
+        ]
+        if not items:
+            return None
+        parts = []
+        for item in items:
+            part = f"{daily.percent_text(item['used'])} of {item['named']}"
+            if cap:
+                part += f" (daily cap {daily.cap_text(cap, item['reading'])})"
+            parts.append(part)
+        return {
+            "value": "; ".join(parts),
+            "accounts": [
+                {
+                    "provider": item["provider"],
+                    "account": item["account"],
+                    "measure": daily.measure(item["reading"]),
+                    "used_percent": round(float(item["used"]), 1),
+                }
+                for item in items
+            ],
+        }
+
     def _daily_account(
         self,
         state: dict[str, Any],
         config: dict[str, Any],
         clock: datetime,
         place: Any,
-    ) -> tuple[dict[str, Any], dict[str, Any] | None, str, str]:
-        """The count, newest weekly reading, name and key of the account Settings names.
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, str, str, str]:
+        """The count, newest weekly reading, name, key and provider of the account Settings names.
 
-        The name and key are "" for the default sign-in. The reading is the account's
-        credits window when it reports credits instead of a weekly window (Grok).
+        The name is "" for the default sign-in of the provider this Rem's tasks use. The
+        reading is the account's credits window when it reports credits instead of a weekly
+        window (Grok).
         """
         data = self.home.data_dir
         named = accounts.shown(self._next_account, config, state, data, clock, place)
-        if named is None:
-            return state, daily.read_weekly(data), "", ""
-        provider, name = named
+        provider, name = named or (str(config.get("provider") or "codex"), "")
         who = accounts.identity(name, data)
         key = daily.account_key(provider, who)
         reading = daily.read_weekly(data, provider, who)
-        return daily.account_state(state, key), reading, name, key
+        return daily.account_state(state, key), reading, name, key, provider
 
+    @_as_own_rem
     def _report_on_request(self, db: sqlite3.Connection, clock: datetime) -> str:
         """Post the report of the current period so far, or of the last one; returns a line."""
         period = windows.current_period(db)
@@ -1520,7 +1706,7 @@ class SelfWork:
             }
             until = stored_instant(last["ended_at"]) or clock
             ended_by = str(last.get("ended_by") or "user")
-        report = windows.build_report(db, period, until, windows.default_zone())
+        report = windows.build_report(db, period, until, windows.default_zone(), self.home.data_dir)
         since = windows.when_label(
             stored_instant(report["started_at"]) or clock, windows.default_zone(), clock
         )
@@ -1528,17 +1714,18 @@ class SelfWork:
             return f"Self-work hasn't started or changed anything since {since}."
         if ended_by == "request":
             report["stop"] = stops.for_report(stops.read(db))
-        body = windows.report_text(report, clock, ended_by)
-        if line := stops.report_line(report.get("stop"), clock):
-            body += f"\n{line}"
-        if line := self._daily_line(db, clock):
-            body += f"\n{line}"
+        if allowance := self._daily_stat(db, clock):
+            report["allowance"] = allowance
         self._after_reply.append(
             {
                 "id": f"self-work-report-{uuid4().hex}",
-                "body": body,
+                "body": windows.report_text(report, clock, ended_by),
                 "kind": "self_work_report",
-                "self_work_report": {**report, "ended_by": ended_by},
+                "self_work_report": {
+                    **report,
+                    "ended_by": ended_by,
+                    **windows.card(report, clock, ended_by),
+                },
                 "checked": False,
             }
         )
@@ -1546,6 +1733,7 @@ class SelfWork:
             " so far." if ended_by == "request" else f" from {since}."
         )
 
+    @_as_own_rem
     def post_after_reply(self, db: sqlite3.Connection) -> None:
         """Post the reports a chat request produced, after its reply, in its transaction."""
         pending, self._after_reply = self._after_reply, []
@@ -1560,11 +1748,18 @@ class SelfWork:
             self.store.message(db, body, identity=identity, **message)
 
     def _sync_period(
-        self, db: sqlite3.Connection, clock: datetime, ended_by: str, *, defer: bool = False
+        self,
+        db: sqlite3.Connection,
+        clock: datetime,
+        ended_by: str,
+        *,
+        defer: bool = False,
+        built: tuple[str, dict[str, Any]] | None = None,
     ) -> bool | None:
         """Start or end the self-work period to match whether self-work is on now.
 
         Returns None when no period ended, else whether a report was posted (or deferred).
+        ``built`` is the period's report read before the lock (see ``_advance_windows``).
         """
         settings = stored_settings(db, self.store)
         on = windows.effective(settings["enabled"], windows.read(db), clock, db)
@@ -1584,7 +1779,13 @@ class SelfWork:
             return None
         stop = stops.for_report(stops.read(db))
         closed = windows.close_period(
-            db, clock, ended_by, stop=stop, stop_line=stops.report_line(stop, clock)
+            db,
+            clock,
+            ended_by,
+            stop=stop,
+            allowance=self._daily_stat(db, clock),
+            built=built,
+            data_dir=self.home.data_dir,
         )
         stops.archive(db, clock, ended_by)
         # The session is over: what it finished is history now, and open ones carry over.
@@ -1600,8 +1801,6 @@ class SelfWork:
         )
         if not message:
             return False
-        if line := self._daily_line(db, clock):
-            message["body"] = f"{message['body']}\n{line}"[:6000]
         if defer:
             self._after_reply.append(dict(message))
         else:
@@ -1611,12 +1810,60 @@ class SelfWork:
         return True
 
     def _advance_windows(self) -> None:
-        """Start and end due windows, and start or end the period to match; once each."""
-        clock = self.clock()
-        with self.store.connect() as db:
-            self._advance_in(db, clock)
+        """Start and end due windows, and start or end the period to match; once each.
 
-    def _advance_in(self, db: sqlite3.Connection, clock: datetime) -> None:
+        Ending a period reads every self-work run for its report, seconds on a large store,
+        so a tick that will end one builds the report first on a read snapshot, which never
+        makes a write wait; the write then only stores it. If the period changed meanwhile,
+        the write builds its own, as before.
+        """
+        clock = self.clock()
+        built = self._report_ahead(clock)
+        with self.store.connect() as db:
+            self._advance_in(db, clock, built=built)
+
+    def _report_ahead(
+        self, clock: datetime, *, ending: bool = False
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The running period's report at ``clock``, read on a snapshot before a write.
+
+        Built when the write that follows may end the period: ``ending`` when the caller's
+        change does (the user turning self-work off, cancelling its window, or its stop
+        condition met), else when ``_advance_in`` would end it at ``clock``. Returns
+        (period id, report) for ``close_period``'s ``built``, or None.
+        """
+        with self.store.read() as db:
+            period = self._period_ending(db, clock, ending=ending)
+            if period is None:
+                return None
+            return period["id"], windows.build_report(
+                db, period, clock, windows.default_zone(), self.home.data_dir
+            )
+
+    def _period_ending(
+        self, db: sqlite3.Connection, clock: datetime, *, ending: bool = False
+    ) -> dict[str, Any] | None:
+        """The period ``_advance_in`` would end at ``clock``, read without writing; else None.
+
+        With ``ending``, the period running now, if any: the caller's change ends it.
+        """
+        period = windows.current_period(db)
+        if period is None:
+            return None
+        if ending or stops.fallback_due(stops.read(db), clock):
+            return period
+        updated, _ = windows.advance(db, stored_settings(db, self.store), clock, keep=False)
+        return (
+            None if windows.effective(updated["enabled"], windows.read(db), clock, db) else period
+        )
+
+    def _advance_in(
+        self,
+        db: sqlite3.Connection,
+        clock: datetime,
+        *,
+        built: tuple[str, dict[str, Any]] | None = None,
+    ) -> None:
         """``_advance_windows`` inside a transaction the caller holds."""
         saved = stored_settings(db, self.store)
         updated, events = windows.advance(db, saved, clock)
@@ -1651,7 +1898,7 @@ class SelfWork:
             db, clock, stops.ENDED_BY_FALLBACK
         ):
             ended_by = stops.ENDED_BY_FALLBACK
-        self._sync_period(db, clock, ended_by)
+        self._sync_period(db, clock, ended_by, built=built)
 
     def _stop_now(
         self, db: sqlite3.Connection, clock: datetime, by: str, evidence: str = ""
@@ -1710,12 +1957,98 @@ class SelfWork:
             # The checklist the user and Rem share; Rem changes it through decision.objectives.
             "objectives": view["objectives"]["prompt"],
             # Rem's projects: name, level of effort and threads now/target. Read-only for Rem.
+            # With two or more, whose turn the next start is and how far behind each is.
             "projects": [
-                {k: row[k] for k in ("name", "effort_percent", "running_threads", "target_threads")}
+                {
+                    k: row[k]
+                    for k in (
+                        "name",
+                        "effort_percent",
+                        "running_threads",
+                        "target_threads",
+                        "behind_minutes",
+                        "next_turn",
+                    )
+                    if k in row
+                }
                 for row in view["projects"]
             ],
             # When self-work stops: the user's condition, latest time and the last judgment.
             "stop": {k: v for k, v in view["stop"].items() if k not in {"last", "revision"}},
+            # How self-work actually split its effort this period, from Raticode's records.
+            "balance": self.balance(),
+        }
+
+    @_as_own_rem
+    def balance(self) -> dict[str, Any]:
+        """Each project's thread-minutes held, runs started and tokens used in self-work's
+        period running now, or in the last one while self-work is off.
+
+        Read from the run records and the usage ledger, so "has it been 50/50?" is answered
+        exactly in chat, with no research run to work it out.
+        """
+        clock = self.clock()
+        with self.store.read() as db:
+            schedule = windows.read(db)
+            settings = stored_settings(db, self.store)
+            roots = [root for root, _ in self.project_names(db)]
+            period = schedule.get("period")
+            which = "current" if period else "last"
+            period = period or schedule.get("last_period")
+            since = stored_instant((period or {}).get("started_at"))
+            until = stored_instant((period or {}).get("ended_at")) or clock
+            if since is None:
+                return {"period": "none", "projects": []}
+            runs = [
+                run
+                for (body,) in db.execute(
+                    "SELECT body FROM runs WHERE json_extract(body,'$.self_work') IS NOT NULL"
+                )
+                if self_started(run := json.loads(body))
+                and (stored_instant(run.get("created_at")) or until) <= until
+                and (
+                    run["state"] in ACTIVE
+                    or run["state"] == "paused"
+                    or (stored_instant(run.get("finished_at")) or since) >= since
+                )
+            ]
+        from gofer.core.usage_ledger import run_usage
+
+        usage = run_usage((run["id"] for run in runs), self.home.data_dir, since=since, until=until)
+        shares = effort.percents(roots, settings.get(effort.SETTING))
+        return {
+            "period": which,
+            "since": since.isoformat(),
+            "until": until.isoformat(),
+            "projects": effort.balance(runs, roots, shares, usage, since, until, self._project_of),
+            "turns": self._turns_now(roots, shares, clock),
+        }
+
+    def _turns_now(
+        self, roots: list[str], shares: dict[str, int], clock: datetime
+    ) -> dict[str, Any]:
+        """Whose turn the next start is when starts are scarce, and why: each project's
+        thread-minutes on its own and borrowed turns over the last effort.WINDOW."""
+        hours = int(effort.WINDOW.total_seconds() // 3600)
+        if len(roots) < 2:
+            return {"window_hours": hours, "next_turn": None, "projects": []}
+        history = self._turn_history(roots, clock)
+        slots = effort.Slots(dict.fromkeys(roots, 1), {}, shares, history)
+        late, nxt = slots.behind(), slots.turn()
+        return {
+            "window_hours": hours,
+            "next_turn": (Path(nxt).name or nxt) if nxt else None,
+            "projects": [
+                {
+                    "name": Path(root).name or root,
+                    "effort_percent": shares.get(root, 0),
+                    "turns": history[root]["turns"],
+                    "turn_minutes": round(history[root]["own"], 1),
+                    "borrowed_minutes": round(history[root]["borrowed"], 1),
+                    "behind_minutes": round(late[root], 1),
+                }
+                for root in roots
+            ],
         }
 
     def objectives(
@@ -1886,7 +2219,7 @@ class SelfWork:
         spare = limit - len(mine) - len(theirs) - resumed
         room = 0
         if not limited and spare > 0:
-            # Organization workers and phone turns share Rem's computers: a ticket started
+            # Phone turns and work other desktops send share Rem's computers: a ticket started
             # past their room would only wait for a free worker, so it isn't started.
             room, crowded = self._computer_room(mine + theirs, resumed)
             if room <= 0 and crowded:
@@ -1933,8 +2266,11 @@ class SelfWork:
                 mine, _ = self._occupancy(self._current_runs(db))
         # Each project gets its level of effort's share of the threads; one with nothing it
         # can start lends its share to the others for this pass (rem_self_work_effort).
-        _, _, goal, held = self._effort_plan(settings, config, usable, mine, theirs, limit)
-        self._slots = effort.Slots(goal, held)
+        # When fewer starts are free than the shares need, they take turns by the
+        # thread-minutes each project held over the last few hours.
+        roots, shares, goal, held = self._effort_plan(settings, config, usable, mine, theirs, limit)
+        history = self._turn_history(roots, clock) if slots > 0 and len(roots) > 1 else None
+        self._slots = effort.Slots(goal, held, shares, history, starts=slots)
         try:
             done = self._start_stages(
                 session,
@@ -1994,6 +2330,7 @@ class SelfWork:
             t
             for t in tickets
             if t.get("project_dir") in usable
+            and self._mine(t)
             and not (t.get("violates_decisions") and not t.get("claim"))
         ]
         # A ticket that waits for another isn't started, picked back up or pulled until every
@@ -2027,6 +2364,54 @@ class SelfWork:
         goal = effort.targets(shares, max(0, limit - len(theirs)))
         held = effort.running_by_project((self._project_of(r) for r in mine), roots)
         return roots, shares, goal, held
+
+    def _turn_history(
+        self,
+        roots: list[str],
+        clock: datetime,
+        current: list[dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Each project's turns over the last effort.WINDOW, from the ledger of turns.
+
+        Runs still going are read whole with the current runs (``current`` when the caller
+        just read them); finished ones once, by id, for only the fields that time them.
+        """
+        with self.store.read() as db:
+            ledger = effort.turns(self.store.setting(db, effort.TURNS_SETTING))
+            if current is None:
+                current = self._current_runs(db)
+            bodies = {run["id"]: run for run in current}
+            missing = sorted({e["run"] for e in ledger} - set(bodies) - set(self._turn_runs))
+            for start in range(0, len(missing), 500):
+                chunk = missing[start : start + 500]
+                found = {
+                    run_id: (state, json.loads(fields))
+                    for run_id, state, fields in db.execute(
+                        "SELECT id, state, json_extract(body,'$.created_at','$.finished_at',"
+                        "'$.paused','$.pausing','$.resumed','$.gaps','$.remote') FROM runs "
+                        f"WHERE id IN ({','.join('?' * len(chunk))})",
+                        chunk,
+                    )
+                }
+                for run_id in chunk:
+                    if run_id not in found:
+                        # Gone from the records: its turn counts, its time can't.
+                        self._turn_runs[run_id] = {}
+                        continue
+                    state, values = found[run_id]
+                    keys = ("created_at", "finished_at", "paused", "pausing", "resumed")
+                    run = {"id": run_id, "state": state, **dict(zip(keys, values, strict=False))}
+                    run["gaps"], run["remote"] = values[5], values[6]
+                    if state in ACTIVE or state == "paused":
+                        # Started or stopped between the two reads: time it on the next.
+                        bodies[run_id] = run
+                    else:
+                        self._turn_runs[run_id] = run
+        named = {e["run"] for e in ledger}
+        # Runs the ledger no longer lists aren't kept.
+        self._turn_runs = {k: v for k, v in list(self._turn_runs.items()) if k in named}
+        listed = {**self._turn_runs, **bodies}
+        return effort.held(ledger, listed, roots, clock - effort.WINDOW, clock)
 
     def _lend_pass(
         self,
@@ -2236,6 +2621,23 @@ class SelfWork:
         self.store.message(
             db, body, identity=f"queued-{run['id']}", work=self.store.work(run), **extra
         )
+        # Self-work's own starts go in the ledger of turns, with the run: whose turn it was
+        # when starts are scarce is read from it (rem_self_work_effort).
+        project = run["self_work"].get("target") or (run.get("recipe") or {}).get("project_dir")
+        if self_started(run) and project:
+            project = str(project)
+            slots = self._slots
+            self.store.set_setting(
+                db,
+                effort.TURNS_SETTING,
+                effort.record_turn(
+                    self.store.setting(db, effort.TURNS_SETTING),
+                    str(run["id"]),
+                    project,
+                    self.clock(),
+                    borrowed=slots is not None and slots.borrowing(project),
+                ),
+            )
 
     def _stop_outside(
         self,
@@ -2291,7 +2693,10 @@ class SelfWork:
     # Limits ------------------------------------------------------------------------
 
     def _self_work_tokens(self, since: datetime) -> int:
-        """Reported tokens self-started runs used from ``since``; unreported calls add none."""
+        """Reported tokens this Rem's self-started runs used from ``since``.
+
+        Unreported calls add none; another Rem's self-work counts toward that Rem's limits.
+        """
         from gofer.core.usage_ledger import run_tokens_since
 
         per_run = run_tokens_since(since, self.home.data_dir)
@@ -2306,7 +2711,8 @@ class SelfWork:
                     f"SELECT id, body FROM runs WHERE id IN ({','.join('?' * len(chunk))})",
                     chunk,
                 ):
-                    if self_started(json.loads(body)):
+                    run = json.loads(body)
+                    if self_started(run) and self._mine(run):
                         total += per_run[identity]
         return total
 
@@ -2317,8 +2723,7 @@ class SelfWork:
             state = self.store.setting(db, daily.STATE_KEY)
             # Self-work's own account choice comes before Rem's setting.
             config = self_work_config(config, self_work_choices(stored_settings(db, self.store)))
-        sub, reading, name, key = self._daily_account(state, config, clock, place)
-        provider = str((self._next_account or {}).get("provider") or config.get("provider") or "")
+        sub, reading, name, key, provider = self._daily_account(state, config, clock, place)
         return daily.view(
             cap,
             sub,
@@ -2331,52 +2736,64 @@ class SelfWork:
         )
 
     def _track_daily(self, clock: datetime) -> None:
-        """Count today's rise in each weekly allowance self-work runs on; see the module.
+        """Count today's rise in each allowance this Rem's self-work uses; see rem_self_work_daily.
 
-        Runs on the default sign-in count against Claude Code's default sign-in, as before
-        accounts; runs on an account count against that account's own weekly allowance.
+        Each of its running tasks counts against the account it runs on, a provider's default
+        sign-in included, so a Rem set to Codex counts Codex. Where other Rems' self-work runs
+        on the same account at once, it counts its share of the rise. The chat provider's
+        account is watched too: a task's update is written there after the task ends, and the
+        rise counts by the share of that account's recorded tokens such calls used.
         """
         data = self.home.data_dir
         try:
             place = windows.zone(None)
             with self.store.read() as db:
-                runs = self._current_runs(db)
-                known = self.store.setting(db, daily.STATE_KEY).get("accounts") or {}
-            on: dict[str, tuple[str, str]] = {}
-            for run in runs:
-                used = accounts.run_account(run) if self_started(run) else None
-                if used is not None and run["state"] in ACTIVE:
-                    on[accounts.key_of(*used, data)] = used
-            names = dict(on)
-            upcoming = self._next_account or {}
-            if upcoming.get("name"):
-                # Its baseline is read before a run starts on it, so the first rise counts.
-                pair = (str(upcoming.get("provider") or ""), str(upcoming["name"]))
-                names[accounts.key_of(*pair, data)] = pair
-            for key, sub in known.items() if isinstance(known, dict) else []:
-                if not isinstance(sub, dict) or not sub.get("name"):
+                every = self._everyones_runs(db)
+                known = self.store.setting(db, daily.STATE_KEY)
+                config = self.store.setting(db, "config")
+                settings = stored_settings(db, self.store)
+            chosen = self_work_config(config, self_work_choices(settings))
+            everyone: dict[str, int] = {}
+            mine: dict[str, int] = {}
+            names: dict[str, tuple[str, str]] = {}
+            for run in every:
+                if not self_started(run) or run["state"] not in ACTIVE:
                     continue
-                pair = (str(sub.get("provider") or ""), str(sub["name"]))
-                if accounts.key_of(*pair, data) == key:
+                pair = accounts.run_allowance(run)
+                key = accounts.key_of(*pair, data)
+                everyone[key] = everyone.get(key, 0) + 1
+                if self._mine(run):
+                    mine[key] = mine.get(key, 0) + 1
                     names[key] = pair
+            shares = {key: mine[key] / everyone[key] for key in mine}
+            # Baselines are read before a task starts on an account, so its first rise counts:
+            # the account the next task uses, and the one the chat writes task updates with.
+            upcoming = self._next_account or {}
+            for pair in (
+                (str(upcoming.get("provider") or ""), str(upcoming["name"]))
+                if upcoming.get("name")
+                else (str(chosen.get("provider") or "codex"), ""),
+                self._chat_account(config),
+            ):
+                names.setdefault(accounts.key_of(*pair, data), pair)
+            for key, sub in (known.get("accounts") or {}).items():
+                if not isinstance(sub, dict) or not sub.get("provider"):
+                    continue
+                pair = (str(sub["provider"]), str(sub.get("name") or ""))
+                if accounts.key_of(*pair, data) == key:
+                    names.setdefault(key, pair)
+            if known.get("last"):
+                names.setdefault(daily.TOP_KEY, (daily.PROVIDER, ""))
             readings = {
                 key: daily.read_weekly(data, provider, key.partition("|")[2])
                 for key, (provider, _) in names.items()
             }
-            reading = daily.read_weekly(data)
+            called = self._call_shares(known, readings, set(mine))
             with self.store.connect() as db:
-                busy = any(
-                    self_started(run)
-                    and run["state"] in ACTIVE
-                    and accounts.run_account(run) is None
-                    for run in self._current_runs(db)
-                )
                 state = self.store.setting(db, daily.STATE_KEY)
-                top = {k: v for k, v in state.items() if k != "accounts"}
-                updated = daily.advance(top, reading, busy, clock, place)
-                if "accounts" in state:
-                    updated["accounts"] = state["accounts"]
-                updated = accounts.track(updated, readings, set(on), names, clock, place)
+                updated = accounts.track(
+                    state, readings, set(mine), names, clock, place, shares, called
+                )
                 if updated != state:
                     self.store.set_setting(db, daily.STATE_KEY, updated)
                 cap = pacing.daily_cap(stored_settings(db, self.store))
@@ -2386,21 +2803,71 @@ class SelfWork:
             return
         if not cap:
             return
-        observed = stored_instant((reading or {}).get("observed_at"), naive_as_utc=False)
-        stale = observed is None or clock - observed > timedelta(minutes=10)
-        asked = self._asked_reading_at
-        if (
-            stale
-            and self._next_account is None
-            and (asked is None or clock - asked > timedelta(minutes=5))
-        ):
-            # The background refresh reads the allowance every 10 minutes; ask it now.
-            from gofer.core.usage_service import notify_usage_activity
-
-            self._asked_reading_at = clock
-            notify_usage_activity(daily.PROVIDER, data)
         for key, (provider, _) in names.items():
+            # The background refresh reads allowances every 10 minutes; ask it sooner.
             self._ask_account_reading(provider, readings.get(key), clock)
+
+    def _chat_account(self, config: dict[str, Any]) -> tuple[str, str]:
+        """The (provider, account name) this Rem's chat writes task updates with."""
+        from gofer.ui.rem_home_models import chat_config
+        from gofer.ui.rem_provider_accounts import reply_account
+
+        provider = str(chat_config(config).get("provider") or "codex")
+        return provider, reply_account(provider, config, self.home.data_dir) or ""
+
+    def _call_shares(
+        self,
+        state: dict[str, Any],
+        readings: dict[str, dict[str, Any] | None],
+        running: set[str],
+    ) -> dict[str, float]:
+        """For each account with a new reading and none of this Rem's tasks running there,
+        the share of its recorded tokens this Rem's self-started runs used since the last
+        reading (``daily.call_share``); accounts they didn't call are left out, and so is a
+        span longer than ``daily.CALL_SPAN_MAX``, so the ledger read stays small.
+        """
+        from gofer.core.usage_ledger import calls_between
+
+        data = self.home.data_dir
+        spans: dict[str, tuple[datetime, datetime]] = {}
+        for key, reading in readings.items():
+            last = daily.account_state(state, key).get("last") or {}
+            if key in running or last.get("busy"):
+                continue
+            before = stored_instant(last.get("observed_at"), naive_as_utc=False)
+            after = stored_instant((reading or {}).get("observed_at"), naive_as_utc=False)
+            if before is not None and after is not None:
+                if timedelta(0) < after - before <= daily.CALL_SPAN_MAX:
+                    spans[key] = (before, after)
+        if not spans:
+            return {}
+        calls = calls_between(
+            min(span[0] for span in spans.values()), max(span[1] for span in spans.values()), data
+        )
+        ids = sorted({call["run_id"] for call in calls if call["run_id"]})
+        if not ids:
+            return {}
+        own: set[str] = set()
+        with self.store.read() as db:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                for identity, body in db.execute(
+                    f"SELECT id, body FROM runs WHERE id IN ({','.join('?' * len(chunk))})",
+                    chunk,
+                ):
+                    run = json.loads(body)
+                    if self_started(run) and self._mine(run):
+                        own.add(str(identity))
+        if not own:
+            return {}
+        keys: dict[tuple[str, str], str] = {}
+        for call in calls:
+            pair = (call["provider"], call["profile"])
+            if pair not in keys:
+                keys[pair] = accounts.key_of(*pair, data)
+            call["key"] = keys[pair]
+        found = {key: daily.call_share(calls, own, key, *span) for key, span in spans.items()}
+        return {key: share for key, share in found.items() if share > 0}
 
     def _ask_account_reading(
         self, provider: str, reading: dict[str, Any] | None, clock: datetime
@@ -2418,35 +2885,39 @@ class SelfWork:
         notify_usage_activity(provider, self.home.data_dir)
 
     def _daily_limit(self, settings: dict[str, Any], clock: datetime) -> tuple[str, str] | None:
-        """The daily cap on Claude Code's default sign-in, for runs on no account."""
+        """The daily cap on the default sign-in of the provider this Rem's tasks use."""
         cap = pacing.daily_cap(settings)
         if not cap:
             return None
+        provider = daily.PROVIDER
         try:
             with self.store.read() as db:
                 state = self.store.setting(db, daily.STATE_KEY)
-            reading, place = daily.read_weekly(self.home.data_dir), windows.zone(None)
+                provider = str(self.store.setting(db, "config").get("provider") or "codex")
+            sub = daily.account_state(state, daily.account_key(provider, ""))
+            reading = daily.read_weekly(self.home.data_dir, provider)
+            place = windows.zone(None)
         except (OSError, sqlite3.Error, ValueError, TypeError, windows.WindowRefused) as exc:
             # Fail safe: with the cap on and no way to read the count, start nothing new.
             log.warning("Rem self-work could not read its daily cap (%s)", type(exc).__name__)
-            return daily.limit(cap, {}, None, clock, windows.zone("UTC"))
-        return daily.limit(cap, state, reading, clock, place)
+            return daily.limit(cap, {}, None, clock, windows.zone("UTC"), provider=provider)
+        return daily.limit(cap, sub, reading, clock, place, provider=provider)
 
     def _running_on_accounts(self) -> dict[str, int]:
         """Self-work tasks running now on each account, by ``daily.account_key``.
 
-        "" counts those on the provider's default sign-in. The user's own runs aren't counted:
-        Pace to reset keeps room only for self-work's own running tasks.
+        A provider's default sign-in is its own key ("codex|"). Every Rem's self-work counts:
+        they share the account's allowance, so Pace to reset keeps room for all of them. The
+        user's own runs aren't counted: Pace to reset keeps room only for self-work's tasks.
         """
         data = self.home.data_dir
         with self.store.read() as db:
-            runs = self._current_runs(db)
+            runs = self._everyones_runs(db)
         counts: dict[str, int] = {}
         for run in runs:
             if not self_started(run) or run["state"] not in ACTIVE:
                 continue
-            used = accounts.run_account(run)
-            key = accounts.key_of(*used, data) if used else ""
+            key = accounts.key_of(*accounts.run_allowance(run), data)
             counts[key] = counts.get(key, 0) + 1
         return counts
 
@@ -2482,7 +2953,8 @@ class SelfWork:
         else:
             chosen = self_work_config(config, self_work_choices(settings))
             provider = str(chosen.get("provider") or "codex")
-            name, who, on = PROVIDER_LABELS.get(provider, provider), "", running.get("", 0)
+            name, who = PROVIDER_LABELS.get(provider, provider), ""
+            on = running.get(daily.account_key(provider, ""), 0)
         found = pacing.plan_account(settings, provider, self.home.data_dir, on, clock, profile=who)
         if ask and found.state != pacing.NO_ALLOWANCE:
             # The background refresh reads allowances every 10 minutes; ask it sooner.
@@ -2743,7 +3215,7 @@ class SelfWork:
                 return first
             log.info("Rem self-work's answer to %s couldn't be used as it was; asking again", what)
             repaired = self.home._generate(
-                prompt + REPAIR_NOTE + encode(errors),
+                follow_up(prompt, REPAIR_NOTE + encode(errors)),
                 config,
                 self._planner_stop,
                 system=system,
@@ -2802,6 +3274,14 @@ class SelfWork:
                 return True
             found = stops.records(db, record, clock)
         kind, runs = why
+        decided = stops.open_named_tickets(str(record["condition"]), found)
+        if decided is not None:
+            # A named ticket is still open: not met, without asking the model.
+            try:
+                self._finish_judge(int(record["revision"]), found, runs, decided)
+            except sqlite3.Error:
+                log.warning("Rem self-work couldn't save its stop check", exc_info=True)
+            return False
         with self.store.connect() as db:
             current = stops.read(db)
             if current["revision"] != record["revision"] or not stops.active(current):
@@ -2814,7 +3294,7 @@ class SelfWork:
             }
             stops.write(db, current)
         self._judge = threading.Thread(
-            target=self._run_judge,
+            target=self.as_own(self._run_judge),
             args=(int(record["revision"]), str(record["condition"]), found, runs, config),
             name="rem-self-work-stop-check",
             daemon=True,
@@ -2846,6 +3326,7 @@ class SelfWork:
         except sqlite3.Error:
             log.warning("Rem self-work couldn't save its stop check", exc_info=True)
 
+    @_as_own_rem
     def _finish_judge(
         self,
         revision: int,
@@ -2855,6 +3336,9 @@ class SelfWork:
     ) -> None:
         """Store the judgment, and stop self-work when the condition is clearly met."""
         clock = self.clock()
+        # Met, it ends the period: the report is read before the write takes the lock.
+        met_now = bool(result and result.met and result.evidence.split())
+        built = self._report_ahead(clock, ending=met_now)
         with self.store.connect() as db:
             record = stops.read(db)
             if int(record["revision"]) != revision or not stops.active(record):
@@ -2879,7 +3363,7 @@ class SelfWork:
             settings = stored_settings(db, self.store)
             if met and windows.effective(settings["enabled"], windows.read(db), clock, db):
                 if self._stop_now(db, clock, stops.ENDED_BY_CONDITION, evidence):
-                    self._sync_period(db, clock, stops.ENDED_BY_CONDITION)
+                    self._sync_period(db, clock, stops.ENDED_BY_CONDITION, built=built)
 
     # Objectives Rem writes itself ------------------------------------------------
 
@@ -2958,7 +3442,7 @@ class SelfWork:
         prompt = self._planner_prompt(mode, usable, config)
         self._planner_mode = mode
         self._planner = threading.Thread(
-            target=self._run_planner,
+            target=self.as_own(self._run_planner),
             args=(mode, str(session["id"]), prompt, config),
             name="rem-self-work-objectives",
             daemon=True,
@@ -3232,7 +3716,7 @@ class SelfWork:
             }
             self.store.set_setting(db, "self_work_state", state)
         self._checker = threading.Thread(
-            target=self._run_check,
+            target=self.as_own(self._run_check),
             args=(key, prompt, offered, config, {root for root, _ in projects}),
             name="rem-self-work-objective-check",
             daemon=True,
@@ -3383,6 +3867,7 @@ class SelfWork:
             # Its project holds its share of the threads: looked at again when one frees.
             if action != "leave" and not self._may_start(ticket.get("project_dir")):
                 continue
+            failure = self._check_failure(ticket, run)
             done = action != "leave" and self._unblock(ticket, run, action, note, config)
             if done:
                 self._took(ticket.get("project_dir"))
@@ -3395,8 +3880,45 @@ class SelfWork:
                     ),
                 )
             started += int(done)
-            self._record_unblock(ticket["id"], episode, action, note, run)
+            self._record_unblock(ticket["id"], episode, action, note, run, check=failure)
         return started
+
+    @staticmethod
+    def _check_failure(ticket: dict[str, Any], run: dict[str, Any] | None) -> str:
+        """The fingerprint of the failed project check that blocked this ticket, or ""."""
+        if run is None or not str(ticket.get("block_reason") or "").startswith(
+            project_checks.GAVE_UP
+        ):
+            return ""
+        return project_checks.failure_signature(run.get("project_check"))
+
+    @staticmethod
+    def _same_check_failure(ticket: dict[str, Any], run: dict[str, Any] | None) -> str:
+        """Why starting a ticket again can't help, when its check failed the same way twice.
+
+        The fingerprint Rem saved when it last got the ticket going matches this block's:
+        the follow-up or fresh start changed the work, but not what the check printed. So
+        another attempt, thread or worktree would only fail the same way again.
+        """
+        failure = SelfWork._check_failure(ticket, run)
+        if not failure or (ticket.get("unblock") or {}).get("check") != failure:
+            return ""
+        check = (run or {}).get("project_check") or {}
+        unapproved = check.get("setup") == project_checks.UNAPPROVED_SETUP
+        return (
+            "The project's check failed the same way again after Rem got this going, so "
+            "starting it over wouldn't help: the failure doesn't change with the work. "
+            + (
+                "The project's worktree setup isn't approved yet, so the check ran without "
+                "the packages it links. Approve the setup in Raticode, then move this ticket "
+                "to To do. "
+                if unapproved
+                else "It needs a fix outside this ticket, such as a package the check's "
+                "fresh worktree doesn't have or a failure already on the landing branch. "
+                "Move it to To do once that's fixed. "
+            )
+            + str(ticket.get("block_reason") or "")
+        )
 
     @staticmethod
     def _task(db: sqlite3.Connection, identity: Any) -> dict[str, Any] | None:
@@ -3455,6 +3977,9 @@ class SelfWork:
             )
         if task is not None and task.get("deleted_at"):
             return "leave", "Its task was deleted. Move the ticket to To do to start it fresh."
+        same = self._same_check_failure(ticket, run)
+        if same:
+            return "leave", same
         if tried and auto:
             return "leave", (
                 f"Rem started this again {limit} times on its own and it blocked each time: "
@@ -3506,7 +4031,13 @@ class SelfWork:
         """Carry out one unblocking step through the task's usual path."""
         # Recorded first, so the ticket's move to In progress can say why.
         self._record_unblock(
-            ticket["id"], ticket.get("blocked_at") or "", action, note, run, count=True
+            ticket["id"],
+            ticket.get("blocked_at") or "",
+            action,
+            note,
+            run,
+            count=True,
+            check=self._check_failure(ticket, run),
         )
         try:
             if action == "restart":
@@ -3550,7 +4081,8 @@ class SelfWork:
                 extra["self_work"]["batch"] = self.batch
             self.store.message(
                 db,
-                f"Picked REM-{ticket['number']} back up while you were away, {how}.",
+                f"Picked {ticket_with_project('REM-' + str(ticket['number']), ticket)} back up "
+                f"while you were away, {how}.",
                 identity=f"resumed-{run['id']}-{run['epoch']}",
                 work=card,
                 **extra,
@@ -3565,12 +4097,19 @@ class SelfWork:
         run: dict[str, Any] | None,
         *,
         count: bool = False,
+        check: str = "",
     ) -> None:
-        """Remember that this block was looked at, and say what came of it."""
+        """Remember that this block was looked at, and say what came of it.
+
+        ``check`` is the fingerprint of the failed project check that blocked it, so the
+        next block can tell whether getting it going changed anything.
+        """
         with self.store.connect() as db:
             ticket = get_ticket(db, ticket_id)
             previous = ticket.get("unblock") or {}
             ticket["unblock"] = {"episode": episode, "action": action, "note": note, "at": now()}
+            if check:
+                ticket["unblock"]["check"] = check
             if count:
                 ticket["auto_unblocks"] = int(ticket.get("auto_unblocks") or 0) + 1
                 put_ticket(db, ticket)
@@ -4012,7 +4551,7 @@ class SelfWork:
                         "thread_id": run["thread_id"],
                     },
                 )
-            key = run["tickets"][0]["key"]
+            key = ticket_with_project(run["tickets"][0]["key"], current)
             self._announce(
                 db,
                 run,
@@ -4084,7 +4623,10 @@ class SelfWork:
         eligible = [
             t
             for t in tickets
-            if t["status"] == "backlog" and not pending_proposal(t) and not t.get("claim")
+            if t["status"] == "backlog"
+            and not pending_proposal(t)
+            and not t.get("claim")
+            and self._mine(t)
         ]
         for target in [r for r in open_project_roots(config) if r in usable]:
             group = [t for t in eligible if t.get("project_dir") == target]
@@ -4111,6 +4653,25 @@ class SelfWork:
             ready = objectives_store.balanced(ready, lambda t: self._serves(t, listed), load or {})
         pulled = self._fill(ready, slots - triages, config)
         return pulled, triages, waiting or len(ready) > pulled
+
+    def _rank_on_filing(self, ticket: dict[str, Any], proposal: Proposal) -> None:
+        """Store the research run's scores as a current ranking of the ticket it just filed.
+
+        Research judged the proposal against the project's code moments ago, so a ranking
+        run would repeat that work. The ranking carries the ticket's fingerprint and lasts
+        TRIAGE_FOR like any other: an edit or its age sends the ticket to a ranking run.
+        """
+        if proposal.impact is None or proposal.relevance is None:
+            return
+        ticket["triage"] = {
+            "impact": proposal.impact,
+            "relevance": proposal.relevance,
+            "skip": False,
+            "reason": " ".join(proposal.why.split())[:RANKING_REASON],
+            "at": self.clock().isoformat(),
+            "fingerprint": ticket_fingerprint(ticket),
+            "by": "research",
+        }
 
     def _ranked(self, ticket: dict[str, Any]) -> bool:
         triage = ticket.get("triage") or {}
@@ -4622,6 +5183,7 @@ class SelfWork:
             decided = decisions.for_prompt(
                 decisions.read(db, self.store), [target], every_plan=True
             )
+            assigning = self._assigning_brief(db)
         listed = [
             {
                 "ticket_id": t["id"],
@@ -4655,10 +5217,11 @@ class SelfWork:
                     "them. "
                 )
                 + "Name tickets on this board that describe the same work as duplicates.\n"
-                f"{PROPOSAL_FORMAT}\nBoard:\n{encode(listed)}"
+                + assigning
+                + f"{PROPOSAL_FORMAT}\nBoard:\n{encode(listed)}"
                 # Named as the worker's decisions rule names them; the background
                 # then leaves out the copy of this list (rem_home._worker_background).
-                 + (f"\nproject_decisions:\n{encode(decided)}" if decided else "")
+                + (f"\nproject_decisions:\n{encode(decided)}" if decided else "")
             ),
             acceptance_criteria=[
                 Criterion(
@@ -4691,6 +5254,30 @@ class SelfWork:
         )
         return self._start_research(
             target, angle, config, recipe, board=True, auto=auto, hotspots=hot
+        )
+
+    def _assigning_brief(self, db: sqlite3.Connection) -> str:
+        """With several Rems, who this research is for and who else there is, so a proposal
+        can name the Rem its ticket goes to (assignee_id). "" with only the default Rem."""
+        listed = rems.everyone(db, self.store)
+        if len(listed) < 2:
+            return ""
+        enabled = {
+            str(item["id"]): rems.enabled_projects(db, self.store, str(item["id"]))
+            for item in listed
+        }
+        me = rems.persona(self.rem_id, listed, enabled)
+        brief = {
+            key: me[key]
+            for key in ("name", "what_you_are_for", "other_rems", "your_tickets_go_to")
+            if me.get(key)
+        }
+        return (
+            f"This research is for {me['name']}, one of the user's Rems:\n{encode(brief)}\n"
+            "A proposal's ticket goes to the Rem in your_tickets_go_to when it is set, else "
+            f'to {me["name"]}. To file one for another Rem, add "assignee_id" with that '
+            "Rem's id from other_rems to the proposal, when what_you_are_for says its tickets "
+            "go to that Rem or the work belongs in that Rem's projects.\n"
         )
 
     def _depth_brief(self, target: str, angle: int | str, *, board: bool) -> tuple[str, list[str]]:
@@ -4924,17 +5511,6 @@ class SelfWork:
             reason=reason[:500],
         )
 
-    def _known_titles(self) -> list[str]:
-        """Open organization tickets, so a proposal never repeats work one of them owns."""
-        titles: list[str] = []
-        for org in self.home.kanban.configured_organizations():
-            titles.extend(
-                t["title"]
-                for t in org["runtime"]["tasks"]
-                if t["status"] in OPEN_STATUSES and not t.get("heartbeat")
-            )
-        return titles
-
     def _ingest_ranking(
         self,
         db: sqlite3.Connection,
@@ -5083,12 +5659,20 @@ class SelfWork:
             )
         return entries
 
+    def _proposal_owner(self, db: sqlite3.Connection, named: str, project_dir: str | None) -> str:
+        """The Rem a research proposal's ticket goes to: the Rem it names, else the one this
+        Rem's instructions hand tickets to or whose project it is in, else this Rem."""
+        try:
+            found = resolve_assignee(db, self.store, named)
+        except KanbanRefused:  # Names no Rem there is: filed as if it named none.
+            found = None
+        return found or rems.ticket_owner(db, self.store, self.rem_id, project_dir)
+
     def _ingest(
         self,
         db: sqlite3.Connection,
         run: dict[str, Any],
         record: dict[str, Any],
-        org: list[str],
         usable: set[str],
         *,
         result: ResearchResult | None = None,
@@ -5162,8 +5746,6 @@ class SelfWork:
             if repeats is not None:
                 proposed.setdefault(proposal.title.casefold(), repeats["id"])
                 continue
-            if any(same_work(proposal.title, name) for name in org):
-                continue
             # Filed where the code it names is, so its run is rooted there.
             project_dir = (
                 auto_mode.file_under(
@@ -5207,6 +5789,7 @@ class SelfWork:
                 finish = design_depth.finish_line(finish)
             ticket = new_ticket(
                 db,
+                assignee_rem=self._proposal_owner(db, proposal.assignee_id, project_dir),
                 title=proposal.title,
                 description=proposal.description,
                 status="backlog",
@@ -5215,6 +5798,7 @@ class SelfWork:
                 waits_for=waits,
                 done_when="\n".join(finish),
                 created_by="self_work",
+                created_by_rem=self.rem_id,
                 proposal={
                     **decision,
                     "reason": proposal.why,
@@ -5233,6 +5817,7 @@ class SelfWork:
             if deepening:
                 ticket["deepening"] = {"files": files}
                 deepened += 1
+            self._rank_on_filing(ticket, proposal)
             put_ticket(db, ticket)
             known.append(ticket)
             proposed.setdefault(proposal.title.casefold(), ticket["id"])
@@ -5271,7 +5856,6 @@ class SelfWork:
                 ticket_id=ticket["id"],
                 title=ticket["title"],
                 scope="rem",
-                organization_name="",
                 proposed=not approve,
                 auto_approved=approve,
                 round=batch,
@@ -5381,7 +5965,6 @@ class SelfWork:
         db: sqlite3.Connection,
         run: dict[str, Any],
         record: dict[str, Any],
-        org: list[str],
         usable: set[str],
         *,
         state: dict[str, Any] | None = None,
@@ -5465,7 +6048,6 @@ class SelfWork:
             db,
             run,
             record,
-            org,
             usable,
             result=ResearchResult(proposals=kept),
             extras=extras,
@@ -5770,7 +6352,6 @@ class SelfWork:
         changed = [t for t in watched if self._ticket_change(t, latest.get(t["id"])) is not None]
         if not changed and not finished_passes:
             return
-        titles: list[str] = self._known_titles() if finished_passes and board else []
         # Git is read before the write transaction: which fixed verdicts' commits landed.
         landed = {
             record["run_id"]: self._verdict_commits(record, run)
@@ -5810,14 +6391,13 @@ class SelfWork:
                         db,
                         run,
                         record,
-                        titles,
                         usable,
                         state=state,
                         landed=landed.get(record["run_id"], set()),
                     )
                 # Ideas become tickets only while the board is on, whenever the run started.
                 elif run and succeeded and record.get("board", True) and board:
-                    text, refs = self._ingest(db, run, record, titles, usable)
+                    text, refs = self._ingest(db, run, record, usable)
                 elif run and succeeded:
                     text, refs = self._ingest_ideas(db, run, record, usable)
                 else:
@@ -5848,6 +6428,10 @@ class SelfWork:
         card = result_card(run, run["state"], self.store.transcript(run.get("thread_id") or ""))
         if card["artifacts"] or card["sources"]:
             message["result"] = card
+        # The update shows as a reply to the notice that started the run.
+        start = task_start_message(db, run)
+        if start:
+            message["refers_to"] = start
         self.store.message(
             db,
             text[:1500],
@@ -5929,6 +6513,7 @@ class SelfWork:
             ticket.update(update)
             put_ticket(db, ticket)
             self._note(db, ticket, before, entry, run)
+            evidence.collect_rem(db, ticket, self.home.data_dir)
             return
         summary = (run or {}).get("summary_short") or ""
         if target == "done":
@@ -5945,6 +6530,8 @@ class SelfWork:
         ticket.update(update)
         put_ticket(db, ticket)
         self._note(db, ticket, before, entry, run)
+        # The files the run's replies linked go on the ticket while the run is fresh.
+        evidence.collect_rem(db, ticket, self.home.data_dir)
         if target == "blocked" and before == "blocked":
             return
         if target == "blocked" and activity.run_phase(run, clock) in {"waiting", "paused"}:
@@ -6050,6 +6637,7 @@ class SelfWork:
         )
         return {"last": last, "more": last < latest, "alerts": alerts}
 
+    @_as_own_rem
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Change a setting; ``expected_revision`` keeps two devices from overwriting each other.
 
@@ -6105,6 +6693,8 @@ class SelfWork:
         ):
             raise KanbanRefused("invalid", f"Choose 1 to {MAX_THREADS} threads.")
         clock = self.clock()
+        # Turning self-work off ends its period: its report is read before the write.
+        built = self._report_ahead(clock, ending=payload.get("enabled") is False)
         with self.store.connect() as db:
             settings = stored_settings(db, self.store)
             if payload.get("expected_revision") != settings["revision"]:
@@ -6123,7 +6713,7 @@ class SelfWork:
                     "research finds, for as long as self-work runs, without asking you.",
                 )
             turning_off = changes.get(AUTO_APPROVE) is False and bool(settings.get(AUTO_APPROVE))
-            self._advance_in(db, clock)
+            self._advance_in(db, clock, built=built)
             starting = bool(changes.pop("start_now", False))
             if starting:
                 # On already, or turned on here; a window running now keeps its end.
@@ -6184,9 +6774,10 @@ class SelfWork:
                     text="You turned off auto-approval: new ideas wait for your approval again. "
                     "Tickets it already approved stay on the board.",
                 )
-            self._sync_period(db, clock, "user")
+            self._sync_period(db, clock, "user", built=built)
         return self.view()
 
+    @_as_own_rem
     def replace_accounts(self, db: sqlite3.Connection, choices: dict[str, str]) -> None:
         """Set every self-work account choice at once, as `rem settings apply` does."""
         settings = stored_settings(db, self.store)
@@ -6196,12 +6787,15 @@ class SelfWork:
         settings["revision"] += 1
         self.store.set_setting(db, "self_work", settings)
 
+    @_as_own_rem
     def change_window(self, payload: dict[str, Any]) -> dict[str, Any]:
         """The user's window change from Settings, the CLI or a client: schedule or cancel."""
         clock = self.clock()
         action = payload.get("action")
+        # Cancelling the window running now can end the period: its report is read first.
+        built = self._report_ahead(clock, ending=action == "cancel")
         with self.store.connect() as db:
-            self._advance_in(db, clock)
+            self._advance_in(db, clock, built=built)
             if action == "cancel":
                 identity = payload.get("window_id")
                 if not isinstance(identity, str) or not identity:
@@ -6226,9 +6820,10 @@ class SelfWork:
                     raise KanbanRefused("invalid", str(exc)) from exc
             else:
                 raise KanbanRefused("invalid", "Choose schedule, stop_at or cancel.")
-            self._sync_period(db, clock, "user")
+            self._sync_period(db, clock, "user", built=built)
         return self.view()
 
+    @_as_own_rem
     def change_stop(self, payload: dict[str, Any]) -> dict[str, Any]:
         """The user's change to when self-work stops, from Settings, the CLI or the phone.
 
@@ -6285,6 +6880,7 @@ class SelfWork:
                 raise KanbanRefused(exc.code, str(exc)) from exc
         return self.view()
 
+    @_as_own_rem
     def mark_seen(self, updated_at: Any = None) -> dict[str, Any]:
         """The user has seen the report, up to ``updated_at`` when given, on any device."""
         with self.store.connect() as db:
@@ -6300,6 +6896,7 @@ class SelfWork:
             self.store.set_setting(db, "self_work_state", state)
         return self.view()
 
+    @_as_own_rem
     def view(self) -> dict[str, Any]:
         clock = self.clock()
         with self.store.read() as db:
@@ -6404,9 +7001,15 @@ class SelfWork:
         roots, shares, goal, holding = self._effort_plan(
             settings, config, usable, mine_now, theirs_now, self.limit(settings)
         )
-        projects = effort.rows(roots, shares, goal, holding)
+        # And whose turn the next start is when starts are scarce, by the thread-minutes
+        # each project held on its own turns over the last few hours.
+        history = self._turn_history(roots, clock, runs_now) if len(roots) > 1 else {}
+        projects = effort.rows(roots, shares, goal, holding, history)
         if mode == "working" and (split := effort.line(projects)):
             detail += " " + split
+            names = {row["root"]: row["name"] for row in projects}
+            if turn := effort.turn_line(names, shares, goal, holding, history):
+                detail += " " + turn
         if timed["active"]:
             detail += f" On {timed['active']['label'][0].lower()}{timed['active']['label'][1:]}."
         if on and self.holding_for:
@@ -6540,15 +7143,9 @@ class SelfWork:
             place = windows.zone("UTC")
         if pacing.mode(settings) != pacing.PACE:
             return pacing.view(None, settings, "", place, clock)
-        data = self.home.data_dir
         account = self._next_account if (self._next_account or {}).get("name") else None
         try:
-            running: dict[str, int] = {}
-            for run in runs:
-                if self_started(run) and run["state"] in ACTIVE:
-                    used = accounts.run_account(run)
-                    key = accounts.key_of(*used, data) if used else ""
-                    running[key] = running.get(key, 0) + 1
+            running = self._running_on_accounts()
             found, name, provider = self._pace(settings, config, account, running, clock, ask=False)
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             log.warning("Rem self-work could not read its pace (%s)", type(exc).__name__)
@@ -6591,8 +7188,6 @@ class SelfWork:
                     "ticket_id",
                     "title",
                     "scope",
-                    "organization_id",
-                    "organization_name",
                     "proposed",
                     "auto_approved",
                     "computer_name",

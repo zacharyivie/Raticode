@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { controlledEngine, webBrowserEngine } from "./browserEngines.js";
-import { browserChromeShortcutAction } from "./browserShortcuts.js";
+import { browserChromeShortcutAction, browserShownIn } from "./browserShortcuts.js";
 import { browserTabOpening, withBrowserTabEngines } from "./browserTabs.js";
 import { externalOpenPlan } from "./externalOpens.js";
 import { BROWSER_CONTENT } from "./plugins.js";
@@ -276,6 +276,13 @@ const BROWSER_TAB_SAVED_FIELDS = new Set(["url", "title", "favicon", "history", 
 export function browserChromeOwnsShortcut(event) {
   if (!event?.target?.closest?.("[data-integrated-browser]")) return false;
   return Boolean(browserChromeShortcutAction(event, window.goferBrowser?.platform || "", { scoped: true }));
+}
+
+// Also the keys a web tab on show in this window takes from anywhere in it, such as
+// Ctrl+R, which reloads its page rather than the window.
+export function shownBrowserTakesShortcut(event, hostWindow = window) {
+  if (browserChromeOwnsShortcut(event)) return true;
+  return browserShownIn(hostWindow) && Boolean(browserChromeShortcutAction(event, window.goferBrowser?.platform || ""));
 }
 
 export function browserPolicyFromSettings(browser = {}) {

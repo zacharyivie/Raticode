@@ -40,6 +40,16 @@ class OutboxTest {
         assertEquals(spaced, state.getJSONArray("outbox").getString(2))
     }
 
+    @Test fun swarmAndOrganizationsRequestsAnEarlierVersionQueuedAreDropped() {
+        val outbox = JSONArray().put(event(1, "swarm.request", "")).put(event(2, "desktop.action", "swarms.start"))
+            .put(event(3, "swarm.control", "")).put(event(4, "desktop.action", "organizations.control")).put(event(5, "swarm.message", ""))
+            .put(event(6, "approval.request", ""))
+        val state = JSONObject().put("outbox", outbox)
+        assertTrue(Outbox.dropRemoved(state))
+        assertEquals(listOf(6), seqs(state))
+        assertFalse(Outbox.dropRemoved(state))
+    }
+
     @Test fun droppingEverythingLeavesAnEmptyOutbox() {
         val state = JSONObject().put("outbox", JSONArray().put(event(1, "desktop.read", "a")))
         assertTrue(Outbox.drop(state) { true })

@@ -1,6 +1,6 @@
 import "./RemResources.css";
 
-// Shared list primitives for the tools menu, Settings, swarms and organizations.
+// Shared list primitives for the tools menu and Settings.
 export function ToolSection({ title, summary, action, children }) {
   return <section className="rem-tools__section" aria-label={title}>
     <header className="rem-tools__section-header">

@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import base64
 import http.client
 import io
 import json
 import time
-import zipfile
 from typing import Any
 
 import pytest
 
 from gofer.core import provider_usage, provider_usage_reports
 from gofer.core.http import read_response_bytes
-from gofer.ui import organization_gateways, organization_packages, report_outputs
+from gofer.ui import report_outputs
 from gofer.ui.second_brain import serve_stdio
 
 
@@ -32,21 +30,9 @@ def consumer(name: str, monkeypatch: Any) -> tuple[Any, bytes]:
         return lambda: provider_usage_reports._get_json(
             "https://example.test/usage", {}, time.monotonic() + 10
         ), b'{"data":[],"has_more":false}'
-    if name == "gateway":
-        gateway = organization_gateways.HttpGateway(
-            {"url": "https://example.test", "turnLimit": 1}, "test-token"
-        )
-        return lambda: gateway.status(
-            "test-request"
-        ), b'{"requestId":"test-request","state":"completed"}'
-    if name == "pdf":
-        monkeypatch.setenv("RATICODE_REPORT_PDF_URL", "http://127.0.0.1:12345/pdf")
-        monkeypatch.setenv("RATICODE_REPORT_PDF_TOKEN", "test-token")
-        return lambda: report_outputs.render_pdf("<html></html>"), b"%PDF-1.7\nfixture\n%%EOF"
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as output:
-        output.writestr("repo-commit/COMPANY.md", "# Test company")
-    return lambda: organization_packages.github_package("owner/repo", "a" * 40), archive.getvalue()
+    monkeypatch.setenv("RATICODE_REPORT_PDF_URL", "http://127.0.0.1:12345/pdf")
+    monkeypatch.setenv("RATICODE_REPORT_PDF_TOKEN", "test-token")
+    return lambda: report_outputs.render_pdf("<html></html>"), b"%PDF-1.7\nfixture\n%%EOF"
 
 
 def wire_response(body: bytes, framing: str, truncated: bool) -> http.client.HTTPResponse:
@@ -70,7 +56,7 @@ def wire_response(body: bytes, framing: str, truncated: bool) -> http.client.HTT
     return response
 
 
-@pytest.mark.parametrize("name", ["claude", "cursor", "reporting", "gateway", "pdf", "package"])
+@pytest.mark.parametrize("name", ["claude", "cursor", "reporting", "pdf"])
 @pytest.mark.parametrize(
     "framing,truncated",
     [("fixed", False), ("chunked", False), ("eof", False), ("fixed", True), ("chunked", True)],
@@ -82,7 +68,7 @@ def test_http_consumers_require_complete_response(monkeypatch, name, framing, tr
         def open(self, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
             return wire_response(body, framing, truncated)
 
-    for module in (provider_usage.urllib.request, organization_gateways, report_outputs):
+    for module in (provider_usage.urllib.request, report_outputs):
         monkeypatch.setattr(module, "build_opener", lambda *args: Opener())
     if truncated:
         with pytest.raises(ValueError, match="Incomplete HTTP response"):
@@ -90,8 +76,6 @@ def test_http_consumers_require_complete_response(monkeypatch, name, framing, tr
     else:
         result = call()
         assert result
-        if name == "package":
-            assert base64.b64decode(result["COMPANY.md"]) == b"# Test company"
 
 
 @pytest.mark.parametrize("framing", ["fixed", "chunked", "eof"])

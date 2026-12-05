@@ -16,6 +16,7 @@ from gofer.ui.brain_queries import (
     QUERY_FIELDS,
     QuerySyntaxError,
     parse_query,
+    plain_query,
     saved_matches,
     semantic_text,
 )
@@ -40,6 +41,16 @@ def test_shared_table_names_every_field():
 
 def test_semantic_text_keeps_words_and_phrases_as_typed():
     assert semantic_text('Event "Append only" -draft tag:x OR type:note') == "Event Append only"
+    # An unknown name: is part of a word; a misspelt field is left out like a field.
+    assert semantic_text("see https://x.org/a main.js:14:2 tpye:note") == (
+        "see https://x.org/a main.js:14:2"
+    )
+
+
+def test_plain_query_reads_every_word_as_a_word():
+    parsed = plain_query('tag:x -draft "open OR modified:soon')
+    assert parsed["terms"] == ["tag:x", "-draft", '"open', "or", "modified:soon"]
+    assert not (parsed["errors"] or parsed["filters"] or parsed["exclude"] or parsed["any"])
 
 
 NOTES = {
@@ -204,7 +215,7 @@ def test_fields_without_words_list_matching_documents_newest_first(library, brai
 @pytest.mark.parametrize(
     ("query", "named"),
     [
-        ("event colour:red", ["colour:red", "type:", "generated:"]),
+        ("event tpye:note", ["tpye:note", "type:", "generated:"]),
         ("event -tag:draft", ["-tag:draft", "Remove the minus sign"]),
         ("event modified:2026-02-30", ["2026-02-30", "is not a date range"]),
         ('"open phrase', ["Close the quotation mark"]),
@@ -216,13 +227,39 @@ def test_invalid_clauses_return_an_error_naming_the_fix(library, brain, query, n
     assert all(text in str(raised.value) for text in named)
 
 
+def test_web_addresses_and_file_paths_search_as_words(library, brain):
+    # The exact log lines a user pasted into Rem chat on 2026-12-02: each file:///
+    # path was refused as an unknown "file:" field and the reply failed.
+    pasted = next(
+        case["query"]
+        for case in TABLE["cases"]
+        if case["name"] == "pasted Electron log lines are plain words"
+    )
+    assert "file:///home/doonk/Projects/Raticode/Raticode/frontend/electron/main.js:1470:60" in (
+        pasted
+    )
+    assert library.search({"brainId": brain["id"], "query": pasted})["hits"]
+    assert found(library, brain, "event https://example.com/log") == found(
+        library, brain, "event https example com log"
+    )
+    assert found(library, brain, "file:///tmp/old.log:12:3 tag:history") == ["Archive/old.md"]
+
+
+def test_plain_search_never_refuses_syntax(library, brain):
+    query = 'event "open phrase modified:soon -tag:draft tpye:note'
+    with pytest.raises(QuerySyntaxError):
+        library.search({"brainId": brain["id"], "query": query})
+    hits = library.search({"brainId": brain["id"], "query": query, "plain": True})["hits"]
+    assert {hit["docId"] for hit in hits} == set(ids(library, brain).values())
+
+
 def test_saved_searches_compare_typed_values_without_case(library, brain):
     doc = library.entity("documents", ids(library, brain)["Projects/log.md"])
     scope = {"brains": [brain], "collections": [], "reports": [], "citations": []}
     assert saved_matches(doc, {"text": "project:RATICODE folder:projects/"}, scope)
     assert not saved_matches(doc, {"text": "project:other"}, scope)
     with pytest.raises(ValueError, match="not a search field"):
-        saved_matches(doc, {"text": "colour:red"}, scope)
+        saved_matches(doc, {"text": "tpye:note"}, scope)
 
 
 def rem_search(monkeypatch, tmp_path: Path, brain: dict[str, Any]):
@@ -252,7 +289,7 @@ def test_rem_search_tool_reads_the_syntax_and_says_so(library, brain, monkeypatc
     )
     assert [item["path"] for item in more["results"]] == ["Projects/log.md"]
     with pytest.raises(ValueError, match="Use one of type:, tag:"):
-        tools["call"]("search", {"format": "json", "query": "color:blue"})
+        tools["call"]("search", {"format": "json", "query": "tags:blue"})
 
 
 def test_rem_chat_lookup_reports_a_bad_clause(library, brain, tmp_path):
@@ -264,7 +301,7 @@ def test_rem_chat_lookup_reports_a_bad_clause(library, brain, tmp_path):
         brain_library=library,
         data_dir=tmp_path / "app",
     )
-    [bad] = lookups.run([Lookup(kind="notes", query="event colour:red")])
+    [bad] = lookups.run([Lookup(kind="notes", query="event tpye:note")])
     assert "not a search field" in bad["unavailable"]
     [good] = lookups.run([Lookup(kind="notes", query="event tag:history")])
     assert [item["path"] for item in good["notes"]] == ["Archive/old.md"]

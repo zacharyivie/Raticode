@@ -61,7 +61,32 @@ object SourceControl {
         json.objects("refs").take(300).map { SourceRef(it.optString("id").take(300), it.optString("name").take(250), it.optString("hash").take(40),
             it.optString("type").take(10), it.optBoolean("current"), it.optString("upstream").take(250), it.optBoolean("upstream_gone"),
             it.optInt("ahead").coerceAtLeast(0), it.optInt("behind").coerceAtLeast(0)) },
-        json.optString("head").take(40), json.objects("commits").take(HISTORY_MAX).map(::historyCommit), json.optBoolean("has_more"))
+        json.optString("head").take(40), json.objects("commits").take(HISTORY_MAX).map(::historyCommit), json.optBoolean("has_more"),
+        json.objects("unavailable").take(300).map { UnavailableRef(it.optString("id").take(300), it.optString("name").take(250), it.optString("type").take(10)) }
+            .filter { it.name.isNotBlank() })
+
+    /** Why a branch or tag is missing from History, as the desktop's branch filter says it. */
+    fun unavailableReason(type: String) = if (type == "tag") "Its commit is still with a worker." else "Its newest commit is still with a worker."
+
+    /**
+     * One line above the graph naming the branches and tags History can't show yet: a worker's turn keeps its new
+     * commits in an objects folder of its own and adds them to the repository when it ends. The desktop says the same.
+     */
+    fun unavailableNote(unavailable: List<UnavailableRef>): String {
+        if (unavailable.isEmpty()) return ""
+        val tags = unavailable.count { it.type == "tag" }
+        val one = unavailable.size == 1
+        val noun = when {
+            tags == unavailable.size -> if (one) "tag" else "tags"
+            tags > 0 -> "branches and tags"
+            else -> if (one) "branch" else "branches"
+        }
+        val shown = unavailable.take(3).joinToString { it.name }
+        val names = if (unavailable.size > 3) "$shown and ${unavailable.size - 3} more" else shown
+        val commit = if (tags > 0) "commit" else "newest commit"
+        return "${unavailable.size} $noun ${if (one) "isn't" else "aren't"} shown yet: $names. " +
+            (if (one) "Its $commit is" else "Their ${commit}s are") + " still with a worker."
+    }
 
     fun parseCommit(json: JSONObject) = historyCommit(json).let { c ->
         SourceCommitDetail(c, json.objects("files").take(300).map { SourceCommitFile(it.optString("path").take(400), it.optString("old_path").take(400),
@@ -253,7 +278,10 @@ data class SourceHistoryCommit(val hash: String, val short: String, val author: 
                                val insertions: Int?, val deletions: Int?, val binaryFiles: Int)
 /** A commit's line counts and how to say them; [lines] is false when only binary files changed. */
 data class CommitStats(val insertions: Int, val deletions: Int, val binaryFiles: Int, val lines: Boolean, val label: String)
-data class SourceHistory(val refs: List<SourceRef>, val head: String, val commits: List<SourceHistoryCommit>, val hasMore: Boolean)
+/** A branch or tag whose newest commit isn't in the desktop's repository yet; History leaves it out. */
+data class UnavailableRef(val id: String, val name: String, val type: String)
+data class SourceHistory(val refs: List<SourceRef>, val head: String, val commits: List<SourceHistoryCommit>, val hasMore: Boolean,
+                         val unavailable: List<UnavailableRef> = emptyList())
 data class SourceCommitFile(val path: String, val oldPath: String, val status: String, val insertions: Int, val deletions: Int, val binary: Boolean)
 data class SourceCommitDetail(val commit: SourceHistoryCommit, val files: List<SourceCommitFile>, val moreFiles: Int)
 /** One line of a unified diff: [kind] is `@` for a hunk's heading, `+`, `-`, a space, or a backslash for git's own notes. */

@@ -12,9 +12,11 @@ import pytest
 from gofer.core import provider_preferences
 from gofer.ui import chat_media, system_speech
 from gofer.ui.chat_media import ChatMediaError
+from tests.helpers.no_core_dump import NO_CORE_DUMP
 
 # Stands in for the macOS helper or the Windows script: same JSON lines, same pipes.
-FAKE_HELPER = r"""
+# It crashes on purpose in some modes, so it first turns off core dumps.
+FAKE_HELPER = NO_CORE_DUMP + r"""
 import json, os, sys
 mode = sys.argv[1]
 def say(**event):
@@ -402,6 +404,131 @@ def test_without_the_offline_model_a_refusal_explains_how_to_switch(monkeypatch,
         "Speech recognition is off for Raticode. "
         "You can download Raticode's offline speech model in Settings > Devices."
     )
+
+
+INTERRUPTED = {"type": "error", "code": "interrupted", "message": "Dictation was interrupted."}
+DOWNLOAD_HINT = "You can download Raticode's offline speech model in Settings > Devices."
+
+
+def start_scripted(monkeypatch, tmp_path, script: list[list[dict[str, str]]]) -> str:
+    monkeypatch.setattr(
+        system_speech, "system_engine", lambda: fake_engine("script", script=script)
+    )
+    monkeypatch.setattr(chat_media, "_offline_model_present", lambda _dir: False)
+    monkeypatch.setattr(
+        chat_media, "_new_offline_recognizer", lambda _dir: pytest.fail("no offline model")
+    )
+    return chat_media.start_chat_transcription(data_dir=tmp_path)["sessionId"]
+
+
+def test_an_os_recognizer_that_stops_at_the_end_keeps_the_words_it_heard(
+    monkeypatch, tmp_path
+) -> None:
+    session_id = start_scripted(monkeypatch, tmp_path, [[partial("open the logs")], [INTERRUPTED]])
+    speech = chat_media._transcription_sessions[session_id].speech
+    chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00"))
+    wait_for(lambda: speech.text() == "open the logs")
+    # The error comes only once the audio ends, while the dictation is finishing.
+    assert speech.failure == ""
+    assert chat_media.finish_chat_transcription({"sessionId": session_id}) == {
+        "text": "open the logs",
+        "notice": "Dictation was interrupted. The words heard before it stopped are kept.",
+    }
+    assert session_id not in chat_media._transcription_sessions
+
+
+def test_an_os_recognizer_that_stopped_early_without_the_offline_model_keeps_its_words(
+    monkeypatch, tmp_path
+) -> None:
+    session_id = start_scripted(monkeypatch, tmp_path, [[partial("open the logs")], [INTERRUPTED]])
+    speech = chat_media._transcription_sessions[session_id].speech
+    chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00"))
+    wait_for(lambda: speech.text() == "open the logs")
+    chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00"))
+    wait_for(lambda: speech.failure)
+    # Finishing gets no final words from it, and there is no offline model to carry on.
+    assert chat_media.finish_chat_transcription({"sessionId": session_id}) == {
+        "text": "open the logs",
+        "notice": f"Dictation was interrupted. {DOWNLOAD_HINT} "
+        "The words heard before it stopped are kept.",
+    }
+
+
+def test_an_os_recognizer_that_stops_at_the_end_having_heard_nothing_says_how_to_switch(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    session_id = start_scripted(monkeypatch, tmp_path, [[], [INTERRUPTED]])
+    chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00"))
+    with pytest.raises(ChatMediaError) as raised:
+        chat_media.finish_chat_transcription({"sessionId": session_id})
+    assert str(raised.value) == f"Dictation was interrupted. {DOWNLOAD_HINT}"
+    assert "Dictation ended without words" in caplog.text
+    assert session_id not in chat_media._transcription_sessions
+
+
+def test_a_dictation_with_no_words_asks_to_check_the_microphone(monkeypatch, tmp_path) -> None:
+    session_id = start_scripted(monkeypatch, tmp_path, [[]])
+    chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00"))
+    with pytest.raises(ChatMediaError, match=r"^No speech was detected\. Test the microphone"):
+        chat_media.finish_chat_transcription({"sessionId": session_id})
+
+
+def test_a_ninth_dictation_closes_the_oldest_and_leaves_eight_open(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    unloads: list[object] = []
+    monkeypatch.setattr(chat_media, "_schedule_offline_unload", lambda: unloads.append(None))
+    started = [
+        chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")["sessionId"]
+        for _ in range(chat_media.CHAT_TRANSCRIPTION_MAX_SESSIONS)
+    ]
+    sessions = [chat_media._transcription_sessions[session_id] for session_id in started]
+    # The first dictation got audio just now, so the second is the one used longest ago.
+    chat_media.stream_chat_transcription(chunk(started[0], b"\x01\x00"))
+    assert len(chat_media._transcription_sessions) == 8
+    ninth = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")["sessionId"]
+    assert len(chat_media._transcription_sessions) == 8
+    assert started[1] not in chat_media._transcription_sessions
+    assert sessions[1].recognizer is None
+    assert len(unloads) == 1
+    assert all(session.recognizer is not None for session in [sessions[0], *sessions[2:]])
+    assert set(chat_media._transcription_sessions) == {started[0], *started[2:], ninth}
+
+
+def test_finishing_an_unknown_or_expired_dictation_asks_to_record_again(
+    monkeypatch, tmp_path
+) -> None:
+    expired = "The transcription session expired. Start recording again."
+    with pytest.raises(ChatMediaError, match=expired):
+        chat_media.finish_chat_transcription({"sessionId": "0" * 32})
+
+    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: FakeOffline())
+    monkeypatch.setattr(chat_media, "_schedule_offline_unload", lambda: None)
+    old = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")["sessionId"]
+    session = chat_media._transcription_sessions[old]
+    session.updated_at -= chat_media.CHAT_TRANSCRIPTION_SESSION_TTL_SECONDS + 1
+    # Starting another dictation clears out the one left idle too long.
+    chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")
+    assert old not in chat_media._transcription_sessions
+    assert session.recognizer is None
+    with pytest.raises(ChatMediaError, match=expired):
+        chat_media.finish_chat_transcription({"sessionId": old})
+
+
+def test_an_odd_length_audio_chunk_is_refused_as_not_16_bit_pcm(monkeypatch, tmp_path) -> None:
+    offline = FakeOffline()
+    monkeypatch.setattr(chat_media, "_new_offline_recognizer", lambda _dir: offline)
+    session_id = chat_media.start_chat_transcription(data_dir=tmp_path, engine="offline")[
+        "sessionId"
+    ]
+    with pytest.raises(ChatMediaError, match="not valid 16-bit PCM"):
+        chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00\x02"))
+    session = chat_media._transcription_sessions[session_id]
+    assert offline.audio == []
+    assert (session.audio_bytes, session.chunks) == (0, 0)
+    # The dictation carries on with the next whole chunk.
+    assert chat_media.stream_chat_transcription(chunk(session_id, b"\x01\x00")) == {
+        "text": "offline 2"
+    }
 
 
 def test_an_os_without_a_usable_recognizer_starts_on_the_offline_model(

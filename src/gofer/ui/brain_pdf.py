@@ -74,10 +74,12 @@ def read_pages(data: bytes, max_text: int) -> dict[str, Any]:
     """The text of each page and the document's title and author, read in this process."""
     import io
 
-    from pypdf import PdfReader
+    from pypdf import PasswordType, PdfReader
 
     reader = PdfReader(io.BytesIO(data))
-    if reader.is_encrypted:
+    # A PDF locked only against editing or printing opens with an empty password; only
+    # one that needs a password to open is refused.
+    if reader.is_encrypted and reader.decrypt("") == PasswordType.NOT_DECRYPTED:
         raise ValueError("Unlock the encrypted PDF before indexing it")
     if len(reader.pages) > MAX_PAGES:
         raise ValueError(f"PDF exceeds the {MAX_PAGES} page extraction limit")

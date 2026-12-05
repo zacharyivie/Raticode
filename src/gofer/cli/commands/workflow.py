@@ -231,19 +231,6 @@ def resume(
     rattish_commands.execute_rattish_resume(rattish_source, run_id, data_dir=data_dir)
 
 
-def _print_usage_summary(summary: dict[str, object]) -> None:
-    totals = summary.get("totals") if isinstance(summary, dict) else None
-    if not isinstance(totals, dict) or not totals.get("agent_calls"):
-        return
-    console.print(
-        "[bold]LLM usage:[/bold] "
-        f"calls={totals.get('agent_calls')} "
-        f"tokens={totals.get('total_tokens')} "
-        f"cost~${float(totals.get('estimated_cost') or 0.0):.6f} "
-        f"agent_time={float(totals.get('agent_time_seconds') or 0.0):.2f}s"
-    )
-
-
 @app.command("plan")
 def plan(
     workflow: str = typer.Argument(..., help="Workflow ID, .rattish file or workflow folder"),
@@ -267,8 +254,13 @@ def usage(
     limit: int = typer.Option(10, "--limit", min=1, help="Number of recent runs to inspect"),
     data_dir: Path | None = typer.Option(None, "--data-dir", hidden=True),
 ) -> None:
-    """Show LLM usage summaries for recent workflow runs."""
-    from gofer.core.usage import summarize_node_outputs
+    """Show the tokens and estimated cost of a workflow's recent runs. With --json, each
+    run has usage (calls, inputTokens, outputTokens, totalTokens, costUsd, tokensLabel,
+    costLabel, summary) and nodes with the same fields per node, and totals adds the runs
+    up. A run saved before usage tracking has usage null, and a total no run reported is
+    null, not 0."""
+    from gofer.cli.commands.workflows import usage_cells
+    from gofer.rattish.run_usage import combined_usage
     from gofer.ui.api import (
         WorkflowLogError,
         list_workflow_run_logs_payload,
@@ -278,83 +270,87 @@ def usage(
     json_output = wants_json(output_format, json_output)
     try:
         workflow_id, base = _workflow_log_context(workflow, data_dir)
-        runs_payload = list_workflow_run_logs_payload(workflow_id, base)
+        runs_payload = list_workflow_run_logs_payload(workflow_id, base, limit=limit)
     except (KeyError, WorkflowLogError) as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
 
-    run_summaries = []
+    runs: list[dict[str, Any]] = []
     for run_log in (runs_payload.get("runs") or [])[:limit]:
         run_id = str(run_log["id"])
         try:
-            payload = workflow_run_log_payload(workflow_id, run_id, base)
+            log = workflow_run_log_payload(workflow_id, run_id, base, include_details=False)
         except WorkflowLogError:
             continue
-        summary = payload.get("usageSummary")
-        if not isinstance(summary, dict):
-            summary = summarize_node_outputs(payload.get("nodeOutputs") or {})
-        run_summaries.append(
+        run_usage = log.get("usage")
+        if isinstance(run_usage, dict):
+            run_usage = {key: value for key, value in run_usage.items() if key != "nodes"}
+        runs.append(
             {
                 "runId": run_id,
-                "startedAt": payload.get("startedAt"),
-                "status": payload.get("status"),
-                "summary": summary,
+                "startedAt": log.get("startedAt"),
+                "status": log.get("status"),
+                # None for a run saved before usage tracking: its use is unknown.
+                "usage": run_usage,
+                "nodes": {
+                    str(node_id): node["usage"]
+                    for node_id, node in (log.get("runNodes") or {}).items()
+                    if isinstance(node, dict) and isinstance(node.get("usage"), dict)
+                },
             }
         )
 
-    totals = {
-        "agent_calls": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "total_tokens": 0,
-        "estimated_cost": 0.0,
-        "agent_time_seconds": 0.0,
-    }
-    for run_summary in run_summaries:
-        summary = run_summary["summary"]
-        run_totals = summary.get("totals") if isinstance(summary, dict) else {}
-        if not isinstance(run_totals, dict):
-            continue
-        for key in ("agent_calls", "input_tokens", "output_tokens", "total_tokens"):
-            totals[key] += int(run_totals.get(key) or 0)
-        totals["estimated_cost"] += float(run_totals.get("estimated_cost") or 0.0)
-        totals["agent_time_seconds"] += float(run_totals.get("agent_time_seconds") or 0.0)
-
+    untracked = sum(1 for run in runs if run["usage"] is None)
+    totals = combined_usage(run["usage"] for run in runs) or _UNKNOWN_USAGE
     payload = {
         "workflowId": workflow_id,
-        "runs": run_summaries,
+        "runs": runs,
         "totals": totals,
+        "runsWithoutUsage": untracked,
     }
     if json_output:
         sys.stdout.write(json.dumps(payload, default=str))
         sys.stdout.write("\n")
         return
 
-    if not run_summaries:
-        console.print(f"No usage records found for [bold]{workflow_id}[/bold].")
+    if not runs:
+        console.print(f"No runs found for [bold]{workflow_id}[/bold].")
         return
-    _print_usage_summary({"totals": totals})
-    table = Table(title=f"Recent LLM usage for {workflow_id}")
+    count = f"{len(runs)} {'run' if len(runs) == 1 else 'runs'}"
+    console.print(f"[bold]Usage across {count}:[/bold] {totals['summary']}")
+    if untracked:
+        console.print(
+            f"{untracked} of these runs {'was' if untracked == 1 else 'were'} saved before "
+            "usage tracking, so the totals leave them out."
+        )
+    table = Table(title=f"Recent usage for {workflow_id}")
     table.add_column("Run")
     table.add_column("Status")
     table.add_column("Calls", justify="right")
     table.add_column("Tokens", justify="right")
-    table.add_column("Cost", justify="right")
-    table.add_column("Agent time", justify="right")
-    for run_summary in run_summaries:
-        summary = run_summary["summary"]
-        run_totals = summary.get("totals") if isinstance(summary, dict) else {}
-        if not isinstance(run_totals, dict):
-            run_totals = {}
+    table.add_column("Est. cost", justify="right")
+    for run in runs:
+        run_usage = run["usage"]
         table.add_row(
-            str(run_summary["runId"]),
-            str(run_summary.get("status") or "unknown"),
-            str(run_totals.get("agent_calls") or 0),
-            str(run_totals.get("total_tokens") or 0),
-            f"${float(run_totals.get('estimated_cost') or 0.0):.6f}",
-            f"{float(run_totals.get('agent_time_seconds') or 0.0):.2f}s",
+            run["runId"],
+            str(run.get("status") or "unknown"),
+            str(run_usage["calls"]) if run_usage is not None else "-",
+            *usage_cells(run_usage),
         )
     console.print(table)
+
+
+# The totals when no listed run tracked usage: nothing was reported, so nothing is 0.
+_UNKNOWN_USAGE: dict[str, Any] = {
+    "calls": None,
+    "inputTokens": None,
+    "outputTokens": None,
+    "totalTokens": None,
+    "costUsd": None,
+    "tokensLabel": "unknown",
+    "costLabel": "unknown",
+    "summary": "unknown (no run here tracked usage)",
+}
 
 
 def _find_approval_request(
@@ -755,9 +751,6 @@ def logs_list(
 def logs_show(
     workflow: str = typer.Argument(..., help="Workflow ID, .rattish file or workflow folder"),
     run_id: str = typer.Argument(..., help="Run log file name from workflow logs list"),
-    offset: int | None = typer.Option(None, "--offset", min=0, help="Read from byte offset"),
-    limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum bytes to read"),
-    tail_bytes: int | None = typer.Option(None, "--tail-bytes", min=1, help="Read last N bytes"),
     data_dir: Path | None = typer.Option(None, "--data-dir", hidden=True),
 ) -> None:
     """Print a specific workflow run log."""
@@ -765,15 +758,7 @@ def logs_show(
 
     try:
         workflow_id, base = _workflow_log_context(workflow, data_dir)
-        payload = workflow_run_log_payload(
-            workflow_id,
-            run_id,
-            base,
-            offset=offset,
-            limit=limit,
-            tail_bytes=tail_bytes,
-            include_details=False,
-        )
+        payload = workflow_run_log_payload(workflow_id, run_id, base, include_details=False)
     except (KeyError, WorkflowLogError) as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)

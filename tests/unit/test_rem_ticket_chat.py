@@ -30,7 +30,6 @@ from tests.unit.test_rem_kanban import (
 )
 from tests.unit.test_rem_kanban import api_server as api_server
 from tests.unit.test_rem_kanban import board as board
-from tests.unit.test_rem_kanban import org as org
 from tests.unit.test_self_work_fill import RANK, RESEARCH, add_backlog, quiet, ranking
 
 
@@ -111,7 +110,10 @@ def test_a_ticket_moved_to_in_progress_says_who_started_it(board):
         {"ticket_id": created["id"], "expected_revision": created["revision"], "column": "running"},
     )
     first = messages(home)[0]
-    assert first["body"] == f"Started REM-{created['number']} because you moved it to In progress."
+    # It names the project the ticket is assigned to.
+    assert first["body"] == (
+        f"Started REM-{created['number']} (project: project) because you moved it to In progress."
+    )
     # Not part of a self-work pass, so it isn't grouped with one.
     assert "batch" not in first["self_work"]
     settle(home, "Run me now")
@@ -168,7 +170,8 @@ def test_a_ranking_names_the_tickets_it_left_out(board):
     # The pulled ticket then shows as its own card, started in a later pass.
     pulled = next(m for m in messages(home) if m["body"].startswith("Pulled"))
     assert pulled["body"] == (
-        f"Pulled REM-{good['number']} from the backlog and started it while you were away."
+        f"Pulled REM-{good['number']} (project: project) from the backlog and started it "
+        "while you were away."
     )
 
 
@@ -209,20 +212,15 @@ def test_ticket_keys_are_whole_words(text: str, keys: list[str]):
     assert ticket_keys(text) == keys
 
 
-def test_only_keys_of_tickets_on_the_board_resolve_with_their_current_title(board, org):
+def test_only_keys_of_tickets_on_the_board_resolve_with_their_current_title(board):
     home, _, _ = board
-    manager, oid = org
     mine = add(home, "Old name")
-    org_task = manager.call(
-        "", "user", {"action": "task_create", "organizationId": oid, "params": {"title": "Theirs"}}
-    )
-    org_key = ticket(home, "Theirs")["key"]
-    assert org_task
-    found = home.kanban.resolve([f"REM-{mine['number']}", org_key, "REM-999", "UTF-8", "bad key"])
-    assert set(found) == {f"REM-{mine['number']}", org_key}
+    found = home.kanban.resolve([f"REM-{mine['number']}", "AGE-4", "REM-999", "UTF-8", "bad key"])
+    assert set(found) == {f"REM-{mine['number']}"}
     assert found[f"REM-{mine['number']}"]["title"] == "Old name"
     assert found[f"REM-{mine['number']}"]["status"] == "todo"
-    assert found[org_key]["scope"] == "organization" and found[org_key]["organization_id"] == oid
+    # Task cards show each ticket's project beside it.
+    assert found[f"REM-{mine['number']}"]["project"] == ticket(home, "Old name")["project"] != ""
     # A rename shows at once; a declined proposal no longer resolves.
     home.kanban.edit(
         "user", {"ticket_id": mine["id"], "expected_revision": mine["revision"], "title": "New"}
@@ -281,8 +279,11 @@ def test_a_tickets_update_is_told_its_ticket_so_it_can_name_it(board):
 
     home.generate = generate
     created = add(home, "Fix the login")
-    at(home, 15)
-    tick(home)
+    # A ticket the user started keeps the chat model's update.
+    home.kanban.move(
+        "user",
+        {"ticket_id": created["id"], "expected_revision": created["revision"], "column": "running"},
+    )
     settle(home, "Fix the login")
     wait_for(
         lambda: not tick(home) and any(m.get("kind") == "task_update" for m in ticket_cards(home)),
@@ -291,6 +292,28 @@ def test_a_tickets_update_is_told_its_ticket_so_it_can_name_it(board):
     update = next(p for p in prompts if "proactive task update" in p)
     assert f"REM-{created['number']}: Fix the login" in update
     assert "name them by key" in update
+
+
+def test_a_routine_self_work_pass_says_its_ticket_is_done_without_the_model(board):
+    home, _, _ = board
+    prompts: list[str] = []
+
+    def generate(prompt: str, config: Any, cancel: Any) -> dict[str, Any]:
+        prompts.append(prompt)
+        return {"summary": "Fixed it.", "details": "", "suggestions": [], "needs_user": False}
+
+    home.generate = generate
+    created = add(home, "Fix the login")
+    at(home, 15)
+    tick(home)
+    settle(home, "Fix the login")
+    wait_for(
+        lambda: not tick(home) and any(m.get("kind") == "task_update" for m in ticket_cards(home)),
+        8,
+    )
+    [update] = [m for m in ticket_cards(home) if m.get("kind") == "task_update"]
+    assert update["body"].startswith(f"REM-{created['number']} is done: ")
+    assert not [p for p in prompts if "proactive task update" in p]
 
 
 def test_a_blocked_ticket_rem_picks_back_up_shows_in_chat(board):
@@ -308,7 +331,8 @@ def test_a_blocked_ticket_rem_picks_back_up_shows_in_chat(board):
     resumed = [m for m in messages(home) if m["id"].startswith("resumed-")]
     assert len(resumed) == 1
     assert resumed[0]["body"] == (
-        f"Picked {blocked['key']} back up while you were away, with a follow-up in its thread."
+        f"Picked {blocked['key']} (project: project) back up while you were away, "
+        "with a follow-up in its thread."
     )
     assert resumed[0]["work"]["self_work"] == "ticket"
     assert [t["key"] for t in resumed[0]["work"]["tickets"]] == [blocked["key"]]

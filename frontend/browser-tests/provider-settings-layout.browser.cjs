@@ -54,8 +54,8 @@ const accounts = {
 const remAccounts = { claude_code: "work", codex: "auto" };
 const kanban = {
   version: "v1",
-  board: { tickets: [], organizations: [], counts: {}, projects: [],
-    participants: [{ participant_id: "rem", kind: "rem", name: "Rem", title: "Coordinator", organization_id: "", organization_name: "", projects: [], assignable: [], unavailable: [], hidden_projects: 0, revision: 1 }] },
+  board: { tickets: [], counts: {}, projects: [],
+    participants: [{ participant_id: "rem", kind: "rem", name: "Rem", title: "Coordinator", projects: [], assignable: [], unavailable: [], hidden_projects: 0, revision: 1 }] },
   self_work: {
     settings: { enabled: false, max_threads: 2, auto_pull_backlog: false, idle_minutes: 15, revision: 1, provider_accounts: { claude_code: "home" } },
     limits: { max_threads_min: 1, max_threads_max: 16 },

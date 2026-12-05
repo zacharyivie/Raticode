@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NO_OBJECTIVES, OBJECTIVES_PAGE, applyObjectiveChange, askLine, askState, projectSections, draftChange, moreToLoad, objectiveDetails, objectivesCount, orderedObjectives, runningByObjective, sameObjectives, splitObjectives, staleCount, taskObjective, withProjectPage } from "./remObjectives.js";
+import { NO_OBJECTIVES, OBJECTIVES_PAGE, applyObjectiveChange, askLine, askState, everyRemObjectives, projectSections, draftChange, moreToLoad, objectiveDetails, objectivesCount, orderedObjectives, runningByObjective, sameObjectives, splitObjectives, staleCount, taskObjective, withProjectPage } from "./remObjectives.js";
 
 const items = [
   { id: "a", text: "Raise UX quality of the workflow studio", done_when: "", done: false, created_by: "user" },
@@ -206,4 +206,32 @@ test("each project section carries its latest Ask Rem, and the row says how it s
   // A poll keeps a project's ask as it changes, though the revision doesn't.
   const later = sameObjectives({ ...listed, asking: { "/work/site": { ...asking, state: "added" } } }, listed);
   assert.equal(later.asking["/work/site"].state, "added");
+});
+
+test("with no Rem picked, every Rem's objectives show under the same projects, each tagged with its Rem", () => {
+  const rem = { id: "rem", name: "Rem", picture: "rem" };
+  const cody = { id: "cody-1a2b", name: "Cody", picture: "teal" };
+  const views = [
+    { rem, view: { projects: [{ root: "/w/app", name: "app", effort_percent: 100, running_threads: 1, target_threads: 2 }],
+      objectives: { revision: 4, open: 1, done: 0, stale: 0, total: 1, items: [{ id: "g1", text: "Ship faster" }],
+        projects: { "/w/app": { items: [{ id: "a1", text: "Fix the build" }] } } } } },
+    { rem: cody, view: { projects: [{ root: "/w/app", name: "app", effort_percent: 40, running_threads: 2, target_threads: 3 }, { root: "/w/bot", name: "bot", effort_percent: 60, running_threads: 0, target_threads: 1 }],
+      objectives: { revision: 9, items: [{ id: "g2", text: "Harden trading" }],
+        projects: { "/w/app": { items: [{ id: "a2", text: "Faster tests" }] }, "/w/bot": { items: [{ id: "b1", text: "Order sizes" }] } } } } },
+    { rem: { id: "late", name: "Late" }, view: undefined },
+  ];
+  const { objectives, projects } = everyRemObjectives(views);
+  // One list of global objectives, each row naming its Rem.
+  assert.deepEqual(objectives.items.map(item => [item.id, item.rem.name]), [["g1", "Rem"], ["g2", "Cody"]]);
+  // Projects stay the only grouping: app holds both Rems' objectives, bot Cody's.
+  assert.deepEqual(projects.map(row => row.root), ["/w/app", "/w/bot"]);
+  assert.deepEqual(objectives.projects["/w/app"].items.map(item => `${item.rem.name}:${item.id}`), ["Rem:a1", "Cody:a2"]);
+  assert.deepEqual(objectives.projects["/w/bot"].items.map(item => item.rem.id), ["cody-1a2b"]);
+  // Threads add up; a level of effort belongs to one Rem, so the merged sections have none.
+  assert.deepEqual(projects[0], { root: "/w/app", name: "app", running_threads: 3, target_threads: 5 });
+  assert.equal("effort_percent" in projects[0], false);
+  // Counts come from the merged rows, so nothing asks for another page.
+  assert.equal(objectivesCount(objectives), "2");
+  assert.equal(moreToLoad(objectives, true), false);
+  assert.deepEqual(projectSections(objectives, projects).map(section => section.objectives.items.length), [2, 1]);
 });

@@ -192,7 +192,7 @@ export default function WorkflowShortcutDialog({ workflow, settings, onClose, on
           ) : null}
           <span className="flex-1" />
           <button className="h-8 rounded-md border border-line px-3 text-xs" type="button" onClick={onClose}>Cancel</button>
-          <button className="h-8 rounded-md bg-brand px-3 text-xs font-semibold text-white disabled:opacity-50" disabled={blocked || saving || loading} type="button" onClick={() => void save()}>
+          <button className="h-8 rounded-md bg-brand-solid px-3 text-xs font-semibold text-on-brand disabled:opacity-50" disabled={blocked || saving || loading} type="button" onClick={() => void save()}>
             {saving ? "Saving…" : "Save shortcut"}
           </button>
         </div>

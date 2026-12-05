@@ -1,4 +1,4 @@
-import { formatBytes } from "./secondBrain.js";
+import { formatBytes } from "./sizeText.js";
 
 // Mirrors DEFAULT_BACKUP in src/gofer/ui/brain_backups.py.
 export const DEFAULT_BACKUP = { enabled: false, folder: "", frequency: "daily", weekday: 0, time: "03:00", keep: 7, conversations: false };

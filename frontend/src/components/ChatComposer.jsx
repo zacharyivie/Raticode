@@ -1,7 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Loader2, Mic, Paperclip, Send, Square, X } from "lucide-react";
 
-import { AttachmentTile } from "./AttachmentTiles.jsx";
+import { AttachmentRow, AttachmentThumb, AttachmentTile, GoneAttachments, isGoneAttachment } from "./AttachmentTiles.jsx";
+import { HtmlFileRow, isHtmlFile } from "./HtmlPreview.jsx";
 import VoiceDots from "./VoiceDots.jsx";
 
 import {
@@ -14,6 +15,7 @@ import {
 import { PROVIDER_PERMISSIONS, defaultPermissionMode } from "../lib/providerPermissions.js";
 import { audioInputConstraints, createSilenceWatch, silentInputMessage } from "../lib/audioDevices.js";
 import { loadVoiceTidy, tidyTranscript } from "../lib/voiceTidy.js";
+import { fileKind } from "../lib/fileKinds.js";
 import { ANYWHERE_QUIET_AFTER_WORDS_MS, ANYWHERE_QUIET_BEFORE_WORDS_MS, DictationText, QUIET_MS } from "../lib/dictation.js";
 import { ProgressiveTidy, TIDY_PAUSE_MS, hasVoice } from "../lib/progressiveTidy.js";
 import { addRound, closeDictation, holdStop } from "../lib/dictationPunctuation.js";
@@ -31,6 +33,9 @@ function announce(dictation, phase, { message = "", sent = false } = {}) {
   announceVoicePhase({ phase, global: true, message, sent });
 }
 
+const NO_ACTIVITY = () => {};
+const ACTIVITY_HEARTBEAT_MS = 2000;
+
 export default function ChatComposer({
   inputLabel,
   placeholder,
@@ -46,6 +51,10 @@ export default function ChatComposer({
   onAttachmentErrorChange = () => {},
   onAttachmentsChange,
   onDraftChange,
+  // Called when the user changes the box themselves (typing, pasting, dictated words), and
+  // every ACTIVITY_HEARTBEAT_MS with { dictating: true } while dictation listens. Never on
+  // focus or when the box is filled or cleared for them. Rem's chat waits for it to stop.
+  onActivity = NO_ACTIVITY,
   onSend,
   onStop,
   onSteer,
@@ -72,6 +81,18 @@ export default function ChatComposer({
   extraNote = "",
   // Send after dictation waits instead, such as while a screenshot is attached.
   holdAutoSend = false,
+  // A key in the message box goes here first; returning true means it was handled (Rem's
+  // "@" suggestions take Enter, Tab and the arrows while they show).
+  onTextareaKeyDown = null,
+  // Where the caret is after each change or move in the message box.
+  onCaretChange = null,
+  // { position, id }: put the caret there, such as after a completed "@" name.
+  caretRequest = null,
+  // More attributes for the message box, such as the suggestions' ARIA wiring.
+  textareaProps = null,
+  // Up arrow in an empty box: put the newest message you can still change back in it (Rem's
+  // chat). Returns whether it did; otherwise the key does what it always does.
+  onEditLast = null,
 }) {
   const errorId = useId();
   const fileInputRef = useRef(null);
@@ -148,6 +169,14 @@ export default function ChatComposer({
     return () => window.clearInterval(timer);
   }, [listening]);
 
+  // Listening counts as writing the message, even through a pause between words.
+  useEffect(() => {
+    if (!listening) return undefined;
+    onActivity({ dictating: true });
+    const timer = window.setInterval(() => onActivity({ dictating: true }), ACTIVITY_HEARTBEAT_MS);
+    return () => window.clearInterval(timer);
+  }, [listening, onActivity]);
+
   // Holding the mic: switching away from the window counts as letting go.
   const releaseRef = useRef(() => {});
   const stopRef = useRef(() => {});
@@ -183,6 +212,13 @@ export default function ChatComposer({
     textareaRef.current?.focus();
   }, [focusRequest]);
 
+  useEffect(() => {
+    if (!caretRequest) return;
+    const box = textareaRef.current;
+    box?.focus();
+    box?.setSelectionRange?.(caretRequest.position, caretRequest.position);
+  }, [caretRequest]);
+
   function attachFiles(event) {
     const input = event.target;
     onAddAttachments(input.files);
@@ -194,6 +230,7 @@ export default function ChatComposer({
   function showWords(dictation) {
     if (dictationRef.current !== dictation || dictation.tidyOn) return;
     onDraftChange(appendTranscription(dictation.base, dictation.words.text));
+    onActivity({ dictating: true });
   }
 
   // With tidying on, the box as this dictation last left it, unless something else changed
@@ -218,6 +255,7 @@ export default function ChatComposer({
     dictation.wroteOver = draftRef.current;
     dictation.wrote = text;
     onDraftChange(text);
+    onActivity({ dictating: true });
     return text;
   }
 
@@ -617,6 +655,7 @@ export default function ChatComposer({
   function putDictatedWords(text, sendable) {
     autoSendRef.current = dictationAutoSend && !holdAutoSendRef.current && sendable && text.trim() ? { text, before: draftRef.current } : null;
     onDraftChange(text);
+    onActivity({ dictating: true });
     if (autoSendRef.current) setAutoSendTick((tick) => tick + 1);
   }
 
@@ -780,6 +819,7 @@ export default function ChatComposer({
           </div>
         ) : null}
         <textarea
+          {...textareaProps}
           ref={textareaRef}
           aria-label={inputLabel}
           aria-describedby={error ? errorId : undefined}
@@ -788,9 +828,15 @@ export default function ChatComposer({
           placeholder={dictating ? "" : placeholder ?? (sending ? "Steer Rem while it works" : attachments.length ? "Add a note about the attached file" : "Message this workflow")}
           rows={2}
           value={draft}
-          onChange={(event) => { setVoiceNotice(""); autoSendRef.current = null; onDraftChange(event.target.value); }}
+          onChange={(event) => { setVoiceNotice(""); autoSendRef.current = null; onDraftChange(event.target.value); onCaretChange?.(event.target.selectionStart); onActivity({ dictating: false }); }}
+          onSelect={onCaretChange ? (event) => onCaretChange(event.currentTarget.selectionStart) : undefined}
           onKeyDown={(event) => {
             if (handleDictationKeys(event)) return;
+            if (!dictating && onTextareaKeyDown?.(event)) return;
+            if (onEditLast && !dictating && editLastKey(event, draft, attachments.length || extraContent)) {
+              if (onEditLast()) event.preventDefault();
+              return;
+            }
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent?.isComposing || event.isComposing) return;
             event.preventDefault();
             // While dictating, Enter stops listening and goes on to the words.
@@ -832,7 +878,7 @@ export default function ChatComposer({
               aria-label={micLabel}
               aria-pressed={dictating}
               className={`grid h-8 w-8 touch-none select-none place-items-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                dictating ? "bg-brand text-white hover:bg-indigo-700" : "text-muted hover:bg-slate-100 hover:text-ink"
+                dictating ? "bg-brand-solid text-on-brand hover:bg-indigo-700" : "text-muted hover:bg-slate-100 hover:text-ink"
               }`}
               data-dictation-mode={dictationMode}
               disabled={sending && !dictating}
@@ -930,7 +976,7 @@ export default function ChatComposer({
           <>
               {sending ? <button
                 aria-label="Steer Rem"
-                className="mr-2 rounded-lg bg-brand px-3 py-2 text-xs text-white disabled:opacity-50"
+                className="mr-2 rounded-lg bg-brand-solid px-3 py-2 text-xs text-on-brand disabled:opacity-50"
                 disabled={!hasContent || steeringPending}
                 type="button"
                 onClick={onSteer}
@@ -940,7 +986,7 @@ export default function ChatComposer({
                 className={`grid h-9 w-9 place-items-center rounded-[10px] transition disabled:cursor-not-allowed disabled:opacity-60 ${
                   sending
                     ? "border border-line bg-white text-red-600 hover:border-red-200 hover:bg-red-50"
-                    : "bg-brand text-white hover:bg-indigo-700"
+                    : "bg-brand-solid text-on-brand hover:bg-indigo-700"
                 }`}
                 disabled={!sending && (dictating || sendDisabled || !hasContent)}
                 title={sending ? "Stop Rem" : sendLabel}
@@ -956,16 +1002,18 @@ export default function ChatComposer({
           </>
         </div>
       </div>
-      {error ? <p id={errorId} className="mt-1.5 px-1 text-[10px] text-red-600">{error}</p> : null}
-      {voiceNotice ? <p role="status" className="mt-1.5 px-1 text-[10px] text-amber-700 dark:text-amber-300">{voiceNotice}</p> : null}
-      {extraNote ? <p role="status" className="mt-1.5 px-1 text-[10px] text-muted" data-composer-note>{extraNote}</p> : null}
-      <p className="mt-1.5 whitespace-normal break-words px-1 text-[9px] leading-snug text-muted">
+      {error ? <p id={errorId} className={`${COMPOSER_LINE} text-red-600`}>{error}</p> : null}
+      {voiceNotice ? <p role="status" className={`${COMPOSER_LINE} text-amber-700 dark:text-amber-300`}>{voiceNotice}</p> : null}
+      {extraNote ? <p role="status" className={`${COMPOSER_LINE} text-muted`} data-composer-note>{extraNote}</p> : null}
+      <p className={`${COMPOSER_LINE} whitespace-normal break-words leading-snug text-muted`} data-composer-hint>
         {dictating ? dictationHint : sending ? "Enter to steer · Stop cancels the response" : idleHint}
       </p>
     </>
   );
 }
 
+// The error, notice and key-hint lines under the composer: DESIGN.md's 11px supporting text.
+const COMPOSER_LINE = "mt-1.5 px-1 text-[11px]";
 const VOICE_STATUS = {
   starting: "Starting the microphone",
   listening: "Listening",
@@ -986,6 +1034,14 @@ const UNTIDIED_NOTE = "Those words were added as heard, with basic capitals and 
 const HOLD_TAP_MS = 400;
 const HOLD_HINT = "Hold to talk: keep the mic pressed while you speak, and let go when you're done.";
 
+// A plain Up arrow, not mid-composition, in a box with no words or files and the caret at the start.
+function editLastKey(event, draft, hasFiles) {
+  if (event.key !== "ArrowUp" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+  if (event.nativeEvent?.isComposing || event.isComposing || draft || hasFiles) return false;
+  const box = event.currentTarget;
+  return !box?.selectionStart && !box?.selectionEnd;
+}
+
 function resizeChatComposerTextarea(textarea) {
   if (!textarea) return;
   textarea.style.height = "auto";
@@ -997,16 +1053,33 @@ function resizeChatComposerTextarea(textarea) {
 }
 
 // Files sent with a message: thumbnails for pictures and videos, file-type tiles for
-// the rest, each opening a preview.
-export function MessageAttachments({ attachments = [], inverse = false, onOpenLink }) {
+// the rest, each opening a preview. With `htmlRows`, as for the files a Rem reply links
+// to, each HTML file is instead one row with Preview and Open (HtmlPreview.jsx).
+// A message's files, grouped so they read at a glance: pictures and videos as a grid of
+// equal thumbnails, then every other file as one compact row each (HTML pages with
+// Preview and Open when `htmlRows`), then the files that have gone, together in one quiet
+// line. Each group keeps the order the files came in.
+export function MessageAttachments({ attachments = [], inverse = false, onOpenLink, htmlRows = false }) {
+  const [gone, setGone] = useState(() => new Set());
+  const markGone = useCallback(attachment => setGone(current => current.has(attachment) ? current : new Set(current).add(attachment)), []);
   if (!attachments.length) return null;
-  return (
-    <div className={`flex flex-wrap items-start gap-1.5 ${inverse ? "mb-2" : "mt-2"}`}>
-      {attachments.map((attachment) => (
-        <AttachmentTile key={attachment.id ?? attachment.name} attachment={attachment} inverse={inverse} onOpenLink={onOpenLink} />
-      ))}
-    </div>
-  );
+  const isGone = attachment => gone.has(attachment) || isGoneAttachment(attachment);
+  const keyOf = attachment => attachment.id ?? attachment.path ?? attachment.name;
+  const visual = attachment => ["image", "video"].includes(fileKind(attachment.name, attachment.type).kind);
+  const available = attachments.filter(attachment => !isGone(attachment));
+  const pictures = available.filter(visual);
+  const pages = htmlRows ? available.filter(attachment => !visual(attachment) && isHtmlFile(attachment)) : [];
+  const files = available.filter(attachment => !visual(attachment) && !pages.includes(attachment));
+  return <div className={`flex min-w-0 flex-col gap-1.5 ${inverse ? "mb-2" : "mt-2"}`} data-message-attachments="">
+    {pictures.length ? <div className="flex min-w-0 max-w-[592px] flex-wrap gap-1.5" data-attachment-grid="" aria-label="Pictures and videos" role="group">
+      {pictures.map(attachment => <AttachmentThumb key={keyOf(attachment)} attachment={attachment} inverse={inverse} onOpenLink={onOpenLink} onGone={markGone} />)}
+    </div> : null}
+    {pages.length || files.length ? <div className="grid min-w-0 max-w-[560px] gap-1.5" data-attachment-rows="">
+      {pages.map(attachment => <HtmlFileRow key={keyOf(attachment)} file={attachment} onOpenLink={onOpenLink} />)}
+      {files.map(attachment => <AttachmentRow key={keyOf(attachment)} attachment={attachment} inverse={inverse} onOpenLink={onOpenLink} onGone={markGone} />)}
+    </div> : null}
+    <GoneAttachments files={attachments.filter(isGone)} inverse={inverse} />
+  </div>;
 }
 
 function microphoneErrorMessage(error) {

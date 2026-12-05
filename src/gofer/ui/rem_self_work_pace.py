@@ -13,6 +13,21 @@ check compares the account's percent used with the line:
 Only the provider's own percent and reset time are used. Nothing here estimates an allowance
 from token counts: a provider's limit isn't a token count Raticode can know.
 
+An account with a 5-hour window as well (Codex, Claude when it reports one) is paced on both,
+and the lower allowance wins:
+
+- The 5-hour window gets its own line, from 0% at its start to the aim at its reset, so work
+  the weekly line would allow is spread over the whole 5 hours instead of used up in 3.
+- The weekly line is the higher of the week-long line and this 5-hour window's share of
+  what is left of the week: a line from the weekly percent used when the 5-hour window began
+  to the aim before the weekly reset. A burst early in the week (the user's own work) is so
+  spread over the rest of the week, rather than holding self-work until the week-long line
+  catches up, and time lost behind the week-long line is made up at the 5-hour line's even
+  pace. Both lines end at the aim, so using up 5-hour window after 5-hour window can't run
+  the week out: once the week is on its line, each 5-hour window gets only its share.
+- When a 5-hour window hasn't started (Codex's reset slides while it is unused), one task
+  with nothing running starts it, unless the week is already at its aim.
+
 Edge cases:
 
 - A reset time that moves (a paid reset, a provider change) starts a new line: readings
@@ -20,10 +35,12 @@ Edge cases:
 - A window that hasn't started (Codex at 0% with a reset that slides while nobody uses it,
   or no reset time at all) allows one start with nothing running, which starts the week.
 - A reading older than 30 minutes, or none, starts nothing (fail safe, as the daily cap).
-- A 5-hour window at 90% or more holds new starts when a reading of it exists.
+- With no weekly percent saved from the 5-hour window's start, the weekly line runs from the
+  week's start as it does on an account with no 5-hour window.
 - Several weekly windows (Claude's overall and per-model ones) pace against whichever is
   furthest ahead of its line. An account with no weekly window but a credits period (Grok's
-  monthly credits) paces against that period.
+  monthly credits) paces against that period, and one with only a 5-hour window paces on it.
+- Sentences name the window that holds new work longest.
 - Each account has its own line from its own reset time; metered API keys have no allowance
   and pacing holds nothing back on them.
 - Pacing only limits new starts: running work, paused work the user resumed and the user's
@@ -58,8 +75,13 @@ ROOM_PER_TASK = 1.5
 PEAK_OVER = timedelta(minutes=30)
 # New work starts only with a reading this recent.
 READING_FRESH = timedelta(minutes=30)
-# A 5-hour window this full holds new starts.
-FIVE_HOUR_HOLD = 90.0
+# Points of a 5-hour window each running self-work task keeps. A task spends a far bigger
+# share of 5 hours than of a week: on Codex's $20 plan 1 weekly point was 6 points of 5 hours,
+# so the 1.5 weekly points above are about 9 of a 5-hour window.
+FIVE_HOUR_ROOM = 10.0
+FIVE_HOURS = timedelta(hours=5)
+# A 5-hour window that began this soon after its week began starts the week's line at 0%.
+ANCHOR_SLACK = timedelta(minutes=10)
 WEEK = timedelta(days=7)
 # Metered billing: nothing to pace against (provider_usage._UNAVAILABLE).
 METERED = frozenset({"openai_api", "anthropic_api"})
@@ -71,7 +93,6 @@ ROOM = "room"  # behind the line: up to ``starts`` tasks may start
 AHEAD = "ahead"  # at or ahead of the line: nothing new starts
 UNKNOWN = "unknown"  # no reading from the last 30 minutes: nothing new starts
 NOT_STARTED = "not_started"  # the window hasn't started: one start begins it
-CEILING = "ceiling"  # the 5-hour window is nearly full
 NO_ALLOWANCE = "no_allowance"  # metered billing: pacing doesn't apply
 
 
@@ -102,6 +123,10 @@ class Plan:
     next_start_at: datetime | None = None
     # More than one weekly window was read, so sentences name the one that binds.
     several: bool = False
+    # The 5-hour window paced beside this weekly one, and whether the line is this 5-hour
+    # window's share of the week rather than the week-long line.
+    five: Window | None = None
+    share: bool = False
 
     @property
     def held(self) -> bool:
@@ -249,37 +274,120 @@ def plan_window(
     lead_hours: int = LEAD_DEFAULT,
     room: float = ROOM_PER_TASK,
     floor: bool = False,
+    start: datetime | None = None,
+    base: float = 0.0,
 ) -> Plan:
     """What pacing allows on one window, with ``running`` self-work tasks on its account.
 
     With ``floor`` an old reading still counts: use in a window only rises until its reset,
-    so the last percent seen is the least it can be now.
+    so the last percent seen is the least it can be now. ``start`` and ``base`` draw the line
+    from ``base`` percent at ``start`` (a 5-hour window's start) instead of 0 at the window's.
     """
     if not floor and not fresh(window, clock):
         return Plan(UNKNOWN, 0, window)
-    start = window_start(window)
+    began = window_start(window)
     used = peak(window, history, clock)
-    if start is None or window.resets_at is None:
+    if began is None or window.resets_at is None:
         # No reset time: no line to draw. One task at a time starts the window, until
         # it is used up to the aim.
         if used >= target:
             return Plan(AHEAD, 0, window, used, float(target))
         return Plan(NOT_STARTED, 0 if running else 1, window, used)
-    finish = max(start, window.resets_at - timedelta(hours=lead_hours))
-    line = line_at(clock, start, finish, target)
+    finish = max(began, window.resets_at - timedelta(hours=lead_hours))
+    # (start, percent there) of each line: the window-long one, and with ``start`` the share.
+    lines = [(began, 0.0)]
+    if start is not None:
+        lines.append((min(max(start, began), finish), max(0.0, min(base, used, float(target)))))
+    heights = [low + line_at(clock, begin, finish, target - low) for begin, low in lines]
+    line = max(heights)
+    share = start is not None and heights[-1] >= heights[0] - 1e-9
     headroom = line - used - room * running
     starts = max(0, math.floor(headroom / room + 1e-9))
     if used >= 100:
         starts = 0
-    if starts == 0 and used <= 0 and not running:
-        # A window nobody has used yet (Codex's reset slides until the first request).
-        return Plan(NOT_STARTED, 1, window, used, line)
+    if starts == 0 and used <= lines[-1][1] and used < target and not running:
+        # Nothing used since the line began: a window nobody has used yet (Codex's reset
+        # slides until the first request), or a 5-hour window that has just begun.
+        return Plan(NOT_STARTED, 1, window, used, line, share=share)
     next_start = None
     if starts == 0:
         needed = used + room * (running + 1)
-        if needed <= target and finish > start:
-            next_start = max(clock, start + (finish - start) * (needed / target))
-    return Plan(ROOM if starts else AHEAD, starts, window, used, line, next_start)
+        times = [
+            max(clock, begin + (finish - begin) * ((needed - low) / (target - low)))
+            for begin, low in lines
+            if needed <= target and finish > begin and target > low
+        ]
+        next_start = min(times, default=None)
+    return Plan(ROOM if starts else AHEAD, starts, window, used, line, next_start, share=share)
+
+
+def paired(window: Window, fives: Sequence[Window]) -> Window | None:
+    """The 5-hour window reported beside ``window``: the same provider group ("codex:" for
+    "codex:primary" and "codex:secondary"), else none."""
+    group = window.id.rpartition(":")[0]
+    same = [f for f in fives if f.id.rpartition(":")[0] == group and f.resets_at is not None]
+    return max(same, key=lambda f: f.observed_at, default=None)
+
+
+def weekly_at(
+    window: Window, history: Sequence[Mapping[str, Any]], moment: datetime
+) -> float | None:
+    """The window's percent at ``moment``: its last saved reading then, from the same week.
+
+    Readings are saved only when they change, so the last one at or before a moment is the
+    percent in force at it. None when there is no saved reading of this week from then.
+    """
+    found: tuple[datetime, float] | None = None
+    for row in history:
+        seen = _in_utc(row.get("observed_at"))
+        if seen is None or seen > moment:
+            continue
+        if not same_reset(_in_utc(row.get("resets_at")), window.resets_at):
+            continue
+        if found is None or seen >= found[0]:
+            found = (seen, float(row.get("used_percent") or 0.0))
+    return found[1] if found else None
+
+
+def share_line(
+    window: Window,
+    five: Window | None,
+    history: Mapping[str, Sequence[Mapping[str, Any]]],
+    clock: datetime,
+) -> tuple[datetime | None, float, Window | None]:
+    """Where a weekly line starts when a 5-hour window paces beside it: its start, the weekly
+    percent there and the 5-hour window. ``(None, 0, None)`` keeps the week-long line.
+
+    ``history`` holds saved readings by window id, back to before the 5-hour window began.
+    """
+    began = window_start(window)
+    if five is None or began is None or window.resets_at is None:
+        return None, 0.0, None
+    rows = history.get(window.id, ())
+    if peak(five, history.get(five.id, ()), clock) <= 0:
+        # The 5-hour window hasn't begun: the next one starts with the next task.
+        return clock, peak(window, rows, clock), five
+    five_start = window_start(five)
+    if five_start is None:
+        return None, 0.0, None
+    anchor = max(five_start, began)
+    if anchor - began <= ANCHOR_SLACK:
+        return anchor, 0.0, five
+    base = weekly_at(window, rows, anchor)
+    if base is None:
+        return None, 0.0, None
+    return anchor, base, five
+
+
+def _release(found: Plan) -> datetime:
+    """When a plan lets work start again, for naming the window that holds longest."""
+    if found.starts:
+        return datetime.min.replace(tzinfo=UTC)
+    if found.next_start_at is not None:
+        return found.next_start_at
+    if found.state != UNKNOWN and found.window is not None and found.window.resets_at:
+        return found.window.resets_at
+    return datetime.max.replace(tzinfo=UTC)
 
 
 def plan(
@@ -302,12 +410,32 @@ def plan(
         return Plan(NO_ALLOWANCE, None)
     current = [w for w in windows if w.resets_at is None or w.resets_at > clock]
     paced = [w for w in current if w.kind == WEEKLY] or [w for w in current if w.kind == CREDITS]
+    fives = [w for w in current if w.kind == FIVE_HOUR]
     usable = [w for w in paced if fresh(w, clock)]
-    if not usable:
-        newest = max(paced, key=lambda w: w.observed_at, default=None)
+    if (paced and not usable) or (not paced and not any(fresh(f, clock) for f in fives)):
+        newest = max(paced or fives, key=lambda w: w.observed_at, default=None)
         return Plan(UNKNOWN, 0, newest)
-    plans = [
-        plan_window(
+    plans: list[Plan] = []
+    for five in fives:
+        # Its own line to the aim at its reset, so 5 hours of work take the whole 5 hours.
+        # First, so a tie (a 5-hour window that hasn't begun) names the 5-hour limit.
+        plans.append(
+            plan_window(
+                five,
+                history.get(five.id, ()),
+                running,
+                clock,
+                target=target,
+                lead_hours=0,
+                room=FIVE_HOUR_ROOM,
+                floor=bool(usable),
+            )
+        )
+    for w in paced:
+        start, base, share_of = share_line(w, paired(w, fives), history, clock)
+        # A window whose reading went stale while another stays fresh (Claude often reports
+        # only one window per turn) still holds at its last percent: it can't have gone down.
+        found = plan_window(
             w,
             history.get(w.id, ()),
             running,
@@ -315,39 +443,55 @@ def plan(
             target=target,
             lead_hours=lead_hours,
             room=room,
+            floor=w not in usable,
+            start=start,
+            base=base,
         )
-        for w in usable
-    ]
-    # A window whose reading went stale while another stays fresh (Claude often reports
-    # only one window per turn) still holds at its last percent: it can't have gone down.
-    plans += [
-        plan_window(
-            w,
-            history.get(w.id, ()),
-            running,
-            clock,
-            target=target,
-            lead_hours=lead_hours,
-            room=room,
-            floor=True,
-        )
-        for w in paced
-        if w not in usable
-    ]
+        if share_of is not None:
+            found = _after_five_hour_reset(found, share_of, running, target, lead_hours, room)
+        else:
+            found = replace(found, share=False)
+        plans.append(found)
 
     def ahead_by(found: Plan) -> float:
         return (found.used or 0.0) - (found.line if found.line is not None else 0.0)
 
     binding = min(
-        plans, key=lambda p: (p.starts if p.starts is not None else 1 << 30, -ahead_by(p))
+        plans,
+        key=lambda p: (
+            p.starts if p.starts is not None else 1 << 30,
+            -_release(p).timestamp(),
+            -ahead_by(p),
+        ),
     )
     if len(usable) > 1:
         binding = replace(binding, several=True)
-    five = [w for w in current if w.kind == FIVE_HOUR and fresh(w, clock)]
-    full = max(five, key=lambda w: w.percent, default=None)
-    if full is not None and full.percent >= FIVE_HOUR_HOLD and binding.starts:
-        return Plan(CEILING, 0, full, full.percent, None, full.resets_at, binding.several)
     return binding
+
+
+def _after_five_hour_reset(
+    found: Plan, five: Window, running: int, target: int, lead_hours: int, room: float
+) -> Plan:
+    """A weekly plan paced beside a 5-hour window, with its next start moved to the next
+    5-hour window when that comes first: its share of the week starts from the percent then."""
+    found = replace(found, five=five)
+    window, reset = found.window, five.resets_at
+    if found.starts != 0 or found.state != AHEAD or window is None or reset is None:
+        return found
+    used = found.used or 0.0
+    if used >= target or window.resets_at is None or reset >= window.resets_at:
+        return found
+    if found.next_start_at is not None and found.next_start_at <= reset:
+        return found
+    # The next 5-hour window draws the week's line again from the percent used then: with
+    # nothing running, one task starts it at once.
+    if not running:
+        return replace(found, next_start_at=reset)
+    finish = window.resets_at - timedelta(hours=lead_hours)
+    if finish <= reset or used + room * (running + 1) > target:
+        return replace(found, next_start_at=None)
+    share = room * (running + 1) / (target - used)
+    return replace(found, next_start_at=reset + (finish - reset) * share)
 
 
 # Sentences ---------------------------------------------------------------------------------
@@ -399,15 +543,6 @@ def limit(found: Plan, who: str, zone: tzinfo, clock: datetime) -> tuple[str, st
             f"30 minutes, and {when}. Check Settings > Usage; self-work goes on once a reading "
             f"comes in.{AFTER}"
         )
-    if found.state == CEILING:
-        back = ""
-        if found.next_start_at:
-            back = " It starts again after the 5-hour reset at "
-            back += f"{_clock_text(found.next_start_at, zone, clock)}."
-        return "pace_ceiling", (
-            f"Holding new work: {who}'s 5-hour limit is {percent_text(found.used or 0)} used, "
-            f"at or above {percent_text(FIVE_HOUR_HOLD)}.{back}{AFTER}"
-        )
     if found.state == NOT_STARTED:
         return "pace_starting", (
             f"Holding new work: {named} hasn't started its window yet, so one task at a time "
@@ -416,17 +551,23 @@ def limit(found: Plan, who: str, zone: tzinfo, clock: datetime) -> tuple[str, st
     used = found.used or 0.0
     line = found.line or 0.0
     window = found.window
+    five = found.five
     if found.next_start_at is not None:
-        then = f" Next start around {_clock_text(found.next_start_at, zone, clock)}."
+        then = f" Next start around {_clock_text(found.next_start_at, zone, clock)}"
+        if five is not None and five.resets_at is not None:
+            if same_reset(found.next_start_at, five.resets_at):
+                then += ", when the 5-hour limit resets"
+        then += "."
     elif window is not None and window.resets_at is not None:
         then = f" It starts again after the reset at {_clock_text(window.resets_at, zone, clock)}."
     else:
         then = ""
     ahead = used - line
+    pace_line = "its pace line for this 5-hour window" if found.share else "its pace line"
     where = (
-        f"{percent_text(ahead)} ahead of its pace line ({percent_text(line)})"
+        f"{percent_text(ahead)} ahead of {pace_line} ({percent_text(line)})"
         if ahead > 0.05
-        else f"at its pace line ({percent_text(line)}) with room kept for running tasks"
+        else f"at {pace_line} ({percent_text(line)}) with room kept for running tasks"
     )
     return "pace", f"Holding new work: {named} is {percent_text(used)} used, {where}.{then}{AFTER}"
 
@@ -449,7 +590,10 @@ def status(found: Plan, who: str, zone: tzinfo, clock: datetime) -> str:
     can = f"Up to {starts} {'task' if starts == 1 else 'tasks'} can start."
     if found.state == NOT_STARTED:
         return f"Pacing {named}: its window hasn't started, so one task starts it.{resets}"
-    line = f", line {percent_text(found.line)}" if found.line is not None else ""
+    line = ""
+    if found.line is not None:
+        line = f", line {percent_text(found.line)}"
+        line += " for this 5-hour window" if found.share else ""
     return f"Pacing {named}: {percent_text(found.used or 0)} used{line}. {can}{resets}"
 
 
@@ -570,13 +714,25 @@ def read_windows(
 def read_history(
     provider: str, data_dir: Path | None, clock: datetime, *, profile: str = ""
 ) -> dict[str, list[dict[str, Any]]]:
-    """Saved readings of the account's windows from the last 30 minutes, by window id."""
+    """Saved readings of the account's windows by window id: those from the last 5 1/2 hours,
+    and each window's last one before that, so the percent in force when the current 5-hour
+    window began is there (readings are saved only when they change)."""
     from gofer.core.usage_allowance_history import allowance_history
+    from gofer.core.usage_ledger import usage_db
 
+    since = (clock - FIVE_HOURS - PEAK_OVER).astimezone(UTC)
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for row in allowance_history(
-        data_dir, provider=provider, profile=profile, since=clock - PEAK_OVER
-    ):
+    with usage_db(data_dir) as db:
+        for row in db.execute(
+            """SELECT * FROM usage_allowance_history AS h
+            WHERE provider=? AND profile=? AND observed_at<? AND observed_at=(
+                SELECT MAX(observed_at) FROM usage_allowance_history
+                WHERE provider=h.provider AND profile=h.profile AND window_id=h.window_id
+                    AND observed_at<?)""",
+            (provider, profile, since.isoformat(), since.isoformat()),
+        ):
+            grouped.setdefault(str(row["window_id"]), []).append(dict(row))
+    for row in allowance_history(data_dir, provider=provider, profile=profile, since=since):
         grouped.setdefault(str(row["window_id"]), []).append(row)
     return grouped
 

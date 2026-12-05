@@ -31,10 +31,6 @@ export function WorkflowSidebar({
   newFileRequest,
   recentProjectRoots,
   onCodeFileOpen,
-  onOpenSwarm,
-  selectedSwarmId,
-  onOpenOrganization,
-  selectedOrganizationId,
   onOpenSecondBrain,
   secondBrainOpen,
   onOpenKanban,
@@ -240,8 +236,6 @@ export function WorkflowSidebar({
             onFilesystemChange={onCodeFilesystemChange}
             onCloseActiveFile={onCloseCodeFile}
             onOpenFile={onCodeFileOpen}
-            onOpenOrganization={onOpenOrganization}
-            selectedOrganizationId={selectedOrganizationId}
             onOpenSecondBrain={onOpenSecondBrain}
             onOpenKanban={onOpenKanban}
             onOpenPosts={onOpenPosts}
@@ -252,14 +246,12 @@ export function WorkflowSidebar({
             remProjectOptions={remProjectOptions}
             onShowEditor={onShowEditor}
             onOpenBrowser={onOpenBrowser}
-            onOpenSwarm={onOpenSwarm}
-            selectedSwarmId={selectedSwarmId}
             onSelectProject={onSelectProject}
             onRemoveRecentProject={onRemoveRecentProject}
             workflowsHeader={
               <div className="flex flex-col gap-1">
                 <button
-                  className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-brand px-3 text-xs font-semibold text-white transition hover:bg-indigo-700"
+                  className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-brand-solid px-3 text-xs font-semibold text-on-brand transition hover:bg-indigo-700"
                   title="New Workflow"
                   type="button"
                   onClick={onCreate}
@@ -292,6 +284,7 @@ export function WorkflowSidebar({
                 <div className="group/folder flex h-8 items-center rounded-lg px-1.5 transition hover:bg-slate-100">
                   <button
                     aria-expanded={!collapsed}
+                    aria-label={`${collapsed ? "Expand" : "Collapse"} ${name} workflows`}
                     className="flex shrink-0 items-center gap-1.5 text-left text-xs font-semibold text-ink"
                     type="button"
                     onClick={() =>

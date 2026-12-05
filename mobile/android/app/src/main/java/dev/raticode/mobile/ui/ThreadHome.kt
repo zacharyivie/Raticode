@@ -411,7 +411,7 @@ internal fun ThreadHome(client: LiveClient, onOpen: (String, String?) -> Unit, o
 // Collapsible groups keep their header visible so their count and status stay readable.
 // Tapping the name selects every thread in the group; the chevron opens and closes it.
 @Composable
-private fun ThreadGroupHeader(label: String, count: Int, icon: @Composable () -> Unit, description: String? = null,
+internal fun ThreadGroupHeader(label: String, count: Int, icon: @Composable () -> Unit, description: String? = null,
                               open: Boolean? = null, onToggle: (() -> Unit)? = null, onSelectAll: (() -> Unit)? = null,
                               allSelected: Boolean = false, action: (@Composable () -> Unit)? = null) {
     val countText = "$count ${if (count == 1) "thread" else "threads"}"
@@ -439,7 +439,7 @@ private fun ThreadGroupHeader(label: String, count: Int, icon: @Composable () ->
 
 // Desktop's unread marker is a blue dot; the dark theme uses a lighter blue for contrast.
 @Composable
-private fun UnreadDot() {
+internal fun UnreadDot() {
     val blue = if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF60A5FA) else Color(0xFF3B82F6)
     Box(Modifier.size(8.dp).background(blue, CircleShape))
 }

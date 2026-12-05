@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { Check, ShieldCheck, TriangleAlert, Wrench, X } from "lucide-react";
-import { needsReview, setupCandidate, setupTitle, setupTone, stepLabel, worktreeSetupApi } from "../lib/worktreeSetup.js";
+import { commandWarning, needsReview, setupCandidate, setupTitle, setupTone, stepLabel, worktreeSetupApi } from "../lib/worktreeSetup.js";
 import "./WorktreeSetup.css";
 
-// What the project's worktree setup did for one run (Rem task, organization ticket or
-// swarm agent), with the review that approves a waiting version.
+// What the project's worktree setup did for one Rem task run, with the review that approves a waiting version.
 export function WorktreeSetupNotice({ setup, api = worktreeSetupApi }) {
   const [reviewing, setReviewing] = useState(false);
   if (!setup || typeof setup !== "object") return null;
@@ -43,7 +42,8 @@ function Effective({ effective }) {
 }
 
 // The project's setup and its approval. Setup runs commands as the user in every new
-// worktree, outside agent sandboxes, so the exact text is shown before approving.
+// worktree, outside agent sandboxes (write-limited where bubblewrap runs), so the exact
+// text is shown before approving.
 function WorktreeSetupReview({ project, api = worktreeSetupApi, onClose }) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
@@ -65,7 +65,7 @@ function WorktreeSetupReview({ project, api = worktreeSetupApi, onClose }) {
       <p className="wt-setup-summary"><code>{status.configPath}</code> in {status.project}</p>
       {status.state === "invalid" && !candidate ? <p className="wt-setup-error" role="alert">{status.file?.error}</p> : null}
       {candidate ? <>
-        <p className="wt-setup-warning">Setup runs these commands as you, outside the agent’s sandbox, in every new worktree of this project. Approve it only if you trust them.</p>
+        <p className="wt-setup-warning">{commandWarning(status)}</p>
         <Effective effective={candidate.effective} />
         <details className="wt-setup-steps" open={!status.approved}>
           <summary>{status.approved ? "The new version" : "The full setup file"}</summary>

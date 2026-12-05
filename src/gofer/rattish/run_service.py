@@ -112,7 +112,7 @@ RunStatus = Literal[
     "passed", "failed", "preflight_failed", "invalid_inputs", "running", "stopped", "interrupted"
 ]
 # How a run started: the app or command line, a trigger, the paired phone, or Rem
-# (including its workers and organization agents). Saved as ``started_by``.
+# (including its workers). Saved as ``started_by``.
 StartedBy = Literal["manual", "trigger", "phone", "rem"]
 STARTED_BY: frozenset[str] = frozenset({"manual", "trigger", "phone", "rem"})
 

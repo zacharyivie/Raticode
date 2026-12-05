@@ -123,11 +123,12 @@ def fetch(
         raise PreviewError("Previews only use standard web ports")
     address = public_address(parsed.hostname, port, resolver)
     connection = http.client.HTTPConnection(parsed.hostname, port=port, timeout=TIMEOUT_SECONDS)
-    sock = socket.create_connection((address, port), timeout=TIMEOUT_SECONDS)
-    if parsed.scheme == "https":
-        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
-    connection.sock = sock
     try:
+        # A refused connection or a failed certificate check is a site that didn't answer.
+        sock = socket.create_connection((address, port), timeout=TIMEOUT_SECONDS)
+        if parsed.scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
+        connection.sock = sock
         path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         connection.request(
             "GET",
@@ -299,9 +300,8 @@ def build_preview(url: str, *, resolver: Resolver = socket.getaddrinfo) -> dict[
 CHAT_IMAGE_LIMIT = 768 * 1024
 
 
-def image_mime(data: bytes) -> str | None:
-    """The image type named by the file's own bytes, never by the server."""
-    return sniff_image_type(data)
+class ImageTooLargeError(PreviewError):
+    """The image is over CHAT_IMAGE_LIMIT; each caller says where it can't be shown."""
 
 
 def chat_image(url: str, *, resolver: Resolver = socket.getaddrinfo) -> dict[str, Any]:
@@ -320,8 +320,9 @@ def chat_image(url: str, *, resolver: Resolver = socket.getaddrinfo) -> dict[str
         resolver=resolver,
     )
     if truncated:
-        raise PreviewError("This image is too large to show here.")
-    mime = image_mime(data)
+        raise ImageTooLargeError("This image is too large to show here.")
+    # The type comes from the file's own bytes, never from the server's header.
+    mime = sniff_image_type(data)
     if mime is None:
         raise PreviewError("This address isn't a JPEG, PNG, GIF or WebP image.")
     return {"url": url, "mime": mime, "data": base64.b64encode(data).decode("ascii")}

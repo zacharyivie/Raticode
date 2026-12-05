@@ -18,7 +18,7 @@ const IMPORT_CHOICES = [
 ];
 const NEEDS_CLOSED = new Set(["bookmarks", "permissions", "extensionData", "cookies"]);
 const BUTTON = "h-7 rounded-md border border-line bg-white px-2.5 text-[11px] font-semibold text-ink transition hover:bg-slate-50 disabled:cursor-default disabled:opacity-50";
-const PRIMARY = "h-7 rounded-md bg-brand px-2.5 text-[11px] font-semibold text-white transition hover:bg-brand/90 disabled:cursor-default disabled:opacity-50";
+const PRIMARY = "h-7 rounded-md bg-brand-solid px-2.5 text-[11px] font-semibold text-on-brand transition hover:bg-brand-solid/90 disabled:cursor-default disabled:opacity-50";
 const FIELD = "h-7 w-full rounded-md border border-line bg-white px-2 text-xs text-ink outline-none focus:border-brand";
 
 function library(action, options) {
@@ -182,7 +182,7 @@ function PreferenceRow({ disabled, onChange, setting }) {
       {setting.type === "boolean" ? control : null}
       <label className="min-w-0 text-xs text-ink" htmlFor={id}>
         {setting.label}
-        {setting.source === "firefox" ? <span className="ml-1.5 rounded border border-line px-1 text-[9px] font-semibold uppercase text-muted">imported</span> : null}
+        {setting.source === "firefox" ? <span className="ml-1.5 rounded border border-line px-1 text-[10px] font-semibold uppercase text-muted">imported</span> : null}
         {setting.description ? <span className="block text-[10px] leading-4 text-muted">{setting.description}</span> : null}
       </label>
       {setting.type === "boolean" ? null : control}
@@ -315,7 +315,7 @@ function FirefoxExtensions() {
           <div key={item.guid} className="flex items-start justify-between gap-2 rounded-md border border-line px-2.5 py-1.5">
             <span className="min-w-0 text-xs text-ink">
               <span className="font-semibold">{item.name}</span>
-              {item.recommended ? <span className="ml-1.5 rounded border border-line px-1 text-[9px] font-semibold uppercase text-muted">recommended</span> : null}
+              {item.recommended ? <span className="ml-1.5 rounded border border-line px-1 text-[10px] font-semibold uppercase text-muted">recommended</span> : null}
               <span className="block text-[10px] leading-4 text-muted">{item.summary}</span>
               <span className="block text-[10px] text-muted">{item.users.toLocaleString()} users · {item.rating ? `${item.rating}★` : "no rating"}</span>
             </span>

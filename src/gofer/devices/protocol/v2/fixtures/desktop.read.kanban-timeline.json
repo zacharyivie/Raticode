@@ -9,8 +9,7 @@
     "op": "kanban.timeline",
     "params": {
       "ticket_id": "7b0c7d2e-0f7e-4a77-9a77-6a0a0c3f5e21",
-      "scope": "rem",
-      "organization_id": ""
+      "scope": "rem"
     }
   }
 }

@@ -5,7 +5,6 @@ const path = require("node:path");
 // inherited environment, so developers who launch with the variable keep it
 // until they choose otherwise in Settings.
 const BACKEND_FEATURES = Object.freeze({
-  organizations: "RATICODE_EXPERIMENTAL_ORGANIZATIONS",
   "device-network": "RATICODE_DEVICE_EXPERIMENTAL_NETWORK",
 });
 

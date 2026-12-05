@@ -112,4 +112,28 @@ class AttachmentTilesUiTest {
         compose.onNodeWithContentDescription("Remove chart.png").performClick()
         assertEquals(listOf("data.csv", "chart.png"), removed)
     }
+
+    @Test fun anHtmlAttachmentOpensAsItsPageNotItsSource() {
+        val held = listOf(LiveClient.LiveFile("r0", "rem", "report.html", "available", "upload", 900, 900))
+        val reads = mutableListOf<String>()
+        val host = AttachmentHost(files = { held }, previews = { emptyMap() }, requestPreview = {},
+            openImage = { _, done -> done(null) }, readMedia = { _, done -> done(null) },
+            readText = { _, done -> done(TextPreview("<h1>Source shown</h1>", false)) }, open = { _, _ -> },
+            readPage = { id, done -> reads += id; done(TextPreview("<!doctype html><title>Memory</title><h1>Findings</h1>", false)) })
+        compose.setContent {
+            RaticodeTheme {
+                CompositionLocalProvider(LocalAttachments provides host) {
+                    Surface(Modifier.fillMaxSize()) { Row(Modifier.padding(8.dp)) { AttachmentTile("r0", "report.html", 900) } }
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("report.html, HTML · 900 B").performClick()
+        compose.onNodeWithTag("pagePreview").assertIsDisplayed()
+        compose.onNodeWithTag("webPreview").assertIsDisplayed()
+        assertEquals(0, compose.onAllNodesWithTag("textPreview").fetchSemanticsNodes().size)
+        assertEquals(listOf("r0"), reads)
+        screenshot("attachments-page.png")
+        compose.onNodeWithContentDescription("Close").performClick()
+        assertEquals(0, compose.onAllNodesWithTag("pagePreview").fetchSemanticsNodes().size)
+    }
 }

@@ -1,5 +1,6 @@
 package dev.raticode.mobile.protocol.v2
 
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -40,6 +41,26 @@ class OpaqueTlsFramesTest {
         val padded = frame(0).toString(Charsets.UTF_8).replace("AQ", "AQ==").toByteArray()
         rejected { OpaqueTlsFrame.parse(padded) }
         rejected { OpaqueTlsFrame.parse(frame(0).toString(Charsets.UTF_8).replace("\"version\":2", "\"version\":2,\"version\":2").toByteArray()) }
+    }
+    @Test fun sharedFrameCases() {
+        // frames.json is shared with the desktop's tests/unit/test_device_framing.py, so both refuse the same frames.
+        val cases = JSONObject(javaClass.getResource("/frames.json")!!.readText())
+        val valid = cases.getJSONObject("valid")
+        val parsed = OpaqueTlsFrame.parse(valid.getString("frame").toByteArray(Charsets.UTF_8))
+        assertEquals(valid.getString("session_id"), parsed.sessionId)
+        assertEquals(valid.getString("mode"), parsed.mode)
+        assertEquals(valid.getString("direction"), parsed.direction)
+        assertEquals(valid.getLong("index"), parsed.index)
+        val body = valid.getString("body_hex").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        assertArrayEquals(body, parsed.body)
+        val invalid = cases.getJSONArray("invalid")
+        assertEquals(15, invalid.length())
+        for (i in 0 until invalid.length()) {
+            val case = invalid.getJSONObject(i)
+            var refused = false
+            try { OpaqueTlsFrame.parse(case.getString("frame").toByteArray(Charsets.UTF_8)) } catch (_: Exception) { refused = true }
+            assertTrue("accepted ${case.getString("why")}", refused)
+        }
     }
     @Test fun recordAcrossEveryByteAndTruncation() {
         val json = "{\"type\":\"probe\",\"text\":\"Rem\"}".toByteArray()

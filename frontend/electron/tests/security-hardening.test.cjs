@@ -445,6 +445,47 @@ test("user file navigation opens outside roots without granting agent access", a
   await assert.rejects(read(null, { targetPath: file, grantId: handle.grantId }), /outside/);
 });
 
+test("listing a project gives a link that leads outside it no access to where it leads", async (t) => {
+  const { base, outside, security } = await fixture(t);
+  const project = path.join(base, "project");
+  await fsp.mkdir(path.join(project, "src"), { recursive: true });
+  await fsp.writeFile(path.join(project, "readme.md"), "# Project");
+  await fsp.writeFile(path.join(outside, "id_ed25519"), "PRIVATE KEY");
+  await fsp.symlink("../outside/id_ed25519", path.join(project, "notes.txt"));
+  await fsp.symlink("../outside", path.join(project, "keys"));
+  await fsp.symlink("readme.md", path.join(project, "about.md"));
+  await fsp.symlink("missing.txt", path.join(project, "broken.txt"));
+  const trusted = security.trustPath(project);
+  const context = { fs, path, safeFiles, getIpcSecurity: () => security };
+  context.resolveExactPath = mainFunction("resolveExactPath", context);
+  context.pathHandle = mainFunction("pathHandle", context);
+  context.entryPathHandle = mainFunction("entryPathHandle", context);
+  // Absent before this fix, when every entry went through entryPathHandle.
+  if (/^function listedEntryHandle\(/m.test(mainSource)) context.listedEntryHandle = mainFunction("listedEntryHandle", context);
+  const listing = await mainFunction("listDirectory", context)(null, { currentPath: project, grantId: trusted.grantId });
+  assert.equal(listing.grantId, trusted.grantId);
+  const entry = name => listing.entries.find(item => item.name === name);
+  assert.equal(entry("notes.txt").grantId, "", "a link to a key outside the project gets no grant");
+  assert.equal(entry("notes.txt").isLink, true);
+  assert.equal(entry("keys").grantId, "");
+  assert.equal(entry("broken.txt").grantId, "");
+  // Plain entries and a link that stays in the project keep the project's grant.
+  assert.equal(entry("readme.md").grantId, trusted.grantId);
+  assert.equal(entry("readme.md").isLink, undefined);
+  assert.equal(entry("src").grantId, trusted.grantId);
+  assert.equal(entry("about.md").grantId, trusted.grantId);
+  assert.equal(entry("about.md").isLink, true);
+  assert.equal(security.userGrantForPath(outside), "", "listing issued no user grant for the outside folder");
+  assert.equal(security.grantForPath(outside), "");
+  // Reading the link as a desktop action still grants nothing; only the question's yes does.
+  const read = await mainFunction("readTextFile", context)(null, { targetPath: path.join(project, "notes.txt") });
+  assert.equal(read.grantId, "");
+  assert.equal(security.userGrantForPath(outside), "");
+  const agreed = security.grantUserPath(path.join(outside, "id_ed25519"));
+  assert.equal(security.userGrantForPath(outside), agreed.grantId);
+  assert.throws(() => security.resolveGrantedPath(path.join(outside, "id_ed25519"), { grantId: trusted.grantId, mustExist: true }), /outside the granted folder/);
+});
+
 test("Rem, Markdown and HTML shared file opener requests a user grant and uses its canonical path", async (t) => {
   const { outside, security } = await fixture(t);
   const file = path.join(outside, "report.html");
@@ -503,6 +544,7 @@ test("desktop Git and files work outside agent roots with absent or stale grants
   context.resolveGitProjectDirectory = mainFunction("resolveGitProjectDirectory", context);
   context.pathHandle = mainFunction("pathHandle", context);
   context.entryPathHandle = mainFunction("entryPathHandle", context);
+  context.listedEntryHandle = mainFunction("listedEntryHandle", context);
   context.registerBackendPathGrant = () => assert.fail("Desktop navigation must not grant agent access");
   for (const grantId of [undefined, "expired-grant"]) {
     const options = { projectRoot: outside, currentPath: outside, targetPath: file, grantId };
@@ -614,7 +656,8 @@ test("a sibling worktree can be created, selected and checked out without prior 
   assert.equal(created.createdPath, sibling);
   // Other open views of this repository list the new worktree without a refresh.
   assert.deepEqual(notified, [{ projectRoot: outside, kinds: ["refs", "worktrees"] }]);
-  assert.equal(security.isUserGrant(created.grantId), true);
+  // Creating it issues no grant: the folder picker already granted the folder the user chose.
+  assert.equal(created.grantId, "");
   const registered = [];
   context.registerBackendPathGrant = async handle => registered.push(handle);
   const selected = await mainFunction("grantPath", context)(null, { targetPath: sibling });
@@ -662,11 +705,11 @@ for (const name of ["readTextFile", "readBinaryPreview", "readAttachmentFile"]) 
 }
 
 test("media previews answer missing for moved files and still refuse anything else", async t => {
-  const { createMediaPreviews } = require("../media-preview.cjs");
+  const { createMediaPreviews, hasMediaPreview } = require("../media-preview.cjs");
   const { inside, security } = await fixture(t);
   const open = mainFunction("openMediaPreview", {
     resolveExactPath: (target, options) => security.resolveDesktopPath(target, options),
-    mediaPreviews: createMediaPreviews(),
+    mediaPreviews: createMediaPreviews(), hasMediaPreview,
   });
   const owner = { sender: { id: 1 } };
   const video = path.join(inside, "clip.mp4");
@@ -677,11 +720,12 @@ test("media previews answer missing for moved files and still refuse anything el
   // A chat can still show a video from a worktree that was deleted since.
   assert.deepEqual({ ...open(owner, { targetPath: path.join(inside, "gone", "rem-sample.mp4") }) }, { missing: true });
   assert.deepEqual({ ...open(owner, { targetPath: path.join(video, "inner.mp4") }) }, { missing: true });
-  assert.throws(() => open(owner, { targetPath: path.join(inside, "notes.txt") }), /does not have a media preview/);
+  // A file with no media preview is an answer too, never an IPC error in the log.
+  assert.deepEqual({ ...open(owner, { targetPath: path.join(inside, "notes.txt") }) }, { unsupported: true });
   assert.throws(() => open(owner, { targetPath: path.join(inside, "folder.mp4") }), /ordinary file/);
   const refused = mainFunction("openMediaPreview", {
     resolveExactPath: () => { throw new Error("Path grant is invalid or expired."); },
-    mediaPreviews: createMediaPreviews(),
+    mediaPreviews: createMediaPreviews(), hasMediaPreview,
   });
   assert.throws(() => refused(owner, { targetPath: video }), /grant is invalid/);
 });
@@ -743,6 +787,40 @@ test("attachment reads return any file's bytes with a type and enforce the chat 
   await assert.rejects(read(null, { targetPath: binary }), /data\.bin is larger than 20 MB/);
 });
 
+test("a page preview's pictures are read only from inside the page's folder, after links", async t => {
+  const { inside, outside, security } = await fixture(t);
+  const { isPathInside } = require("../security.cjs");
+  const read = mainFunction("readAttachmentFile", {
+    path, safeFiles, isPathInside, resolveExactPath: security.resolveDesktopPath,
+    NEARBY_PICTURE_EXTENSIONS: new Set([".jpg", ".png"]),
+    imageMimeType: target => target.endsWith(".png") ? "image/png" : "", pathHandle: target => ({ path: target }),
+  });
+  const page = path.join(inside, "report");
+  await fsp.mkdir(path.join(page, "shots"), { recursive: true });
+  const bytes = Buffer.from([137, 80, 78, 71]);
+  await fsp.writeFile(path.join(page, "shots", "a.png"), bytes);
+  await fsp.writeFile(path.join(page, "shots", "b.svg"), "<svg/>");
+  await fsp.writeFile(path.join(page, "notes.txt"), "text");
+  await fsp.writeFile(path.join(inside, "beside.png"), bytes);
+  await fsp.writeFile(path.join(outside, "secret.png"), bytes);
+  assert.equal((await read(null, { targetPath: path.join(page, "shots", "a.png"), within: page })).data, bytes.toString("base64"));
+  await assert.rejects(read(null, { targetPath: path.join(page, "..", "beside.png"), within: page }), /outside the page's folder/);
+  await assert.rejects(read(null, { targetPath: path.join(page, "shots", "b.svg"), within: page }), /Only pictures/);
+  await assert.rejects(read(null, { targetPath: path.join(page, "notes.txt"), within: page }), /Only pictures/);
+  await assert.rejects(read(null, { targetPath: path.join(page, "shots", "a.png"), within: "" }), /A folder is required/);
+  try {
+    await fsp.symlink(path.join(outside, "secret.png"), path.join(page, "linked.png"));
+    await fsp.symlink(outside, path.join(page, "elsewhere"), "dir");
+  } catch (error) {
+    if (["EPERM", "EACCES"].includes(error.code)) return t.skip("Symlinks unavailable");
+    throw error;
+  }
+  // A link inside the folder that leads out of it is refused; without `within` the chat still reads it.
+  await assert.rejects(read(null, { targetPath: path.join(page, "linked.png"), within: page }), /outside the page's folder/);
+  await assert.rejects(read(null, { targetPath: path.join(page, "elsewhere", "secret.png"), within: page }), /outside the page's folder/);
+  assert.equal((await read(null, { targetPath: path.join(page, "linked.png") })).data, bytes.toString("base64"));
+});
+
 
 test("text reads return a missing result when a file or its worktree disappears", async (t) => {
   const { outside, security } = await fixture(t);
@@ -790,6 +868,9 @@ test("the UI's API token never travels on the renderer command line", () => {
     logTrustedRegistryFailure() {}, crypto: { randomUUID: () => "id" }, path, app: { isPackaged: false },
     __dirname: path.join(__dirname, ".."), isSmokeTest: false,
     lastWindowArgs: null, legacyProjectMigrationToken: "", mainWindow: null,
+    mainWindowPlace: () => ({ read: () => null, track() {}, save() {} }),
+    mainWindowOpening: () => ({ bounds: { width: 1440, height: 960 }, maximize: true }),
+    MAIN_WINDOW: { minSize: { width: 640, height: 480 } }, windowBackgroundColor: () => "#1f1f1f",
   });
   assert.throws(() => createWindow("http://127.0.0.1:8765", "secret-session-token"), /stop after options/);
   const args = options.webPreferences.additionalArguments;

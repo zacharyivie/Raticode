@@ -28,10 +28,10 @@ import {
   X,
 } from "lucide-react";
 import KanbanSidebar from "./KanbanSidebar.jsx";
-import OrganizationSidebar from "./OrganizationSidebar.jsx";
-import SwarmSidebar from "./SwarmSidebar.jsx";
 import { PLUGIN_ICONS } from "./pluginIcons.js";
 import { dropPlacement, enabledPlugins, movePlugin, PLUGIN_DRAG_TYPE, pluginEnabled, pluginHasPane, resolvePluginActivity, stepPlugin } from "../lib/plugins.js";
+import { needsYouText } from "../lib/remHome.js";
+import { railBadgeText, useAppIconBadge, useRemNeedsYou } from "../lib/remNeedsYou.js";
 import ProjectSearch from "./ProjectSearch.jsx";
 const SecondBrainSidebar = lazy(() => import("./SecondBrainSidebar.jsx"));
 const RemHomeSidebar = lazy(() => import("./RemHomeSidebar.jsx"));
@@ -58,10 +58,6 @@ export default function CodeFileExplorer({
   settings = DEFAULT_APP_SETTINGS,
   workflow,
   onSettingsChange,
-  onOpenSwarm,
-  selectedSwarmId,
-  onOpenOrganization,
-  selectedOrganizationId,
   onOpenSecondBrain,
   onOpenKanban,
   onOpenPosts,
@@ -130,6 +126,10 @@ export default function CodeFileExplorer({
   const pluginSettings = settings?.plugins ?? DEFAULT_APP_SETTINGS.plugins;
   const railPlugins = enabledPlugins(pluginSettings).filter((plugin) => plugin.id !== "workflows" || workflowsContent !== undefined);
   const railIds = railPlugins.map((plugin) => plugin.id);
+  // What needs the user, as Rem's side pane counts it: a badge on Rem's rail button, on the
+  // app icon and in the tray. With the Rem plugin off there is nothing to open, so 0.
+  const remNeedsYou = useRemNeedsYou();
+  useAppIconBadge(railIds.includes("rem") ? remNeedsYou : 0, settings?.general?.appIconBadge !== false);
   const pluginsLocked = pluginSettings.locked || !onSettingsChange;
   const railRef = useRef(null);
   const [pluginDrag, setPluginDrag] = useState(null);
@@ -729,6 +729,8 @@ export default function CodeFileExplorer({
         <div ref={railRef} role="tablist" aria-label="Project sidebar views" aria-orientation="vertical" className="flex flex-col">
           {railPlugins.map(({ id, label, badge }) => {
             const Icon = PLUGIN_ICONS[id];
+            const needsYou = id === "rem" && remNeedsYou > 0 ? needsYouText(remNeedsYou) : "";
+            const description = [badge, needsYou].filter(Boolean).join(", ");
             const dropTarget = pluginDrag && pluginDrag.id !== id && pluginDrag.targetId === id ? pluginDrag.placement : "";
             return (
               <button
@@ -737,8 +739,8 @@ export default function CodeFileExplorer({
                 role="tab"
                 type="button"
                 aria-label={label}
-                aria-description={badge || undefined}
-                title={`${label}${badge ? ` (${badge})` : ""}${pluginsLocked ? "" : " · Drag to reorder"}`}
+                aria-description={description || undefined}
+                title={`${label}${description ? ` (${description})` : ""}${pluginsLocked ? "" : " · Drag to reorder"}`}
                 aria-selected={sidebarView === id}
                 aria-controls={pluginHasPane(id) ? `sidebar-panel-${id}` : `main-panel-${id}`}
                 tabIndex={sidebarView === id ? 0 : -1}
@@ -785,6 +787,7 @@ export default function CodeFileExplorer({
                 {dropTarget ? <span aria-hidden="true" className={`pointer-events-none absolute inset-x-1.5 h-0.5 rounded-full bg-brand ${dropTarget === "after" ? "bottom-0" : "top-0"}`} /> : null}
                 <Icon aria-hidden="true" size={19} strokeWidth={1.5} />
                 {badge ? <FlaskConical aria-hidden="true" data-plugin-badge={badge} size={10} strokeWidth={2} className="pointer-events-none absolute bottom-1.5 right-1.5 text-amber-600 dark:text-amber-400" /> : null}
+                {needsYou ? <span aria-hidden="true" data-needs-you={remNeedsYou} className="pointer-events-none absolute right-0.5 top-1 min-w-[15px] rounded-full bg-warning px-1 text-center text-[10px] font-semibold leading-[15px] tabular-nums text-surface">{railBadgeText(remNeedsYou)}</span> : null}
               </button>
             );
           })}
@@ -814,9 +817,7 @@ export default function CodeFileExplorer({
       ) : null}
       {remPanelMounted && railIds.includes("rem") ? <Suspense fallback={sidebarView === "rem" ? <section id="sidebar-panel-rem" role="tabpanel" aria-labelledby="sidebar-tab-rem" className="flex-1 p-3 text-xs text-muted">Loading Rem…</section> : null}><RemHomeSidebar active={sidebarView === "rem"} open={remHomeOpen} onOpen={() => onOpenRemHome?.()} projectOptions={remProjectOptions} projectRoot={rootPath} /></Suspense> : null}
       {railIds.includes("kanban") ? <KanbanSidebar active={sidebarView === "kanban"} open={kanbanOpen} onOpen={onOpenKanban} /> : null}
-      {railIds.includes("organizations") ? <OrganizationSidebar active={sidebarView === "organizations"} selectedId={selectedOrganizationId} onSelect={onOpenOrganization} /> : null}
       {sidebarView === "second-brain" ? <Suspense fallback={<section id="sidebar-panel-second-brain" role="tabpanel" aria-labelledby="sidebar-tab-second-brain" className="flex-1 p-3 text-xs text-muted">Loading Second Brain…</section>}><SecondBrainSidebar active open={secondBrainOpen} onOpen={() => onOpenSecondBrain?.()} /></Suspense> : null}
-      {railIds.includes("swarms") ? <SwarmSidebar key={`swarms:${rootPath}`} rootPath={rootPath} active={sidebarView === "swarms"} selectedId={selectedSwarmId} onSelect={onOpenSwarm} /> : null}
       {railIds.includes("search") ? <ProjectSearch key={rootPath} rootPath={rootPath} active={sidebarView === "search"} focusRequest={searchFocusRequest} onOpenFile={onOpenFile} disabled={gitBusy} onBusy={setGitBusy} onReplace={() => { void refreshTree(); onFilesystemChange?.({ type: "git", rootPath }); }} /> : null}
       <div id="sidebar-panel-files" role="tabpanel" aria-labelledby="sidebar-tab-files" hidden={sidebarView !== "files"} className={`min-h-0 min-w-0 flex-1 flex-col ${sidebarView === "files" ? "flex" : "hidden"}`}>
       <div className="flex h-7 items-center justify-between px-1.5">
@@ -1005,9 +1006,10 @@ export default function CodeFileExplorer({
                       void toggleDirectory(entry);
                       return;
                     }
-                    onOpenFile?.(entry.path, { preview: true });
+                    // A link opens only after asking about where it really leads.
+                    onOpenFile?.(entry.path, entry.isLink ? { preview: true, link: true } : { preview: true });
                   }}
-                  onDoubleClick={() => !entry.isDirectory && onOpenFile?.(entry.path)}
+                  onDoubleClick={() => !entry.isDirectory && onOpenFile?.(entry.path, ...(entry.isLink ? [{ link: true }] : []))}
                   onContextMenu={(event) => showContextMenu(event, entry)}
                 >
                   {entry.isDirectory ? (

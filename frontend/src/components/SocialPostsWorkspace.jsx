@@ -13,7 +13,7 @@ import SocialAccounts from "./SocialAccounts.jsx";
 import SocialPostEditor, { CharMeter } from "./SocialPostEditor.jsx";
 import { PlatformIcon } from "./SocialPostsParts.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
-import "./OrganizationHome.css";
+import "./TicketBoard.css";
 import "./SocialPostsWorkspace.css";
 
 const STATE_LABELS = {

@@ -21,7 +21,7 @@ function pump() {
   while (active < 4 && waiting.length) {
     const { url, resolve, fetchImpl } = waiting.shift();
     active += 1;
-    fetchImpl(apiUrl(`/api/link-preview?url=${encodeURIComponent(url)}`))
+    fetchImpl(apiUrl(`/link-preview?url=${encodeURIComponent(url)}`))
       .then(response => response.ok ? response.json() : null)
       .then(payload => resolve(payload?.preview ?? null), () => resolve(null))
       .finally(() => { active -= 1; pump(); });

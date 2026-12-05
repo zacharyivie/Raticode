@@ -1,7 +1,7 @@
 """Workflows on a paired phone: the list, one workflow's graph and runs, and controls.
 
 The phone sees Rattish workflows in desktop projects its catalog names, the same
-scope as swarms. Run, stop and resume call the functions the desktop window
+scope as source control. Run, stop and resume call the functions the desktop window
 calls, so every desktop check still applies: the run must use the saved source
 revision the phone was shown, active-run limits and approval gates hold, and a
 resume follows the desktop's resume rules (``resume_rattish_run``) and starts a
@@ -94,17 +94,6 @@ from gofer.devices.desktop_control import Refused
 
 logger = logging.getLogger(__name__)
 
-READS = frozenset(
-    {
-        "workflows.failure",
-        "workflows.list",
-        "workflows.read",
-        "workflows.runs",
-        "workflows.trigger.changes",
-        "workflows.tests",
-        "workflows.tests.estimate",
-    }
-)
 ACTIONS = frozenset(
     {
         "workflows.tests.try",

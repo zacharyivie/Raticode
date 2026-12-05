@@ -5,6 +5,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChatHistoryTest {
+    private val ask1 = LiveMessage("ask-1", "thread", "List the open tickets", "Completed", shared = true)
+    private val reply1 = LiveMessage("r1", "thread", "There are three.", "Rem", sourceId = "reply-1", kind = "final", shared = true)
+    private val ask2 = LiveMessage("ask-2", "thread", "Close the oldest one", "Completed")
+    private val reply2 = LiveMessage("r2", "thread", "Closed REM-1.", "Rem", sourceId = "reply-2", kind = "final", shared = true)
+
+    @Test fun editSitsOnYourLatestMessageAndForkOnYourMessagesAndFinalRepliesOnlyWhenTheDesktopTakesThem() {
+        val items = buildChatItems(listOf(ask1, reply1, thought("t"), ask2, reply2))
+        val actions = rowActions(items, enabled = true, running = false)
+        assertEquals(mapOf("ask-1" to RowActions(fork = true), "r1" to RowActions(fork = true),
+            "ask-2" to RowActions(edit = true, fork = true), "r2" to RowActions(fork = true)), actions)
+        assertEquals(emptyMap<String, RowActions>(), rowActions(items, enabled = false, running = false))
+        // While Rem works, nothing can be edited; finished messages can still be forked.
+        assertTrue(rowActions(items, enabled = true, running = true).values.none { it.edit })
+        assertEquals(4, rowActions(items, enabled = true, running = true).values.count { it.fork })
+    }
+
+    @Test fun messagesTheDesktopDoesNotHaveOfferNeitherAction() {
+        // A reply that arrived live has no desktop ID until the thread's history is read; a refused message never reached it.
+        val live = reply2.copy(shared = false)
+        val refused = LiveMessage("ask-3", "thread", "Try again", "Desktop rejected request")
+        val running = reply1.copy(id = "r3", sourceId = "reply-3", running = true)
+        val actions = rowActions(buildChatItems(listOf(ask1, reply1, ask2, live, refused, running)), enabled = true, running = false)
+        assertEquals(setOf("ask-1", "r1", "ask-2"), actions.keys)
+        assertTrue(actions.getValue("ask-2").edit)
+    }
+
     private fun thought(id: String, group: String = "turn", trace: Map<String, String> = emptyMap()) = LiveMessage(id, "thread", "**Review**", "Rem", kind = "thought", groupId = group, trace = trace)
 
     @Test fun groupsThoughtsAndToolUpdatesWhileKeepingFinalAndTurnBoundaries() {

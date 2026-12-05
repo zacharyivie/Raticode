@@ -101,7 +101,7 @@ function SecretForm({ busy, initialName, nameLocked, onCancel, onSave }) {
           Cancel
         </button>
         <button
-          className="inline-flex h-7 items-center rounded-md bg-brand px-2.5 text-[11px] font-semibold text-white transition hover:bg-brand-strong disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex h-7 items-center rounded-md bg-brand-solid px-2.5 text-[11px] font-semibold text-on-brand transition hover:bg-brand-strong disabled:cursor-not-allowed disabled:opacity-50"
           disabled={busy || !name.trim() || !value}
           type="submit"
         >

@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import threading
+from collections.abc import Callable
 from types import TracebackType
 from typing import Any
 
@@ -28,15 +29,41 @@ class RepeatingFailure:
     for as long as a problem lasts. The first occurrence of each distinct error is
     logged with its traceback at ``level``; repeats go to debug; the first success
     afterwards is logged at info.
+
+    A failure ``transient`` accepts, such as a database another write holds for a moment,
+    is expected to pass by the next pass: it is logged at info without a traceback, and
+    only a run of ``TRANSIENT_RUN`` of them in a row is logged as a warning.
     """
 
-    def __init__(self, logger: logging.Logger, what: str, level: int = logging.ERROR) -> None:
+    TRANSIENT_RUN = 5
+
+    def __init__(
+        self,
+        logger: logging.Logger,
+        what: str,
+        level: int = logging.ERROR,
+        *,
+        transient: Callable[[BaseException], bool] | None = None,
+    ) -> None:
         self.logger = logger
         self.what = what
         self.level = level
         self.current: str | None = None
+        self.transient = transient
+        self.transient_count = 0
 
     def failed(self, exc: BaseException) -> None:
+        if self.transient is not None and self.transient(exc):
+            self.transient_count += 1
+            if self.transient_count == 1:
+                self.logger.info("%s skipped a pass and tries again (%s)", self.what, exc)
+            elif self.transient_count == self.TRANSIENT_RUN:
+                self.logger.warning(
+                    "%s skipped %d passes in a row (%s)", self.what, self.transient_count, exc
+                )
+            else:
+                self.logger.debug("%s skipped another pass (%s)", self.what, exc)
+            return
         signature = f"{type(exc).__name__}: {exc}"
         if signature == self.current:
             self.logger.debug("%s still failing (%s)", self.what, type(exc).__name__)
@@ -45,6 +72,7 @@ class RepeatingFailure:
         self.logger.log(self.level, "%s failed", self.what, exc_info=exc)
 
     def succeeded(self) -> None:
+        self.transient_count = 0
         if self.current is not None:
             self.current = None
             self.logger.info("%s recovered", self.what)

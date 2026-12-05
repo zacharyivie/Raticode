@@ -12,7 +12,7 @@ from contextlib import aclosing
 from typing import Any
 
 from gofer.social.service import SocialError, SocialService
-from gofer.ui.swarm_tools import TOOL_FAILURE_HINT, SwarmToolServer
+from gofer.ui.tool_server import TOOL_FAILURE_HINT, ToolServer
 
 SERVER_NAME = "social"
 INSTRUCTIONS = """Raticode social tools let you propose social media posts for the user to review.
@@ -207,7 +207,7 @@ async def stream_with_social_tools(
                 yield event
         return
     actions = SocialActions(service, actor)
-    server = SwarmToolServer()
+    server = ToolServer()
     url = server.register(
         actions.call,
         social_tools(),

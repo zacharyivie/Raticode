@@ -17,10 +17,12 @@ from gofer.cli.commands import (
 from gofer.cli.output import require_format
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from gofer.rattish.artifacts import CompiledArtifact, RattishArtifactError
     from gofer.rattish.diagnostics import RattishDiagnostic
     from gofer.rattish.formatter import RattishFormatError
-    from gofer.rattish.run_service import RattishRunArtifactError, RattishRunResult
+    from gofer.rattish.run_service import RattishRunArtifactError, RattishRunResult, StartedBy
     from gofer.rattish.workspaces import RattishWorkspaceError
 
 app = typer.Typer(
@@ -1030,86 +1032,31 @@ def _checked_file_inputs(
     return check_file_inputs(compiled.ir, workflow_inputs, base=Path.cwd())
 
 
-def execute_rattish_run(
+def _finish_rattish_run(
     source: Path,
-    workflow_inputs: dict[str, Any],
+    start: Callable[[StartedBy], RattishRunResult],
+    output_format: str,
     *,
-    output_format: str = "text",
-    data_dir: Path | None = None,
+    refusal_as_text: bool = False,
 ) -> None:
-    """Run one Rattish file for a CLI command and exit with its run status."""
-    import asyncio
+    """Run ``start`` for a CLI run command, print the run and exit with its status.
 
+    ``start`` gets who started the run (``rem`` or ``manual``) and returns the result.
+
+    A refused run exits 1 with the reason, printed as text when ``refusal_as_text`` is
+    set (``workflow resume`` has no ``--format``). A workflow error exits 1 with its
+    diagnostics, a run-file error exits 2, a run with invalid inputs exits 2 and any
+    other run that didn't pass exits 1.
+    """
     from gofer.cli.client import in_agent_session
     from gofer.rattish.artifacts import RattishArtifactError
     from gofer.rattish.diagnostics import RattishError
-    from gofer.rattish.run_service import RattishRunArtifactError, run_rattish_file
+    from gofer.rattish.run_service import RattishResumeRefused, RattishRunArtifactError
 
     try:
-        workflow_inputs = _checked_file_inputs(source, workflow_inputs, data_dir)
-    except ValueError as exc:
-        diagnostic = _run_input_diagnostic(source, exc).to_json()
-        _emit(_error_payload("run", source, [diagnostic]), output_format)
-        raise typer.Exit(2)
-    try:
-        result = asyncio.run(
-            run_rattish_file(
-                source,
-                workflow_inputs=workflow_inputs,
-                data_dir=data_dir,
-                started_by="rem" if in_agent_session() else "manual",
-            )
-        )
-    except RattishError as exc:
-        diagnostics = [item.to_json() for item in exc.diagnostics]
-        _emit(_error_payload("run", source, diagnostics), output_format)
-        raise typer.Exit(1)
-    except (RattishArtifactError, RattishRunArtifactError) as exc:
-        diagnostic = _artifact_diagnostic(source, exc).to_json()
-        _emit(_error_payload("run", source, [diagnostic]), output_format)
-        raise typer.Exit(2)
-
-    _emit_run(result, output_format)
-    if result.status == "invalid_inputs":
-        raise typer.Exit(2)
-    if not result.ok:
-        raise typer.Exit(1)
-
-
-def execute_rattish_run_from(
-    source: Path,
-    from_node: str,
-    *,
-    reuse_run_id: str | None = None,
-    password_inputs: dict[str, Any] | None = None,
-    output_format: str = "text",
-    data_dir: Path | None = None,
-) -> None:
-    """Run a Rattish file from one node, reusing an earlier run's upstream results."""
-    import asyncio
-
-    from gofer.cli.client import in_agent_session
-    from gofer.rattish.artifacts import RattishArtifactError
-    from gofer.rattish.diagnostics import RattishError
-    from gofer.rattish.run_service import (
-        RattishResumeRefused,
-        RattishRunArtifactError,
-        run_rattish_file,
-    )
-
-    try:
-        result = asyncio.run(
-            run_rattish_file(
-                source,
-                data_dir=data_dir,
-                from_node=from_node,
-                reuse_run_id=reuse_run_id,
-                resume_inputs=password_inputs or None,
-                started_by="rem" if in_agent_session() else "manual",
-            )
-        )
+        result = start("rem" if in_agent_session() else "manual")
     except RattishResumeRefused as exc:
-        if output_format == "json":
+        if output_format == "json" and not refusal_as_text:
             _emit_json({**_error_payload("run", source, []), "error": str(exc)})
         else:
             typer.echo(str(exc), err=True)
@@ -1130,6 +1077,68 @@ def execute_rattish_run_from(
         raise typer.Exit(1)
 
 
+def execute_rattish_run(
+    source: Path,
+    workflow_inputs: dict[str, Any],
+    *,
+    output_format: str = "text",
+    data_dir: Path | None = None,
+) -> None:
+    """Run one Rattish file for a CLI command and exit with its run status."""
+    import asyncio
+
+    from gofer.rattish.run_service import run_rattish_file
+
+    try:
+        workflow_inputs = _checked_file_inputs(source, workflow_inputs, data_dir)
+    except ValueError as exc:
+        diagnostic = _run_input_diagnostic(source, exc).to_json()
+        _emit(_error_payload("run", source, [diagnostic]), output_format)
+        raise typer.Exit(2)
+    _finish_rattish_run(
+        source,
+        lambda started_by: asyncio.run(
+            run_rattish_file(
+                source,
+                workflow_inputs=workflow_inputs,
+                data_dir=data_dir,
+                started_by=started_by,
+            )
+        ),
+        output_format,
+    )
+
+
+def execute_rattish_run_from(
+    source: Path,
+    from_node: str,
+    *,
+    reuse_run_id: str | None = None,
+    password_inputs: dict[str, Any] | None = None,
+    output_format: str = "text",
+    data_dir: Path | None = None,
+) -> None:
+    """Run a Rattish file from one node, reusing an earlier run's upstream results."""
+    import asyncio
+
+    from gofer.rattish.run_service import run_rattish_file
+
+    _finish_rattish_run(
+        source,
+        lambda started_by: asyncio.run(
+            run_rattish_file(
+                source,
+                data_dir=data_dir,
+                from_node=from_node,
+                reuse_run_id=reuse_run_id,
+                resume_inputs=password_inputs or None,
+                started_by=started_by,
+            )
+        ),
+        output_format,
+    )
+
+
 def execute_rattish_resume(
     source: Path,
     run_id: str,
@@ -1140,17 +1149,14 @@ def execute_rattish_resume(
     """Resume a saved Rattish run as a new run and exit with that run's status."""
     import asyncio
 
-    from gofer.rattish.artifacts import RattishArtifactError
-    from gofer.rattish.diagnostics import RattishError
     from gofer.rattish.run_service import (
         RattishResumeRefused,
-        RattishRunArtifactError,
         effective_run_status,
         resume_rattish_run,
         run_artifact_path,
     )
 
-    try:
+    def start(started_by: StartedBy) -> RattishRunResult:
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id) is None:
             raise RattishResumeRefused(f"Invalid run ID {run_id!r}.")
         path = run_artifact_path(source, run_id.removesuffix(".json"), data_dir=data_dir)
@@ -1160,31 +1166,11 @@ def execute_rattish_resume(
             raise RattishResumeRefused(f"Run {run_id!r} was not found.") from None
         if isinstance(document, dict):
             document["status"] = effective_run_status(document)
-        from gofer.cli.client import in_agent_session
-
-        result = asyncio.run(
-            resume_rattish_run(
-                source,
-                document,
-                data_dir=data_dir,
-                started_by="rem" if in_agent_session() else "manual",
-            )
+        return asyncio.run(
+            resume_rattish_run(source, document, data_dir=data_dir, started_by=started_by)
         )
-    except RattishResumeRefused as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1)
-    except RattishError as exc:
-        diagnostics = [item.to_json() for item in exc.diagnostics]
-        _emit(_error_payload("run", source, diagnostics), output_format)
-        raise typer.Exit(1)
-    except (RattishArtifactError, RattishRunArtifactError) as exc:
-        diagnostic = _artifact_diagnostic(source, exc).to_json()
-        _emit(_error_payload("run", source, [diagnostic]), output_format)
-        raise typer.Exit(2)
 
-    _emit_run(result, output_format)
-    if not result.ok:
-        raise typer.Exit(1)
+    _finish_rattish_run(source, start, output_format, refusal_as_text=True)
 
 
 def _compile_or_exit(

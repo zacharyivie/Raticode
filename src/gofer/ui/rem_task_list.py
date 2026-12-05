@@ -84,12 +84,11 @@ class Built:
     counter: int
     due: datetime | None
     tasks: list[dict[str, Any]]
-    # Ticket keys the tasks name, and whether any is an organization's.
+    # Ticket keys the tasks name.
     keys: list[str]
-    organization_keys: bool
     # Bumped on every build, so callers can cache what they derive from ``tasks``.
     token: int
-    tickets_at: tuple[int, int] = (-1, -1)
+    tickets_at: int = -1
     tickets: dict[str, dict[str, Any]] = field(default_factory=dict)
     objectives_at: int = -1
     # Each project's Ask Rem progress as last built, which changes without a new revision.
@@ -142,7 +141,6 @@ class TaskList:
             due=next_due(tasks, clock),
             tasks=tasks,
             keys=keys,
-            organization_keys=any(not key.startswith("REM-") for key in keys),
             token=self.builds,
         )
         self._built = built
@@ -153,7 +151,7 @@ class TaskList:
         with self._lock:
             built = self._tasks()
             stale = not built.version
-            tickets_at = self.kanban.ticket_revision(organizations=built.organization_keys)
+            tickets_at = self.kanban.ticket_revision()
             if tickets_at != built.tickets_at:
                 built.tickets = self.kanban.resolve(built.keys)
                 built.tickets_at = tickets_at

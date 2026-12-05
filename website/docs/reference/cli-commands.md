@@ -29,7 +29,7 @@ The [CLI reference](./cli.md) explains how the commands fit together.
 - `--raw-field` / `-f` `STR` (repeatable): key=value string. Query parameter for GET and DELETE, else a body field. Dots nest: params.taskId=t1.
 - `--field` / `-F` `STR` (repeatable): key=value parsed as JSON when it is valid JSON (true, 3, null, &#91;..&#93;); @file reads the value from a file.
 - `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
-- `--expected-revision` `STR`: Fail with exit 4 instead of overwriting if the record changed since this revision. Sent as expected_revision on /rem/ paths and expectedRevision elsewhere (inside params for organizations); a number when it is all digits.
+- `--expected-revision` `STR`: Fail with exit 4 instead of overwriting if the record changed since this revision. Sent as expected_revision on /rem/ paths and expectedRevision elsewhere (inside params for action-style bodies); a number when it is all digits.
 - `--follow`: Stream an NDJSON endpoint, or poll a GET that returns an events list, writing one JSON object per line.
 - `--interval` `FLOAT RANGE`: Seconds between polls.
 - `--timeout` `STR`: Longest to wait, such as 30s, 5m or 1h30m.
@@ -76,7 +76,7 @@ The [CLI reference](./cli.md) explains how the commands fit together.
 - `--headless`: Run with no desktop window: listen on loopback only, write the owner token and endpoint to owner-only files in &#60;data&#62;/headless/, and load Rem's settings from a file.
 - `--token-file` `PATH`: Headless: read the owner token from this owner-only file (mode 600) instead.
 - `--rem-settings` `PATH`: Headless: Rem settings JSON. Defaults to &#60;data&#62;/headless/rem-settings.json.
-- `--secrets-dir` `PATH`: Headless: read keychain secrets (Jev key, Organizations and webhook secrets, usage reporting credentials, workflow secrets) from owner-only files (mode 600) in this folder when there is no system keychain. Defaults to $CREDENTIALS_DIRECTORY from systemd. Read-only.
+- `--secrets-dir` `PATH`: Headless: read keychain secrets (Jev key, usage reporting credentials, workflow secrets) from owner-only files (mode 600) in this folder when there is no system keychain. Defaults to $CREDENTIALS_DIRECTORY from systemd. Read-only.
 
 ### Raticode wait
 
@@ -192,12 +192,12 @@ The computers Raticode can run work on: this one and each paired desktop, with i
 
 ### Raticode computers place
 
-*Backend: needs a running Raticode backend.* Choose where Rem or an organization runs work.
+*Backend: needs a running Raticode backend.* Choose where Rem runs work.
 
-- `CONSUMER` (required): rem, or org:&#60;organization ID&#62; from `computers placement`.
+- `CONSUMER` (required): rem, from `computers placement`.
 - `STRATEGY` (required): overflow, balanced or manual.
 - `--computer` `STR` (repeatable): A computer ID from `computers list`, for manual. Repeat for several.
-- `--shared` `STR` (repeatable): One of the --computer IDs that others may also be assigned. A computer in two manual placements must be shared in both. Repeat for several.
+- `--shared` `STR` (repeatable): One of the --computer IDs that others may also be assigned. Repeat for several.
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -205,7 +205,7 @@ The computers Raticode can run work on: this one and each paired desktop, with i
 
 ### Raticode computers placement
 
-*Backend: needs a running Raticode backend.* Show where Rem and each organization run work: strategy and assigned computers.
+*Backend: needs a running Raticode backend.* Show where Rem runs work: strategy and assigned computers.
 
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
@@ -231,313 +231,6 @@ Paired devices (read only; pairing stays in the app).
 
 *Backend: needs a running Raticode backend.* List paired phones and computers and when each was last seen.
 
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-## Raticode org
-
-Organizations through the running backend: read, configure, employees, work schedule, tickets, projects and knowledge. Start, pause and consent decisions stay in the desktop app.
-
-### Raticode org apply
-
-*Backend: needs a running Raticode backend.* Replace an organization's configuration with a file, or create one.
-
-- `--file` / `-f` `PATH` (required): File from `org config`; - for stdin.
-- `--reason` `STR`
-- `--expected-revision` `INT`: Overrides the revision recorded in the file.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org auto-mode
-
-*Backend: needs a running Raticode backend.* Show or set Auto mode, where Rem decides the organization's requests.
-
-- `ORGANIZATION_ID` (required)
-- `--on` / `--off`: Turn Auto mode on or off. Without either, show it, its stop reason and Rem's recent decisions.
-- `--yes`: Confirm what Auto mode allows. Needed with --on.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org backlog-pulls
-
-*Backend: needs a running Raticode backend.* Show or set whether free workers pull accepted Backlog tickets into To do.
-
-- `ORGANIZATION_ID` (required)
-- `--on` / `--off`: Turn pulling on or off. Without either, show the setting.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org config
-
-*Backend: needs a running Raticode backend.* Write an organization's configuration file for editing and `org apply`.
-
-- `ORGANIZATION_ID` (required)
-- `--file` / `-f` `PATH`: File to write; default the envelope's data.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org employees account
-
-*Backend: needs a running Raticode backend.* Choose the provider account a worker's turns run as, or 'default'.
-
-- `ORGANIZATION_ID` (required)
-- `EMPLOYEE_ID` (required)
-- `ACCOUNT` (required): An account name or ID from `Raticode provider account list`, or 'default' for the provider's default sign-in.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org employees hold
-
-*Backend: needs a running Raticode backend.* Hold a worker so it takes no new tickets.
-
-- `ORGANIZATION_ID` (required)
-- `EMPLOYEE_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org employees list
-
-*Backend: needs a running Raticode backend.* List workers with their role, provider and whether they're held.
-
-- `ORGANIZATION_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org employees release
-
-*Backend: needs a running Raticode backend.* Release a worker's hold. Workers without a sandbox are released in the app.
-
-- `ORGANIZATION_ID` (required)
-- `EMPLOYEE_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org events
-
-*Backend: needs a running Raticode backend.* Activity entries. Text output is one JSON entry per line.
-
-- `ORGANIZATION_ID` (required)
-- `--after` `INT`: Only entries after this sequence.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org export
-
-*Backend: needs a running Raticode backend.* Export the portable organization package (Agent Companies format) as a ZIP.
-
-- `ORGANIZATION_ID` (required)
-- `--file` / `-f` `PATH` (required): ZIP file to write.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org history
-
-*Backend: needs a running Raticode backend.* Configuration revisions, newest first.
-
-- `ORGANIZATION_ID` (required)
-- `--limit` `INT`
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org import
-
-*Backend: needs a running Raticode backend.* Import an organization package. It arrives paused, with every worker held.
-
-- `PACKAGE` (required): Package ZIP from `org export`.
-- `--preview`: Check it without creating anything.
-- `--reason` `STR`
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org knowledge read
-
-*Backend: needs a running Raticode backend.* Print one knowledge entry.
-
-- `ORGANIZATION_ID` (required)
-- `ENTRY_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org knowledge save
-
-*Backend: needs a running Raticode backend.* Create or update a knowledge entry.
-
-- `ORGANIZATION_ID` (required)
-- `--file` / `-f` `PATH` (required): JSON entry: &#123;id?, kind, title, summary, body, topic, projectId, links&#125;; - for stdin.
-- `--expected-version` `INT`: When updating.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org knowledge search
-
-*Backend: needs a running Raticode backend.* Search shared organization knowledge.
-
-- `ORGANIZATION_ID` (required)
-- `QUERY` (optional)
-- `--limit` `INT`
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org list
-
-*Backend: needs a running Raticode backend.* List organizations with their state and open tickets.
-
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org projects
-
-*Backend: needs a running Raticode backend.* List the organization's project folders and its projects (initiatives).
-
-- `ORGANIZATION_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org schedule apply
-
-*Backend: needs a running Raticode backend.* Replace the work schedule and its time zone. Stale revisions exit 4.
-
-- `ORGANIZATION_ID` (required)
-- `--file` / `-f` `PATH` (required): JSON from `org schedule show --format json` (its data).
-- `--reason` `STR`
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org schedule show
-
-*Backend: needs a running Raticode backend.* Show the work schedule blocks, time zone and the revision to apply against.
-
-- `ORGANIZATION_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org show
-
-*Backend: needs a running Raticode backend.* Show an organization's configuration, state and runtime.
-
-- `ORGANIZATION_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org tickets changes
-
-*Backend: needs a running Raticode backend.* Show the code changes a ticket's runs made.
-
-- `ORGANIZATION_ID` (required)
-- `TICKET_ID` (required)
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org tickets comment
-
-*Backend: needs a running Raticode backend.* Add a comment to a ticket.
-
-- `ORGANIZATION_ID` (required)
-- `TICKET_ID` (required)
-- `--body` `STR` (required)
-- `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org tickets create
-
-*Backend: needs a running Raticode backend.* Create a ticket. It starts in backlog unless you pass --status todo.
-
-- `ORGANIZATION_ID` (required)
-- `--title` `STR` (required)
-- `--description` `STR`
-- `--assignee` `STR`: Worker ID.
-- `--project` `STR`: Project (initiative) ID.
-- `--status` `STR`: backlog (default) stays parked; todo lets a running organization pick it up.
-- `--priority` `STR`
-- `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org tickets list
-
-*Backend: needs a running Raticode backend.* List and search tickets.
-
-- `ORGANIZATION_ID` (required)
-- `--status` `STR`: backlog, todo, in_progress, ...
-- `--assignee` `STR`: Worker ID.
-- `--project` `STR`: Project (initiative) ID.
-- `--query` `STR`: Words in the title or description.
-- `--limit` `INT`
-- `--offset` `INT`
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org tickets run-there
-
-*Backend: needs a running Raticode backend.* Run a waiting ticket on the paired desktop its suggestion names (Run there).
-
-- `ORGANIZATION_ID` (required)
-- `TICKET_ID` (required)
-- `--computer` `STR`: The paired desktop's ID; defaults to the suggested one.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode org tickets update
-
-*Backend: needs a running Raticode backend.* Change ticket fields: title, description, assignee, status, priority and more.
-
-- `ORGANIZATION_ID` (required)
-- `TICKET_ID` (required)
-- `--expected-revision` `INT` (required): The ticket revision you read; stale ones exit 4.
-- `--set` `STR` (required) (repeatable): Field change as name=value, such as status=todo. Repeatable.
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -960,7 +653,6 @@ Write, check, compile and run Rattish workflows. Commands marked (Backend) start
 
 - `WORKFLOW_ID` (required)
 - `RUN_ID` (optional): Run ID; defaults to the latest run.
-- `--tail-bytes` `INT`: Only the end of the log.
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -1462,14 +1154,37 @@ Write, check, compile and run Rattish workflows. Commands marked (Backend) start
 
 Rem from the command line. Chat, tasks, memories, alerts and settings go through the running backend; skill and mcp manage the library Rem threads can use.
 
+### Raticode rem cancel-reply
+
+*Backend: needs a running Raticode backend.* Cancel the reply Rem is reading or thinking about, as Cancel in the chat does.
+
+- `--message` `STR`: Cancel only if Rem is still answering this message ID (rem say prints it)
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
 ### Raticode rem context
 
 *Backend: needs a running Raticode backend.* Show how big each part of a prompt was: a thread's turns, or Rem's own calls.
 
 - `THREAD_ID` (optional): The thread's ID. Leave it out for Rem's own model calls
 - `--turns` / `-n` `INT RANGE`: The newest N turns or calls
-- `--call` `STR`: Rem's own calls of one kind: chat_reply, worker_answer, conversation, task_update, self_work_plan, self_work_fit, self_work_stop, objective_ideas or organization (self_work for the records from before self-work's kinds were split)
+- `--call` `STR`: Rem's own calls of one kind: chat_reply, worker_answer, conversation, task_update, self_work_plan, self_work_fit, self_work_stop, route or objective_ideas (self_work for older records)
 - `--run` `STR`: Rem's own calls about one task run
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem conversation-thread
+
+*Backend: needs a running Raticode backend.* Pin, rename or mark read one conversation thread, as the Conversations pane does.
+
+- `ROOT_ID` (required): The ID of the thread's first message
+- `--pin` / `--unpin`: Pin or unpin the thread
+- `--name` `STR`: A new name; an empty name goes back to the default
+- `--read` / `--unread`: Mark the thread read or unread
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -1683,6 +1398,28 @@ Rem from the command line. Chat, tasks, memories, alerts and settings go through
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
 - `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
 
+### Raticode rem landing set
+
+*Backend: needs a running Raticode backend.* Change where finished work lands, or turn automatic landing on or off.
+
+- `--project` `STR`: Change this project folder only; without it the defaults for every project change
+- `--automatic` `STR`: on or off; with --project, default makes the project follow the default again
+- `--branch` `STR`: The landing branch. With --project it becomes the project's landing branch decision; without it, the default for projects with no decision ('' for none)
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem landing show
+
+*Backend: needs a running Raticode backend.* Show the landing branch and automatic landing, by default and per open project.
+
+- `--project` `STR`: Show only this project folder instead of the open projects
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
 ### Raticode rem mcp add
 
 *Offline: works without a backend.* Add an MCP server that any provider can use in Rem threads.
@@ -1804,13 +1541,80 @@ Rem from the command line. Chat, tasks, memories, alerts and settings go through
 
 ### Raticode rem notices
 
-*Backend: needs a running Raticode backend.* Alerts for anything that needs you: stuck or finished tasks, proposals, organizations.
+*Backend: needs a running Raticode backend.* Alerts for anything that needs you: stuck or finished tasks, proposals, workflows.
 
 - `--cursor` `STR`: The cursor from the last read; without it, only the cursor
 - `--include` `STR`: Comma list of needs_you, finished, proposals, workflow (default: all)
 - `--watch`: Keep reading and print each alert
 - `--timeout` `STR`: Longest to wait, such as 30s, 5m or 1h30m.
 - `--interval` `FLOAT RANGE`: Seconds between polls.
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem read-now
+
+*Backend: needs a running Raticode backend.* Have Rem read your unread messages now, as Read now in the chat does.
+
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem rems add
+
+*Backend: needs a running Raticode backend.* Add a Rem. Without a name it gets a random rat name no Rem uses. It starts with self-work off and Rem's models unless you say otherwise.
+
+- `NAME` (optional): One word. Leave it out for an unused name from Raticode's rat names
+- `--picture` `STR`: teal, amber, rose, violet, lime, sky, coral or slate
+- `--for` `STR`: What this Rem is for; it reads this on every reply
+- `--project` `STR` (repeatable): An enabled project folder; repeat for several (replaces the list)
+- `--max-threads` `INT RANGE`: Tasks it may run at once
+- `--self-work` `STR`: on or off
+- `--pull-backlog` `STR`: on or off: pull backlog tickets when free
+- `--approve-own` `STR`: on or off: approve its own backlog tickets; on needs --confirm-auto-approve
+- `--confirm-auto-approve`: Confirm you want this Rem's self-work to approve its own tickets without asking you
+- `--config` `STR`: Added Rems only: JSON with chat_provider, chat_model, chat_effort, provider, model, effort and provider_accounts; replaces the Rem's own models and accounts. Rem's own are set in Settings › Rem or with `rem settings`
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem rems edit
+
+*Backend: needs a running Raticode backend.* Change a Rem. Only what you pass changes.
+
+- `REM` (required): The Rem's name or id; rem for the default Rem
+- `--name` `STR`: A new name (not for the default Rem)
+- `--picture` `STR`: teal, amber, rose, violet, lime, sky, coral or slate
+- `--for` `STR`: What this Rem is for; it reads this on every reply
+- `--project` `STR` (repeatable): An enabled project folder; repeat for several (replaces the list)
+- `--max-threads` `INT RANGE`: Tasks it may run at once
+- `--self-work` `STR`: on or off
+- `--pull-backlog` `STR`: on or off: pull backlog tickets when free
+- `--approve-own` `STR`: on or off: approve its own backlog tickets; on needs --confirm-auto-approve
+- `--confirm-auto-approve`: Confirm you want this Rem's self-work to approve its own tickets without asking you
+- `--config` `STR`: Added Rems only: JSON with chat_provider, chat_model, chat_effort, provider, model, effort and provider_accounts; replaces the Rem's own models and accounts. Rem's own are set in Settings › Rem or with `rem settings`
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem rems list
+
+*Backend: needs a running Raticode backend.* List every Rem with its projects, max threads and self-work switch.
+
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
+
+### Raticode rem rems remove
+
+*Backend: needs a running Raticode backend.* Remove an added Rem. Its open tickets go back to Rem; running work finishes.
+
+- `REM` (required): The Rem's name or id
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -1936,6 +1740,7 @@ Rem from the command line. Chat, tasks, memories, alerts and settings go through
 - `TEXT` (optional): The message, or - to read it from stdin
 - `--file` `PATH`: Read the text from this file
 - `--refers-to` `STR`: ID of an earlier chat message this one replies to
+- `--replaces` `STR`: ID of your message Rem hasn't read yet, or of your last message whose reply you cancelled; this edit takes its place
 - `--wait`: Wait for Rem's reply and print it
 - `--timeout` `STR`: Longest to wait, such as 30s, 5m or 1h30m.
 - `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
@@ -2013,6 +1818,16 @@ Rem from the command line. Chat, tasks, memories, alerts and settings go through
 *Offline: works without a backend.* Unregister a skill folder. Files are not deleted. Refused inside an agent turn.
 
 - `PATH` (required): Registered skill folder
+
+### Raticode rem take-back
+
+*Backend: needs a running Raticode backend.* Take back a message Rem hasn't read yet, as Take back in the chat does.
+
+- `MESSAGE_ID` (required): The message's ID (rem say prints it)
+- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
+- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
+- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
+- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
 
 ### Raticode rem tasks create
 
@@ -2234,6 +2049,7 @@ Rem's self-work: status, report and settings. Needs a running backend.
 - `--expected-revision` `INT`: The list's revision from `list`
 - `--project` `STR`: One of Rem's projects, by name or folder: list or add that project's own objectives, which steer only its tickets and research, or with edit move one there
 - `--global`: With edit, move the objective to the global ones
+- `--rem` `STR`: Another of your Rems, by name or id; Rem's own objectives without it
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -2407,79 +2223,6 @@ Social posts: propose posts for your review and read their state. Approving and 
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
 - `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
 
-## Raticode swarm
-
-Swarms through the running backend: list, show, history, and configuration as files. Starting and controlling swarms stays in the desktop app.
-
-### Raticode swarm apply
-
-*Backend: needs a running Raticode backend.* Update a swarm from a file, or create it when the file has no swarmId.
-
-- `--project` `PATH` (required): The project folder the swarm belongs to.
-- `--file` / `-f` `PATH` (required): File from `swarm export`; - for stdin.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode swarm delete
-
-*Backend: needs a running Raticode backend.* Delete a stopped swarm and its run records. Its git worktrees and branches stay.
-
-- `SWARM_ID` (required)
-- `--project` `PATH` (required): The project folder the swarm belongs to.
-- `--yes` / `-y`: Confirm destructive actions.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode swarm export
-
-*Backend: needs a running Raticode backend.* Write a swarm's configuration as a JSON file for `swarm apply`.
-
-- `SWARM_ID` (required)
-- `--project` `PATH` (required): The project folder the swarm belongs to.
-- `--file` / `-f` `PATH`: File to write; default the envelope's data.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode swarm history
-
-*Backend: needs a running Raticode backend.* List a swarm's past runs (20 at a time), or show one.
-
-- `SWARM_ID` (required)
-- `--project` `PATH` (required): The project folder the swarm belongs to.
-- `--run` `STR`: Show one past run in full.
-- `--offset` `INT`
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode swarm list
-
-*Backend: needs a running Raticode backend.* List a project's swarms.
-
-- `--project` `PATH` (required): The project folder the swarm belongs to.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
-### Raticode swarm show
-
-*Backend: needs a running Raticode backend.* Show a swarm's configuration and current run.
-
-- `SWARM_ID` (required)
-- `--project` `PATH` (required): The project folder the swarm belongs to.
-- `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
-- `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
-- `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
-- `--data-dir` `PATH`: Raticode data folder to discover the backend from. Defaults to RATICODE_DATA_DIR, GOFER_DATA_DIR, then the standard folder.
-
 ## Raticode threads
 
 Follow, steer or stop a live thread turn by its IDs. The thread list itself lives in the desktop window, so listing and starting threads isn't available.
@@ -2532,7 +2275,7 @@ Follow, steer or stop a live thread turn by its IDs. The thread list itself live
 
 ## Raticode tickets
 
-Global Kanban tickets: Rem's and every organization's. Needs a running backend.
+Rem's Kanban tickets. Needs a running backend.
 
 ### Raticode tickets approve
 
@@ -2547,13 +2290,11 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 
 ### Raticode tickets assign
 
-*Backend: needs a running Raticode backend.* Assign an organization's ticket to a worker, or hand a Rem ticket to an organization.
+*Backend: needs a running Raticode backend.* Give a ticket that isn't running to one of your Rems.
 
 - `TICKET` (required)
 - `--expected-revision` `INT` (required): The ticket's revision from `show`
-- `--assignee` `STR`: A worker ID in the ticket's organization, or rem
-- `--to-org` `STR`: Hand a Rem ticket to this organization
-- `--org` `STR`: Organization ID, for an organization's ticket
+- `--assignee` `STR` (required): The Rem to give it to, by name or id; rem for the default Rem
 - `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
@@ -2567,7 +2308,6 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 - `TICKET` (required)
 - `TEXT` (optional): The comment, or - for stdin
 - `--file` `PATH`
-- `--org` `STR`: Organization ID, for an organization's ticket
 - `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
@@ -2579,7 +2319,6 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 *Backend: needs a running Raticode backend.* List a ticket's comments and status changes, oldest first.
 
 - `TICKET` (required)
-- `--org` `STR`: Organization ID, for an organization's ticket
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -2587,7 +2326,7 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 
 ### Raticode tickets create
 
-*Backend: needs a running Raticode backend.* Create a ticket for Rem, or with --org for an organization.
+*Backend: needs a running Raticode backend.* Create a ticket for Rem.
 
 - `--title` `STR` (required)
 - `--description` `STR`: Text, or - for stdin
@@ -2598,8 +2337,7 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 - `--project` `PATH`: Open project folder
 - `--done-when` `STR`: How to tell it's finished
 - `--waits-for` `STR` (repeatable): A ticket this one waits for, by key such as REM-3 or by ID; repeat for several. Self-work skips the ticket until all of them are Done.
-- `--org` `STR`: Organization ID, for an organization's ticket
-- `--assignee` `STR`: rem, or a worker ID with --org
+- `--assignee` `STR`: The Rem it's for, by name or id; Rem's when left out
 - `--request-id` `STR`: Idempotency key sent as request_id. Only Rem messages, tasks, run controls and thread messages, and board ticket create and comment, deduplicate on it: reuse the ID when retrying those. Other endpoints ignore it. 'auto' generates one and prints it in the result.
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
@@ -2633,7 +2371,6 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 - `--done-when` `STR`
 - `--waits-for` `STR` (repeatable): A ticket this one waits for, by key such as REM-3 or by ID; repeat for several. Self-work skips the ticket until all of them are Done. Replaces the whole list.
 - `--clear-waits`: Stop waiting for other tickets
-- `--org` `STR`: Organization ID, for an organization's ticket
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -2644,9 +2381,7 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 *Backend: needs a running Raticode backend.* List tickets: open ones first, then the most recently closed.
 
 - `--status` `STR` (repeatable): Repeat for several
-- `--scope` `STR`: rem or organization
-- `--org` `STR`: Organization ID, for an organization's ticket
-- `--assignee` `STR`: rem or a worker ID
+- `--assignee` `STR`: Only tickets of this Rem, by id; rem for the default Rem
 - `--project` `PATH`: Only this project folder
 - `--proposals`: Only proposals awaiting you
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
@@ -2661,7 +2396,6 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 - `TICKET` (required)
 - `COLUMN` (required): backlog, todo, in_progress, done or cancelled
 - `--expected-revision` `INT` (required): The ticket's revision from `show`
-- `--org` `STR`: Organization ID, for an organization's ticket
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -2673,7 +2407,7 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 
 - `PATHS` (required, repeatable): Open project folders
 - `--expected-revision` `INT` (required): The participant's revision from `tickets list`
-- `--participant` `STR`: rem, or agent:&#60;org&#62;:&#60;worker&#62; from `tickets list`
+- `--participant` `STR`: A Rem's id from `tickets list` (rem for the default Rem)
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -2684,7 +2418,6 @@ Global Kanban tickets: Rem's and every organization's. Needs a running backend.
 *Backend: needs a running Raticode backend.* Show a ticket with its comments and status history.
 
 - `TICKET` (required): Ticket ID or key, such as REM-12
-- `--org` `STR`: Organization ID, for an organization's ticket
 - `--output` / `-o` / `--format` `json` / `ndjson` / `text`: json: one envelope on stdout. ndjson: one object per line. text: for people.
 - `--endpoint` `STR`: Backend URL on this computer (http://127.0.0.1:PORT) or unix:/path/to.sock. Defaults to RATICODE_URL, RATICODE_SOCKET, then &#60;data&#62;/headless/endpoint.json.
 - `--token-file` `PATH`: File holding the API token (mode 600). Defaults to RATICODE_TOKEN, RATICODE_TOKEN_FILE, then &#60;data&#62;/headless/owner-token (not in Rem worker sessions).
@@ -2732,7 +2465,7 @@ Run the workflow studio API
 - `--headless`: Run with no desktop window: listen on loopback only, write the owner token and endpoint to owner-only files in &#60;data&#62;/headless/, and load Rem's settings from a file.
 - `--token-file` `PATH`: Headless: read the owner token from this owner-only file (mode 600) instead.
 - `--rem-settings` `PATH`: Headless: Rem settings JSON. Defaults to &#60;data&#62;/headless/rem-settings.json.
-- `--secrets-dir` `PATH`: Headless: read keychain secrets (Jev key, Organizations and webhook secrets, usage reporting credentials, workflow secrets) from owner-only files (mode 600) in this folder when there is no system keychain. Defaults to $CREDENTIALS_DIRECTORY from systemd. Read-only.
+- `--secrets-dir` `PATH`: Headless: read keychain secrets (Jev key, usage reporting credentials, workflow secrets) from owner-only files (mode 600) in this folder when there is no system keychain. Defaults to $CREDENTIALS_DIRECTORY from systemd. Read-only.
 
 ## Raticode usage
 
@@ -2879,9 +2612,6 @@ Run and inspect Rattish workflows: run, resume, plan, validate, list, logs, usag
 
 - `WORKFLOW` (required): Workflow ID, .rattish file or workflow folder
 - `RUN_ID` (required): Run log file name from workflow logs list
-- `--offset` `INT RANGE`: Read from byte offset
-- `--limit` `INT RANGE`: Maximum bytes to read
-- `--tail-bytes` `INT RANGE`: Read last N bytes
 
 ### Raticode workflow plan
 
@@ -2936,7 +2666,7 @@ Run and inspect Rattish workflows: run, resume, plan, validate, list, logs, usag
 
 ### Raticode workflow usage
 
-*Offline: works without a backend.* Show LLM usage summaries for recent workflow runs.
+*Offline: works without a backend.* Show the tokens and estimated cost of a workflow's recent runs. With --json, each run has usage (calls, inputTokens, outputTokens, totalTokens, costUsd, tokensLabel, costLabel, summary) and nodes with the same fields per node, and totals adds the runs up. A run saved before usage tracking has usage null, and a total no run reported is null, not 0.
 
 - `WORKFLOW` (required): Workflow ID, .rattish file or workflow folder
 - `--format` `STR`: Output format: text or json.

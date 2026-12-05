@@ -9,9 +9,11 @@ test('window close hides the UI without quitting, but explicit quit closes it', 
   const start = source.indexOf('  mainWindow.on("close",');
   const end = source.indexOf('  mainWindow.on("closed",', start);
   let close, hidden = 0, prevented = 0;
+  const saved = [];
+  const window = { on: (_name, callback) => { close = callback; }, hide: () => hidden++ };
   const context = {
-    isQuitting: false, isSmokeTest: false,
-    mainWindow: { on: (_name, callback) => { close = callback; }, hide: () => hidden++ },
+    isQuitting: false, isSmokeTest: false, mainWindow: window, window,
+    place: { save: value => saved.push(value) },
   };
   vm.runInNewContext(source.slice(start, end), context);
   close({ preventDefault: () => prevented++ });
@@ -19,6 +21,8 @@ test('window close hides the UI without quitting, but explicit quit closes it', 
   context.isQuitting = true;
   close({ preventDefault: () => prevented++ });
   assert.equal(hidden, 1); assert.equal(prevented, 1);
+  // Both closes keep the window's size and place for the next start.
+  assert.equal(saved.length, 2); assert.ok(saved.every(value => value === window));
 });
 
 test('cold startup creates the shell while backend and terminal readiness are pending', async () => {
@@ -96,7 +100,7 @@ test('API session returns backend readiness data before startup globals are popu
   assert.equal(session.apiToken, 'session-token');
 });
 
-test('a destroyed window comes back hidden, and opening it from the tray maximizes it once', () => {
+test('a destroyed window comes back hidden, and opening it from the tray maximizes it once when it was left maximized', () => {
   const start = source.indexOf('  mainWindow.on("closed",');
   const end = source.indexOf('\n}\n\n// Choose the API origin', start);
   const handlers = {}, contentHandlers = {}, timers = [], created = [];
@@ -121,14 +125,23 @@ test('a destroyed window comes back hidden, and opening it from the tray maximiz
   timers.forEach(callback => callback());
   assert.equal(reloads, 3, 'crash reloads are capped per hour');
 
-  let maximized = 0, shown = 0;
-  const hidden = { isDestroyed: () => false, isMinimized: () => false, maximize: () => maximized++,
-    show: () => shown++, focus() {}, restore() {} };
-  const opened = { mainWindow: hidden, shownWindows: new WeakSet(), lastWindowArgs: null, createWindow() {}, isQuitting: false };
+  // The first show follows the saved place: maximized only when the window was left so.
+  const firstStart = source.indexOf('function showFirstTime(');
+  const firstEnd = source.indexOf('\n}\n', firstStart) + 3;
   const showStart = source.indexOf('function showMainWindow()');
   const showEnd = source.indexOf('function createBackgroundTray()', showStart);
-  vm.runInNewContext(`${source.slice(showStart, showEnd)}\nshowMainWindow(); showMainWindow();`, opened);
-  assert.deepEqual([maximized, shown], [1, 2]);
+  const opens = maximize => {
+    let maximized = 0, shown = 0;
+    const hidden = { isDestroyed: () => false, isMinimized: () => false, maximize: () => maximized++,
+      show: () => shown++, focus() {}, restore() {} };
+    const opened = { mainWindow: hidden, shownWindows: new WeakSet(), lastWindowArgs: null, createWindow() {},
+      isQuitting: false, mainWindowOpening: () => ({ maximize }) };
+    vm.runInNewContext(`${source.slice(firstStart, firstEnd)}\n${source.slice(showStart, showEnd)}\nshowMainWindow(); showMainWindow();`, opened);
+    return { maximized, shown };
+  };
+  assert.equal(opens(true).maximized, 1);
+  assert.equal(opens(false).maximized, 0);
+  assert.ok(opens(false).shown >= 2);
 });
 
 // Ctrl+C in the terminal: Electron runs before-quit and the backend stops on the

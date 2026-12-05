@@ -5,7 +5,7 @@ import { dateTime } from "../lib/timeText.js";
 
 // Use the same compact controls and theme tokens as the surrounding settings.
 const button = "rounded border border-line px-3 py-1.5 text-xs hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500 disabled:opacity-50";
-const primaryButton = "rounded border border-brand bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50";
+const primaryButton = "rounded border border-brand-solid bg-brand-solid px-3 py-1.5 text-xs font-medium text-on-brand hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50";
 const input = "w-full rounded border border-line bg-white px-2 py-1.5 text-xs focus-visible:outline-indigo-500";
 const card = "rounded-lg border border-line p-4";
 const tones = {
@@ -80,6 +80,10 @@ export default function PairedDevices() {
   const [now, setNow] = useState(Date.now());
   const [result, setResult] = useState(null);
   const [syncError, setSyncError] = useState("");
+  // Which threads stay on this computer because newer ones filled the phone.
+  const [roomNote, setRoomNote] = useState("");
+  // Which threads are too long for the phone, so they stay on this computer.
+  const [tooLongNote, setTooLongNote] = useState("");
   const [showPairing, setShowPairing] = useState(false);
   const [pairingMode, setPairingMode] = useState("phone");
   const [copied, setCopied] = useState(false);
@@ -92,8 +96,16 @@ export default function PairedDevices() {
   const [dismissedMove, setDismissedMove] = useState(null);
   useEffect(() => {
     const update = event => setSyncError(event.detail);
+    const room = event => setRoomNote(event.detail);
+    const tooLong = event => setTooLongNote(event.detail);
     window.addEventListener("gofer:device-sync-status", update);
-    return () => window.removeEventListener("gofer:device-sync-status", update);
+    window.addEventListener("gofer:device-phone-room", room);
+    window.addEventListener("gofer:device-thread-too-long", tooLong);
+    return () => {
+      window.removeEventListener("gofer:device-sync-status", update);
+      window.removeEventListener("gofer:device-phone-room", room);
+      window.removeEventListener("gofer:device-thread-too-long", tooLong);
+    };
   }, []);
 
   const refresh = useCallback(async (signal) => {
@@ -182,6 +194,8 @@ export default function PairedDevices() {
     {(error || status.error) && <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-danger">{error || status.error}</p>}
     {status.enabled && !status.rem_ready && <p role="alert" className="rounded-md bg-warning-soft px-3 py-2 text-warning">Restart the desktop backend to restore Rem messaging.</p>}
     {syncError && <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-danger">Thread sync needs attention: {syncError}</p>}
+    {status.enabled && roomNote && <p role="status" aria-label="Phone thread history" className="rounded-md bg-surface-muted px-3 py-2 text-muted">{roomNote}</p>}
+    {status.enabled && tooLongNote && <p role="status" aria-label="Threads too long for the phone" className="rounded-md bg-surface-muted px-3 py-2 text-muted">{tooLongNote}</p>}
     {!status.enabled ? <div className={`${card} space-y-3`}>
       <h4 className="font-semibold">Use Rem from your phone</h4>
       <ol className="list-decimal space-y-1 pl-4 text-muted">
@@ -196,7 +210,7 @@ export default function PairedDevices() {
           <h4 className="text-sm font-semibold">What are you pairing?</h4>
           <div className="inline-flex rounded-md border border-line p-0.5" role="group" aria-label="Device to pair">
             {[["phone", "Phone"], ["desktop", "Another computer"]].map(([value, label]) => <button key={value} type="button" aria-pressed={pairingMode === value}
-              className={`rounded px-3 py-1 text-xs font-medium ${pairingMode === value ? "bg-brand text-white" : "text-muted hover:bg-slate-100"}`}
+              className={`rounded px-3 py-1 text-xs font-medium ${pairingMode === value ? "bg-brand-solid text-on-brand" : "text-muted hover:bg-slate-100"}`}
               onClick={() => setPairingMode(value)}>{label}</button>)}
           </div>
         </div>
@@ -277,12 +291,12 @@ export default function PairedDevices() {
                       ? `${peerGrants.length} ${peerGrants.length === 1 ? "thread" : "threads"} shared. ${canCreate ? "New conversations allowed." : "No project available for new conversations yet. Raticode finishes syncing your projects while it runs, including in the background."}`
                       : "Thread sync is off. Turn it on to sync your desktop conversations and projects."}
                     onChange={event => action({ action: "share_workspace", device_id: peer.device_id, enabled: event.target.checked })} />
-                  <Toggle checked={remoteControl} disabled={busy || !sharing || desktopControl} saving={saving === `remote_control:${peer.device_id}`} title="Allow approvals and swarm controls"
-                    description="Answer workflow and swarm approvals, message swarms, and pause, resume or stop them."
+                  <Toggle checked={remoteControl} disabled={busy || !sharing || desktopControl} saving={saving === `remote_control:${peer.device_id}`} title="Allow workflow approvals"
+                    description="Answer workflow approvals from this phone."
                     hint={needsSync || (desktopControl ? "Included with Use Raticode from this phone." : "")}
                     onChange={event => action({ action: "remote_control", device_id: peer.device_id, enabled: event.target.checked })} />
                   <Toggle checked={desktopControl} disabled={busy || !sharing} saving={saving === `desktop_control:${peer.device_id}`} title="Use Raticode from this phone"
-                    description="Also talk to Rem and manage its tasks, run organizations, start swarms, view, run and stop workflows, check source control, browse and open files in your open projects, check usage and change display settings. This phone counts as you: it can approve what you can approve here, including requests that give agents full access. Work still runs on this computer. Editing files, files that may hold passwords or keys, terminals, the browser and provider sign-ins stay here."
+                    description="Also talk to Rem and manage its tasks, view, run and stop workflows, check source control, browse and open files in your open projects, check usage and change display settings. This phone counts as you: it can approve what you can approve here, including requests that give agents full access. Work still runs on this computer. Editing files, files that may hold passwords or keys, terminals, the browser and provider sign-ins stay here."
                     hint={needsSync}
                     onChange={event => action({ action: "desktop_control", device_id: peer.device_id, enabled: event.target.checked })} />
                   <Toggle checked={wakeComputer} disabled={busy || !canWake} saving={saving === `wake_computer:${peer.device_id}`} title="Let this phone wake this computer"

@@ -103,7 +103,7 @@ def test_this_computers_reading_uses_its_worker_limit_running_workers_and_pressu
     halfway = (module.PRESSURE_FREE + module.PRESSURE_FULL) / 2
     view = service(
         tmp_path,
-        running={"rem": 1, "phone": 1, "organizations": 0, "swarms": 0},
+        running={"rem": 1, "phone": 1},
         pressure=(halfway, 3.0),
     ).read()
     [this] = view["computers"]
@@ -111,7 +111,7 @@ def test_this_computers_reading_uses_its_worker_limit_running_workers_and_pressu
     assert this["id"] == "00000000-0000-4000-8000-000000000001"
     assert this["state"] == "online" and this["max_threads"] == 6
     assert this["max_threads_setting"] == 6 and this["running_threads"] == 2
-    assert this["running_by_kind"] == {"rem": 1, "phone": 1, "organizations": 0, "swarms": 0}
+    assert this["running_by_kind"] == {"rem": 1, "phone": 1}
     assert this["cpu_pressure"] == halfway and this["memory_pressure"] == 3.0
     assert this["effective_threads"] == 3 and this["capacity"] == 1
 
@@ -225,11 +225,11 @@ def test_each_computer_shows_what_its_running_workers_are(tmp_path: Path, monkey
     write_settings(slots_root(tmp_path), SlotSettings(max_workers=4))
     claims = WorkerClaims(memory=lambda: None)
     here = "00000000-0000-4000-8000-000000000001"
-    claims.claim(here, "organizations", 4, label="Acme · Ada")
+    claims.claim(here, "rem", 4, label="Write the release notes")
     claims.claim(here, "rem", 4, label="Fix the login page")
-    # An organization worker is named once its ticket is picked.
-    claims.claim(here, "organizations", 4).describe("Acme · Grace")  # type: ignore[union-attr]
-    claims.claim(here, "swarms", 4, label="Release team")
+    # A Rem worker is named once its run knows its task.
+    claims.claim(here, "rem", 4).describe("Tidy the docs")  # type: ignore[union-attr]
+    claims.record(here, "phone")
     paired = {
         **desktop(True),
         "load": {
@@ -237,7 +237,7 @@ def test_each_computer_shows_what_its_running_workers_are(tmp_path: Path, monkey
             "running_threads": 3,
             "cpu_pressure": None,
             "memory_pressure": None,
-            "running_by_kind": {"rem": 1, "phone": 0, "organizations": 2, "swarms": 0},
+            "running_by_kind": {"rem": 3, "phone": 0},
         },
     }
     older = {
@@ -272,16 +272,16 @@ def test_each_computer_shows_what_its_running_workers_are(tmp_path: Path, monkey
     view = cast(dict[str, Any], listed.json())
     this = by_id(view, here)
     assert this["running_threads"] == 4 and this["capacity"] == 0
-    assert this["running_by_kind"] == {"rem": 1, "phone": 0, "organizations": 2, "swarms": 1}
+    assert this["running_by_kind"] == {"rem": 3, "phone": 1}
     assert this["running_work"] == [
-        {"kind": "organizations", "label": "Acme · Ada"},
+        {"kind": "rem", "label": "Write the release notes"},
         {"kind": "rem", "label": "Fix the login page"},
-        {"kind": "organizations", "label": "Acme · Grace"},
-        {"kind": "swarms", "label": "Release team"},
+        {"kind": "rem", "label": "Tidy the docs"},
+        {"kind": "phone", "label": "phone turn"},
     ]
     # A paired desktop shares its counts by kind, never what its workers are.
     desk = by_id(view, PEER)
-    assert desk["running_by_kind"] == {"rem": 1, "phone": 0, "organizations": 2, "swarms": 0}
+    assert desk["running_by_kind"] == {"rem": 3, "phone": 0}
     assert desk["running_work"] is None
     # An older desktop that sends no counts shows only its total.
     old = by_id(view, older["device_id"])
@@ -319,9 +319,15 @@ def test_a_paired_desktops_counts_by_kind_must_add_up_to_its_total(tmp_path: Pat
         reported = {**desktop(True), "load": {**load, "running_by_kind": value}}
         return by_id(service(tmp_path, fleet=[reported]).read(), PEER)["running_by_kind"]
 
-    assert kinds({"rem": 3}) == {"rem": 3, "phone": 0, "organizations": 0, "swarms": 0}
+    assert kinds({"rem": 3}) == {"rem": 3, "phone": 0}
     assert kinds({"rem": 1}) is None
-    assert kinds({"rem": 3, "builds": 0}) is None
+    # A desktop on an older version still counts swarm turns; with none running its
+    # breakdown is kept, and a count this desktop can't show leaves only the total.
+    assert kinds({"rem": 3, "swarms": 0}) == {"rem": 3, "phone": 0}
+    # The same for organization workers, from a desktop before Organizations was removed.
+    assert kinds({"rem": 3, "organizations": 0}) == {"rem": 3, "phone": 0}
+    assert kinds({"rem": 2, "organizations": 1}) is None
+    assert kinds({"rem": 2, "swarms": 1}) is None
     assert kinds({"rem": -1, "phone": 4}) is None
     assert kinds({"rem": True, "phone": 2}) is None
     assert kinds("3 Rem tasks") is None
@@ -399,10 +405,11 @@ def test_phone_reads_and_changes_where_work_runs(phone, tmp_path: Path) -> None:
         {"consumer": "rem", "strategy": "manual", "computers": ["missing"]},
     )
     assert unknown["code"] == "invalid" and "No computer with the ID missing" in unknown["detail"]
+    # An older phone placing a removed organization is told Organizations was removed.
     org = send(
         "desktop.action", "computers.place", {"consumer": "org:gone", "strategy": "balanced"}
     )
-    assert org["code"] == "invalid"
+    assert org["code"] == "unsupported" and "Organizations was removed" in org["detail"]
     # The protocol schema refuses an unknown strategy or field.
     assert (
         send("desktop.action", "computers.place", {"consumer": "rem", "strategy": "x"})["ok"]
@@ -487,7 +494,7 @@ def test_this_computers_shared_reading(tmp_path: Path) -> None:
         "memory_pressure": None,
         "memory_hold": None,
         # Counts by kind only: what the workers are stays on this computer.
-        "running_by_kind": {"rem": 2, "phone": 1, "organizations": 0, "swarms": 0},
+        "running_by_kind": {"rem": 2, "phone": 1},
     }
 
 

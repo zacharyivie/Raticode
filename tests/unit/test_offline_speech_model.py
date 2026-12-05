@@ -20,6 +20,7 @@ import pytest
 
 from gofer.ui import chat_media, system_speech
 from gofer.ui.chat_media import ChatMediaError
+from tests.helpers.no_core_dump import NO_CORE_DUMP
 
 
 def wait_for(predicate, timeout: float = 5.0) -> None:
@@ -519,8 +520,9 @@ def test_the_download_reports_unknown_size_without_inventing_one() -> None:
 
 
 # Test speech recognition: macOS asks for its permission before the first dictation.
+# "abort" crashes on purpose, so the fake first turns off core dumps.
 
-FAKE_HELPER = r"""
+FAKE_HELPER = NO_CORE_DUMP + r"""
 import json, os, sys
 mode = sys.argv[1]
 def say(**event):

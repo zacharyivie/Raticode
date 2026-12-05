@@ -54,6 +54,10 @@ ALLOWED: dict[str, str] = {
     "rattish/artifacts.py::_move_legacy_file": (
         "moves an old artifact into its workflow workspace; nothing is rewritten"
     ),
+    "ui/claude_sandbox.py::_loosen_packed_refs": (
+        "writes a loose git ref through git's own <ref>.lock file, made with O_EXCL, so "
+        "git sees the write as locked; replace_file's temporary name holds no git lock"
+    ),
     "rattish/formatter.py::_replace_text": (
         "rewrites a workflow file in the user's own project, which must keep its mode "
         "instead of becoming 0600"

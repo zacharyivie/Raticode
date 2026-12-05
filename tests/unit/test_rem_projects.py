@@ -224,6 +224,7 @@ def test_rem_creates_a_project_and_starts_its_task_there(
         authorize=lambda c, r: None,
         grant=grant,
         start=False,
+        quiet_seconds=0,
     )
     assert granted == [(str(demo), grant_id)]
     restarted.close()

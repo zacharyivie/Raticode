@@ -210,13 +210,15 @@ FORM: Operate-mode desktop studio, translated directly from wireframes/studio.ht
   --color-ink: 243 243 245;
   --color-muted: 157 157 165;
   --color-line: 42 42 46;
-  --color-brand: 99 102 241;
+  /* Lighter than the light theme's brand so brand text reads on the dark surfaces. */
+  --color-brand: 129 140 248;
   --color-signal: 245 158 11;
   --color-surface: 24 24 26;
   --color-surface-muted: 38 38 42;
   --color-raised: 30 30 33;
   --color-field: 24 24 26;
-  --color-brand-solid: 99 102 241;
+  /* Brand fills under on-brand text stay dark enough for white. */
+  --color-brand-solid: 88 91 230;
   --color-brand-hover: 79 70 229;
   --color-success: 110 231 183;
   --color-success-soft: 21 44 37;
@@ -417,6 +419,20 @@ select:not([multiple], [size]) {
   color-scheme: dark;
 }
 
+/* A selected row sits on --color-menu-active, a step lighter than the rest of the
+   sidebar, so its small second line and brand or danger text take lighter tones there
+   to keep 4.5:1. The background stays as it is so the selection still stands out. */
+:root:not(.dark) .studio-sidebar :is(.rem-side-home, .rem-task-open, [data-workflow-status] > [role="button"])[aria-current] {
+  --color-muted: 212 217 236;
+  --color-brand: 208 204 255;
+  --color-danger: 254 205 211;
+  --rem-danger: #fecdd3;
+}
+
+:root:not(.dark) .studio-sidebar :is(.rem-side-home, .rem-task-open, [data-workflow-status] > [role="button"])[aria-current] :is(.text-red-600, .text-red-700) {
+  color: #fecdd3;
+}
+
 :root:not(.dark) .studio-sidebar :is(input, textarea, select) {
   background-color: #252c43;
   color: rgb(var(--color-ink));
@@ -437,10 +453,6 @@ select:not([multiple], [size]) {
 
 :root:not(.dark) .studio-sidebar .bg-brand {
   background-color: #4f46e5;
-}
-
-:root:not(.dark) .studio-sidebar .bg-brand.hover\:bg-indigo-700:hover {
-  background-color: #4338ca;
 }
 
 :root:not(.dark) .studio-sidebar :is(.text-slate-400, .text-slate-500, .text-slate-600, .text-slate-700) {
@@ -752,6 +764,37 @@ already carries an authored dark: variant for the same property.
 .studio-panes[data-project-side="right"] > .studio-sidebar > [role="separator"] {
   left: -3px;
   right: auto;
+}
+
+/* Below Settings > Layout's compact width, the one open side pane lies over the
+   main view instead of squeezing it, leaving a dimmed strip beside it for its close
+   button (CompactPaneCover). The project pane's rail keeps its place, so the main
+   view doesn't move when the pane opens. */
+.studio-panes[data-compact-pane="project"] > .studio-sidebar,
+.studio-panes[data-compact-pane="assistant"] :is(.studio-chat, .studio-rem-pane) {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 40;
+  max-width: calc(100% - 48px);
+  box-shadow: 0 12px 32px rgb(15 23 42 / 0.28);
+}
+.studio-panes[data-compact-pane="project"] { padding-left: 41px; }
+.studio-panes[data-compact-pane="project"] > .studio-sidebar { left: 0; }
+.studio-panes[data-compact-pane="project"][data-project-side="right"] { padding-left: 0; padding-right: 41px; }
+.studio-panes[data-compact-pane="project"][data-project-side="right"] > .studio-sidebar { left: auto; right: 0; }
+.studio-panes[data-compact-pane="assistant"] :is(.studio-chat, .studio-rem-pane) { right: 0; }
+.studio-panes[data-compact-pane="assistant"][data-assistant-side="left"] :is(.studio-chat, .studio-rem-pane) { left: 0; right: auto; }
+.studio-compact-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  background: rgb(15 23 42 / 0.35);
+}
+.studio-compact-close {
+  position: absolute;
+  top: 8px;
+  z-index: 45;
 }
 
 .studio-topbar,
@@ -1147,7 +1190,7 @@ text column is still too narrow, the ID and its counts move below together, neve
 .scm-history-binary { display: inline-flex; align-items: center; gap: 1px; }
 .scm-history-dot { position: absolute; top: 14px; width: 8px; height: 8px; margin-left: -4px; border: 1.5px solid; border-radius: 50%; }
 .scm-history-head { width: 10px; height: 10px; margin-left: -5px; top: 13px; border-width: 2px; }
-.scm-history-ref { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; overflow-wrap: anywhere; border-radius: 4px; padding: 0 4px; font-size: 9px; line-height: 15px; background: #e0efff; color: #165e9c; }
+.scm-history-ref { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; overflow-wrap: anywhere; border-radius: 4px; padding: 0 4px; font-size: 10px; line-height: 15px; background: #e0efff; color: #165e9c; }
 .scm-history-ref-remote { background: #eee3ff; color: #7444a9; }
 .scm-history-ref-tag { background: #dcf3eb; color: #196c54; }
 .dark .scm-history-ref-local { background: #193a57; color: #9bcfff; }
@@ -1217,7 +1260,7 @@ text column is still too narrow, the ID and its counts move below together, neve
 }
 .app-log-repeat:hover { background: rgb(var(--color-ink) / .18); }
 .app-log-repeat:focus-visible { outline: 2px solid rgb(var(--color-brand)); outline-offset: 1px; }
-.app-log-repeat-caret { font-size: 9px; color: rgb(var(--color-muted)); }
+.app-log-repeat-caret { font-size: 10px; color: rgb(var(--color-muted)); }
 .app-log-row-error .app-log-repeat { background: rgb(var(--color-danger) / .18); }
 .app-log-row-warn .app-log-repeat { background: rgb(var(--color-warning) / .2); }
 .app-log-row-member > .app-log-line { padding-left: 20px; }

@@ -224,20 +224,6 @@ def local_memory_hold(running: int, memory: Callable[[], str | None] | None = No
     return memory() if memory is not None else command_slots.memory_hold()
 
 
-def local_room_limit(
-    data_dir: Path,
-    pressure: Callable[[], tuple[float | None, float | None]] | None = None,
-) -> int:
-    """This computer's worker limit lowered by CPU and memory pressure (``effective_threads``).
-
-    Starts that claim a worker without placement (swarm turns, work another desktop's
-    organization sent) count against this, as placed starts do through ``capacity``.
-    ``pressure`` defaults to ``local_pressure``, looked up when called.
-    """
-    limit = int(read_settings(slots_root(data_dir)).resolved()["maxWorkers"])
-    return effective_threads(limit, *(pressure or local_pressure)())
-
-
 # The store ---------------------------------------------------------------------------
 
 
@@ -362,16 +348,19 @@ def _peer_load(value: Any) -> dict[str, Any] | None:
 def _peer_kinds(value: Any, running: int) -> dict[str, int] | None:
     """A paired desktop's running workers by kind, or None (an older desktop, or a bad one).
 
-    Every kind is listed, 0 when it has none. Counts that don't add up to its running
-    total are dropped, so a row never shows a breakdown that disagrees with its total.
+    Every kind is listed, 0 when it has none. A kind this desktop doesn't count, such as
+    one a desktop on another version still reports, is left out. Counts that don't add
+    up to its running total are dropped, so a row never shows a breakdown that disagrees
+    with its total.
     """
-    if not isinstance(value, Mapping) or set(value) - set(CONSUMERS):
+    if not isinstance(value, Mapping):
         return None
     counts = dict.fromkeys(CONSUMERS, 0)
     for kind, count in value.items():
         if type(count) is not int or count < 0:
             return None
-        counts[kind] = count
+        if kind in counts:
+            counts[kind] = count
     return counts if sum(counts.values()) == running else None
 
 
@@ -510,8 +499,8 @@ def computers(
 ) -> dict[str, Any]:
     """This computer and each paired desktop, with its state, worker limit and load.
 
-    ``running`` counts this computer's workers by kind (Rem tasks, phone turns,
-    organization workers, swarm turns) and ``running_work`` says what each one is
+    ``running`` counts this computer's workers by kind (Rem tasks, phone turns, work
+    other desktops sent) and ``running_work`` says what each one is
     (``{kind, label}``). ``fleet`` is the device service's fleet list. ``memory``
     reads this computer's memory hold (see ``local_memory_hold``).
     """
@@ -608,7 +597,6 @@ class ComputerService:
         fleet: Callable[[], Iterable[Mapping[str, Any]]] = list,
         pressure: Callable[[], tuple[float | None, float | None]] = local_pressure,
         clock: Callable[[], float] = time.time,
-        organizations: Callable[[], Iterable[Mapping[str, Any]]] = list,
         memory: Callable[[], str | None] | None = None,
         running_work: Callable[[], Iterable[Mapping[str, Any]]] = list,
     ) -> None:
@@ -619,8 +607,6 @@ class ComputerService:
         # What each of this computer's workers is ({kind, label}), for its own reading only.
         self.running_work = running_work
         self.fleet = fleet
-        # Each organization's id and name, for placement settings.
-        self.organizations = organizations
         self.pressure = pressure
         self.clock = clock
         # Why this computer is short of memory, or None (command_slots.memory_hold).
@@ -667,13 +653,12 @@ class ComputerService:
         return self.read()
 
     def placement(self) -> dict[str, Any]:
-        """Rem's and each organization's placement strategy and assigned computers."""
+        """Rem's placement strategy and assigned computers."""
         from gofer.core import placement_settings
 
         return placement_settings.read(
             self.data_dir,
             known_computers=self.read()["computers"],
-            organizations=list(self.organizations()),
         )
 
     def set_placement(
@@ -689,7 +674,6 @@ class ComputerService:
             computers,
             shared,
             known_computers=self.read()["computers"],
-            organizations=list(self.organizations()),
         )
 
     def set_order(self, order: Any) -> dict[str, Any]:
@@ -700,5 +684,4 @@ class ComputerService:
             self.data_dir,
             order,
             known_computers=self.read()["computers"],
-            organizations=list(self.organizations()),
         )

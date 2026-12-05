@@ -40,10 +40,10 @@ function harness(t, { stderr = { write() {} } } = {}) {
     createBackendOutput, path, Date,
     reportPdfService: { env: { RATICODE_REPORT_PDF_URL: 'http://127.0.0.1:1234/pdf', RATICODE_REPORT_PDF_TOKEN: 'pdf-test-token' } },
     backendPathGrants: { reset() {} }, loggedPathGrants: new Set(),
-    process: { env: { RATICODE_EXPERIMENTAL_ORGANIZATIONS: '1' }, stderr: { write() {} } },
+    process: { env: {}, stderr: { write() {} } },
     featureEnv,
-    // Settings turned pairing on and Organizations off.
-    featureChoices: () => ({ 'device-network': true, organizations: false }),
+    // Settings turned pairing on.
+    featureChoices: () => ({ 'device-network': true }),
     console: { log() {} },
     setTimeout, clearTimeout,
     // Keep the old deadline available so this test also fails against the old code.
@@ -51,6 +51,7 @@ function harness(t, { stderr = { write() {} } } = {}) {
     BACKEND_READY_PREFIX: 'GOFER_UI_READY ',
     repoRoot: '/app', desktopGrantSecret: 'test-secret',
     agentBrowserService: { url: 'http://127.0.0.1:4100/browser', adminToken: 'b'.repeat(64) },
+    singleInstanceSocket: { GOFER_SINGLE_INSTANCE_SOCKET_DIR: '/tmp/scoped_dirTest' },
     getBackendCommand: () => ({ command: 'test-backend', args: [] }),
     getGoferDataDir: () => '/data',
     spawn: (_command, _args, options) => {
@@ -58,9 +59,10 @@ function harness(t, { stderr = { write() {} } } = {}) {
       // The backend alone may grant and revoke Rem's browser access.
       assert.equal(options.env.GOFER_BROWSER_SERVICE_URL, 'http://127.0.0.1:4100/browser');
       assert.equal(options.env.GOFER_BROWSER_ADMIN_TOKEN, 'b'.repeat(64));
+      // The backend hides the single-instance socket's folder from sandboxed commands.
+      assert.equal(options.env.GOFER_SINGLE_INSTANCE_SOCKET_DIR, '/tmp/scoped_dirTest');
       // Feature Preview choices replace the inherited environment.
       assert.equal(options.env.RATICODE_DEVICE_EXPERIMENTAL_NETWORK, '1');
-      assert.equal('RATICODE_EXPERIMENTAL_ORGANIZATIONS' in options.env, false);
       // Backend log records come back as JSON lines the desktop can file by level.
       assert.equal(options.env.GOFER_LOG_FORMAT, 'desktop');
       assert.equal(options.env.GOFER_LOG_LEVEL, 'debug');
@@ -171,15 +173,17 @@ test('feature preview choices persist and fall back to the launch environment', 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'raticode-features-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const file = path.join(directory, 'feature-preview.json');
-  const env = { RATICODE_EXPERIMENTAL_ORGANIZATIONS: '1' };
+  const env = { RATICODE_DEVICE_EXPERIMENTAL_NETWORK: '1' };
   assert.deepEqual(readFeatureChoices(file), {});
-  assert.deepEqual(featureStates({}, env), { organizations: true, 'device-network': false });
-  writeFeatureChoice(file, 'device-network', true);
-  writeFeatureChoice(file, 'organizations', false);
-  assert.deepEqual(readFeatureChoices(file), { 'device-network': true, organizations: false });
-  assert.deepEqual(featureStates(readFeatureChoices(file), env), { organizations: false, 'device-network': true });
-  assert.throws(() => writeFeatureChoice(file, 'swarms', true), /Unknown feature preview/);
-  assert.throws(() => writeFeatureChoice(file, 'organizations', 'yes'), /Choose on or off/);
+  assert.deepEqual(featureStates({}, env), { 'device-network': true });
+  writeFeatureChoice(file, 'device-network', false);
+  assert.deepEqual(readFeatureChoices(file), { 'device-network': false });
+  assert.deepEqual(featureStates(readFeatureChoices(file), env), { 'device-network': false });
+  // A choice saved for the removed Organizations preview is ignored, and it can't be set.
+  fs.writeFileSync(file, JSON.stringify({ organizations: true, 'device-network': true }));
+  assert.deepEqual(readFeatureChoices(file), { 'device-network': true });
+  assert.throws(() => writeFeatureChoice(file, 'organizations', true), /Unknown feature preview/);
+  assert.throws(() => writeFeatureChoice(file, 'device-network', 'yes'), /Choose on or off/);
   fs.writeFileSync(file, '{not json');
   assert.deepEqual(readFeatureChoices(file), {});
   assert.deepEqual(featureEnv({}, env), env);

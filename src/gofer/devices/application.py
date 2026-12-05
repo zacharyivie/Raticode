@@ -22,7 +22,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from jsonschema import Draft202012Validator, ValidationError  # type: ignore[import-untyped]
 
 from gofer.devices.files import DeviceFiles
-from gofer.devices.organization_jobs import event_schema
+from gofer.devices.job_extensions import event_schema
 from gofer.devices.registry import (
     DEFAULT_DESKTOP_NAME,
     DeviceRegistry,
@@ -51,14 +51,13 @@ _LOAD_READING = {
             "oneOf": [{"type": "string", "minLength": 1, "maxLength": 80}, {"type": "null"}]
         },
         # Sent only to a desktop that asked with ``running_by_kind: true``: counts only,
-        # never what the workers are.
+        # never what the workers are. A desktop on another version may count a kind this
+        # one doesn't; gofer.core.computers._peer_kinds leaves it out.
         "running_by_kind": {
             "type": "object",
-            "properties": {
-                kind: {"type": "integer", "minimum": 0, "maximum": 1000}
-                for kind in ("rem", "phone", "organizations", "swarms")
-            },
-            "additionalProperties": False,
+            "propertyNames": {"pattern": "^[a-z_]{1,32}$"},
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 1000},
+            "maxProperties": 16,
         },
     },
     "required": ["max_threads", "running_threads", "cpu_pressure", "memory_pressure"],
@@ -99,7 +98,7 @@ def _desktop_schema(schema: dict[str, Any]) -> dict[str, Any]:
     alone from then on, and if it refuses that too, sent plain announcements.
 
     With ``running_by_kind: true`` as well, the reading also counts its running workers
-    by kind (rem, phone, organizations, swarms), never naming them, for Settings ›
+    by kind (rem, phone), never naming them, for Settings ›
     Computers. A desktop asked without it never sends the field. A desktop that refuses
     it (one from before it) is asked for ``load`` and ``memory_hold`` from then on.
 
@@ -178,8 +177,38 @@ _MALFORMED = frozenset(
 )
 
 
+# What a phone that predates the removal of Organizations may still send: its op names,
+# a placement for an organization and Run there for an organization ticket. The current
+# schema has none of them; the desktop answers each with ORGANIZATIONS_REMOVED.
+ORGANIZATIONS_REMOVED = (
+    "Organizations was removed from Raticode. Rems in Rem's chat do this work now. "
+    "Update Raticode on this phone."
+)
+
+
+def retired_organizations_request(event: dict[str, Any]) -> bool:
+    """Whether ``event`` is a phone request for the removed Organizations feature."""
+    if event.get("type") not in ("desktop.read", "desktop.action"):
+        return False
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    op = payload.get("op")
+    params = payload.get("params")
+    params = params if isinstance(params, dict) else {}
+    if isinstance(op, str) and op.startswith("organizations."):
+        return True
+    if op == "computers.place":
+        return str(params.get("consumer") or "").startswith("org:")
+    if op == "computers.run_there":
+        return "organization_id" in params
+    return params.get("scope") == "organization"
+
+
 def _refusal(reason: str) -> tuple[str, str]:
     """The protocol error code and the sentence a phone shows for a refused request."""
+    if reason == "organizations_removed":
+        return "unsupported", ORGANIZATIONS_REMOVED
     if reason == "invalid_application_event":
         return "unsupported", (
             "This desktop can't handle that request. Update Raticode on your computer, "
@@ -233,7 +262,6 @@ READ_ONLY_KINDS = frozenset(
         "thread.history.request",
         "thread.search.request",
         "fleet.request",
-        "swarm.request",
         "approval.request",
         "desktop.read",
     }
@@ -241,15 +269,17 @@ READ_ONLY_KINDS = frozenset(
 RECENT_READS = 2048
 
 
-def incoming_job(event: dict[str, Any]) -> bool:
-    """Whether a request is work another desktop's organization sent."""
+# What the sending desktop is told about such a job.
+RETIRED_JOB = "Organizations was removed from Raticode, so this desktop won't run work it sent."
+
+
+def retired_job(event: dict[str, Any]) -> bool:
+    """Whether a queued request is work a removed organization on another desktop sent.
+
+    Such a job could only be queued before Organizations was removed; it never starts.
+    """
     payload = event.get("payload") or {}
     return bool(event.get("type") == "job.submit" and payload.get("organization"))
-
-
-def _bridge_starts_incoming(event: dict[str, Any]) -> bool:
-    """Incoming work the chat bridge starts: never a handed-over Rem task, which Rem runs."""
-    return incoming_job(event) and "rem_task" not in event["payload"]
 
 
 def host_template(peer: str) -> str:
@@ -285,9 +315,6 @@ class DeviceApplication:
         # each desktop's last answer for placement (see catalog_probe).
         self._catalog_requests: dict[str, str] = {}
         self._peer_catalogs: dict[str, dict[str, Any]] = {}
-        # Organization jobs whose sender was told why they wait here, by (peer, request),
-        # with what it was told. After a restart a waiting job is announced once more.
-        self._waiting_told: dict[tuple[str, str], str] = {}
         # The last reason each handed-over Rem task's sender was told it waits for.
         self._rem_waiting: dict[tuple[str, str], str] = {}
         with registry.lock:
@@ -312,7 +339,6 @@ class DeviceApplication:
               CREATE TABLE IF NOT EXISTS device_work (
                 peer TEXT NOT NULL,request TEXT NOT NULL,thread TEXT NOT NULL,
                 event BLOB NOT NULL,state TEXT NOT NULL,turn TEXT NOT NULL,
-                incoming INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(peer,request));
               CREATE TABLE IF NOT EXISTS device_message_attachments (
                 peer TEXT NOT NULL, request TEXT NOT NULL, value BLOB NOT NULL,
@@ -359,7 +385,8 @@ class DeviceApplication:
             """)
         self.files = DeviceFiles(registry)
         with registry.transaction():
-            self._mark_incoming_work()
+            # Older databases kept an index of queued organization jobs.
+            registry.db.execute("DROP INDEX IF EXISTS device_work_incoming_queued")
             # A Rem task a paired desktop handed over runs as this desktop's own Rem
             # run, which survives a restart, so it keeps running (gofer.ui.rem_remote_tasks).
             handed_over = (
@@ -392,30 +419,6 @@ class DeviceApplication:
         from gofer.devices.phone_guard import PhoneLocks
 
         self.locks = PhoneLocks(self)
-
-    def _mark_incoming_work(self) -> None:
-        """Add ``device_work.incoming`` to an older database and mark its queued jobs.
-
-        ``incoming`` is 1 for work another desktop's organization sent that the chat
-        bridge starts, so it can ask whether any waits (``incoming_waiting``) without
-        decrypting every queued request.
-        """
-        db = self.registry.db
-        columns = {row[1] for row in db.execute("PRAGMA table_info(device_work)")}
-        if "incoming" not in columns:
-            db.execute("ALTER TABLE device_work ADD COLUMN incoming INTEGER NOT NULL DEFAULT 0")
-            for row in db.execute(
-                "SELECT peer,request,event FROM device_work WHERE state='accepted'"
-            ).fetchall():
-                if _bridge_starts_incoming(self._decode(row["peer"], row["event"])):
-                    db.execute(
-                        "UPDATE device_work SET incoming=1 WHERE peer=? AND request=?",
-                        (row["peer"], row["request"]),
-                    )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS device_work_incoming_queued ON device_work(thread) "
-            "WHERE state='accepted' AND incoming=1"
-        )
 
     def _encode(self, peer: str, value: dict[str, Any]) -> bytes:
         raw = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
@@ -577,7 +580,7 @@ class DeviceApplication:
             ]
 
     def _prepare_desktop_read(self, peer: str, event: dict[str, Any]) -> dict[str, Any] | None:
-        """Read Rem, organization and usage data for a phone view outside the device lock.
+        """Read Rem and usage data for a phone view outside the device lock.
 
         Only new reads from a trusted phone that may use the desktop get here.
         handle() checks trust and permission again under the lock before answering;
@@ -606,6 +609,8 @@ class DeviceApplication:
         return self.desktop.gather(event, projects)
 
     def handle(self, peer: str, event: dict[str, Any]) -> list[dict[str, Any]]:
+        if retired_organizations_request(event):
+            return self._refuse(peer, event, None, "organizations_removed")
         if not _VALIDATOR.is_valid(event):
             return self._refuse(peer, event, None, "invalid_application_event")
         digest = hashlib.sha256(
@@ -1257,19 +1262,20 @@ class DeviceApplication:
         )
         return self._submit(peer, event, payload)
 
-    def _submit(
-        self, peer: str, event: dict[str, Any], payload: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        """Queue a chat message or job for this desktop's bridge or Rem."""
-        kind = event["type"]
-        db = self.registry.db
-        grant = db.execute(
-            "SELECT context FROM device_grants WHERE peer=? AND thread=?",
-            (peer, event["thread_id"]),
+    def turn_refusal(self, peer: str, event: dict[str, Any]) -> dict[str, Any] | None:
+        """The error event for a turn ``event``'s thread may not run, or None.
+
+        A plain message, an edit and a fork that resends a message all ask this before
+        they change anything, so each obeys the project and provider the desktop allowed
+        for the thread.
+        """
+        thread = event["thread_id"]
+        grant = self.registry.db.execute(
+            "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
         ).fetchone()
         context = self._decode(peer, grant[0]) if grant else {}
-        if (
-            (self.workspace.value(peer, event["thread_id"]) or {}).get("delete_requested")
+        if not (
+            (self.workspace.value(peer, thread) or {}).get("delete_requested")
             or grant is None
             or (
                 context.get("desktop_thread_id")
@@ -1279,21 +1285,31 @@ class DeviceApplication:
                 )
             )
         ):
-            return [
-                self._emit(
-                    peer,
-                    event,
-                    "error",
-                    {
-                        "code": "unauthorized",
-                        "retryable": False,
-                        "detail": (
-                            "This thread has no available desktop project or provider. "
-                            "Refresh, then choose a scope and provider in Thread settings."
-                        ),
-                    },
-                )
-            ]
+            return None
+        refusal: dict[str, Any] = self._emit(
+            peer,
+            event,
+            "error",
+            {
+                "code": "unauthorized",
+                "retryable": False,
+                "detail": (
+                    "This thread has no available desktop project or provider. "
+                    "Refresh, then choose a scope and provider in Thread settings."
+                ),
+            },
+        )
+        return refusal
+
+    def _submit(
+        self, peer: str, event: dict[str, Any], payload: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Queue a chat message or job for this desktop's bridge or Rem."""
+        kind = event["type"]
+        db = self.registry.db
+        refused = self.turn_refusal(peer, event)
+        if refused is not None:
+            return [refused]
         previous = db.execute(
             "SELECT event FROM device_work WHERE peer=? AND request=?",
             (peer, event["request_id"]),
@@ -1324,8 +1340,7 @@ class DeviceApplication:
         ):
             raise PairingError("work_quota")
         db.execute(
-            "INSERT INTO device_work (peer,request,thread,event,state,turn,incoming) "
-            "VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO device_work (peer,request,thread,event,state,turn) VALUES (?,?,?,?,?,?)",
             (
                 peer,
                 event["request_id"],
@@ -1333,7 +1348,6 @@ class DeviceApplication:
                 self._encode(peer, event),
                 "accepted",
                 str(uuid4()),
-                int(_bridge_starts_incoming(event)),
             ),
         )
         if kind == "job.submit" and payload.get("rem_task") is not None:
@@ -1345,22 +1359,7 @@ class DeviceApplication:
         if kind == "chat.submit":
             self.workspace.name_from_message(peer, event["thread_id"], payload.get("text", ""))
         if attachment_metadata:
-            encoded_attachments = self._encode(peer, {"attachments": attachment_metadata})
-            metadata_bytes = db.execute(
-                "SELECT COALESCE(SUM(LENGTH(value)),0) FROM device_message_attachments "
-                "WHERE peer=?",
-                (peer,),
-            ).fetchone()[0]
-            if metadata_bytes + len(encoded_attachments) > 32 * 1024 * 1024:
-                raise PairingError("attachment_history_quota")
-            db.execute(
-                "INSERT INTO device_message_attachments VALUES (?,?,?)",
-                (
-                    peer,
-                    event["request_id"],
-                    encoded_attachments,
-                ),
-            )
+            self.store_message_attachments(peer, event["request_id"], attachment_metadata)
         return [
             self._emit(
                 peer,
@@ -1377,19 +1376,58 @@ class DeviceApplication:
             else self._emit(peer, event, "chat.accepted", {"message_id": event["request_id"]})
         ]
 
-    def claim(
-        self, *, own: bool = True, organization: bool = True, waiting: str | None = None
-    ) -> dict[str, Any] | None:
+    def store_message_attachments(
+        self, peer: str, request: str, attachments: list[dict[str, Any]]
+    ) -> None:
+        """Record a queued phone message's attachments, inside the caller's transaction."""
+        db = self.registry.db
+        encoded = self._encode(peer, {"attachments": attachments})
+        used = db.execute(
+            "SELECT COALESCE(SUM(LENGTH(value)),0) FROM device_message_attachments WHERE peer=?",
+            (peer,),
+        ).fetchone()[0]
+        if used + len(encoded) > 32 * 1024 * 1024:
+            raise PairingError("attachment_history_quota")
+        db.execute(
+            "INSERT INTO device_message_attachments VALUES (?,?,?)", (peer, request, encoded)
+        )
+
+    def queue_turn(
+        self, peer: str, thread: str, event: dict[str, Any], text: str, session: str
+    ) -> None:
+        """Queue a phone turn that resends ``text`` for ``event``'s request on ``thread``.
+
+        An edit and a fork from a user message run this way. ``session`` ("reset") is
+        stored with the turn for the chat bridge and never goes on the wire.
+        """
+        db = self.registry.db
+        if (
+            db.execute(
+                "SELECT COUNT(*) FROM device_work WHERE peer=? AND state IN ('accepted','running')",
+                (peer,),
+            ).fetchone()[0]
+            >= 100
+        ):
+            raise PairingError("work_quota")
+        turn = {
+            **event,
+            "thread_id": thread,
+            "type": "chat.submit",
+            "payload": {"text": text, "attachment_ids": []},
+            "session": session,
+            # What the phone sent, so the same request sent again is recognized.
+            "sent": {"type": event["type"], "payload": event["payload"]},
+        }
+        db.execute(
+            "INSERT INTO device_work (peer,request,thread,event,state,turn) VALUES (?,?,?,?,?,?)",
+            (peer, event["request_id"], thread, self._encode(peer, turn), "accepted", str(uuid4())),
+        )
+
+    def claim(self) -> dict[str, Any] | None:
         """Mark the oldest startable request running and return it, or None.
 
-        Work another desktop's organization sent (a ``job.submit`` with an
-        ``organization`` payload) starts only with ``organization``; every other
-        request, your own turns from a phone or a thread you run here, only with
-        ``own``. The bridge passes whichever has a free worker. An organization job
-        skipped for want of one stays accepted, and its sender is told why it waits:
-        ``waiting`` when the bridge gives one (such as "Waiting for free memory
-        (0.9 GB available)"), otherwise that it waits for a free worker on this
-        computer. It is told again only when the reason changes.
+        A job a removed organization on another desktop queued before Organizations was
+        removed never starts: it fails, and its sender is told why.
         """
         with self.registry.transaction():
             row = None
@@ -1406,18 +1444,27 @@ class DeviceApplication:
                 if queued["type"] == "job.submit" and "rem_task" in queued["payload"]:
                     # A handed-over Rem task runs as this desktop's own Rem task.
                     continue
-                if own and organization:
-                    row = candidate
-                    break
-                incoming = incoming_job(queued)
-                if organization if incoming else own:
-                    row = candidate
-                    break
-                if incoming:
-                    self._tell_waiting(candidate["peer"], candidate["request"], queued, waiting)
+                if retired_job(queued):
+                    self.registry.db.execute(
+                        "UPDATE device_work SET state='failed' WHERE peer=? AND request=?",
+                        (candidate["peer"], candidate["request"]),
+                    )
+                    self._emit(
+                        candidate["peer"],
+                        queued,
+                        "job.status",
+                        {
+                            "job_id": queued["payload"]["job_id"],
+                            "state": "failed",
+                            "revision": 2,
+                            "detail": RETIRED_JOB,
+                        },
+                    )
+                    continue
+                row = candidate
+                break
             if row is None:
                 return None
-            self._waiting_told.pop((row["peer"], row["request"]), None)
             context = self._decode(row["peer"], row["context"])
             native = context.get("desktop_thread_id")
             if (
@@ -1458,55 +1505,6 @@ class DeviceApplication:
                 ),
                 "attachments": attachments,
             }
-
-    def incoming_waiting(self) -> bool:
-        """Whether work another desktop's organization sent waits to start here.
-
-        One indexed query, asked before the chat bridge takes a worker for it, with
-        the same conditions ``claim`` starts a request under.
-        """
-        with self.registry.lock:
-            return bool(
-                self.registry.db.execute(
-                    # CROSS JOIN keeps device_work first, read through the partial index
-                    # of queued incoming jobs, so an empty queue reads no rows.
-                    "SELECT EXISTS (SELECT 1 FROM device_work w "
-                    "CROSS JOIN peers p ON p.device_id=w.peer "
-                    "CROSS JOIN device_grants g ON g.peer=w.peer AND g.thread=w.thread WHERE "
-                    "w.state='accepted' AND w.incoming=1 AND p.state='active' AND NOT EXISTS "
-                    "(SELECT 1 FROM device_work busy WHERE busy.thread=w.thread AND "
-                    "busy.state='running'))"
-                ).fetchone()[0]
-            )
-
-    def _tell_waiting(
-        self, peer: str, request: str, event: dict[str, Any], reason: str | None = None
-    ) -> None:
-        """Tell the sending desktop why its job waits here, once per reason.
-
-        Called inside ``claim``'s transaction. The job stays accepted: it starts when
-        a worker frees up.
-        """
-        key = (peer, request)
-        detail = reason or f"Waiting for a free worker on {self.name}"
-        if self._waiting_told.get(key) == detail:
-            return
-        try:
-            self._emit(
-                peer,
-                event,
-                "job.status",
-                {
-                    "job_id": event["payload"]["job_id"],
-                    "state": "accepted",
-                    "revision": 1,
-                    "detail": detail,
-                },
-            )
-        except PairingError:
-            # A full outbox only loses this notice; the job still starts when it can.
-            pass
-        self._waiting_told[key] = detail
 
     def _rem_task_refusal(
         self, peer: str, event: dict[str, Any], context: dict[str, Any]
@@ -1832,7 +1830,7 @@ class DeviceApplication:
             ).fetchone()
             if row is not None and row["state"] == "cancelled":
                 event = self._decode(peer, row["event"])
-                if incoming_job(event):
+                if retired_job(event):
                     self._emit(
                         peer,
                         event,
@@ -1932,11 +1930,6 @@ class DeviceApplication:
                         "state": state,
                         "revision": 2,
                         "detail": "Target Rem finished",
-                        **(
-                            {"usage": usage}
-                            if usage is not None and event["payload"].get("organization")
-                            else {}
-                        ),
                     },
                 )
             self._status(
@@ -1976,7 +1969,6 @@ class DeviceApplication:
                         kind == "job.submit"
                         and (
                             old["payload"]["project_id"] != body.get("project_id")
-                            or old["payload"].get("organization") != body.get("organization")
                             or old["payload"].get("rem_task") != body.get("rem_task")
                             or old["payload"]["expected_policy_revision"]
                             != body.get("policy_revision", 1)
@@ -2003,7 +1995,6 @@ class DeviceApplication:
                     "resource_ids": [],
                     "intent": body.get("text", ""),
                     "expected_policy_revision": body.get("policy_revision", 1),
-                    **({"organization": body["organization"]} if body.get("organization") else {}),
                     **({"rem_task": body["rem_task"]} if body.get("rem_task") else {}),
                 }
             event = {
@@ -2154,7 +2145,7 @@ class DeviceApplication:
                 "payload": {
                     "reason": "Rem task stopped"
                     if "rem_task" in event["payload"]
-                    else "Organization execution stopped"
+                    else "Stopped on the sending desktop"
                 },
                 "sequence": self._next_outbound_sequence(peer),
             }

@@ -102,7 +102,7 @@ export function ExportWorkflowDialog({
             Cancel
           </button>
           <button
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
             disabled={saving || !directory.trim()}
             title="Confirm workflow export"
             type="submit"
@@ -478,7 +478,7 @@ export function CreateWorkflowDialog({
             Cancel
           </button>
           <button
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3 text-sm font-medium text-on-brand transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
             disabled={saving || !projectRoot.trim() || (mode === "create" ? !name.trim() && !starter : !importFile)}
             type="submit"
           >

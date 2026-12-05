@@ -33,10 +33,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from gofer.core.commit_attribution import clean_commit_message
 from gofer.rattish.project_paths import normalize_project_path
 from gofer.utils.logging import get_logger
 from gofer.utils.process import build_subprocess_env, run_repository_git
+from gofer.utils.worker_commit import HeadMoved, WorkerCommitError, commit_worker_leftovers
 
 if TYPE_CHECKING:
     from gofer.rattish.runtime import RuntimeErrorInfo
@@ -49,8 +49,8 @@ MAX_UNLANDED = 10
 GIT_TIMEOUT_SECONDS = 120
 # The startup sweep leaves an unregistered workflow's folder alone until it is this old.
 STALE_FOLDER_SECONDS = 24 * 60 * 60
-# Run documents store one of these under worktree.state.
-STATES = ("active", "pending", "no_changes", "landed", "discarded")
+# Run documents store one of active, pending, no_changes, landed or discarded under
+# worktree.state.
 # Who gets the commit when the repository names nobody.
 FALLBACK_IDENTITY = ("Raticode", "raticode@localhost")
 
@@ -316,19 +316,14 @@ def approved_in_worktree(files: Any, record: Mapping[str, Any]) -> Any:
     return dataclasses.replace(files, digests=digests)
 
 
-def _uncommitted(checkout: Path) -> bool:
-    status = _git(checkout, "status", "--porcelain", "--untracked-files=all", check=False)
-    return bool(status.stdout.strip())
-
-
 def _identity(checkout: Path) -> list[str]:
-    """``-c`` settings that name a committer when the repository and user name nobody."""
+    """Settings that name a committer when the repository and user name nobody."""
     email = _git(checkout, "config", "user.email", check=False).stdout.strip()
     name = _git(checkout, "config", "user.name", check=False).stdout.strip()
     if email and name:
         return []
-    return ["-c", f"user.name={name or FALLBACK_IDENTITY[0]}"] + [
-        "-c",
+    return [
+        f"user.name={name or FALLBACK_IDENTITY[0]}",
         f"user.email={email or FALLBACK_IDENTITY[1]}",
     ]
 
@@ -340,28 +335,23 @@ def commit_changes(checkout: Path, message: str, *, branch: str) -> bool:
     name another branch such as ``main``. This commit runs outside the sandbox, so it
     refuses with RunWorktreeError unless HEAD still names the run's own branch.
     """
-    if not checkout.is_dir() or not _uncommitted(checkout):
+    if not checkout.is_dir():
         return False
-    head = _git(checkout, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
-    if head != f"refs/heads/{branch}":
-        named = head.removeprefix("refs/heads/") if head else "no branch"
-        raise RunWorktreeError(
-            f"the worktree is on {named}, not the run's branch {branch}, so Raticode won't "
-            "commit there"
+    try:
+        return commit_worker_leftovers(
+            checkout,
+            branch,
+            message[:2000],
+            lambda *args: _git(checkout, *args, check=False),
+            config=_identity(checkout),
         )
-    _git(checkout, "add", "-A")
-    _git(
-        checkout,
-        *_identity(checkout),
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--no-verify",
-        "-q",
-        "-m",
-        clean_commit_message(message[:2000]),
-    )
-    return True
+    except HeadMoved as exc:
+        raise RunWorktreeError(
+            f"the worktree is on {exc.head}, not the run's branch {branch}, so Raticode "
+            "won't commit there"
+        ) from exc
+    except WorkerCommitError as exc:
+        raise RunWorktreeError(str(exc)) from exc
 
 
 def remove(worktree: RunWorktree, *, delete_branch: bool = True) -> None:

@@ -27,9 +27,8 @@ import org.junit.Test
 class KanbanMoveNoticeUiTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun ticket(status: String, revision: Long = 3, scope: String = Kanban.SCOPE_REM, key: String = "REM-12") =
-        KanbanTicket("t12", scope, if (scope == Kanban.SCOPE_REM) "" else "acme", if (scope == Kanban.SCOPE_REM) "" else "Acme", key,
-            "Tidy the board", "", status, "medium", Kanban.REM, "Rem", false, "", "", "Rem", "", "", revision, false, "")
+    private fun ticket(status: String, revision: Long = 3, key: String = "REM-12") =
+        KanbanTicket("t12", key, "Tidy the board", "", status, "medium", Kanban.REM, "Rem", false, "", "", "Rem", "", "", revision, false, "")
 
     private var tickets by mutableStateOf(emptyList<KanbanTicket>())
     private val sent = mutableListOf<JSONObject>()
@@ -110,11 +109,5 @@ class KanbanMoveNoticeUiTest {
     @Test fun aDoneTicketHasNoCancelButton() {
         showPage(ticket("done"), mutableListOf())
         compose.onAllNodesWithTag("kanbanCancelTicket").assertCountEquals(0)
-    }
-
-    @Test fun anOrganizationsTicketHasNoCancelButton() {
-        showPage(ticket("todo", scope = Kanban.SCOPE_ORG, key = "ACM-1"), mutableListOf())
-        compose.onAllNodesWithTag("kanbanCancelTicket").assertCountEquals(0)
-        compose.onNodeWithTag("kanbanMoveOpen").assertIsDisplayed()
     }
 }

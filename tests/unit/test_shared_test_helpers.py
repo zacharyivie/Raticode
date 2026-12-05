@@ -1,4 +1,4 @@
-"""Test files import the shared organization and Second Brain helpers instead of copying them."""
+"""Test files import the shared Second Brain helpers instead of copying them."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
-SHARED = [TESTS / "helpers" / "organizations.py", TESTS / "helpers" / "brain_library.py"]
+SHARED = [TESTS / "helpers" / "brain_library.py"]
 
 
 def shared_names() -> set[str]:
@@ -19,7 +19,7 @@ def shared_names() -> set[str]:
 
 def test_test_files_use_the_shared_helpers_or_say_why() -> None:
     names = shared_names()
-    assert {"act", "as_worker", "company", "wait_idle", "wait_task"} <= names
+    assert {"wait_idle", "wait_task"} <= names
     uncommented = []
     for path in sorted((TESTS / "unit").glob("test_*.py")):
         source = path.read_text(encoding="utf-8")

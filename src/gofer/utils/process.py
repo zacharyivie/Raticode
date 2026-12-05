@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import codecs
 import os
 import re
@@ -8,7 +9,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, overload
@@ -571,6 +573,142 @@ def _decode_tail(data: bytes | bytearray) -> str:
     return bytes(data[start:]).decode(errors="replace")
 
 
+_StreamName = Literal["stdout", "stderr"]
+
+
+def _event(
+    kind: Literal["chunk", "exit"],
+    stream: _StreamName | None,
+    text: str = "",
+    *,
+    returncode: int | None = None,
+) -> ProcessStreamEvent:
+    return {"type": kind, "stream": stream, "text": text, "returncode": returncode}
+
+
+class _ExitFields(TypedDict):
+    output_truncated: bool
+    stdout_truncated: NotRequired[bool]
+    stderr_truncated: NotRequired[bool]
+    stdout_tail: NotRequired[str]
+
+
+class _SharedBudget:
+    """One ``max_output_bytes`` for stdout and stderr together. The stream that crosses
+    it gets a note saying where output was cut, and nothing is emitted after that.
+
+    Pure: the caller holds a lock around ``take`` because both streams use it."""
+
+    def __init__(self, max_output_bytes: int | None) -> None:
+        self._limit = max_output_bytes
+        self._suffix = (
+            f"\n[subprocess output truncated at {max_output_bytes} bytes]".encode()
+            if max_output_bytes is not None
+            else b""
+        )
+        self._content_limit = (
+            max(0, max_output_bytes - len(self._suffix)) if max_output_bytes is not None else 0
+        )
+        self._emitted = 0
+        self.truncated = False
+
+    def take(self, stream: _StreamName, chunk: bytes) -> bytes | None:
+        """The part of ``chunk`` to emit, ending in the note when it crosses the budget,
+        or ``None`` once output was cut."""
+        if self._limit is None:
+            return chunk
+        if self.truncated:
+            return None
+        remaining = self._content_limit - self._emitted
+        if len(chunk) > remaining:
+            self.truncated = True
+            emitted = (chunk[: max(0, remaining)] + self._suffix)[: self._limit]
+            self._emitted += len(emitted)
+            return emitted
+        self._emitted += len(chunk)
+        return chunk
+
+    def take_stop_line(self, line: bytes) -> bytes | None:
+        """Raticode's own stop or timeout line counts against the shared budget."""
+        return self.take("stderr", line)
+
+    def stderr_tail(self) -> str:
+        return ""
+
+    def exit_fields(self) -> _ExitFields:
+        return {"output_truncated": self.truncated}
+
+
+class _SeparateBudgets:
+    """``max_output_bytes`` for each stream, and no note in either. stdout keeps its
+    start and remembers its last ``STREAM_TAIL_BYTES`` for a failure reason; stderr
+    keeps its start and holds back its last ``STREAM_TAIL_BYTES``, where errors print,
+    for ``stderr_tail`` once the stream ends. Pure."""
+
+    def __init__(self, max_output_bytes: int | None) -> None:
+        self._limit = max_output_bytes
+        self._tail_size = min(STREAM_TAIL_BYTES, max_output_bytes or 0)
+        self._emitted = {"stdout": 0, "stderr": 0}
+        self._stderr_held = bytearray()
+        self._stdout_recent = bytearray()
+        self.stdout_cut = False
+        self.stderr_cut = False
+
+    def take(self, stream: _StreamName, chunk: bytes) -> bytes:
+        """The part of ``chunk`` to emit now under its own stream's budget."""
+        if self._limit is None:
+            return chunk
+        if stream == "stdout":
+            self._stdout_recent.extend(chunk)
+            del self._stdout_recent[: max(0, len(self._stdout_recent) - STREAM_TAIL_BYTES)]
+            if self.stdout_cut:
+                return b""
+            cut = self._head("stdout", chunk, self._limit)
+            self.stdout_cut = cut < len(chunk)
+            return chunk[:cut]
+        if self._stderr_held or self.stderr_cut:
+            self._hold_stderr(chunk)
+            return b""
+        cut = self._head("stderr", chunk, self._limit - self._tail_size)
+        if cut < len(chunk):
+            self._hold_stderr(chunk[cut:])
+        return chunk[:cut]
+
+    def _head(self, stream: _StreamName, chunk: bytes, limit: int) -> int:
+        """How much of ``chunk`` fits the stream's start, cut at a character boundary
+        measured from the start of the stream."""
+        remaining = limit - self._emitted[stream]
+        cut = len(chunk) if len(chunk) <= remaining else _utf8_boundary(chunk, remaining)
+        self._emitted[stream] += cut
+        return cut
+
+    def _hold_stderr(self, data: bytes) -> None:
+        held = self._stderr_held
+        held.extend(data)
+        if len(held) > self._tail_size:
+            del held[: len(held) - self._tail_size]
+            self.stderr_cut = True
+
+    def take_stop_line(self, line: bytes) -> bytes:
+        """Raticode's own stop or timeout line, never cut."""
+        return line
+
+    def stderr_tail(self) -> str:
+        """The held-back end of stderr, dropping a character cut at its start."""
+        held = self._stderr_held
+        return _decode_tail(held) if self.stderr_cut else held.decode(errors="replace")
+
+    def exit_fields(self) -> _ExitFields:
+        fields: _ExitFields = {
+            "output_truncated": self.stdout_cut or self.stderr_cut,
+            "stdout_truncated": self.stdout_cut,
+            "stderr_truncated": self.stderr_cut,
+        }
+        if self.stdout_cut:
+            fields["stdout_tail"] = _decode_tail(self._stdout_recent)
+        return fields
+
+
 async def stream_subprocess(
     cmd: list[str],
     *,
@@ -597,7 +735,7 @@ async def stream_subprocess(
     """
     merged_env = build_subprocess_env(env)
 
-    async def _stream(process: anyio.abc.Process) -> AsyncIterator[ProcessStreamEvent]:
+    async def _stream(process: anyio.abc.Process) -> AsyncGenerator[ProcessStreamEvent, None]:
         deadline = time.monotonic() + timeout if timeout is not None else None
 
         async def write_stdin() -> None:
@@ -618,112 +756,25 @@ async def stream_subprocess(
         exited = False
         returncode: int | None = None
 
+        budget: _SharedBudget | _SeparateBudgets = (
+            _SeparateBudgets if separate_budgets else _SharedBudget
+        )(max_output_bytes)
+        # stdout and stderr are read in parallel and both take from the budget.
         output_lock = anyio.Lock()
-        emitted_output_bytes = 0
-        output_truncated = False
-        suffix = (
-            f"\n[subprocess output truncated at {max_output_bytes} bytes]".encode()
-            if max_output_bytes is not None
-            else b""
-        )
-        content_limit = (
-            max(0, max_output_bytes - len(suffix)) if max_output_bytes is not None else None
-        )
-
-        async def bounded_chunk(chunk: bytes) -> bytes | None:
-            nonlocal emitted_output_bytes, output_truncated
-            if max_output_bytes is None:
-                return chunk
-            async with output_lock:
-                if output_truncated:
-                    return None
-                assert content_limit is not None
-                remaining_content = content_limit - emitted_output_bytes
-                if len(chunk) > remaining_content:
-                    output_truncated = True
-                    emitted = (chunk[: max(0, remaining_content)] + suffix)[:max_output_bytes]
-                    emitted_output_bytes += len(emitted)
-                    return emitted
-                emitted_output_bytes += len(chunk)
-                return chunk
-
-        # Separate budgets: what each stream has emitted, whether it was cut, and the
-        # bytes past its budget that are still held back (stderr's tail) or only
-        # remembered (stdout's end, for a failure reason).
-        stream_emitted = {"stdout": 0, "stderr": 0}
-        stream_cut = {"stdout": False, "stderr": False}
-        held_tail = {"stdout": bytearray(), "stderr": bytearray()}
-        tail_size = min(STREAM_TAIL_BYTES, max_output_bytes or 0)
-        stdout_recent = bytearray()
-
-        def hold_tail(stream_name: str, data: bytes) -> None:
-            held = held_tail[stream_name]
-            held.extend(data)
-            if len(held) > tail_size:
-                del held[: len(held) - tail_size]
-                stream_cut[stream_name] = True
-
-        def separate_chunk(stream_name: Literal["stdout", "stderr"], chunk: bytes) -> bytes:
-            """The part of ``chunk`` to emit now under its own stream's budget."""
-            assert max_output_bytes is not None
-            if stream_name == "stdout":
-                stdout_recent.extend(chunk)
-                if len(stdout_recent) > STREAM_TAIL_BYTES:
-                    del stdout_recent[: len(stdout_recent) - STREAM_TAIL_BYTES]
-            head_limit = (
-                max_output_bytes if stream_name == "stdout" else max_output_bytes - tail_size
-            )
-            if held_tail[stream_name] or stream_cut[stream_name]:
-                if stream_name == "stdout":
-                    stream_cut["stdout"] = True
-                else:
-                    hold_tail(stream_name, chunk)
-                return b""
-            remaining = head_limit - stream_emitted[stream_name]
-            if len(chunk) <= remaining:
-                stream_emitted[stream_name] += len(chunk)
-                return chunk
-            # Cut at a character boundary, measured from the start of this stream.
-            cut = _utf8_boundary(chunk, remaining)
-            stream_emitted[stream_name] += cut
-            if stream_name == "stdout":
-                stream_cut["stdout"] = True
-            else:
-                hold_tail(stream_name, chunk[cut:])
-            return chunk[:cut]
 
         async def send_stderr_text(text: str) -> None:
-            if separate_budgets:
-                # Raticode's own stop or timeout line, never cut.
-                await send.send(
-                    {"type": "chunk", "stream": "stderr", "text": text, "returncode": None}
-                )
-                return
-            chunk = await bounded_chunk(text.encode())
+            async with output_lock:
+                chunk = budget.take_stop_line(text.encode())
             if chunk is None:
                 return
-            await send.send(
-                {
-                    "type": "chunk",
-                    "stream": "stderr",
-                    "text": chunk.decode(errors="replace"),
-                    "returncode": None,
-                }
-            )
+            await send.send(_event("chunk", "stderr", chunk.decode(errors="replace")))
 
         async def read_stream(
             stream_name: Literal["stdout", "stderr"],
             stream: anyio.abc.ByteReceiveStream | None,
         ) -> None:
             if stream is None:
-                await send.send(
-                    {
-                        "type": "exit",
-                        "stream": stream_name,
-                        "text": "",
-                        "returncode": None,
-                    }
-                )
+                await send.send(_event("exit", stream_name))
                 return
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             observer_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -737,54 +788,27 @@ async def stream_subprocess(
                 # Structured answers must survive even when retained tool logs fill up.
                 if stream_name == "stdout" and on_stdout is not None:
                     on_stdout(observer_decoder.decode(chunk))
-                bounded = (
-                    chunk
-                    if protocol_stdout and stream_name == "stdout"
-                    else separate_chunk(stream_name, chunk)
-                    if separate_budgets and max_output_bytes is not None
-                    else await bounded_chunk(chunk)
-                )
+                bounded: bytes | None = chunk
+                if not (protocol_stdout and stream_name == "stdout"):
+                    async with output_lock:
+                        bounded = budget.take(stream_name, chunk)
                 if bounded is None:
                     continue
                 text = decoder.decode(bounded)
                 if not text:
                     continue
-                await send.send(
-                    {
-                        "type": "chunk",
-                        "stream": stream_name,
-                        "text": text,
-                        "returncode": None,
-                    }
-                )
+                await send.send(_event("chunk", stream_name, text))
             if stream_name == "stdout" and on_stdout is not None:
                 on_stdout(observer_decoder.decode(b"", final=True))
             tail = decoder.decode(b"", final=True)
             if tail:
-                await send.send(
-                    {
-                        "type": "chunk",
-                        "stream": stream_name,
-                        "text": tail,
-                        "returncode": None,
-                    }
-                )
-            if stream_name == "stderr" and held_tail["stderr"]:
+                await send.send(_event("chunk", stream_name, tail))
+            if stream_name == "stderr":
                 # The held-back end of a long stderr, where the error usually is.
-                held = held_tail["stderr"]
-                text = _decode_tail(held) if stream_cut["stderr"] else held.decode(errors="replace")
+                text = budget.stderr_tail()
                 if text:
-                    await send.send(
-                        {"type": "chunk", "stream": "stderr", "text": text, "returncode": None}
-                    )
-            await send.send(
-                {
-                    "type": "exit",
-                    "stream": stream_name,
-                    "text": "",
-                    "returncode": None,
-                }
-            )
+                    await send.send(_event("chunk", "stderr", text))
+            await send.send(_event("exit", stream_name))
 
         async def wait_for_process() -> None:
             nonlocal returncode
@@ -817,22 +841,26 @@ async def stream_subprocess(
                 await send_stderr_text("Process stopped by user\n")
             if timed_out:
                 await send_stderr_text(f"Process timed out after {timeout:g} seconds\n")
-            await send.send(
-                {
-                    "type": "exit",
-                    "stream": None,
-                    "text": "",
-                    "returncode": returncode,
-                }
-            )
+            await send.send(_event("exit", None, returncode=returncode))
 
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(read_stream, "stdout", process.stdout)
-            tg.start_soon(read_stream, "stderr", process.stderr)
-            tg.start_soon(wait_for_process)
-            # Drain both output pipes and watch cancellation while feeding input.
-            # Otherwise a full pipe can prevent Stop and timeout from taking effect.
-            tg.start_soon(write_stdin)
+        async def pump() -> None:
+            try:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(read_stream, "stdout", process.stdout)
+                    tg.start_soon(read_stream, "stderr", process.stderr)
+                    tg.start_soon(wait_for_process)
+                    # Drain both output pipes and watch cancellation while feeding input.
+                    # Otherwise a full pipe can prevent Stop and timeout from taking effect.
+                    tg.start_soon(write_stdin)
+            finally:
+                send.close()
+
+        # The readers' task group lives in a task of its own. Entered here, it would
+        # stay open across each ``yield``, and closing this generator from any other
+        # task (asyncio closes a dropped generator from a new one) fails with
+        # "Attempted to exit cancel scope in a different task".
+        readers = asyncio.get_running_loop().create_task(pump())
+        try:
             async with receive:
                 async for event in receive:
                     if event["type"] == "exit" and event["stream"] in {"stdout", "stderr"}:
@@ -846,40 +874,50 @@ async def stream_subprocess(
 
                     if exited and stream_done_count >= 2:
                         break
-            tg.cancel_scope.cancel()
+        finally:
+            # Stops readers still running after the exit, an early close or a failure.
+            readers.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait([readers])
+            failure = None if readers.cancelled() else readers.exception()
+        if failure is not None:
+            raise failure
 
         final: ProcessStreamEvent = {
             "type": "exit",
             "stream": None,
             "text": "",
             "returncode": returncode if returncode is not None else 130,
-            "output_truncated": output_truncated or stream_cut["stdout"] or stream_cut["stderr"],
+            **budget.exit_fields(),
         }
-        if separate_budgets:
-            final["stdout_truncated"] = stream_cut["stdout"]
-            final["stderr_truncated"] = stream_cut["stderr"]
-            if stream_cut["stdout"]:
-                final["stdout_tail"] = _decode_tail(stdout_recent)
         yield final
 
-    process = await anyio.open_process(
-        scoped_command(cmd, merged_env),
-        cwd=cwd,
-        env=merged_env,
-        start_new_session=True,
-    )
-    completed = False
-    try:
-        async for event in _stream(process):
-            yield event
-        completed = True
-    finally:
-        # Cancellation must settle the whole process group before the owning
-        # workflow can report Stopped. Cleanup must survive its cancelled scope.
-        with anyio.CancelScope(shield=True):
-            if not completed or process.returncode is None:
-                await _terminate_process_tree(process)
-            await process.aclose()
+    from gofer.core.credential_mask import placeholders_cleared
+
+    # A masked command's placeholder files go after it ends.
+    with placeholders_cleared(cmd):
+        process = await anyio.open_process(
+            scoped_command(cmd, merged_env),
+            cwd=cwd,
+            env=merged_env,
+            start_new_session=True,
+        )
+        completed = False
+        try:
+            # Close the inner generator here, in the task that started its task group.
+            # Left to the garbage collector, asyncio closes it from a new task, and
+            # anyio refuses to exit a cancel scope from a task other than its own.
+            async with aclosing(_stream(process)) as events:
+                async for event in events:
+                    yield event
+            completed = True
+        finally:
+            # Cancellation must settle the whole process group before the owning
+            # workflow can report Stopped. Cleanup must survive its cancelled scope.
+            with anyio.CancelScope(shield=True):
+                if not completed or process.returncode is None:
+                    await _terminate_process_tree(process)
+                await process.aclose()
 
 
 async def _terminate_process_tree(process: Any) -> None:

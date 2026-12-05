@@ -23,47 +23,8 @@ from gofer.cli.client import (
     api_path,
     field_classifier,
     in_agent_session,
+    parse_duration,
     wait_until,
-)
-
-# Organization actions only the user may send through `api` from inside an agent turn.
-# They start, pause or resume work, decide consent requests, change what needs consent,
-# launch agent work, or touch credentials (docs/cli-parity.json labels them
-# org-run-control, consent-gated, runs-agents and credentials; a test keeps the two in
-# step). Rem asks for these through its own tools, where the app records a consent request.
-USER_ONLY_ORG_ACTIONS = frozenset(
-    {
-        # org-run-control
-        "control",
-        "resume_all",
-        "heartbeat_resume",
-        "request_decide",
-        "request_approve_all",
-        "auto_mode",
-        # consent-gated
-        "archive",
-        "execution_resolve",
-        "import_github",
-        "import_github_preview",
-        "routine_save",
-        "webhook_save",
-        "restore",
-        # runs-agents
-        "approve",
-        "review",
-        "land",
-        "reopen",
-        "check_run",
-        "execution_reconcile",
-        "routine_trigger",
-        "wake",
-        "workflow_launch",
-        # The user's pick of a paired desktop for a waiting ticket (`org tickets run-there`).
-        "run_there",
-        # credentials
-        "secret_store",
-        "secret_reference",
-    }
 )
 
 # Path prefixes offered by shell completion for `Raticode api`. They are the routes
@@ -87,7 +48,6 @@ API_PATHS = (
     "/doctor",
     "/health",
     "/instance/proof",
-    "/organizations",
     "/provider/accounts",
     "/provider/auth",
     "/provider/capabilities",
@@ -111,6 +71,7 @@ API_PATHS = (
     "/rem/calls",
     "/rem/context",
     "/rem/conversation",
+    "/rem/conversation-threads",
     "/rem/decisions",
     "/rem/decisions/paths",
     "/rem/decisions/scan",
@@ -125,12 +86,16 @@ API_PATHS = (
     "/rem/kanban/ticket",
     "/rem/kanban/timeline",
     "/rem/kanban/window",
+    "/rem/landing",
     "/rem/memories",
     "/rem/memory-mode",
     "/rem/messages",
     "/rem/notices",
     "/rem/objectives",
     "/rem/objectives/ask",
+    "/rem/read-now",
+    "/rem/rems",
+    "/rem/reply/cancel",
     "/rem/reset",
     "/rem/runs",
     "/rem/runs/acknowledge",
@@ -140,7 +105,6 @@ API_PATHS = (
     "/retention",
     "/second-brains",
     "/social",
-    "/swarms",
     "/usage/alerts",
     "/usage/overview",
     "/usage/refresh",
@@ -263,9 +227,8 @@ def _body_action(body: Any, query: dict[str, Any]) -> str:
 def agent_api_refusal(method: str, path: str, body: Any, query: dict[str, Any]) -> str | None:
     """Why `Raticode api` won't send this request from inside an agent turn, or None.
 
-    An agent turn may only do what a limited agent token may (gofer.ui.headless), and
-    never the organization decisions in USER_ONLY_ORG_ACTIONS, even with a token that
-    would let it. This is a guard in the client, not a boundary; the backend applies its
+    An agent turn may only do what a limited agent token may (gofer.ui.headless). This
+    is a guard in the client, not a boundary; the backend applies its
     own rules to whichever token arrives.
     """
     from gofer.ui.headless import AGENT_SECOND_BRAIN_ACTIONS, agent_request_refusal
@@ -275,12 +238,6 @@ def agent_api_refusal(method: str, path: str, body: Any, query: dict[str, Any]) 
     reason = agent_request_refusal(method, route)
     if reason is not None:
         return reason
-    if route == "/api/organizations" and _body_action(body, query) in USER_ONLY_ORG_ACTIONS:
-        return (
-            "Starting, pausing or resuming an organization, deciding its consent requests, "
-            "launching its work and changing its credentials are yours to do in the "
-            "Organizations tab."
-        )
     if (
         route == "/api/second-brains"
         and method != "GET"
@@ -370,7 +327,7 @@ def api_command(
         rid = opts.request_id_value(request_id)
         rid_holder["rid"] = rid
         revision = opts.expected_revision_value(expected_revision)
-        seconds = opts.timeout_value(timeout)
+        seconds = parse_duration(timeout)
         fields = _parse_fields(raw_field or [], typed_field or [])
         query: dict[str, Any] = {}
         payload: Any
@@ -519,7 +476,7 @@ def wait_command(
                 code="invalid_input",
                 exit_code=ExitCode.USAGE,
             )
-        seconds = opts.timeout_value(timeout)
+        seconds = parse_duration(timeout)
         query = {
             key: value if isinstance(value, str) else json.dumps(value)
             for key, value in _parse_fields(query_field or [], []).items()

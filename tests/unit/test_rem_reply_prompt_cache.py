@@ -11,12 +11,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 import gofer.ui.rem_home as rem_home_module
 from gofer.core.agent import AgentResult
 from gofer.ui import rem_home_provider
 from gofer.ui.rem_home import REPLY_RULES, RemHome
-from gofer.ui.rem_home_provider import ChatImage, PromptBlocks, claude_user_message
+from gofer.ui.rem_home_provider import (
+    ChatImage,
+    MalformedDecision,
+    PromptBlocks,
+    claude_user_message,
+)
 from gofer.ui.rem_home_store import encode
 from gofer.ui.rem_reply_prompt import encode_blocks, ordered_workspace, reply_prompt
 from tests.unit.test_rem_home import home as home
@@ -74,8 +80,12 @@ def test_adding_text_adds_a_block_and_keeps_the_images_in_place():
     image = ChatImage("shot.png", "image/png", ".png", PNG)
     first = json.loads(claude_user_message(prompt, [image]))["message"]["content"]
     second = json.loads(claude_user_message(later, [image]))["message"]["content"]
-    # The repeat round sends the first call's blocks, images included, unchanged.
-    assert second[: len(first)] == first
+    # The repeat round sends the first call's blocks, images included, unchanged; the
+    # cache mark moves from the first call's last text (the image's label) to its own.
+    assert "cache_control" in first[-2] and "cache_control" in second[-1]
+    assert [{k: v for k, v in b.items() if k != "cache_control"} for b in second[: len(first)]] == [
+        {k: v for k, v in b.items() if k != "cache_control"} for b in first
+    ]
     assert [block["type"] for block in second] == [
         "text",
         "text",
@@ -166,7 +176,6 @@ class RecordingAgent:
         kwargs["listing"] = sorted(p.name for p in self.folder.iterdir())
         if getattr(self.subscription, "prompt_via_stdin", False):
             kwargs["stdin"] = self.subscription._stdin_bytes(kwargs["prompt_override"])
-        kwargs["stream_input"] = getattr(self.subscription, "stream_input", False)
         RecordingAgent.observed.append(kwargs)
         return AgentResult(
             agent_id="Rem",
@@ -227,22 +236,48 @@ def test_claude_code_gets_the_prompt_as_separate_text_blocks(
     call = agent.observed[0]
     # The subscription adds --input-format stream-json itself; this stand-in skips the
     # real agent's envelope, which test_rem_stream_input covers.
-    assert call["stream_input"]
     content = json.loads(call["stdin"])["message"]["content"]
     assert [block["text"] for block in content] == list(prompt.blocks)
     assert "".join(block["text"] for block in content) == str(prompt)
+    assert [i for i, block in enumerate(content) if "cache_control" in block] == [len(content) - 1]
 
 
-def test_a_single_text_prompt_still_goes_as_plain_stdin(
+def test_a_single_text_prompt_goes_as_one_marked_text_block(
     tmp_path: Path, agent: type[RecordingAgent]
 ):
     rem_home_provider.generate_decision(
         "hello", {"provider": "claude_code"}, threading.Event(), tmp_path
     )
-    call = agent.observed[0]
-    assert "--input-format" not in call["provider_settings"].extra_args
-    assert not call["stream_input"]
-    assert call["stdin"] == b"hello"
+    content = json.loads(agent.observed[0]["stdin"])["message"]["content"]
+    assert content == [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}]
+
+
+def test_a_reformat_round_adds_a_block_after_a_plain_prompt(
+    home: RemHome, monkeypatch: pytest.MonkeyPatch
+):
+    def answer(call: dict[str, Any]) -> dict[str, Any]:
+        if len(calls) == 1:
+            raise MalformedDecision("Sure, here it is.")
+        return {"summary": "Done."}
+
+    calls = provider_calls(home, monkeypatch, answer)
+    home._generate("Task update prompt.", {}, threading.Event(), call="task_update")
+    first, reformat = (call["prompt"] for call in calls)
+    # The earlier prompt is a block of its own, the part a cache write covered.
+    assert isinstance(reformat, PromptBlocks)
+    assert reformat.blocks[0] == first == "Task update prompt."
+    assert len(reformat.blocks) == 2
+
+
+def test_a_task_update_repair_adds_a_block_after_the_first_prompt(
+    home: RemHome, monkeypatch: pytest.MonkeyPatch
+):
+    calls = provider_calls(home, monkeypatch, lambda call: {"summary": 5})
+    with pytest.raises(ValidationError):
+        home._task_update("Task update prompt.", {}, threading.Event())
+    first, repair = (call["prompt"] for call in calls)
+    assert isinstance(repair, PromptBlocks)
+    assert repair.blocks[0] == first and "couldn't be used" in repair.blocks[1]
 
 
 def test_other_providers_read_the_same_text_in_a_fresh_folder(

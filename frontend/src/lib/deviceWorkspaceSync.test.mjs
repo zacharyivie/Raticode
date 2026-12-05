@@ -531,7 +531,7 @@ test("phone sync failures reach the status and the log once, and routine 4xx ans
   } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
 });
 
-test("a thread too long for the phone is skipped, retried rarely, and doesn't stop the rest", async (t) => {
+test("a thread the desktop refuses is skipped, retried rarely, and doesn't stop the rest", async (t) => {
   const { startDeviceWorkspaceSync, REFUSED_THREAD_RETRY_MS } = await import("./deviceWorkspaceSync.js");
   const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
   const ids = ["newest", "big", "older"];
@@ -542,8 +542,8 @@ test("a thread too long for the phone is skipped, retried rarely, and doesn't st
   const host = new EventTarget();
   Object.assign(host, { localStorage: storage, goferDesktop: { workspace: { pathGrantForApi: () => "grant" } } });
   globalThis.window = host;
-  const full = "A thread is too long to share with the phone (8 MB or 10,000 messages per thread). It stays off the phone; the others keep syncing.";
-  let quotaFull = true;
+  const full = "Device action failed. Check identity, expiry and the unlocked OS credential store.";
+  let refusing = true;
   const exchanges = [];
   let settingsExchanges = 0;
   globalThis.fetch = async (_url, options = {}) => {
@@ -552,8 +552,8 @@ test("a thread too long for the phone is skipped, retried rarely, and doesn't st
     if (body.action === "workspace_poll") return { ok: true, json: async () => ({ threads: [] }) };
     if (body.action === "settings_exchange") { settingsExchanges += 1; return { ok: true, json: async () => ({ changes: [] }) }; }
     exchanges.push(body.metadata.id);
-    if (body.metadata.id === "big" && quotaFull) {
-      return { ok: false, status: 400, json: async () => ({ error: full, code: "workspace_thread_too_large" }) };
+    if (body.metadata.id === "big" && refusing) {
+      return { ok: false, status: 400, json: async () => ({ error: full, code: "invalid_desktop_thread" }) };
     }
     return { ok: true, json: async () => ({ thread_id: `wire-${body.metadata.id}`, revision: (body.revision || 0) + 1, metadata: body.metadata, messages: body.messages }) };
   };
@@ -571,55 +571,142 @@ test("a thread too long for the phone is skipped, retried rarely, and doesn't st
     clock += 5_000;
     assert.equal(await tick(), `${full} 1 thread isn't up to date on the phone.`);
     assert.deepEqual(exchanges, ["newest", "big", "older"], "An unchanged refused thread isn't resent every few seconds");
-    quotaFull = false;
+    refusing = false;
     clock += REFUSED_THREAD_RETRY_MS;
-    assert.equal(await tick(), "", "Once space is free, the retry succeeds and the status clears");
+    assert.equal(await tick(), "", "Once the desktop takes it, the retry succeeds and the status clears");
     assert.deepEqual(exchanges, ["newest", "big", "older", "big"]);
     assert.equal(settingsExchanges, 3);
     assert.deepEqual(warnings, [`Phone thread sync: ${full} 1 thread isn't up to date on the phone.`], "The log gets the problem once");
   } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
 });
 
-test("a full phone is refused once, then gets only changes that don't grow its threads until it has room", async (t) => {
-  const { startDeviceWorkspaceSync, FULL_PHONE_RETRY_MS } = await import("./deviceWorkspaceSync.js");
+test("a thread too long for the phone isn't sent, is named in Settings › Devices, and goes once it changes", async (t) => {
+  const { startDeviceWorkspaceSync, REFUSED_THREAD_RETRY_MS, THREAD_MAX_BYTES, THREAD_MAX_MESSAGES, tooLongNote } = await import("./deviceWorkspaceSync.js");
   const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
-  const data = new Map();
-  const messages = new Map();
-  // A new message moves a thread's updatedAt, which is what tells the sync it changed.
-  const add = (id, title = id, updatedAt = "t0") => {
-    data.set(`gofer-flow-chat-thread-meta:${id}`, JSON.stringify({ id, title, projectRoot: "/project", updatedAt }));
-    if (!messages.has(id)) messages.set(id, [{ id: `${id}-1`, role: "user", body: id }]);
-  };
-  const order = ids => data.set("gofer-flow-chat-threads", JSON.stringify(ids.map(id => ({ id }))));
-  for (const id of ["a", "b", "c"]) add(id, id === "c" ? "a long title" : id);
-  order(["a", "b", "c"]);
-  const repository = { all: async id => messages.get(id) || [], save: async () => {} };
+  const titles = { small: "Small talk", big: "Big log dump", many: "Many messages" };
+  const meta = (id, updatedAt) => JSON.stringify({ id, title: titles[id], projectRoot: "/project", updatedAt });
+  const data = new Map([["gofer-flow-chat-threads", JSON.stringify(Object.keys(titles).map(id => ({ id })))],
+    ...Object.keys(titles).map(id => [`gofer-flow-chat-thread-meta:${id}`, meta(id, "t0")])]);
+  // Python's json.dumps of [{"id": "big-1", "role": "user", "body": ""}] is 45 bytes, so
+  // this is one byte past 8 MB as the backend counts it.
+  const histories = new Map([
+    ["small", [{ id: "small-1", role: "user", body: "Hello" }]],
+    ["big", [{ id: "big-1", role: "user", body: "x".repeat(THREAD_MAX_BYTES - 45 + 1) }]],
+    ["many", Array.from({ length: THREAD_MAX_MESSAGES + 1 }, (_, index) => ({ id: `many-${index}`, role: "user", body: "hi" }))],
+  ]);
+  const repository = { all: async id => histories.get(id) || [], save: async () => {} };
   const storage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) };
   const host = new EventTarget();
   Object.assign(host, { localStorage: storage, goferDesktop: { workspace: { pathGrantForApi: () => "grant" } } });
   globalThis.window = host;
-  const fullMessage = "The phone's share of desktop thread history is full (64 MB per phone). Threads that don't fit stay off the phone; the others keep syncing.";
-  // The phone keeps each thread's size and refuses anything new or bigger once it is full.
-  const stored = new Map();
-  let phoneFull = false;
   const exchanges = [];
+  globalThis.fetch = async (_url, options = {}) => {
+    if (!options.body) return { ok: true, json: async () => ({ workspace_peers: ["phone"] }) };
+    const body = JSON.parse(options.body);
+    if (body.action === "workspace_poll") return { ok: true, json: async () => ({ threads: [] }) };
+    exchanges.push(body.metadata.id);
+    return { ok: true, json: async () => ({ thread_id: `wire-${body.metadata.id}`, revision: (body.revision || 0) + 1, metadata: body.metadata, messages: [] }) };
+  };
+  const warnings = [];
+  t.mock.method(console, "warn", message => warnings.push(String(message)));
+  let note = "";
+  host.addEventListener("gofer:device-thread-too-long", event => { note = event.detail; });
+  let clock = 0;
+  let stop;
+  const tick = () => new Promise(resolve => host.addEventListener("gofer:device-sync-status", event => resolve(event.detail), { once: true }));
+  try {
+    const first = tick();
+    stop = startDeviceWorkspaceSync({ storage, repository, interval: 5, now: () => clock });
+    const status = await first;
+    assert.deepEqual(exchanges.splice(0), ["small"], "Neither long thread is sent; the small one still syncs");
+    assert.equal(status, "", "Threads too long for the phone aren't counted as out of date");
+    assert.ok(!status.includes("Check identity"));
+    assert.equal(note, "“Big log dump” and “Many messages” are too long to share with the phone (8 MB or 10,000 messages per thread). They stay on this computer; other threads keep syncing.");
+
+    // Unchanged, they aren't tried again, even after the usual retry pause.
+    clock += REFUSED_THREAD_RETRY_MS * 3;
+    assert.equal(await tick(), "");
+    assert.deepEqual(exchanges.splice(0), []);
+
+    // Once a thread changes and fits again, it goes, and the note names only the other.
+    histories.set("big", [{ id: "big-1", role: "user", body: "x".repeat(THREAD_MAX_BYTES - 45) }]);
+    data.set("gofer-flow-chat-thread-meta:big", meta("big", "t1"));
+    clock += 5_000;
+    assert.equal(await tick(), "");
+    assert.deepEqual(exchanges.splice(0), ["big"], "Exactly 8 MB still fits, as on the backend");
+    assert.equal(note, tooLongNote(["Many messages"]));
+    assert.equal(note, "“Many messages” is too long to share with the phone (8 MB or 10,000 messages per thread). It stays on this computer; other threads keep syncing.");
+    assert.deepEqual(warnings, [], "A thread too long for the phone isn't logged as a problem");
+  } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
+});
+
+test("a thread's size is counted as the backend's json.dumps counts it", async () => {
+  const { threadTooLong, THREAD_MAX_BYTES } = await import("./deviceWorkspaceSync.js");
+  // Python writes é as é (6 bytes, not 2 in UTF-8) and puts a space after
+  // every comma and colon, so this compact 4 MB is over 8 MB on the backend.
+  const accented = [{ id: "m", role: "user", body: "é".repeat(THREAD_MAX_BYTES / 6) }];
+  assert.ok(new TextEncoder().encode(JSON.stringify(accented)).length < THREAD_MAX_BYTES / 2);
+  assert.equal(threadTooLong(accented), true);
+  assert.equal(threadTooLong([{ id: "m", role: "user", body: "x".repeat(THREAD_MAX_BYTES - 41) }]), false);
+  assert.equal(threadTooLong([{ id: "m", role: "user", body: "x".repeat(THREAD_MAX_BYTES - 40) }]), true);
+  // json.dumps([{"id": "m", "role": "user", "body": "é\n\"😀\x7f\x01"}]) is 75 bytes.
+  const mixed = [{ id: "m", role: "user", body: "é\n\"😀\x7f\x01" }];
+  assert.equal(threadTooLong([{ ...mixed[0], body: mixed[0].body + "x".repeat(THREAD_MAX_BYTES - 75) }]), false);
+  assert.equal(threadTooLong([{ ...mixed[0], body: mixed[0].body + "x".repeat(THREAD_MAX_BYTES - 74) }]), true);
+});
+
+test("a full phone makes room with older threads, and this window's copy of a thread it took out stays as it was", async (t) => {
+  const { startDeviceWorkspaceSync, phoneRoomNote } = await import("./deviceWorkspaceSync.js");
+  const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
+  const data = new Map();
+  const messages = new Map();
+  // A new message moves a thread's updatedAt, which is what tells the sync it changed.
+  const add = (id, updatedAt) => {
+    data.set(`gofer-flow-chat-thread-meta:${id}`, JSON.stringify({ id, title: id, projectRoot: "/project", updatedAt }));
+    if (!messages.has(id)) messages.set(id, [{ id: `${id}-1`, role: "user", body: id }]);
+  };
+  const order = ids => data.set("gofer-flow-chat-threads", JSON.stringify(ids.map(id => ({ id }))));
+  add("a", "t1"); add("b", "t2"); add("c", "t3");
+  order(["c", "b", "a"]);
+  const saved = [];
+  const repository = { all: async id => messages.get(id) || [], save: async id => saved.push(id) };
+  const storage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) };
+  const host = new EventTarget();
+  Object.assign(host, { localStorage: storage, goferDesktop: { workspace: { pathGrantForApi: () => "grant" } } });
+  globalThis.window = host;
+  const fullMessage = "The phone's 64 MB of desktop thread history is full of newer threads, so this one stays on this computer.";
+  // The phone holds three threads. Like the desktop backend, it takes out the oldest
+  // thread below the one sent, and refuses a thread older than all it keeps.
+  const phone = new Map();
+  const exchanges = [];
+  const removals = [];
   let refusals = 0;
   globalThis.fetch = async (_url, options = {}) => {
     if (!options.body) return { ok: true, json: async () => ({ workspace_peers: ["phone"] }) };
     const body = JSON.parse(options.body);
     if (body.action === "workspace_poll") return { ok: true, json: async () => ({ threads: [] }) };
+    if (body.action === "workspace_remove") { removals.push(body.thread_id); return { ok: true, json: async () => ({ removed: true }) }; }
     const id = body.metadata.id;
     exchanges.push(id);
-    const size = JSON.stringify([body.metadata, body.messages]).length;
-    if (phoneFull && !(stored.get(id) >= size)) {
-      refusals += 1;
-      return { ok: false, status: 400, json: async () => ({ error: fullMessage, code: "workspace_history_quota" }) };
+    const rank = `${body.metadata.mobileGroup === "archived" ? 0 : 1}${body.metadata.updatedAt}`;
+    const removed = [];
+    if (!phone.has(id) && phone.size >= 3) {
+      const [oldest] = [...phone].sort(([, x], [, y]) => x.localeCompare(y))[0];
+      if (phone.get(oldest) >= rank) {
+        refusals += 1;
+        return { ok: false, status: 400, json: async () => ({ error: fullMessage, code: "workspace_history_quota" }) };
+      }
+      phone.delete(oldest);
+      removed.push(oldest);
     }
-    stored.set(id, size);
-    return { ok: true, json: async () => ({ thread_id: `wire-${id}`, revision: (body.revision || 0) + 1, metadata: body.metadata, messages: body.messages }) };
+    phone.set(id, rank);
+    return { ok: true, json: async () => ({ thread_id: `wire-${id}`, revision: (body.revision || 0) + 1, metadata: body.metadata, messages: body.messages,
+      ...(removed.length ? { removed_threads: removed } : {}) }) };
   };
   const warnings = [];
   t.mock.method(console, "warn", message => warnings.push(String(message)));
+  let note = "";
+  host.addEventListener("gofer:device-phone-room", event => { note = event.detail; });
   let clock = 0;
   const stops = [];
   const tick = () => new Promise(resolve => host.addEventListener("gofer:device-sync-status", event => resolve(event.detail), { once: true }));
@@ -628,45 +715,58 @@ test("a full phone is refused once, then gets only changes that don't grow its t
     let next = tick();
     start();
     assert.equal(await next, "");
-    assert.deepEqual(exchanges.splice(0), ["a", "b", "c"]);
+    assert.deepEqual(exchanges.splice(0), ["c", "b", "a"]);
+    assert.equal(note, "");
 
-    // The phone fills up. A new thread and a growing one can't go; a rename that shrinks can.
-    phoneFull = true;
-    add("new");
-    order(["new", "a", "b", "c"]);
-    messages.get("a").push({ id: "a-2", role: "assistant", body: "a running task's progress" });
-    add("a", "a", "t1");
-    add("c", "c");
+    // A new thread reaches the full phone at once; the oldest thread makes room.
+    const before = { meta: data.get("gofer-flow-chat-thread-meta:a"), messages: JSON.stringify(messages.get("a")) };
+    add("new", "t4");
+    order(["new", "c", "b", "a"]);
     clock += 5_000;
-    next = tick();
-    assert.equal(await next, `${fullMessage} 2 threads aren't up to date on the phone.`);
-    assert.deepEqual(exchanges.splice(0), ["new", "c"], "After one refusal, only the thread that didn't grow is sent");
-
-    // A running task keeps growing; nothing more is asked of the full phone.
-    for (let round = 0; round < 3; round += 1) {
-      messages.get("a").push({ id: `a-more-${round}`, role: "assistant", body: "more progress" });
-      add("a", "a", `t${round + 2}`);
-      clock += 5_000;
-      assert.equal(await tick(), `${fullMessage} 2 threads aren't up to date on the phone.`);
-    }
-    assert.deepEqual(exchanges.splice(0), []);
+    assert.equal(await tick(), "", "Making room isn't a problem");
+    // Forgotten as sent, the older thread is offered once more later in the round and refused.
+    assert.deepEqual(exchanges.splice(0), ["new", "a"]);
     assert.equal(refusals, 1);
+    assert.deepEqual([...phone.keys()].sort(), ["b", "c", "new"]);
+    assert.equal(note, "The phone keeps your newest threads. 1 older thread is on this computer only.");
+    // This window's own copy of the thread the phone let go of stays as it was.
+    assert.equal(data.get("gofer-flow-chat-thread-meta:a"), before.meta);
+    assert.equal(JSON.stringify(messages.get("a")), before.messages);
+    assert.deepEqual(removals, [], "Nothing asks the desktop to delete it");
+    assert.deepEqual(saved, []);
 
-    // A restart forgets what was sent, and still costs one refusal instead of one per thread.
+    // Then it waits until it changes.
+    for (let round = 0; round < 3; round += 1) { clock += 5_000; assert.equal(await tick(), ""); }
+    assert.deepEqual(exchanges.splice(0), [], "An unchanged older thread isn't offered every few seconds");
+    assert.equal(refusals, 1);
+    assert.equal(note, phoneRoomNote(1));
+
+    // A restart forgets what was sent; the older thread is refused once more, not every thread.
     stops.shift()();
     next = tick();
     start();
-    assert.equal(await next, `${fullMessage} 4 threads aren't up to date on the phone.`);
-    assert.deepEqual(exchanges.splice(0), ["new"]);
+    assert.equal(await next, "");
+    assert.deepEqual(exchanges.splice(0), ["new", "c", "b", "a"]);
     assert.equal(refusals, 2);
 
-    // With room again, the next try after the pause sends everything that waited.
-    phoneFull = false;
-    clock += FULL_PHONE_RETRY_MS;
+    // A newer thread still gets in right after a refusal, instead of waiting for the pause.
+    add("fresh", "t5");
+    order(["fresh", "new", "c", "b", "a"]);
+    clock += 5_000;
     assert.equal(await tick(), "");
-    assert.deepEqual(exchanges.splice(0), ["new", "a", "b", "c"]);
-    assert.deepEqual(warnings, [`Phone thread sync: ${fullMessage} 2 threads aren't up to date on the phone.`,
-      `Phone thread sync: ${fullMessage} 4 threads aren't up to date on the phone.`], "Each sync logs the full phone once, whatever the count");
+    assert.deepEqual(exchanges.splice(0), ["fresh", "b"], "The thread it took out is refused once, as before");
+    assert.equal(refusals, 3);
+    assert.equal(note, "The phone keeps your newest threads. 2 older threads are on this computer only.");
+
+    // Once it is used again, the thread the phone let go of goes back, without being revoked.
+    messages.get("a").push({ id: "a-2", role: "user", body: "back again" });
+    add("a", "t6");
+    clock += 5_000;
+    assert.equal(await tick(), "");
+    assert.deepEqual(exchanges.splice(0), ["a"]);
+    assert.ok(phone.has("a"));
+    assert.equal(note, phoneRoomNote(2), "The next oldest thread made room for it");
+    assert.deepEqual(warnings, [], "Threads kept on this computer aren't logged as a problem");
   } finally { for (const stop of stops) stop(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
 });
 
@@ -707,5 +807,85 @@ test("browser tabs reach the phone and a page it sends opens once in a backgroun
     assert.deepEqual(exchanges[1].opened, ["request-1"], "The next exchange acknowledges the page");
     await tick();
     assert.deepEqual(opened, ["https://example.com/a"], "A page opens once");
+  } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
+});
+
+test("a phone edit cuts the desktop copy at replace_from, saves, archives and tells the window", async () => {
+  const { startDeviceWorkspaceSync } = await import("./deviceWorkspaceSync.js");
+  const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
+  const base = { id: "thread", title: "Tickets", projectRoot: "" };
+  const data = new Map([["gofer-flow-chat-threads", JSON.stringify([base])], ["gofer-flow-chat-thread-meta:thread", JSON.stringify(base)]]);
+  const storage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) };
+  const kept = [{ id: "ask-1", role: "user", body: "List the open tickets" }, { id: "reply-1", role: "assistant", kind: "final", body: "Three.", sources: [{ url: "https://raticode.dev" }] }];
+  let history = [...kept, { id: "ask-2", role: "user", body: "Close the oldest" }, { id: "reply-2", role: "assistant", kind: "final", body: "Closed." }];
+  const saves = [];
+  const repository = { all: async () => history, save: async (_id, messages, previous) => { saves.push(previous.filter(m => !messages.includes(m)).map(m => m.id)); history = messages; } };
+  const host = new EventTarget();
+  Object.assign(host, { localStorage: storage, goferDesktop: { workspace: { pathGrantForApi: () => "grant" } } });
+  globalThis.window = host;
+  const edited = { id: "edit-request", role: "user", body: "Close the newest", origin: "phone" };
+  const shared = [kept[0], { id: "reply-1", role: "assistant", kind: "final", body: "Three." }, edited];
+  const exchanged = [];
+  globalThis.fetch = async (_url, options = {}) => {
+    if (!options.body) return { ok: true, json: async () => ({ workspace_peers: ["paired"] }) };
+    const body = JSON.parse(options.body);
+    if (body.action === "workspace_poll") return { ok: true, json: async () => ({ threads: [
+      { metadata: base, thread_id: "wire", revision: 4, replace_from: "ask-2", messages: shared, running: true } ] }) };
+    exchanged.push(body.messages.map(m => m.id));
+    return { ok: true, json: async () => ({ metadata: body.metadata, messages: body.messages, revision: body.revision }) };
+  };
+  const synced = [], archived = [];
+  host.addEventListener("gofer:device-thread-sync", event => synced.push(event.detail));
+  let stop;
+  try {
+    await new Promise((resolve, reject) => {
+      host.addEventListener("gofer:device-sync-status", event => event.detail ? reject(new Error(event.detail)) : resolve(), { once: true });
+      stop = startDeviceWorkspaceSync({ storage, repository, interval: 60000, archiveThread: async (id, messages) => archived.push([id, (await messages()).map(m => m.id)]) });
+    });
+    assert.deepEqual(history.map(m => m.id), ["ask-1", "reply-1", "edit-request"]);
+    assert.deepEqual(saves[0], ["ask-2", "reply-2"], "The edited message and its reply are removed from storage");
+    assert.deepEqual(history[1].sources, kept[1].sources, "Messages before the edit keep their desktop fields");
+    assert.deepEqual(archived, [["thread", ["ask-1", "reply-1", "edit-request"]]]);
+    assert.equal(synced[0].replaceFrom, "ask-2");
+    assert.deepEqual(synced[0].messages.map(m => m.id), ["edit-request"]);
+    assert.deepEqual(exchanged[0], ["ask-1", "reply-1", "edit-request"], "The next exchange sends the cut copy");
+  } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
+});
+
+test("a fork made on the phone keeps the parent's own messages with Undo off and is archived", async () => {
+  const { startDeviceWorkspaceSync } = await import("./deviceWorkspaceSync.js");
+  const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
+  const parentMeta = { id: "parent", title: "Tickets", projectRoot: "" };
+  const data = new Map([["gofer-flow-chat-threads", JSON.stringify([parentMeta])], ["gofer-flow-chat-thread-meta:parent", JSON.stringify(parentMeta)]]);
+  const storage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) };
+  const reply = { id: "reply-1", role: "assistant", kind: "final", body: "Three.", sources: [{ url: "https://raticode.dev" }], changes: { undoable: true, id: "c1" } };
+  const histories = new Map([["parent", [{ id: "ask-1", role: "user", body: "List" }, reply]]]);
+  const repository = { all: async id => histories.get(id) || [], save: async (id, messages) => { histories.set(id, messages); } };
+  const host = new EventTarget();
+  Object.assign(host, { localStorage: storage, goferDesktop: { workspace: { pathGrantForApi: () => "grant" } } });
+  globalThis.window = host;
+  const forkMeta = { id: "fork", title: "Tickets (fork)", projectRoot: "", forkedFromThreadId: "parent", forkedFromMessageId: "reply-1" };
+  globalThis.fetch = async (_url, options = {}) => {
+    if (!options.body) return { ok: true, json: async () => ({ workspace_peers: ["paired"] }) };
+    const body = JSON.parse(options.body);
+    if (body.action === "workspace_poll") return { ok: true, json: async () => ({ threads: [
+      { metadata: forkMeta, thread_id: "wire-fork", revision: 1, mobile_created: true, running: false,
+        messages: [{ id: "ask-1", role: "user", body: "List" }, { id: "reply-1", role: "assistant", kind: "final", body: "Three.", running: false }] } ] }) };
+    return { ok: true, json: async () => ({ metadata: body.metadata, messages: body.messages, revision: body.revision }) };
+  };
+  const archived = [];
+  let stop;
+  try {
+    await new Promise((resolve, reject) => {
+      host.addEventListener("gofer:device-sync-status", event => event.detail ? reject(new Error(event.detail)) : resolve(), { once: true });
+      stop = startDeviceWorkspaceSync({ storage, repository, interval: 60000, archiveThread: async id => archived.push(id) });
+    });
+    const forked = histories.get("fork");
+    assert.deepEqual(forked.map(m => m.id), ["ask-1", "reply-1"]);
+    assert.deepEqual(forked[1].sources, reply.sources, "The fork keeps the desktop's source cards");
+    assert.equal(forked[1].changes.undoable, false, "Changes belong to the original thread");
+    assert.equal(reply.changes.undoable, true, "The parent's copy is unchanged");
+    assert.equal(JSON.parse(data.get("gofer-flow-chat-thread-meta:fork")).forkedFromMessageId, "reply-1");
+    assert.deepEqual(archived, ["fork"]);
   } finally { stop?.(); globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
 });

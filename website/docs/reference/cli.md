@@ -83,7 +83,7 @@ Raticode doctor --json
 - `edit` replaces only the values you pass. `rm` asks first unless you add `--yes`.
 - Sign in to native provider CLIs separately.
 - A profile never overrides a Rattish node's explicit provider, model or effort.
-- `doctor` checks installation health and reports whether the [Organizations Feature Preview](./headless.md#turn-on-organizations) is on in this environment. To check one workflow, use `Raticode rattish preflight`.
+- `doctor` checks installation health. To check one workflow, use `Raticode rattish preflight`.
 
 ## Other command families
 
@@ -93,7 +93,7 @@ Raticode doctor --json
 | `Raticode workflow run PATH` | Runs a `.rattish` file, a workflow folder or a registered ID. `--dry-run` runs preflight only. `Raticode workflow resume --run-id ID` resumes a run |
 | `Raticode rem` | [Rem from the CLI](./cli-rem.md) for chat, tasks, memories, alerts and settings. [Tools, skills and MCP](../rem/resources.md#add-skills-and-mcp-servers-from-the-cli) for the skill and MCP library |
 | `Raticode tickets`, `Raticode selfwork` | [Tickets and self-work from the CLI](./cli-rem.md#tickets) |
-| `Raticode rattish start`, `stop`, `resume`, `runs`, `logs`, `approve` and the other "(Backend)" commands; `Raticode org`, `Raticode swarm`, `Raticode brain`, `Raticode usage`, `Raticode projects`, `Raticode devices`, `Raticode threads`; `Raticode provider list`, `models`, `status` and `set` | [Workflows, Organizations and more from the CLI](./cli-headless.md): runs, approvals and trigger files through the backend, Organizations, swarms, Second Brain, providers, usage and live threads, with settings as files |
+| `Raticode rattish start`, `stop`, `resume`, `runs`, `logs`, `approve` and the other "(Backend)" commands; `Raticode brain`, `Raticode usage`, `Raticode projects`, `Raticode devices`, `Raticode threads`; `Raticode provider list`, `models`, `status` and `set` | [Workflows, projects and more from the CLI](./cli-headless.md): runs, approvals and trigger files through the backend, Second Brain, providers, usage and live threads, with settings as files |
 | `Raticode schema` | Prints where the Rattish docs, contracts and schemas are installed. |
 | `Raticode serve --headless` | Runs the backend with no desktop window. See [Headless backend](./headless.md) |
 | `Raticode tokens` | Creates, lists and revokes limited agent tokens. See [Agent tokens](./headless.md#agent-tokens) |
@@ -152,10 +152,10 @@ These take a Rattish workflow ID, folder or `.rattish` file:
 ## Talk to a running backend
 
 ::: info New in 0.5.3
-`Raticode api`, `Raticode wait` and `Raticode completion` arrived in Raticode 0.5.3. So did the resource commands built on them: [Rem, tickets and self-work](./cli-rem.md) and [workflows, Organizations and more](./cli-headless.md).
+`Raticode api`, `Raticode wait` and `Raticode completion` arrived in Raticode 0.5.3. So did the resource commands built on them: [Rem, tickets and self-work](./cli-rem.md) and [workflows, projects and more](./cli-headless.md).
 :::
 
-The commands above work on files. Everything stateful lives in the backend: Rem, tickets and the global board, self-work, Organizations, swarms and run control. Scripts reach it through the backend's local API, the same one the desktop window and the phone use. The CLI never opens those stores itself.
+The commands above work on files. Everything stateful lives in the backend: Rem, tickets and the global board, self-work and run control. Scripts reach it through the backend's local API, the same one the desktop window and the phone use. The CLI never opens those stores itself.
 
 The CLI finds a [headless backend](./headless.md) on its own. It can't find the desktop app's backend yet, because the app doesn't publish its address or token. With only the desktop app running, these commands can't reach it.
 
@@ -173,7 +173,6 @@ Raticode api GET /health
 Raticode api GET /rem/kanban | jq '.data.self_work'
 Raticode api POST /rem/kanban/ticket -f action=create -f title="Fix flaky test" --request-id t-123
 Raticode api PUT /rem/kanban/settings -F max_threads=3 --expected-revision 0
-Raticode api POST /organizations --data @configure.json --expected-revision 7
 ```
 
 | Option | What it does |
@@ -182,7 +181,7 @@ Raticode api POST /organizations --data @configure.json --expected-revision 7
 | `-f, --raw-field key=value` | A string field. A query parameter for `GET` and `DELETE`, otherwise a JSON body field. Dots nest: `params.taskId=t1`. |
 | `-F, --field key=value` | Like `-f`, but `true`, `3`, `null` or `[...]` are sent as JSON values, and `@file` reads the value from a file. |
 | `--request-id ID` | Idempotency key, sent as `request_id`. Only [some endpoints](#output-and-exit-codes) deduplicate on it: retrying with the same ID returns the first result instead of doing the work again. Others ignore it. `auto` makes one and prints it in the result. |
-| `--expected-revision REV` | Refuse the change (exit 4) if the record changed since you read it. Sent as `expected_revision` on `/rem/...` paths and `expectedRevision` elsewhere (inside `params` for Organizations). |
+| `--expected-revision REV` | Refuse the change (exit 4) if the record changed since you read it. Sent as `expected_revision` on `/rem/...` paths and `expectedRevision` elsewhere. |
 | `--follow` | Stream an NDJSON endpoint such as `/chat/events`, or keep polling a `GET` that returns an `events` list such as `/rem/events`. |
 | `--timeout 30s` | Give up after this long. With `--follow` it limits the whole follow. |
 | `--raw` | Print the response body as it came, without the envelope. |
@@ -204,6 +203,7 @@ File safety:
 - A token file must belong to you and be readable only by you (`chmod 600`).
 - `endpoint.json` must not be writable by anyone else, since it decides where the token goes.
 - Before sending the owner token to the address in `endpoint.json`, the CLI asks the backend to prove it holds that token, with a fresh random challenge each time. If another program is using that port, or the token isn't this backend's, the token isn't sent and the command fails with exit 6 (error code `unreachable`).
+- Either file must be an ordinary file of UTF-8 text. A named pipe, a folder or a file that isn't text is refused at once instead of hanging the command (new in 0.7.0).
 - The CLI refuses either file otherwise. On Windows the CLI doesn't check these permissions; see [Headless backend](./headless.md#find-the-endpoint-and-token).
 
 Inside a Rem worker or another provider turn that Raticode started (where `RATICODE_AGENT_SESSION` is set):

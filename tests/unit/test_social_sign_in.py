@@ -54,16 +54,23 @@ class FakeSecrets:
 class FakeHttp:
     def __init__(self) -> None:
         self.requests: list[HttpRequest] = []
-        self.replies: list[HttpResponse] = []
+        self.replies: list[HttpResponse | BaseException] = []
 
     def reply(self, status: int, body: Any) -> None:
         self.replies.append(HttpResponse(status, {}, json.dumps(body).encode()))
+
+    def fail(self, error: BaseException) -> None:
+        """The next request raises this instead of answering."""
+        self.replies.append(error)
 
     async def send(self, request: HttpRequest) -> HttpResponse:
         self.requests.append(request)
         if not self.replies:
             raise AssertionError(f"Unexpected request to {request.url}")
-        return self.replies.pop(0)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
 
 class Browser:
@@ -392,6 +399,84 @@ def test_token_errors_are_shown_without_secrets(
     http.reply(200, {"access_token": "only-access"})
     callback(session, code="c", state=state_of(session))
     assert "refresh token" in wait(manager, session["id"])["error"]
+
+
+def test_a_platform_error_fails_without_echoing_a_token_from_its_description(
+    manager: SignInManager, service: SocialService, http: FakeHttp
+) -> None:
+    session = manager.start({"platform": "youtube", "client_id": "c", "client_secret": "s"})
+    status, page = callback(
+        session,
+        state=state_of(session),
+        error="server_error",
+        error_description="Try later access_token=leaked-token-123",
+    )
+    ended = wait(manager, session["id"])
+    assert status == 400 and "Sign-in failed" in page
+    assert ended["status"] == "failed" and "refused the sign-in: Try later" in ended["error"]
+    assert "access_token=[hidden]" in ended["error"]
+    assert "leaked-token-123" not in page and "leaked-token-123" not in ended["error"]
+    assert http.requests == [] and service.accounts.list() == []
+
+
+def test_a_reply_without_exactly_one_code_fails(
+    manager: SignInManager, service: SocialService, http: FakeHttp
+) -> None:
+    session = manager.start({"platform": "youtube", "client_id": "c", "client_secret": "s"})
+    status, page = callback(session, state=state_of(session))
+    ended = wait(manager, session["id"])
+    assert status == 400 and "Sign-in failed" in page
+    assert ended["status"] == "failed" and "didn't send a sign-in code" in ended["error"]
+
+    session = manager.start({"platform": "youtube", "client_id": "c", "client_secret": "s"})
+    query = urlencode([("state", state_of(session)), ("code", "one"), ("code", "two")])
+    status, _ = visit(port_of(session), f"{CALLBACK_PATH}?{query}")
+    ended = wait(manager, session["id"])
+    assert status == 400
+    assert ended["status"] == "failed" and "didn't send a sign-in code" in ended["error"]
+    assert http.requests == [] and service.accounts.list() == []
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (TimeoutError(), "Google didn't answer in time. Try again."),
+        (OSError("unreachable"), "Couldn't reach Google. Check the connection and try again."),
+        (ValueError("Bad address client_secret=sekrit-value"), "client_secret=[hidden]"),
+    ],
+    ids=["timeout", "unreachable", "bad-request"],
+)
+def test_a_token_endpoint_that_cant_be_reached_fails_with_its_own_message(
+    manager: SignInManager,
+    service: SocialService,
+    http: FakeHttp,
+    error: BaseException,
+    expected: str,
+) -> None:
+    session = manager.start(
+        {"platform": "youtube", "client_id": "c", "client_secret": "sekrit-value"}
+    )
+    http.fail(error)
+    status, page = callback(session, code="c", state=state_of(session))
+    ended = wait(manager, session["id"])
+    assert status == 400 and "Sign-in failed" in page
+    assert ended["status"] == "failed" and expected in ended["error"]
+    assert "sekrit-value" not in ended["error"] and "sekrit-value" not in page
+    assert service.accounts.list() == []
+
+
+def test_an_unexpected_failure_in_the_exchange_fails_plainly(
+    manager: SignInManager, service: SocialService, http: FakeHttp
+) -> None:
+    session = manager.start({"platform": "youtube", "client_id": "c", "client_secret": "s"})
+    http.fail(RuntimeError("internal detail access_token=leaked"))
+    status, page = callback(session, code="c", state=state_of(session))
+    ended = wait(manager, session["id"])
+    assert status == 400 and "Sign-in failed" in page
+    assert ended["status"] == "failed"
+    assert ended["error"] == "Raticode couldn't finish signing in to Google."
+    assert "internal detail" not in page and "leaked" not in page
+    assert service.accounts.list() == []
 
 
 def test_facebook_lists_pages_and_saves_the_one_you_choose(

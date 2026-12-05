@@ -44,7 +44,6 @@
         "request.cancel",
         "request.status",
         "thread.snapshot",
-        "swarm.snapshot",
         "approval.required",
         "approval.resolve",
         "file.offer",
@@ -70,9 +69,8 @@
         "thread.search.request",
         "thread.search.snapshot",
         "thread.manage",
-        "swarm.request",
-        "swarm.control",
-        "swarm.message",
+        "thread.edit",
+        "thread.fork",
         "approval.request",
         "approval.snapshot",
         "desktop.read",
@@ -432,146 +430,6 @@
           "thread_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "swarm.snapshot"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "properties": {
-              "revision": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
-              },
-              "swarms": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "swarm_id": {
-                      "type": "string",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    },
-                    "title": {
-                      "type": "string",
-                      "maxLength": 160
-                    },
-                    "status": {
-                      "enum": [
-                        "queued",
-                        "running",
-                        "awaiting_approval",
-                        "completed",
-                        "failed",
-                        "cancelled",
-                        "paused",
-                        "idle"
-                      ]
-                    },
-                    "detail": {
-                      "type": "string",
-                      "maxLength": 1000
-                    },
-                    "project_name": {
-                      "type": "string",
-                      "maxLength": 160
-                    },
-                    "progress": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 100
-                    },
-                    "agents": {
-                      "type": "array",
-                      "maxItems": 16,
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "name": {
-                            "type": "string",
-                            "maxLength": 80
-                          },
-                          "state": {
-                            "type": "string",
-                            "maxLength": 40
-                          }
-                        },
-                        "required": [
-                          "name",
-                          "state"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "messages": {
-                      "type": "array",
-                      "maxItems": 20,
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "sender": {
-                            "type": "string",
-                            "maxLength": 80
-                          },
-                          "body": {
-                            "type": "string",
-                            "maxLength": 1000
-                          },
-                          "created_at": {
-                            "type": "string",
-                            "maxLength": 80
-                          }
-                        },
-                        "required": [
-                          "sender",
-                          "body",
-                          "created_at"
-                        ],
-                        "additionalProperties": false
-                      }
-                    }
-                  },
-                  "required": [
-                    "swarm_id",
-                    "title",
-                    "status",
-                    "detail"
-                  ],
-                  "additionalProperties": false
-                },
-                "maxItems": 100
-              },
-              "remote_allowed": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "revision",
-              "swarms"
-            ],
-            "additionalProperties": false
-          },
-          "thread_id": {
-            "oneOf": [
-              {
-                "type": "string",
-                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         }
       }
@@ -2413,7 +2271,7 @@
       "if": {
         "properties": {
           "type": {
-            "const": "swarm.request"
+            "const": "thread.edit"
           }
         }
       },
@@ -2422,25 +2280,44 @@
           "payload": {
             "type": "object",
             "properties": {
-              "swarm_id": {
-                "oneOf": [
-                  {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+              "expected_revision": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "message_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 180,
+                "$comment": "The source_id of the thread's latest user message. The desktop removes it and every later message, then runs the new text as a turn of request_id in a new provider session."
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 4000
+              },
+              "attachment_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 180
+                },
+                "maxItems": 8,
+                "uniqueItems": true,
+                "$comment": "Which of that message's attachments the resent message keeps, by their attachment id. Empty keeps none."
               }
             },
             "required": [
-              "swarm_id"
+              "expected_revision",
+              "message_id",
+              "text",
+              "attachment_ids"
             ],
-            "additionalProperties": false
+            "additionalProperties": false,
+            "$comment": "Phones send thread.edit only to desktops whose overview has thread_edit_fork. The answer is thread.snapshot with the new revision, then chat.accepted for request_id."
           },
           "thread_id": {
-            "type": "null"
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "request_id": {
             "type": "string",
@@ -2453,7 +2330,7 @@
       "if": {
         "properties": {
           "type": {
-            "const": "swarm.control"
+            "const": "thread.fork"
           }
         }
       },
@@ -2462,65 +2339,22 @@
           "payload": {
             "type": "object",
             "properties": {
-              "swarm_id": {
+              "message_id": {
                 "type": "string",
-                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-              },
-              "action": {
-                "enum": [
-                  "pause",
-                  "resume",
-                  "stop"
-                ]
+                "minLength": 1,
+                "maxLength": 180,
+                "$comment": "The source_id of a user message or a final reply. The new thread holds the history through it; a fork from a user message resends that message as a turn of request_id."
               }
             },
             "required": [
-              "swarm_id",
-              "action"
+              "message_id"
             ],
-            "additionalProperties": false
+            "additionalProperties": false,
+            "$comment": "Phones send thread.fork only to desktops whose overview has thread_edit_fork. The answer is thread.snapshot for the new thread, with thread_id set to it."
           },
           "thread_id": {
-            "type": "null"
-          },
-          "request_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "type": {
-            "const": "swarm.message"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "payload": {
-            "type": "object",
-            "properties": {
-              "swarm_id": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-              },
-              "body": {
-                "type": "string",
-                "maxLength": 4000,
-                "minLength": 1
-              }
-            },
-            "required": [
-              "swarm_id",
-              "body"
-            ],
-            "additionalProperties": false
-          },
-          "thread_id": {
-            "type": "null"
           },
           "request_id": {
             "type": "string",
@@ -2590,6 +2424,7 @@
                       "pattern": "^[0-9a-f]{64}$"
                     },
                     "source": {
+                      "$comment": "This desktop sends workflow approvals only. A desktop on 0.6.2 or earlier can still send a swarm's approvals, which a phone shows and answers like any other.",
                       "enum": [
                         "workflow",
                         "swarm"
@@ -2681,9 +2516,6 @@
                   "kanban.timeline",
                   "media.image",
                   "media.preview",
-                  "organizations.list",
-                  "organizations.note",
-                  "organizations.read",
                   "overview",
                   "posts.list",
                   "provider.accounts",
@@ -2693,6 +2525,7 @@
                   "rem.home",
                   "rem.memories",
                   "rem.notices",
+                  "rem.rems",
                   "rem.search",
                   "rem.task",
                   "rem.thread",
@@ -3065,7 +2898,7 @@
             }
           },
           {
-            "$comment": "computers.list reads the computers Raticode can run work on: this computer and each paired desktop. Each has id, name, this_computer, state (online or offline), max_threads (its worker limit; null for a paired desktop that doesn't report it, such as an older version), running_threads, cpu_pressure and memory_pressure (0 to 100, or null), effective_threads (max_threads lowered by pressure, never above it), capacity (new workers it can take now: 0 when offline or short of memory, at most 1 while rejoining, null when its limit is unknown), memory_hold (why it starts no new worker for want of memory while one runs, such as 0.9 GB available, or null). running_by_kind counts the running workers by kind (rem, phone, organizations, swarms; a swarm turn of an organization's run counts as organizations), or null for a paired desktop that doesn't report it, such as an older version, which then shows only its total; running_work lists what each worker on this computer is, oldest first, as kind and label (a Rem task's title, an organization and worker name, a swarm's name, phone turn, or work from another desktop by name; at most 80 characters), at most 20 of them, and is null for a paired desktop, which shares counts only. A paired desktop's max_threads, running_threads, running_by_kind, pressure and memory_hold come from its own reading, which desktops exchange among themselves in their fleet status, rejoining, checked_at and last_seen; this computer also has max_threads_setting (0 is automatic) and default_max_threads. Phones send it only to desktops whose overview has computers. It takes no params.",
+            "$comment": "computers.list reads the computers Raticode can run work on: this computer and each paired desktop. Each has id, name, this_computer, state (online or offline), max_threads (its worker limit; null for a paired desktop that doesn't report it, such as an older version), running_threads, cpu_pressure and memory_pressure (0 to 100, or null), effective_threads (max_threads lowered by pressure, never above it), capacity (new workers it can take now: 0 when offline or short of memory, at most 1 while rejoining, null when its limit is unknown), memory_hold (why it starts no new worker for want of memory while one runs, such as 0.9 GB available, or null). running_by_kind counts the running workers by kind (rem, phone; an older desktop may also count organizations), or null for a paired desktop that doesn't report it, such as an older version, which then shows only its total; running_work lists what each worker on this computer is, oldest first, as kind and label (a Rem task's title, phone turn, or work from another desktop by name; at most 80 characters), at most 20 of them, and is null for a paired desktop, which shares counts only. A paired desktop's max_threads, running_threads, running_by_kind, pressure and memory_hold come from its own reading, which desktops exchange among themselves in their fleet status, rejoining, checked_at and last_seen; this computer also has max_threads_setting (0 is automatic) and default_max_threads. Phones send it only to desktops whose overview has computers. It takes no params.",
             "if": {
               "properties": {
                 "payload": {
@@ -3094,7 +2927,7 @@
             }
           },
           {
-            "$comment": "computers.placement reads where Rem and each organization run their workers. The answer has strategies (overflow, balanced, manual), default_strategy, order (the user's order of computer IDs, which overflow fills in turn; every computer is in it), computers (id, name, state, this_computer, in that order) and consumers: one for Rem (consumer rem, kind rem) and one per organization (consumer org:<organization ID>, kind organization), each with name, strategy, saved (false until a placement is saved for it), computers (the assigned computer IDs, for manual), shared (the assigned computers others may also be assigned) and missing_computers (assigned computers no longer paired). Phones send it only to desktops whose overview has computer_placement. It takes no params.",
+            "$comment": "computers.placement reads where Rem runs its workers. The answer has strategies (overflow, balanced, manual), default_strategy, order (the user's order of computer IDs, which overflow fills in turn; every computer is in it), computers (id, name, state, this_computer, in that order) and consumers: one for Rem (consumer rem, kind rem), with name, strategy, saved (false until a placement is saved for it), computers (the assigned computer IDs, for manual), shared (the assigned computers others may also be assigned) and missing_computers (assigned computers no longer paired). Phones send it only to desktops whose overview has computer_placement. It takes no params.",
             "if": {
               "properties": {
                 "payload": {
@@ -3116,6 +2949,51 @@
                     "params": {
                       "type": "object",
                       "maxProperties": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "$comment": "source_control.history reads the branch graph of one open project: refs (the branches, remote branches and tags it shows, each with id, name, hash, type, current, upstream, upstream_gone, ahead and behind), head, commits (newest first in topological order, each with hash, short, author, at, subject, body, parents, insertions, deletions, binary_files, labels and is_head) and has_more. unavailable lists each branch or tag whose commit isn't in the repository yet, as id, name and type (local, remote or tag): a worker's sandboxed turn keeps its new commits in an objects folder of its own until it ends. History leaves those out and shows the rest; the phone names them above the graph (fixture desktop.result.source-control-history). An older desktop sends no unavailable and fails the whole read instead. refs picks ref IDs from refs or unavailable, HEAD, or the categories local, remote and tag; a picked ref that is unavailable reads as empty.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "source_control.history"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "project_id": {
+                          "type": "string"
+                        },
+                        "refs": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "limit": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "project_id"
+                      ]
                     }
                   }
                 }
@@ -3148,17 +3026,10 @@
                   "files.open",
                   "kanban.participant",
                   "kanban.ticket",
-                  "organizations.auto_mode",
-                  "organizations.backlog_pull",
-                  "organizations.control",
-                  "organizations.knowledge",
-                  "organizations.requests",
-                  "organizations.schedule",
-                  "organizations.task",
-                  "organizations.worker",
                   "posts.decide",
                   "provider.account.sign_in",
                   "rem.attachment",
+                  "rem.conversation_thread",
                   "rem.decision.change",
                   "rem.instruct",
                   "rem.memory.add",
@@ -3167,6 +3038,9 @@
                   "rem.memory.mode",
                   "rem.memory.undo",
                   "rem.message",
+                  "rem.read_now",
+                  "rem.rems.change",
+                  "rem.reply.cancel",
                   "rem.run.acknowledge",
                   "rem.run.acknowledge_all",
                   "rem.run.cancel",
@@ -3174,18 +3048,19 @@
                   "rem.run.resume",
                   "rem.run.retry_review",
                   "rem.run.wake",
+                  "rem.take_back",
                   "rem.task.create",
                   "rem.task.delete",
                   "rem.task.pause",
                   "rem.task.resume",
                   "rem.task.run",
                   "rem.tidy",
+                  "rem.typing",
                   "selfwork.objectives",
                   "selfwork.report.seen",
                   "selfwork.settings",
                   "selfwork.stop",
                   "settings.update",
-                  "swarms.start",
                   "workflows.rerun",
                   "workflows.resume",
                   "workflows.run",
@@ -3589,70 +3464,6 @@
             }
           },
           {
-            "$comment": "organizations.worker holds a worker or releases its hold (paused), or chooses the provider account its turns run as (account: one of the account IDs the organization read lists in accounts for the worker's provider, or an empty string for the provider's default sign-in). It carries one of the two, never both. The desktop refuses an account that isn't the worker's provider's. A turn whose account was removed or signed out since runs on the default sign-in and records why. Phones offer the account choice only when the organization read has accounts.",
-            "if": {
-              "properties": {
-                "payload": {
-                  "properties": {
-                    "op": {
-                      "const": "organizations.worker"
-                    }
-                  },
-                  "required": [
-                    "op"
-                  ]
-                }
-              }
-            },
-            "then": {
-              "properties": {
-                "payload": {
-                  "properties": {
-                    "params": {
-                      "type": "object",
-                      "properties": {
-                        "organization_id": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 100
-                        },
-                        "employee_id": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 100
-                        },
-                        "paused": {
-                          "type": "boolean"
-                        },
-                        "account": {
-                          "type": "string",
-                          "pattern": "^([0-9a-f]{16})?$"
-                        }
-                      },
-                      "required": [
-                        "organization_id",
-                        "employee_id"
-                      ],
-                      "oneOf": [
-                        {
-                          "required": [
-                            "paused"
-                          ]
-                        },
-                        {
-                          "required": [
-                            "account"
-                          ]
-                        }
-                      ],
-                      "additionalProperties": false
-                    }
-                  }
-                }
-              }
-            }
-          },
-          {
             "$comment": "workflows.tests.try runs the test set with the named models beside the current ones, for this test run only: the workflow source, its triggers and their approvals don't change, and judge checks keep their own model. The phone sends it only after showing workflows.tests.estimate, with confirmed: true; the desktop refuses it without. A resent request starts nothing new. The answer is the workflows.tests view with message; the phone polls workflows.tests for the side-by-side result. Like every phone request it passes the phone guard first.",
             "if": {
               "properties": {
@@ -4006,7 +3817,7 @@
             }
           },
           {
-            "$comment": "selfwork.objectives changes the self-work objectives, as Rem's side pane does: add (text, done_when, and project_id for one of Rem's projects' own objectives, or none for a global one), edit (id, text, done_when, and project_id to move it to that project or global true to move it to the global ones; with neither it stays where it is), remove, check or uncheck (id). expected_revision is the objectives' revision the phone showed; a stale one is refused (conflict). The desktop refuses a project that isn't one of Rem's projects (invalid) an objective no longer on the list (not_found), and a move into a list that is full (invalid) or already has the same open objective (conflict); a refused move leaves the objective where it was. Only a desktop whose objectives view has movable true takes project_id or global with edit. ask (project_id) is the Ask Rem button: the desktop starts Rem writing three to five broad, open-ended objectives for that project in the background and refuses one already under way for it (conflict) or a full list (invalid); only a desktop whose objectives view has askable true takes it. The objectives view's asking holds each project's latest ask by project ID: state asking, added or failed, a message for the user, added (how many) and at. The answer is the selfwork.read view; a desktop whose selfwork.read view has no projects field doesn't take this op.",
+            "$comment": "selfwork.objectives changes the self-work objectives, as Rem's side pane does: add (text, done_when, and project_id for one of Rem's projects' own objectives, or none for a global one), edit (id, text, done_when, and project_id to move it to that project or global true to move it to the global ones; with neither it stays where it is), remove, check or uncheck (id). expected_revision is the objectives' revision the phone showed; a stale one is refused (conflict). The desktop refuses a project that isn't one of Rem's projects (invalid) an objective no longer on the list (not_found), and a move into a list that is full (invalid) or already has the same open objective (conflict); a refused move leaves the objective where it was. Only a desktop whose objectives view has movable true takes project_id or global with edit. ask (project_id) is the Ask Rem button: the desktop starts Rem writing three to five broad, open-ended objectives for that project in the background and refuses one already under way for it (conflict) or a full list (invalid); only a desktop whose objectives view has askable true takes it. The objectives view's asking holds each project's latest ask by project ID: state asking, added or failed, a message for the user, added (how many) and at. The answer is the selfwork.read view; a desktop whose selfwork.read view has no projects field doesn't take this op. rem_id names an added Rem whose own objectives change (none is the default Rem's); its answer is that Rem's selfwork.read view, the one selfwork.read with the same rem_id reads, and a removed Rem is refused (invalid). Only a desktop whose overview has rems true takes rem_id.",
             "if": {
               "properties": {
                 "payload": {
@@ -4056,6 +3867,10 @@
                         },
                         "global": {
                           "const": true
+                        },
+                        "rem_id": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
                         },
                         "expected_revision": {
                           "type": "integer",
@@ -4178,7 +3993,7 @@
             }
           },
           {
-            "$comment": "computers.run_there is Run there: the user's pick of the paired desktop that a waiting Rem run (the suggestion on its run in rem.home) or organization ticket (the suggestion on its ticket in organizations.read) names while this computer is full. run_id names the Rem run; organization_id with task_id names the ticket instead. computer_id is the suggestion's computer_id. The desktop checks the pick against the suggestion it holds now: a Rem run, only a research or conversation task, is pinned to that desktop with chosen_by user and counts as the user's own start; a ticket only gets the fleet execution target the owner already made there for its worker, and a suggestion without one (pick false, with grant saying what to grant) is refused. A suggestion that is gone or names another computer is refused as a conflict. Nothing starts on a paired desktop without this pick. The answer is the rem.home view for a run, or the organizations.read view for a ticket. Phones send it only to desktops whose overview has run_there.",
+            "$comment": "computers.run_there is Run there: the user's pick of the paired desktop that a waiting Rem run (the suggestion on its run in rem.home) names while this computer is full. run_id names the Rem run; computer_id is the suggestion's computer_id. The desktop checks the pick against the suggestion it holds now: a Rem run, only a research or conversation task, is pinned to that desktop with chosen_by user and counts as the user's own start. A suggestion that is gone or names another computer is refused as a conflict. Nothing starts on a paired desktop without this pick. The answer is the rem.home view. Phones send it only to desktops whose overview has run_there.",
             "if": {
               "properties": {
                 "payload": {
@@ -4206,18 +4021,6 @@
                           "maxLength": 128,
                           "pattern": "^[A-Za-z0-9_-]+$"
                         },
-                        "organization_id": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 100,
-                          "pattern": "^[A-Za-z0-9_-]+$"
-                        },
-                        "task_id": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 100,
-                          "pattern": "^[A-Za-z0-9_-]+$"
-                        },
                         "computer_id": {
                           "type": "string",
                           "minLength": 1,
@@ -4226,39 +4029,8 @@
                         }
                       },
                       "required": [
+                        "run_id",
                         "computer_id"
-                      ],
-                      "oneOf": [
-                        {
-                          "required": [
-                            "run_id"
-                          ],
-                          "not": {
-                            "anyOf": [
-                              {
-                                "required": [
-                                  "organization_id"
-                                ]
-                              },
-                              {
-                                "required": [
-                                  "task_id"
-                                ]
-                              }
-                            ]
-                          }
-                        },
-                        {
-                          "required": [
-                            "organization_id",
-                            "task_id"
-                          ],
-                          "not": {
-                            "required": [
-                              "run_id"
-                            ]
-                          }
-                        }
                       ],
                       "additionalProperties": false
                     }
@@ -4268,7 +4040,7 @@
             }
           },
           {
-            "$comment": "computers.place saves one consumer's placement: consumer is rem or org:<organization ID> from computers.placement, strategy is overflow (fill one computer, then the next), balanced (spread evenly) or manual (only the computers listed in computers). Only manual takes computers, at least one, each from computers.placement; shared lists the computers others may also be assigned, and a computer in two manual placements must be shared in both. The desktop refuses an unknown consumer or computer, or a computer assigned elsewhere without sharing (invalid, with the reason). The answer is the computers.placement view. Phones send it only to desktops whose overview has computer_placement.",
+            "$comment": "computers.place saves one consumer's placement: consumer is rem, from computers.placement, strategy is overflow (fill one computer, then the next), balanced (spread evenly) or manual (only the computers listed in computers). Only manual takes computers, at least one, each from computers.placement; shared lists the computers others may also be assigned, and a computer in two manual placements must be shared in both. The desktop refuses an unknown consumer or computer, or a computer assigned elsewhere without sharing (invalid, with the reason). The answer is the computers.placement view. Phones send it only to desktops whose overview has computer_placement.",
             "if": {
               "properties": {
                 "payload": {
@@ -4294,7 +4066,7 @@
                           "type": "string",
                           "minLength": 1,
                           "maxLength": 110,
-                          "pattern": "^(rem|org:[A-Za-z0-9_-]+)$"
+                          "pattern": "^rem$"
                         },
                         "strategy": {
                           "enum": [
@@ -4373,23 +4145,13 @@
                   "kanban.timeline",
                   "media.image",
                   "media.preview",
-                  "organizations.auto_mode",
-                  "organizations.backlog_pull",
-                  "organizations.control",
-                  "organizations.knowledge",
-                  "organizations.list",
-                  "organizations.note",
-                  "organizations.read",
-                  "organizations.requests",
-                  "organizations.schedule",
-                  "organizations.task",
-                  "organizations.worker",
                   "overview",
                   "posts.decide",
                   "posts.list",
                   "provider.account.sign_in",
                   "provider.accounts",
                   "rem.attachment",
+                  "rem.conversation_thread",
                   "rem.decision.change",
                   "rem.decisions",
                   "rem.draft",
@@ -4404,6 +4166,10 @@
                   "rem.memory.undo",
                   "rem.message",
                   "rem.notices",
+                  "rem.read_now",
+                  "rem.rems",
+                  "rem.rems.change",
+                  "rem.reply.cancel",
                   "rem.run.acknowledge",
                   "rem.run.acknowledge_all",
                   "rem.run.cancel",
@@ -4412,6 +4178,7 @@
                   "rem.run.retry_review",
                   "rem.run.wake",
                   "rem.search",
+                  "rem.take_back",
                   "rem.task",
                   "rem.task.create",
                   "rem.task.delete",
@@ -4420,6 +4187,7 @@
                   "rem.task.run",
                   "rem.thread",
                   "rem.tidy",
+                  "rem.typing",
                   "selfwork.objectives",
                   "selfwork.read",
                   "selfwork.report.seen",
@@ -4432,7 +4200,6 @@
                   "source_control.history",
                   "source_control.list",
                   "source_control.read",
-                  "swarms.start",
                   "usage.overview",
                   "workflows.failure",
                   "workflows.list",

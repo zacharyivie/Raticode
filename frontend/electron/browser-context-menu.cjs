@@ -5,6 +5,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { sanitizeFilename } = require("./browser-policy.cjs");
+const { spellingItems } = require("./studio-context-menu.cjs");
 
 const PDF_TIMEOUT_MS = 60 * 1000;
 const SAVE_AS_TIMEOUT_MS = 30 * 1000;
@@ -108,11 +109,10 @@ function createBrowserContextMenu({
     const template = [];
     const separator = () => { if (template.length && template.at(-1).type !== "separator") template.push({ type: "separator" }); };
     if (params.misspelledWord) {
-      for (const suggestion of (params.dictionarySuggestions || []).slice(0, 5)) {
-        template.push({ label: suggestion, click: () => contents.replaceMisspelling(suggestion) });
-      }
-      if (!params.dictionarySuggestions?.length) template.push({ label: "No spelling suggestions", enabled: false });
-      template.push({ label: "Add to dictionary", click: () => contents.session.addWordToSpellCheckerDictionary(params.misspelledWord) });
+      template.push(...spellingItems(params, {
+        replaceMisspelling: (word) => contents.replaceMisspelling(word),
+        addToDictionary: (word) => contents.session.addWordToSpellCheckerDictionary(word),
+      }));
       separator();
     }
     if (params.linkURL && /^https?:/i.test(params.linkURL)) {

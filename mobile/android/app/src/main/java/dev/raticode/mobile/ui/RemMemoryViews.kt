@@ -74,8 +74,14 @@ internal fun memoryNoteLines(note: RemMemoryNote): List<String> {
 @RequiresApi(29)
 @Composable
 internal fun RemMemoryNoteView(client: LiveClient, message: RemMessage) {
-    val note = message.memory ?: return
     val busy = "rem.memories" in client.desktopBusy || !client.connected || !client.desktopControl
+    RemMemoryNoteContent(message, busy, client::desktopAction)
+}
+
+/** The memory note itself; Undo reaches [send] as the desktop action and the params the desktop receives. */
+@Composable
+internal fun RemMemoryNoteContent(message: RemMessage, busy: Boolean, send: (op: String, params: JSONObject) -> Unit) {
+    val note = message.memory ?: return
     Row(Modifier.fillMaxWidth().testTag("remMemoryNote")
         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
         .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
@@ -86,8 +92,8 @@ internal fun RemMemoryNoteView(client: LiveClient, message: RemMessage) {
             }
         }
         if (note.undone) Text("Undone", style = MaterialTheme.typography.labelSmall, color = LocalRemColors.current.muted)
-        else if (note.undoable) TextButton(onClick = { client.desktopAction("rem.memory.undo", JSONObject().put("message_id", message.id)) },
-            enabled = !busy, modifier = Modifier.semantics { contentDescription = "Undo this memory change" }) { Text("Undo") }
+        else if (note.undoable) TextButton(onClick = { send("rem.memory.undo", JSONObject().put("message_id", message.id)) },
+            enabled = !busy, modifier = Modifier.testTag("remMemoryUndo").semantics { contentDescription = "Undo this memory change" }) { Text("Undo") }
     }
 }
 
@@ -97,11 +103,6 @@ internal fun RemMemoryScreen(client: LiveClient, onBack: () -> Unit) {
     val view = client.desktopViews["rem.memories"] as? RemMemories
     val busy = "rem.memories" in client.desktopBusy || !client.connected || !client.desktopControl
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    var editing by rememberSaveable { mutableStateOf<String?>(null) }
-    // The memory whose end date is being picked.
-    var ending by rememberSaveable { mutableStateOf<String?>(null) }
-    var editText by rememberSaveable { mutableStateOf("") }
-    var draft by rememberSaveable { mutableStateOf("") }
     val error = client.desktopErrors["rem.memories"]
     Header("What Rem remembers", view?.let { "${it.memories.size} saved" }.orEmpty(), onBack) {
         TextButton(onClick = {
@@ -110,98 +111,114 @@ internal fun RemMemoryScreen(client: LiveClient, onBack: () -> Unit) {
         }, enabled = !view?.memories.isNullOrEmpty()) { Text("Copy all") }
     }
     DesktopGate(client, "rem.memories", "Loading what Rem remembers…") {
-        val shown = view ?: return@DesktopGate
-        LazyColumn(Modifier.fillMaxSize().testTag("remMemories"), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
-                Note("Rem saves facts and preferences you state so it doesn’t have to ask again, and you can ask it in chat to change or forget one. " +
-                    "A memory with an end date stops going to Rem after that day and stays here, dimmed, until you keep or forget it. " +
-                    "Each message sends these to the chat model’s provider, so Rem never keeps passwords, keys or tokens.")
-            }
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(Modifier.semantics { contentDescription = "Memory" }, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MODES.forEach { (value, label, _) ->
-                            FilterChip(shown.mode == value, onClick = { if (shown.mode != value) client.desktopAction("rem.memory.mode", JSONObject().put("mode", value)) },
-                                label = { Text(label) }, enabled = !busy)
-                        }
-                    }
-                    MODES.firstOrNull { it.first == shown.mode }?.let {
-                        Text(it.third, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            if (error != null) item {
-                Text(error, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            if (shown.memories.isEmpty()) item { Note("Rem hasn’t saved anything yet.") }
-            items(shown.memories, key = { it.id }) { memory ->
-                Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (editing == memory.id) {
-                            OutlinedTextField(editText, { if (it.length <= 2000) editText = it }, Modifier.fillMaxWidth(), label = { Text("Memory text") })
-                            Row {
-                                TextButton(onClick = {
-                                    client.desktopAction("rem.memory.edit", JSONObject().put("memory_id", memory.id).put("text", editText.trim()))
-                                    editing = null
-                                }, enabled = !busy && editText.isNotBlank()) { Text("Save") }
-                                TextButton(onClick = { editing = null }) { Text("Cancel") }
-                            }
-                        } else {
-                            val dim = Modifier.alpha(if (memory.ended) 0.55f else 1f)
-                            if (memory.until.isNotBlank()) {
-                                // When Rem stops using this memory; an ended one is kept but no longer sent.
-                                val label = (if (memory.ended) "Ended " else "Until ") + endDay(memory.until)
-                                Text(label, Modifier
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))
-                                    .padding(horizontal = 8.dp, vertical = 1.dp)
-                                    .semantics { contentDescription = if (memory.ended) "$label, Rem no longer uses this" else "Rem uses this ${label.lowercase()}" }
-                                    .testTag("remMemoryEnd"),
-                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                            }
-                            if (memory.project.isNotBlank()) {
-                                // The project this memory belongs to; Rem uses it only for work there.
-                                Text(memory.project, Modifier
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))
-                                    .padding(horizontal = 8.dp, vertical = 1.dp)
-                                    .semantics { contentDescription = "Project: ${memory.project}" }
-                                    .testTag("remMemoryProject"),
-                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis)
-                            }
-                            Text(memory.text, dim, style = MaterialTheme.typography.bodyMedium)
-                            Text(modifier = dim, text = listOf(whenText(memory.createdAt, past = true), if (memory.addedByUser) "added by you" else "",
-                                if (memory.editedAt.isNotBlank()) "edited" else "").filter { it.isNotBlank() }.joinToString(" · "),
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Row {
-                                if (memory.ended) {
-                                    TextButton(onClick = { client.desktopAction("rem.memory.edit", JSONObject().put("memory_id", memory.id).put("until", JSONObject.NULL)) },
-                                        enabled = !busy, modifier = Modifier.semantics { contentDescription = "Keep: remove the end date so Rem uses this again" }) { Text("Keep") }
-                                } else {
-                                    TextButton(onClick = { editing = memory.id; editText = memory.text }, enabled = !busy) { Text("Edit") }
-                                    TextButton(onClick = { ending = memory.id }, enabled = !busy) { Text("Set an end date") }
-                                }
-                                TextButton(onClick = { client.desktopAction("rem.memory.forget", JSONObject().put("memory_id", memory.id)) }, enabled = !busy,
-                                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Forget") }
-                            }
-                        }
+        if (view != null) RemMemoryContent(view, busy, error, client::desktopAction)
+    }
+}
+
+/**
+ * The loaded memories: the modes, the list with its edit row, the end-date dialog and the add field. Every change
+ * reaches [send] as the desktop action and the params the desktop receives.
+ */
+@Composable
+internal fun RemMemoryContent(view: RemMemories, busy: Boolean, error: String?, send: (op: String, params: JSONObject) -> Unit) {
+    var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    // The memory whose end date is being picked.
+    var ending by rememberSaveable { mutableStateOf<String?>(null) }
+    var editText by rememberSaveable { mutableStateOf("") }
+    var draft by rememberSaveable { mutableStateOf("") }
+    LazyColumn(Modifier.fillMaxSize().testTag("remMemories"), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Note("Rem saves facts and preferences you state so it doesn’t have to ask again, and you can ask it in chat to change or forget one. " +
+                "A memory with an end date stops going to Rem after that day and stays here, dimmed, until you keep or forget it. " +
+                "Each message sends these to the chat model’s provider, so Rem never keeps passwords, keys or tokens.")
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.semantics { contentDescription = "Memory" }, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MODES.forEach { (value, label, _) ->
+                        FilterChip(view.mode == value, onClick = { if (view.mode != value) send("rem.memory.mode", JSONObject().put("mode", value)) },
+                            label = { Text(label) }, enabled = !busy, modifier = Modifier.testTag("remMemoryMode-$value"))
                     }
                 }
-            }
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(draft, { if (it.length <= 2000) draft = it }, Modifier.fillMaxWidth().testTag("remMemoryDraft"),
-                        label = { Text("Add something for Rem to remember") })
-                    Button(onClick = { client.desktopAction("rem.memory.add", JSONObject().put("text", draft.trim())); draft = "" },
-                        enabled = !busy && draft.isNotBlank()) { Text("Add") }
+                MODES.firstOrNull { it.first == view.mode }?.let {
+                    Text(it.third, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
-        // Outside the list, so the dialog stays open while the list scrolls under it.
-        shown.memories.firstOrNull { it.id == ending }?.let { memory ->
-            MemoryEndPicker(memory, onDismiss = { ending = null }) { day ->
-                client.desktopAction("rem.memory.edit", JSONObject().put("memory_id", memory.id).put("until", day ?: JSONObject.NULL))
-                ending = null
+        if (error != null) item {
+            Text(error, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        if (view.memories.isEmpty()) item { Note("Rem hasn’t saved anything yet.") }
+        items(view.memories, key = { it.id }) { memory ->
+            Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (editing == memory.id) {
+                        OutlinedTextField(editText, { if (it.length <= 2000) editText = it }, Modifier.fillMaxWidth().testTag("remMemoryEditText"), label = { Text("Memory text") })
+                        Row {
+                            TextButton(onClick = {
+                                send("rem.memory.edit", JSONObject().put("memory_id", memory.id).put("text", editText.trim()))
+                                editing = null
+                            }, enabled = !busy && editText.isNotBlank(), modifier = Modifier.testTag("remMemorySave")) { Text("Save") }
+                            TextButton(onClick = { editing = null }, Modifier.testTag("remMemoryCancel")) { Text("Cancel") }
+                        }
+                    } else {
+                        val dim = Modifier.alpha(if (memory.ended) 0.55f else 1f)
+                        if (memory.until.isNotBlank()) {
+                            // When Rem stops using this memory; an ended one is kept but no longer sent.
+                            val label = (if (memory.ended) "Ended " else "Until ") + endDay(memory.until)
+                            Text(label, Modifier
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 1.dp)
+                                .semantics { contentDescription = if (memory.ended) "$label, Rem no longer uses this" else "Rem uses this ${label.lowercase()}" }
+                                .testTag("remMemoryEnd"),
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        }
+                        if (memory.project.isNotBlank()) {
+                            // The project this memory belongs to; Rem uses it only for work there.
+                            Text(memory.project, Modifier
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 1.dp)
+                                .semantics { contentDescription = "Project: ${memory.project}" }
+                                .testTag("remMemoryProject"),
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(memory.text, dim, style = MaterialTheme.typography.bodyMedium)
+                        Text(modifier = dim, text = listOf(whenText(memory.createdAt, past = true), if (memory.addedByUser) "added by you" else "",
+                            if (memory.editedAt.isNotBlank()) "edited" else "").filter { it.isNotBlank() }.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row {
+                            if (memory.ended) {
+                                TextButton(onClick = { send("rem.memory.edit", JSONObject().put("memory_id", memory.id).put("until", JSONObject.NULL)) },
+                                    enabled = !busy, modifier = Modifier.testTag("remMemoryKeep-${memory.id}").semantics { contentDescription = "Keep: remove the end date so Rem uses this again" }) { Text("Keep") }
+                            } else {
+                                TextButton(onClick = { editing = memory.id; editText = memory.text }, enabled = !busy,
+                                    modifier = Modifier.testTag("remMemoryEdit-${memory.id}")) { Text("Edit") }
+                                TextButton(onClick = { ending = memory.id }, enabled = !busy,
+                                    modifier = Modifier.testTag("remMemoryEndDate-${memory.id}")) { Text("Set an end date") }
+                            }
+                            TextButton(onClick = { send("rem.memory.forget", JSONObject().put("memory_id", memory.id)) }, enabled = !busy,
+                                modifier = Modifier.testTag("remMemoryForget-${memory.id}"),
+                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Forget") }
+                        }
+                    }
+                }
             }
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(draft, { if (it.length <= 2000) draft = it }, Modifier.fillMaxWidth().testTag("remMemoryDraft"),
+                    label = { Text("Add something for Rem to remember") })
+                Button(onClick = { send("rem.memory.add", JSONObject().put("text", draft.trim())); draft = "" },
+                    enabled = !busy && draft.isNotBlank(), modifier = Modifier.testTag("remMemoryAdd")) { Text("Add") }
+            }
+        }
+    }
+    // Outside the list, so the dialog stays open while the list scrolls under it.
+    view.memories.firstOrNull { it.id == ending }?.let { memory ->
+        MemoryEndPicker(memory, onDismiss = { ending = null }) { day ->
+            send("rem.memory.edit", JSONObject().put("memory_id", memory.id).put("until", day ?: JSONObject.NULL))
+            ending = null
         }
     }
 }

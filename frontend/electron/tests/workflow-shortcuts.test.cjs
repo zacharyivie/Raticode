@@ -17,7 +17,7 @@ const {
 } = require("../workflow-shortcuts.cjs");
 const { connect } = require("../dbus-session.cjs");
 const { createLinuxShortcuts } = require("../linux-shortcuts.cjs");
-const { dbusDaemonInstalled, startBus, startFakeKde } = require("./fake-desktop-bus.cjs");
+const { fakeBusSkipReason, startBus, startFakeKde } = require("./fake-desktop-bus.cjs");
 
 const electronDir = path.join(__dirname, "..");
 const read = (name) => fs.readFileSync(path.join(electronDir, name), "utf8");
@@ -354,8 +354,9 @@ test("on a Wayland desktop the keys go to the desktop with the dictation shortcu
 });
 
 test("KDE presses reach the workflow shortcut through linux-shortcuts.cjs", async (t) => {
-  if (!dbusDaemonInstalled()) {
-    t.skip("dbus-daemon is not installed");
+  const skipReason = await fakeBusSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
     return;
   }
   const bus = await startBus();

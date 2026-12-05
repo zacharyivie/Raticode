@@ -9,6 +9,17 @@ object LiveHistory {
     const val CACHE_BYTES = 8 * 1024 * 1024
     private val completed = setOf("Rem", "Desktop", "Completed", "completed", "failed", "cancelled", "rejected", "Desktop rejected request")
 
+    /**
+     * The desktop replaced [thread] from the message whose source is [sourceId], after an edit: that message and
+     * every later one in the thread go, except [keep], the edit's own message.
+     */
+    fun cutFrom(local: JSONArray, thread: String, sourceId: String, keep: String): JSONArray {
+        val messages = (0 until local.length()).map { local.getJSONObject(it) }
+        val start = messages.indexOfFirst { it.getString("thread") == thread && it.optString("source_id", it.getString("id")) == sourceId }
+        if (start < 0) return local
+        return JSONArray(messages.filterIndexed { index, m -> index < start || m.getString("thread") != thread || m.getString("id") == keep })
+    }
+
     fun merge(local: JSONArray, thread: String, payload: JSONObject): JSONArray {
         val incoming = payload.getJSONArray("messages")
         val start = payload.getLong("before")

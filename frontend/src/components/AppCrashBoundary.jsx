@@ -46,6 +46,14 @@ function errorSummary(error) {
   return "Error: The application stopped unexpectedly.";
 }
 
+// Part of the app that loads on demand couldn't be fetched (Chromium, Firefox and Safari
+// word it differently). React keeps that failure for as long as the page is open, so
+// remounting the view throws it again; only reloading the window fetches the code anew.
+const MODULE_LOAD_FAILURE = /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed/i;
+export function isModuleLoadError(error) {
+  return MODULE_LOAD_FAILURE.test(String(error?.message ?? error ?? ""));
+}
+
 export function createCrashDetails(error, componentStack = "", overrides = {}) {
   const summary = errorSummary(error);
   return {
@@ -154,7 +162,8 @@ export class AppCrashBoundary extends React.Component {
 // fallback in that view's place, so the rail, the other panes and the rest of the
 // window keep working. AppCrashBoundary in main.jsx stays the last resort for
 // errors outside every view. Reload this view remounts the view's tree; a change
-// of resetKey (the view being hidden and shown again) does the same.
+// of resetKey (the view being hidden and shown again) does the same. Code that failed
+// to load needs the whole window reloaded instead (see isModuleLoadError).
 export class ViewCrashBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -163,7 +172,7 @@ export class ViewCrashBoundary extends React.Component {
   }
 
   static getDerivedStateFromError(error) {
-    return { crash: createCrashDetails(error) };
+    return { crash: createCrashDetails(error, "", { moduleLoad: isModuleLoadError(error) }) };
   }
 
   static getDerivedStateFromProps(props, state) {
@@ -181,6 +190,10 @@ export class ViewCrashBoundary extends React.Component {
   }
 
   reload() {
+    if (this.state.crash?.moduleLoad) {
+      window.location.reload();
+      return;
+    }
     this.setState(({ attempt }) => ({ attempt: attempt + 1, crash: null }));
   }
 
@@ -222,7 +235,9 @@ function ViewCrashFallback({ className = "", crash, name, onReload, style }) {
         </span>
         <h2 className="mb-1.5 text-[17px] font-semibold" id={titleId}>{name} stopped working</h2>
         <p className="mx-auto mb-3 max-w-[44ch] text-[13px] leading-5 text-muted">
-          The rest of Raticode is still running. Reloading this view usually clears it. If it happens again, copy the details and report it.
+          {crash.moduleLoad
+            ? "Part of Raticode didn't load. Reloading the window loads it again. If it happens again, copy the details and report it."
+            : "The rest of Raticode is still running. Reloading this view usually clears it. If it happens again, copy the details and report it."}
         </p>
         <div className="mx-auto mb-4 flex max-w-full items-center gap-2 overflow-x-auto whitespace-nowrap rounded-md border border-line bg-slate-50 px-3 py-1.5 text-left font-mono text-[11px] text-muted">
           <AlertTriangle aria-hidden="true" className="shrink-0 text-red-600 dark:text-red-300" size={12} />
@@ -230,12 +245,12 @@ function ViewCrashFallback({ className = "", crash, name, onReload, style }) {
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
           <button
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand px-3 text-[12px] font-semibold text-white transition-colors hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand-solid px-3 text-[12px] font-semibold text-on-brand transition-colors hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
             onClick={onReload}
             type="button"
           >
             <RefreshCw aria-hidden="true" size={13} />
-            Reload this view
+            {crash.moduleLoad ? "Reload window" : "Reload this view"}
           </button>
           <button className={secondary} onClick={handleCopy} type="button">
             {copyState === "copied" ? <Check aria-hidden="true" size={13} /> : <Clipboard aria-hidden="true" size={13} />}
@@ -345,7 +360,7 @@ export function AppCrashPage({ crash }) {
 
           <div className="mb-7 flex flex-wrap items-center justify-center gap-2">
             <button
-              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand px-3.5 text-[13px] font-semibold text-white transition-colors hover:bg-indigo-700 disabled:cursor-wait disabled:opacity-70"
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-solid px-3.5 text-[13px] font-semibold text-on-brand transition-colors hover:bg-indigo-700 disabled:cursor-wait disabled:opacity-70"
               disabled={reloading}
               onClick={handleReload}
               type="button"
@@ -409,7 +424,7 @@ function CrashNode({ crashed = false, icon: Icon, label, status, type }) {
         <span className={`grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md ${crashed ? "bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300" : "bg-slate-100 text-muted"}`}>
           <Icon size={13} strokeWidth={1.8} />
         </span>
-        <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold ${crashed ? "bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300" : "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"}`}>
+        <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${crashed ? "bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300" : "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"}`}>
           {status}
         </span>
       </div>

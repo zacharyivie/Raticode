@@ -88,11 +88,14 @@ object HeldSends {
         return if (waiting) Check.Wait else Check.Send
     }
 
-    /** [params] are the `rem.message` params without `attachment_ids`; [thread] is the Rem chat file channel. */
-    fun hold(state: JSONObject, text: String, params: JSONObject, ids: List<String>, thread: String, reply: JSONObject?) {
+    /**
+     * [params] are the `rem.message` params without this phone's uploads in `attachment_ids`; [thread] is the Rem chat
+     * file channel. [edit] is the earlier message it edits (RemRich.Edit.json), whose kept files are already in [params].
+     */
+    fun hold(state: JSONObject, text: String, params: JSONObject, ids: List<String>, thread: String, reply: JSONObject?, edit: JSONObject? = null) {
         check(!state.has(KEY)) { "Another message is waiting for its files" }
         state.put(KEY, JSONObject().put("text", text).put("params", params).put("files", JSONArray(ids)).put("thread", thread)
-            .apply { reply?.let { put("reply", it) } })
+            .apply { reply?.let { put("reply", it) }; edit?.let { put("edit", it) } })
     }
 
     /** What to do with the held message in [state] now. */

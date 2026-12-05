@@ -149,6 +149,8 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
     // The Rem tab opens to the chat. Tapping Rem's status opens the task list as its own screen, with a back arrow.
     var nav by rememberSaveable(stateSaver = RemNav.Saver) { mutableStateOf(RemNav()) }
     var creating by rememberSaveable { mutableStateOf(false) }
+    // Reply on the Conversations screen: the message the chat's message box quotes next, handed over as the chat opens.
+    var paneReply by remember { mutableStateOf<RemReference?>(null) }
     // The chat keeps its draft, reply, scroll position and attached files while tasks, a task, a thread, memories or decisions are open.
     val saved = rememberSaveableStateHolder()
     // Files handed over for the message box open the chat, where the message box is.
@@ -169,16 +171,14 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
     DisposableEffect(chatShown) { client.showingRemChat(chatShown); onDispose { client.showingRemChat(false) } }
     BackHandler(enabled = !chatShown) { nav = nav.back() }
     val home = client.desktopViews["rem.home"] as? RemHome
-    val activities = remember(home?.tasks) { home?.tasks.orEmpty().map { RemTaskStatus.activity(it) { _, _ -> "" } } }
-    // As the desktop's status line: a run that ended badly without asking anything is an update, not a request.
-    val attention = home?.tasks.orEmpty().zip(activities).count { (task, it) -> it.kind == RemTaskStatus.Kind.ATTENTION && task.lastRun?.needsUser != false }
-    val working = activities.count { it.kind == RemTaskStatus.Kind.RUNNING || it.kind == RemTaskStatus.Kind.QUEUED }
     val listed = home?.let { RemTaskList.shown(it.tasks).size }
     // Ticket keys in the chat, on task cards and in a task's details show as pills that open the global board.
     val taskTickets = nav.taskId?.let { (client.desktopViews["rem.task:${it}"] as? RemTask)?.ticketIndex }.orEmpty()
     CompositionLocalProvider(LocalRemTickets provides (client.remEarlierTickets + home?.tickets.orEmpty() + taskTickets), LocalTicketOpener provides onTicket) {
     Column(Modifier.fillMaxSize()) {
         when {
+            nav.conversations -> RemConversationsScreen(client, home, nav.conversationId, onOpen = { nav = nav.copy(conversationId = it) },
+                onReply = { message -> paneReply = RemRich.replyTarget(message); nav = RemNav() }) { nav = nav.back() }
             // A task opened from a question's asked line covers the decisions until Back.
             nav.decisions && nav.taskId == null && nav.threadId == null ->
                 RemDecisionScreen(client, focusDecision, onFocused = { focusDecision = null }, onTask = { nav = nav.copy(taskId = it) }) { nav = nav.back() }
@@ -206,8 +206,28 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 var replyTo by rememberSaveable(stateSaver = ReplyTargetSaver) { mutableStateOf<RemReference?>(null) }
                 // Files of a waiting message taken back with Edit, on their way to the message box.
                 var restored by remember { mutableStateOf(emptyList<String>()) }
+                // Your message taken back with Edit after Cancel or before Rem read it: the one sending replaces, and the files it keeps.
+                var edit by rememberSaveable(stateSaver = RemEditSaver) { mutableStateOf<RemRich.Edit?>(null) }
+                // Your unread message back in the box, with Edit or once the desktop took it back; words typed meanwhile stay after it.
+                val putBack: (RemMessage, RemRich.Edit?) -> Unit = { message, taken ->
+                    draft = listOf(message.body, draft).filter { it.isNotBlank() }.joinToString("\n").take(4000)
+                    message.referenced?.let { replyTo = it }
+                    edit = taken
+                }
+                LaunchedEffect(client.remTakenBack) { client.remTakenBack?.let { putBack(it, RemRich.takenBackFiles(it)); client.restoredTakenBack() } }
                 // Tapping the message box's reply bar scrolls the chat to that message; the count makes a repeat tap count.
                 var showMessage by remember { mutableStateOf<Pair<String, Int>?>(null) }
+                // Reply from the Conversations screen: the quote goes in the message box, the chat goes to the message and
+                // the box takes the cursor.
+                var composerFocus by remember { mutableIntStateOf(0) }
+                LaunchedEffect(paneReply) {
+                    paneReply?.let { target ->
+                        replyTo = target
+                        showMessage = target.id to (showMessage?.second ?: 0) + 1
+                        composerFocus += 1
+                        paneReply = null
+                    }
+                }
                 // Search covers the chat without replacing it, so closing it finds the chat, draft and files as they were.
                 var searching by rememberSaveable { mutableStateOf(false) }
                 var query by rememberSaveable { mutableStateOf("") }
@@ -230,19 +250,15 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 }
                 LaunchedEffect(client.remJump) { client.remJump?.let { (id, _) -> if (id == opening) jump(id) } }
                 LaunchedEffect(client.remHistoryBusy) { if (!client.remHistoryBusy && client.remHistoryError.isNotBlank()) opening = null }
-                val status = when {
-                    !client.connected -> "Not connected"
-                    home == null -> "On your desktop"
-                    home.turnState == "replying" -> "Thinking…"
-                    attention > 0 -> "$attention ${if (attention == 1) "thing needs" else "things need"} you"
-                    working > 0 -> "Working on $working ${if (working == 1) "thing" else "things"}"
-                    else -> "Here when you need me"
-                }
-                val (presence, label) = RemRich.presence(client.connected, home, status)
+                // Every Rem's picture; tapping one filters the chat to it, as on the desktop.
+                var remFilter by rememberSaveable { mutableStateOf<String?>(null) }
                 if (searching) RemSearchBar(query, { query = it }, onSearch = { client.searchRem(query) }, onClose = closeSearch)
-                else RemHeader(if (home == null && client.connected) status else label, presence, onOpenTasks = { nav = nav.copy(tasks = true) },
+                else RemHeader(home, remFilter.takeIf { home?.severalRems == true }, { remFilter = it }, onOpenTasks = { nav = nav.copy(tasks = true) },
                     tasksLabel = RemNav.tasksCount(listed)) {
                     if (home != null) IconButton(onClick = { searching = true }, modifier = Modifier.testTag("remSearch")) { Icon(ThreadIcons.Search, "Search chat") }
+                    // The conversation threads, as the desktop's Conversations pane; an older desktop sends no list.
+                    if (home?.conversationThreads != null) IconButton(onClick = { nav = nav.copy(conversations = true) },
+                        modifier = Modifier.testTag("remConversationsButton")) { Icon(ThreadIcons.Threads, "Conversations") }
                     // An older desktop doesn't know the memory requests, so the button waits for its flag.
                     if (home?.memories == true && client.desktopControl) IconButton(onClick = { nav = nav.copy(memories = true) },
                         modifier = Modifier.testTag("remMemory")) { Icon(ThreadIcons.Memory, "Memory") }
@@ -250,6 +266,7 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                     if (home?.decisions == true && client.desktopControl) RemDecisionsButton(home.decisionsWaiting) { nav = nav.copy(decisions = true) }
                 }
                 if (client.kanban == true && !searching) SelfWorkBanner(client, onSelfWork)
+                if (home != null && !searching) RemShowing(home, remFilter.takeIf { home.severalRems }) { remFilter = it }
                 Box(Modifier.weight(1f)) {
                     DesktopGate(client, "rem.home", "Loading Rem from your desktop…") {
                         if (home != null) {
@@ -264,8 +281,12 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                                     // Words typed meanwhile stay, after the returned message.
                                     draft = listOf(held.text, draft).filter { it.isNotBlank() }.joinToString("\n").take(4000)
                                     held.replyTo?.let { replyTo = it }
+                                    held.edit?.let { edit = it }
                                     restored = held.fileIds
-                                })
+                                },
+                                onEdit = { taken: RemRich.Edit -> edit = taken }.takeIf { client.desktopControl && home.editCancelled },
+                                onEditUnread = { message: RemMessage -> putBack(message, RemRich.editUnread(message)) }.takeIf { client.desktopControl && home.editUnread },
+                                filter = remFilter.takeIf { home.severalRems })
                         }
                     }
                     if (searching && home != null) RemSearchResults(client.remSearch, opening, if (opening != null || client.remHistoryBusy) "" else client.remHistoryError,
@@ -278,7 +299,8 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 // Hidden but kept while searching, so its draft, reply and attached files stay as they were.
                 if (client.desktopControl) Box(if (searching) Modifier.hiddenKeepingState() else Modifier) { RemComposer(client, home, draft, replyTo.takeIf { home?.replies == true },
                     onReplyTo = { replyTo = it }, onShowReply = { id -> showMessage = id to (showMessage?.second ?: 0) + 1 },
-                    restored = restored, onRestored = { restored = emptyList() }, handoff = handoff, onHandoffTaken = onHandoffTaken) { draft = it } }
+                    restored = restored, onRestored = { restored = emptyList() }, handoff = handoff, onHandoffTaken = onHandoffTaken,
+                    edit = edit, onEdit = { edit = it }, focusRequest = composerFocus) { draft = it } }
             }
         }
     }
@@ -449,10 +471,10 @@ private fun RemTaskView(client: LiveClient, id: String, onBack: () -> Unit, onTh
                         RemRunRow(run, onThread)
                     }
                 }
-                if (task.criteria.isNotEmpty()) DetailCard("Done when", Modifier.testTag("remDoneWhen"), icon = ThreadIcons.Succeeded, tone = OrgTone.DONE) {
+                if (task.criteria.isNotEmpty()) DetailCard("Done when", Modifier.testTag("remDoneWhen"), icon = ThreadIcons.Succeeded, tone = PillTone.DONE) {
                     task.criteria.forEach { c ->
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                            Icon(ThreadIcons.Check, null, Modifier.padding(top = 2.dp).size(14.dp), tint = orgColors(OrgTone.DONE).first)
+                            Icon(ThreadIcons.Check, null, Modifier.padding(top = 2.dp).size(14.dp), tint = toneColors(PillTone.DONE).first)
                             Text(c, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -592,175 +614,15 @@ private fun NewRemTask(client: LiveClient, onDone: () -> Unit) {
     }) { Text("Add task") } }, dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } })
 }
 
-// Organizations -------------------------------------------------------------
-
-private fun statusLabel(status: String) = when (status) {
-    "in_progress" -> "In progress"; "in_review" -> "In review"; "todo" -> "To do"
-    else -> status.replace('_', ' ').replaceFirstChar { it.uppercase() }
-}
-
-/** The task list an older desktop supports, shown under the organization's header until the desktop is updated. */
-@RequiresApi(29)
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun ColumnScope.LegacyOrganizationView(client: LiveClient, id: String) {
-    val key = "organizations.read:$id"
-    val org = client.desktopViews[key] as? Organization
-    var filter by rememberSaveable { mutableStateOf("attention") }
-    var expanded by rememberSaveable { mutableStateOf<String?>(null) }
-    var dialog by remember { mutableStateOf<Pair<String, OrganizationTask?>?>(null) }
-    var wake by remember { mutableStateOf<OrganizationEmployee?>(null) }
-    val busy = key in client.desktopBusy || !client.connected
-    fun task(action: String, task: OrganizationTask?, extra: JSONObject.() -> Unit = {}) = client.desktopAction("organizations.task",
-        JSONObject().put("organization_id", id).put("action", action).apply {
-            task?.let { put("task_id", it.id).put("expected_revision", it.revision) }; extra()
-        })
-    Box(Modifier.weight(1f)) {
-        DesktopGate(client, key, "Loading this organization…") {
-            if (org != null) {
-                // The desktop's attention flag leaves out blocked work that waits by itself or for Rem's look in Auto mode;
-                // older desktops flag every blocked ticket.
-                val needsYou = { t: OrganizationTask -> t.needsApproval || t.needsReview || t.attention }
-                val shown = org.tasks.filter { t -> when (filter) {
-                    "attention" -> needsYou(t)
-                    "open" -> t.status !in setOf("done", "cancelled")
-                    else -> t.status in setOf("done", "cancelled")
-                } }.reversed()
-                LazyColumn(Modifier.fillMaxSize().testTag("organizationTasks"), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        if (org.description.isNotBlank()) Note(org.description)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(filter == "attention", { filter = "attention" }, label = { Text("Needs you (${org.tasks.count(needsYou)})") })
-                            FilterChip(filter == "open", { filter = "open" }, label = { Text("Open") })
-                            FilterChip(filter == "done", { filter = "done" }, label = { Text("Done") })
-                            AssistChip(onClick = { dialog = "create" to null }, enabled = !busy, label = { Text("New task") })
-                        }
-                    }
-                    if (shown.isEmpty()) item { Note(if (filter == "attention") "Nothing needs you right now." else "No tasks here.") }
-                    items(shown, key = { it.id }) { t ->
-                        val open = expanded == t.id
-                        Surface(onClick = { expanded = if (open) null else t.id }, shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(t.title, style = MaterialTheme.typography.titleSmall)
-                                // Status as the organization pills say it, never a run-on line of words.
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Pill(statusLabel(t.status), when (t.status) {
-                                        "blocked" -> OrgTone.BAD; "done" -> OrgTone.DONE; "in_progress" -> OrgTone.RUN; "in_review" -> OrgTone.WAIT; else -> OrgTone.IDLE })
-                                    if (t.running) Pill("Running", OrgTone.RUN)
-                                    if (t.needsApproval) Pill("Needs approval", OrgTone.WAIT)
-                                    if (t.needsReview) Pill("Needs review", OrgTone.WAIT)
-                                    if (t.priority in setOf("critical", "high")) Pill(t.priority.replaceFirstChar { it.uppercase() }, if (t.priority == "critical") OrgTone.BAD else OrgTone.WAIT)
-                                }
-                                if (t.assignee.isNotBlank()) Text(t.assignee, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (t.blockReason.isNotBlank()) Text(t.blockReason, style = MaterialTheme.typography.bodySmall, color = orgColors(OrgTone.BAD).first)
-                                if (open) {
-                                    if (t.description.isNotBlank()) FoldableText { ChatMarkdown(t.description, compact = true) }
-                                    if (t.evidence.isNotBlank()) { Text("Evidence", style = MaterialTheme.typography.labelMedium); ClampedText(t.evidence, 6) }
-                                    t.comments.takeLast(12).forEach { c ->
-                                        Text("${c.actor}${if (c.decision.isNotBlank()) " · ${c.decision}" else ""}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        ClampedText(c.body, 5)
-                                    }
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        if (t.needsApproval) Button(onClick = { task("approve", t) }, enabled = !busy) { Text("Approve") }
-                                        if (t.needsReview && !t.running) Button(onClick = { dialog = "review" to t }, enabled = !busy) { Text("Review") }
-                                        OutlinedButton(onClick = { dialog = "comment" to t }, enabled = !busy) { Text("Comment") }
-                                        if (!t.running && t.status in setOf("done", "cancelled", "blocked")) TextButton(onClick = { task("reopen", t) }, enabled = !busy) { Text("Reopen") }
-                                        if (t.status !in setOf("done", "cancelled")) TextButton(onClick = { dialog = "cancel" to t }, enabled = !busy,
-                                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Cancel") }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (org.employees.isNotEmpty()) item {
-                        SettingsGroup("Workers") {
-                            org.employees.forEach { e ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(e.name, style = MaterialTheme.typography.bodyMedium)
-                                        Text(listOf(e.title, e.model, "Paused".takeIf { e.paused }.orEmpty()).filter { it.isNotBlank() }.joinToString(" · "),
-                                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    TextButton(onClick = { wake = e }, enabled = !busy && !e.paused) { Text("Ask") }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    dialog?.let { (kind, t) -> OrganizationDialog(kind, t, org?.employees.orEmpty(), onDismiss = { dialog = null }) { fields ->
-        when (kind) {
-            "create" -> task("create", null) { put("title", fields["title"]).put("description", fields["body"]).put("priority", fields["priority"])
-                fields["assignee"]?.takeIf { it.isNotBlank() }?.let { put("assignee", it) } }
-            "comment" -> task("comment", t) { put("body", fields["body"]) }
-            "review" -> task("review", t) { put("decision", fields["decision"]).put("body", fields["body"]) }
-            "cancel" -> task("cancel", t)
-        }
-        dialog = null
-    } }
-    wake?.let { employee ->
-        var message by rememberSaveable { mutableStateOf("") }
-        AlertDialog(onDismissRequest = { wake = null }, title = { Text("Ask ${employee.name}") },
-            text = { OutlinedTextField(message, { message = it.take(4000) }, Modifier.fillMaxWidth(), label = { Text("What should they look at?") }, minLines = 2, maxLines = 5) },
-            confirmButton = { TextButton(enabled = message.isNotBlank(), onClick = {
-                client.desktopAction("organizations.task", JSONObject().put("organization_id", id).put("action", "wake")
-                    .put("employee_id", employee.id).put("body", message.trim())); wake = null
-            }) { Text("Send") } },
-            dismissButton = { TextButton(onClick = { wake = null }) { Text("Cancel") } })
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun OrganizationDialog(kind: String, task: OrganizationTask?, employees: List<OrganizationEmployee>, onDismiss: () -> Unit, onConfirm: (Map<String, String>) -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var body by rememberSaveable { mutableStateOf("") }
-    var decision by rememberSaveable { mutableStateOf("accept") }
-    var priority by rememberSaveable { mutableStateOf("medium") }
-    var assignee by rememberSaveable { mutableStateOf("") }
-    val valid = when (kind) { "create" -> title.isNotBlank(); "comment", "review" -> body.isNotBlank(); else -> true }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(when (kind) {
-        "create" -> "New task"; "comment" -> "Comment"; "review" -> "Review ${task?.title.orEmpty()}"; else -> "Cancel ${task?.title.orEmpty()}?"
-    }, maxLines = 2, overflow = TextOverflow.Ellipsis) }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (kind == "cancel") Text("The desktop stops this task and any work started for it.")
-            if (kind == "create") OutlinedTextField(title, { title = it.take(500) }, Modifier.fillMaxWidth(), label = { Text("Title") }, singleLine = true)
-            if (kind == "review") FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("accept" to "Accept", "revise" to "Revise", "reject" to "Reject").forEach { (value, label) -> FilterChip(decision == value, { decision = value }, label = { Text(label) }) }
-            }
-            if (kind != "cancel") OutlinedTextField(body, { body = it.take(8000) }, Modifier.fillMaxWidth(), minLines = 2, maxLines = 6,
-                label = { Text(when (kind) { "create" -> "Description (optional)"; "review" -> "Reason"; else -> "Comment" }) })
-            if (kind == "create") {
-                Text("Priority", style = MaterialTheme.typography.titleSmall)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("critical", "high", "medium", "low").forEach { value -> FilterChip(priority == value, { priority = value }, label = { Text(value.replaceFirstChar { it.uppercase() }) }) }
-                }
-                if (employees.isNotEmpty()) {
-                    Text("Assign to", style = MaterialTheme.typography.titleSmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(assignee.isBlank(), { assignee = "" }, label = { Text("Unassigned") })
-                        employees.forEach { e -> FilterChip(assignee == e.id, { assignee = e.id }, label = { Text(e.name) }) }
-                    }
-                }
-            }
-        }
-    }, confirmButton = { TextButton(enabled = valid, onClick = {
-        onConfirm(mapOf("title" to title.trim(), "body" to body.trim(), "decision" to decision, "priority" to priority, "assignee" to assignee))
-    }) { Text(when (kind) { "create" -> "Add task"; "cancel" -> "Cancel task"; else -> "Send" }) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(if (kind == "cancel") "Keep" else "Close") } })
-}
-
-// Settings, usage and the More hub -----------------------------------------
-
-private fun count(n: Int, one: String, many: String = one + "s") = "$n ${if (n == 1) one else many}"
 
 private fun numberText(value: Any?): String = (value as? Number)?.toDouble()?.let { if (it % 1.0 == 0.0) it.toLong().toString() else it.toString() } ?: "—"
 
 @RequiresApi(29)
 @Composable
 internal fun DesktopSettingsPage(client: LiveClient, onBack: (() -> Unit)?, onSelfWork: () -> Unit = {}) {
+    // Desktop settings › Rems opens in place, and Back returns here.
+    var showRems by rememberSaveable { mutableStateOf(false) }
+    if (showRems) return RemsSettingsPage(client) { showRems = false }
     DisposableEffect(Unit) { client.openDesktop("settings.get"); onDispose { client.openDesktop(null) } }
     val view = client.desktopViews["settings.get"] as? DesktopSettings
     val busy = "settings.get" in client.desktopBusy || !client.connected
@@ -775,6 +637,7 @@ internal fun DesktopSettingsPage(client: LiveClient, onBack: (() -> Unit)?, onSe
                     val groups = view.items.groupBy { it.group }
                     // Self-work's settings live in Rem's backend on the computer; they sit with Rem's other settings.
                     if ("Rem" !in groups) SelfWorkEntry(client, onSelfWork)
+                    if (client.desktopRems) RemsEntry { showRems = true }
                     groups.forEach { (group, items) ->
                         SettingsGroup(group) {
                             items.forEach { item ->
@@ -816,6 +679,20 @@ internal fun DesktopSettingsPage(client: LiveClient, onBack: (() -> Unit)?, onSe
                     }
                     Note("Agent tools and permissions, browser access, folders and keybindings stay in Settings on your computer.")
                 }
+            }
+        }
+    }
+}
+
+/** Desktop settings › Rems: the row that opens the page to add, change and remove Rems. */
+@Composable
+private fun RemsEntry(onOpen: () -> Unit) {
+    SettingsGroup("Rems") {
+        Surface(onClick = onOpen, color = androidx.compose.ui.graphics.Color.Transparent, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("remsEntry")) {
+            Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Rems", style = MaterialTheme.typography.bodyLarge)
+                Text("Add Rems with their own name, picture, projects, models and self-work",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -997,14 +874,12 @@ private fun HelpRow() {
 private fun moreRowText(client: LiveClient, page: String, context: android.content.Context) = when (page) {
     "Rem" -> "Chat with Rem and follow its tasks"
     "Threads" -> "Your desktop conversations"
-    "Organizations" -> "AI teams that run on your desktop"
     "Kanban" -> if (client.desktopControl && client.kanban == false) Kanban.UPDATE_DESKTOP else "Every ticket, Rem's proposals and its self-work"
-    "Swarms" -> "Agent teams in your open projects"
     "SourceControl" -> if (client.desktopControl && client.sourceControl == false) "Update Raticode on your computer to use source control here"
         else "Branches, changes and recent commits"
     "Explorer" -> if (client.desktopControl && client.fileExplorer == false) "Update Raticode on your computer to browse its files here"
         else "Browse and open files in your open projects"
-    "Approvals" -> if (client.approvals.isEmpty()) "Workflow and swarm decisions" else "${client.approvals.size} waiting for you"
+    "Approvals" -> if (client.approvals.isEmpty()) "Workflow decisions" else "${client.approvals.size} waiting for you"
     "Settings" -> "Appearance, Rem defaults and self-work, editor and terminal"
     "Usage" -> "Provider limits and activity"
     "Developer" -> if (client.desktopControl && client.developerLogSupported == false) DeveloperLog.UPDATE_DESKTOP

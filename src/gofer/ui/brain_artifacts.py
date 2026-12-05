@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -231,36 +232,65 @@ def observe(library: BrainLibrary, doc: dict[str, Any], kind: str, actor: dict[s
 
 
 def maybe_backfill(library: BrainLibrary, brain_id: str) -> None:
-    database = library.folder.parent / "rem-home.sqlite3"
-    try:
-        stamp = database.stat().st_mtime
-    except OSError:
-        stamp = 0.0
-    first = brain_id not in library._receipts_seen
-    if not first and library._receipts_seen[brain_id] == stamp:
+    """Backfill provenance when Rem saved a report since this brain's last check.
+
+    The first check per brain reads every run and the conversation archive. Later
+    checks read Rem's event log past the last one seen and only the runs whose
+    artifact.saved events are new, so Rem's other writes cost no run reads.
+    """
+    from gofer.ui.brain_graph import saved_runs
+
+    seen = library._receipts_seen.get(brain_id)
+    first = seen is None
+    newest, runs = saved_runs(library.folder.parent, seen)
+    library._receipts_seen[brain_id] = newest
+    if not first and runs is not None and not runs:
         return
-    library._receipts_seen[brain_id] = stamp
     try:
-        library.backfill_provenance(brain_id, conversations=first)
+        library.backfill_provenance(brain_id, conversations=first, runs=None if first else runs)
     except (OSError, ValueError, sqlite3.Error):
         log.exception("Second Brain provenance backfill failed")
 
 
 def backfill_provenance(
-    library: BrainLibrary, brain_id: str, *, conversations: bool
+    library: BrainLibrary,
+    brain_id: str,
+    *,
+    conversations: bool,
+    runs: Collection[str] | None = None,
 ) -> dict[str, int]:
     """Attach provenance to existing reports. Never edits files or replaces known facts.
 
     Rem task receipts create a report record when none exists. Reports saved from a
     Rem thread without provenance get the thread whose archived conversation links
-    them, when there is exactly one such link.
+    them, when there is exactly one such link. `runs` limits the receipts read to
+    those Rem runs; None reads them all.
     """
     from gofer.ui.brain_graph import conversation_mentions, receipts
 
     brain = library.brain(brain_id)
     root = Path(brain["root"]).resolve()
+    # Rem's run store and the conversation archive are read before taking the
+    # library lock: both can be slow, and every other library call waits on it.
+    found = []
+    for receipt in receipts(library.folder.parent, runs):
+        try:
+            relative = Path(receipt["path"]).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        found.append((relative, receipt))
+    mentions: dict[str, dict[str, Any]] = {}
+    if conversations:
+        with library.lock:
+            missing = [
+                report["artifactPath"]
+                for report in library.entities("reports", brain_id)
+                if report.get("external") and not report.get("provenance")
+            ]
+        mentions = conversation_mentions(root, missing)
     created = updated = skipped = 0
     with library.lock:
+        # Read again under the lock: a save or scan may have changed them meanwhile.
         documents = {
             doc["path"]: doc
             for doc in library.entities("documents", brain_id)
@@ -270,11 +300,7 @@ def backfill_provenance(
             report["artifactPath"]: report for report in library.entities("reports", brain_id)
         }
         touched_docs = []
-        for receipt in receipts(library.folder.parent):
-            try:
-                relative = Path(receipt["path"]).resolve().relative_to(root).as_posix()
-            except (OSError, ValueError):
-                continue
+        for relative, receipt in found:
             doc = documents.get(relative)
             if doc is None:
                 skipped += 1
@@ -298,22 +324,18 @@ def backfill_provenance(
                 existing["provenance"] = provenance
                 library.put("reports", existing)
                 updated += 1
-        if conversations:
-            missing = [
-                path
-                for path, report in reports.items()
-                if report.get("external") and not report.get("provenance")
-            ]
-            for path, found in conversation_mentions(root, missing).items():
-                report = reports[path]
-                report["provenance"] = {
-                    "savedVia": "conversation",
-                    "basis": "conversation",
-                    "source": "conversation archive",
-                    **{k: v for k, v in found.items() if v},
-                }
-                library.put("reports", report)
-                updated += 1
+        for path, thread in mentions.items():
+            report = reports.get(path)
+            if report is None or not report.get("external") or report.get("provenance"):
+                continue
+            report["provenance"] = {
+                "savedVia": "conversation",
+                "basis": "conversation",
+                "source": "conversation archive",
+                **{k: v for k, v in thread.items() if v},
+            }
+            library.put("reports", report)
+            updated += 1
         for doc in touched_docs:
             library.edit_document(doc["id"], lambda doc: doc.update(type="report", origin="agent"))
         if created or updated:

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clockTime, compactAge, dateTime, durationParts, durationSeconds, localInputToOffsetIso, localTimeZone, longDate, monthName, runLength, shortDate, timeAgo, toLocalInput, weekdayName } from "./timeText.js";
+import { clockTime, dateTime, localTimeZone, longDate, monthName, runLength, shortDate, timeAgo, weekdayName } from "./timeText.js";
 
 const NOW = Date.parse("2026-11-25T12:00:00Z");
 const before = seconds => new Date(NOW - seconds * 1000).toISOString();
@@ -24,14 +24,6 @@ test("timeAgo takes dates, milliseconds and strings, and is blank for no time", 
   assert.equal(timeAgo(before(-30), NOW), "just now");
   assert.equal(timeAgo(null, NOW), "");
   assert.equal(timeAgo("not a date", NOW), "");
-});
-
-test("compactAge keeps the short badge form", () => {
-  assert.equal(compactAge(before(30), NOW), "now");
-  assert.equal(compactAge(before(5 * 60), NOW), "5 min");
-  assert.equal(compactAge(before(3 * 3600), NOW), "3 h");
-  assert.equal(compactAge(before(4 * 86400), NOW), "4 d");
-  assert.equal(compactAge(undefined, NOW), "");
 });
 
 test("runLength gives seconds, then minutes and seconds, then hours and minutes", () => {
@@ -96,38 +88,3 @@ test("localTimeZone names this computer's zone", () => {
   assert.equal(localTimeZone(), new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
 });
 
-test("durationParts opens on the largest unit that divides the seconds evenly", () => {
-  assert.deepEqual(durationParts(1200), { amount: "20", unit: "minutes" });
-  assert.deepEqual(durationParts(1800), { amount: "30", unit: "minutes" });
-  assert.deepEqual(durationParts(7200), { amount: "2", unit: "hours" });
-  assert.deepEqual(durationParts(5400), { amount: "90", unit: "minutes" });
-  assert.deepEqual(durationParts(172800), { amount: "2", unit: "days" });
-  assert.deepEqual(durationParts("86400"), { amount: "1", unit: "days" });
-  assert.deepEqual(durationParts(0), { amount: "0", unit: "minutes" });
-  assert.deepEqual(durationParts(90), { amount: "1.5", unit: "minutes" });
-  assert.deepEqual(durationParts(""), { amount: "", unit: "minutes" });
-  assert.deepEqual(durationParts(null), { amount: "", unit: "minutes" });
-});
-
-test("durationSeconds saves whole seconds and keeps blank and bad entries visible to the form", () => {
-  assert.equal(durationSeconds("20", "minutes"), "1200");
-  assert.equal(durationSeconds("2", "hours"), "7200");
-  assert.equal(durationSeconds("1", "days"), "86400");
-  assert.equal(durationSeconds("1.5", "minutes"), "90");
-  assert.equal(durationSeconds("0", "hours"), "0");
-  assert.equal(durationSeconds("", "hours"), "");
-  assert.equal(durationSeconds("abc", "minutes"), "NaN");
-  for (const seconds of [0, 90, 1200, 5400, 7200, 86400, 1800]) {
-    const { amount, unit } = durationParts(seconds);
-    assert.equal(durationSeconds(amount, unit), String(seconds), `round trip ${seconds}`);
-  }
-});
-
-test("localInputToOffsetIso keeps the picked wall time and adds this computer's offset", () => {
-  const iso = localInputToOffsetIso("2026-12-01T09:30");
-  assert.match(iso, /^2026-12-01T09:30:00[+-]\d{2}:\d{2}$/);
-  assert.equal(Date.parse(iso), new Date(2026, 11, 1, 9, 30).getTime());
-  assert.equal(toLocalInput(iso), "2026-12-01T09:30");
-  assert.equal(localInputToOffsetIso(""), null);
-  assert.equal(localInputToOffsetIso("not a date"), null);
-});

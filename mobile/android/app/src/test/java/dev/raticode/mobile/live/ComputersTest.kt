@@ -62,16 +62,25 @@ class ComputersTest {
 
     @Test fun readsRunningWorkersByKind() {
         val (here, paired, offline) = Computers.parse(sample()).computers
-        assertEquals(mapOf("rem" to 1, "phone" to 0, "organizations" to 1, "swarms" to 0), here.runningByKind)
-        assertEquals("2: 1 Rem task, 1 organization worker", Computers.runningText(here))
+        assertEquals(mapOf("rem" to 1, "phone" to 1), here.runningByKind)
+        assertEquals("2: 1 Rem task, 1 phone turn", Computers.runningText(here))
         // A paired desktop shares counts only, never what its workers are.
-        assertEquals("3: 2 organization workers, 1 Rem task", Computers.runningText(paired))
+        assertEquals("3: 2 Rem tasks, 1 phone turn", Computers.runningText(paired))
         assertEquals("None", Computers.runningText(offline))
-        val full = here.copy(runningThreads = 4, runningByKind = mapOf("rem" to 1, "phone" to 0, "organizations" to 2, "swarms" to 1))
-        assertEquals("2 organization workers, 1 Rem task, 1 swarm turn", Computers.breakdownText(full))
+        val full = here.copy(runningThreads = 4, runningByKind = mapOf("rem" to 1, "phone" to 3))
+        assertEquals("3 phone turns, 1 Rem task", Computers.breakdownText(full))
+        // A desktop from before Organizations was removed still counts its workers: the total shows alone.
+        assertEquals("4", Computers.runningText(full.copy(runningByKind = mapOf("rem" to 1, "phone" to 1, "organizations" to 2))))
         // An older desktop that shares only its total, or counts that disagree with it, show the total alone.
         assertEquals("3", Computers.runningText(paired.copy(runningByKind = null)))
         assertEquals("4", Computers.runningText(full.copy(runningByKind = mapOf("rem" to 1))))
+        // An older desktop may count a kind this phone doesn't list: it is left out, so the total shows alone.
+        val older = sample().also { json ->
+            json.getJSONArray("computers").getJSONObject(0).put("running_threads", 3).getJSONObject("running_by_kind").put("retired", 1)
+        }
+        val olderHere = Computers.parse(older).computers.first()
+        assertEquals(mapOf("rem" to 1, "phone" to 1), olderHere.runningByKind)
+        assertEquals("3", Computers.runningText(olderHere))
     }
 
     @Test fun skipsBadEntriesAndClampsPressure() {
@@ -111,28 +120,20 @@ class ComputersTest {
     /** The body of src/gofer/devices/protocol/v2/fixtures/desktop.result.computers-placement.json; a desktop test keeps them equal. */
     private fun placementSample() = JSONObject(javaClass.getResource("/desktop/computers-placement.json")!!.readText())
 
-    @Test fun readsRemsAndEachOrganizationsPlacement() {
+    @Test fun readsRemsPlacement() {
         val view = DesktopViews.parse(Computers.PLACEMENT, placementSample()) as PlacementView
-        assertEquals(listOf("Rem", "Acme", "Beta"), view.consumers.map { it.name })
-        val (rem, acme, beta) = view.consumers
+        val rem = view.consumers.single()
+        assertEquals("Rem", rem.name)
         assertTrue(rem.isRem)
-        assertEquals("balanced", rem.strategy)
-        assertEquals("Spread evenly", Computers.STRATEGIES.toMap().getValue(rem.strategy))
-        assertEquals("Any of your computers", Computers.assignedText(rem, view))
-        assertFalse(acme.isRem)
-        assertEquals("manual", acme.strategy)
-        assertEquals("Only computers I pick", Computers.STRATEGIES.toMap().getValue(acme.strategy))
-        assertEquals(listOf("00000000-0000-4000-8000-000000000005"), acme.shared)
-        assertEquals(listOf("00000000-0000-4000-8000-000000000006"), acme.missing)
-        assertEquals("Laptop (shared), Unpaired computer 00000000 (missing)", Computers.assignedText(acme, view))
-        // Acme picked no computer work can start on yet, so the desktop warns; the others are fine.
-        assertEquals("Organization workers start only on this computer for now, so with only Laptop picked, " +
-            "its tickets wait unless they run through a fleet execution target there.", acme.notice)
-        assertEquals("", rem.notice)
-        assertFalse(beta.saved)
-        assertEquals("Fill one computer, then the next", Computers.STRATEGIES.toMap().getValue(beta.strategy))
-        assertEquals("Any of your computers (default)", Computers.assignedText(beta, view))
-        assertEquals("", beta.notice)
+        assertEquals("manual", rem.strategy)
+        assertEquals("Only computers I pick", Computers.STRATEGIES.toMap().getValue(rem.strategy))
+        assertEquals(listOf("00000000-0000-4000-8000-000000000005"), rem.shared)
+        assertEquals(listOf("00000000-0000-4000-8000-000000000006"), rem.missing)
+        assertEquals("Laptop (shared), Unpaired computer 00000000 (missing)", Computers.assignedText(rem, view))
+        // Rem picked no computer work can start on yet, so the desktop warns.
+        assertEquals("Rem's tasks start only on this computer for now, so with only Laptop picked, they wait until you pick Run there.", rem.notice)
+        assertEquals("Any of your computers", Computers.assignedText(rem.copy(strategy = "balanced"), view))
+        assertEquals("Any of your computers (default)", Computers.assignedText(rem.copy(strategy = "overflow", saved = false), view))
         // Computers come in the user's order, which overflow fills in turn.
         assertEquals(listOf("Laptop", "Studio desktop"), view.computers.map { it.name })
         assertEquals(view.computers.map { it.id }, view.order)
@@ -141,13 +142,14 @@ class ComputersTest {
     }
 
     @Test fun skipsBadConsumersAndUnknownStrategiesReadAsTheDefault() {
-        val json = JSONObject("""{"consumers":[{"consumer":"../etc","strategy":"manual"},{"consumer":"org:x","strategy":"nearest",
+        // An organization's placement from a desktop before Organizations was removed is left out too.
+        val json = JSONObject("""{"consumers":[{"consumer":"../etc","strategy":"manual"},{"consumer":"org:x","strategy":"manual"},{"consumer":"rem","strategy":"nearest",
             "computers":["../a","b"]}],"order":["z","b"],"computers":[{"id":"a","name":"A"},{"id":"b","name":"B"},{"id":""}]}""")
         val view = Computers.parsePlacement(json)
         val only = view.consumers.single()
-        assertEquals("org:x", only.consumer)
+        assertEquals("rem", only.consumer)
         assertEquals("overflow", only.strategy)
-        assertEquals("Organization", only.name)
+        assertEquals("Rem", only.name)
         assertEquals(listOf("b"), only.computers)
         assertEquals(listOf("b", "a"), view.order)
         assertEquals(listOf("B", "A"), view.computers.map { it.name })
@@ -173,8 +175,9 @@ class ComputersTest {
         fun same(expected: String, actual: JSONObject) = assertEquals(fields(JSONObject(expected)), fields(actual))
         // src/gofer/devices/protocol/v2/fixtures/desktop.action.computers-place.json
         val laptop = "00000000-0000-4000-8000-000000000005"
-        same("""{"consumer":"org:00000000-0000-4000-8000-0000000000a1","strategy":"manual","computers":["$laptop"],"shared":["$laptop"]}""",
-            Computers.placeParams("org:00000000-0000-4000-8000-0000000000a1", "manual", listOf(laptop), listOf(laptop)))
+        same("""{"consumer":"rem","strategy":"manual","computers":["$laptop"],"shared":["$laptop"]}""",
+            Computers.placeParams("rem", "manual", listOf(laptop), listOf(laptop)))
+        assertThrows(IllegalArgumentException::class.java) { Computers.placeParams("org:a1", "balanced") }
         same("""{"consumer":"rem","strategy":"overflow"}""", Computers.placeParams("rem", "overflow", listOf(laptop)))
         // Shared computers must be picked ones; repeats go once.
         same("""{"consumer":"rem","strategy":"manual","computers":["a"]}""", Computers.placeParams("rem", "manual", listOf("a", "a"), listOf("b")))

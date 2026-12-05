@@ -16,12 +16,13 @@ import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal, cast
+from typing import Any
 
 from watchdog.events import (
     DirCreatedEvent,
@@ -38,10 +39,10 @@ from watchdog.events import (
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 
-from gofer.core import codex_sandbox, credential_mask
+from gofer.core import codex_sandbox, credential_mask, keychain_sign_ins, trusted_code
 from gofer.core.command_slots import ACTIVITY_ENV as COMMAND_ACTIVITY_ENV
 from gofer.core.command_slots import ROOT_ENV as COMMAND_SLOTS_ROOT_ENV
-from gofer.core.command_slots import claude_hook_settings
+from gofer.core.command_slots import claude_hook_settings, slice_environment
 from gofer.core.command_slots import turn_environment as command_slot_environment
 from gofer.core.commit_attribution import count_hook_environment
 from gofer.core.prompt_envelope import (
@@ -59,14 +60,21 @@ from gofer.core.provider_capabilities import (
     PROVIDER_BINARIES,
     ProviderCapabilityError,
     image_attachment_refusal,
-    provider_capabilities_payload,
     resolve_provider_executable,
     validate_provider_selection_async,
 )
 from gofer.core.provider_context import estimate_tokens, handoff_token_budget, token_chunks
+from gofer.core.provider_groups import (
+    ADDITIONAL_EFFORT_PROVIDERS,
+    ALL_CLI_PROVIDERS,
+    RESUME_OPTION_PROVIDERS,
+    TOOL_TRACE_EDIT_PROVIDERS,
+    UNSANDBOXED_CLI_PROVIDERS,
+    ProviderId,
+)
 from gofer.core.provider_permissions import provider_permission_args
 from gofer.core.provider_preferences import provider_preference
-from gofer.core.rem_library import skill_folder, with_library_resources
+from gofer.core.rem_library import skill_folder, skills_dir, with_library_resources
 from gofer.core.resources import DEFAULT_RESOURCE_LIMITS, ResourceLimits
 from gofer.core.usage_ledger import track_chat_usage, usage_scope
 from gofer.rattish.artifacts import (
@@ -114,6 +122,7 @@ from gofer.ui.turn_failures import (
     cli_missing,
     cli_start_failed,
 )
+from gofer.utils import git_quarantine
 from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links, open_binary_input
 from gofer.utils.brand_compat import LEGACY_CLI_NAMES
 from gofer.utils.logging import get_logger
@@ -128,9 +137,7 @@ from gofer.utils.protocol import ProtocolLines, ProtocolRecordLimitError, retain
 from gofer.utils.terminal_text import plain_terminal_text
 from gofer.utils.version import CLI_NAME
 
-ProviderName = Literal[
-    "codex", "claude_code", "cursor", "copilot", "opencode", "antigravity", "grok"
-]
+ProviderName = ProviderId
 
 CHAT_COMPACT_CHAR_LIMIT = 32_000
 CHAT_COMPACT_RECENT_MESSAGES = 8
@@ -198,9 +205,12 @@ class _ChatSnapshot(dict[str, _ChatFileState]):
         # macOS temp paths commonly start with /var -> /private/var. Resolve
         # the trusted temp root once, before creating our private directory;
         # later reads must still reject links swapped into the snapshot path.
-        self.spool = tempfile.TemporaryDirectory(
-            prefix="raticode-chat-", dir=Path(tempfile.gettempdir()).resolve(strict=True)
+        # The folder is named after this process, so a later sweep can remove it if
+        # this backend stops before the snapshot's own cleanup runs.
+        folder, prefix = temp_cleanup.chat_spool_folder(
+            Path(tempfile.gettempdir()).resolve(strict=True)
         )
+        self.spool = tempfile.TemporaryDirectory(prefix=prefix, dir=folder)
         self.complete = True
 
 
@@ -1087,9 +1097,7 @@ async def run_workflow_chat(
     data_dir: Path | None = None,
     resource_limits: ResourceLimits | None = None,
     permission_mode: str | None = None,
-    trusted_swarm_url: str | None = None,
     trusted_rem_threads_url: str | None = None,
-    trusted_organization_url: str | None = None,
     trusted_rem_artifacts_url: str | None = None,
     trusted_rem_wait_url: str | None = None,
     conversation_id: str | None = None,
@@ -1110,9 +1118,7 @@ async def run_workflow_chat(
         data_dir=data_dir,
         resource_limits=resource_limits,
         permission_mode=permission_mode,
-        trusted_swarm_url=trusted_swarm_url,
         trusted_rem_threads_url=trusted_rem_threads_url,
-        trusted_organization_url=trusted_organization_url,
         trusted_rem_artifacts_url=trusted_rem_artifacts_url,
         trusted_rem_wait_url=trusted_rem_wait_url,
         conversation_id=conversation_id,
@@ -1142,6 +1148,29 @@ REM_IDENTITY = (
 CLAUDE_SANDBOX_BLOCKED = (
     "Blocked: this unattended run needs Claude Code's sandbox, which can't start."
 )
+# The same for Cursor, Copilot, OpenCode, Antigravity and Grok, whose unattended turns
+# need bubblewrap to keep their writes to their own folders (credential_mask.WriteLimit),
+# and their program files not to be symbolic links.
+WRITE_LIMIT_BLOCKED = "Blocked: this unattended run can't be kept to its own folders."
+# An unattended turn on one of them that can't reach its provider's sign-in, which the
+# provider keeps in the keychain the turn can't reach (keychain_sign_ins).
+SIGN_IN_BLOCKED = "Blocked: this unattended run can't reach its provider's sign-in."
+
+
+def unattended_turn_limits(provider: str) -> dict[str, bool]:
+    """The managed-task flag that limits an unattended turn on ``provider``.
+
+    Claude Code's shell runs in its own sandbox (``claudeSandbox``); the providers
+    without one run with the disk read-only apart from their own folders
+    (``writeLimit``). Codex limits itself (``limitDataFolder``): every Codex turn writes
+    only its own parts of the data folder, and this one can't read the home credential
+    stores either (``_codex_denied``).
+    """
+    if provider == "claude_code":
+        return {"claudeSandbox": True}
+    if provider in UNSANDBOXED_CLI_PROVIDERS:
+        return {"writeLimit": True}
+    return {}
 
 
 def codex_scratch_command(command: list[str], scratch: Path) -> list[str]:
@@ -1185,53 +1214,115 @@ def _command_slot_environment(
     )
 
 
+def _codex_unwatched(workflow: dict[str, Any] | None) -> bool:
+    """Whether Rem marked this Codex turn as one nobody watches (``_codex_denied``)."""
+    context = workflow or {}
+    managed_task = context.get("remManagedTask") or {}
+    return managed_task.get("limitDataFolder") is True
+
+
+def _codex_denied(workflow: dict[str, Any] | None, private_brains: Iterable[Path]) -> list[Path]:
+    """What a Codex turn's commands can't read beyond Raticode's credential folders.
+
+    Every private brain (``_private_brains_in_turn``), and for a turn nobody watches the
+    home credential stores and session sockets a Codex workflow step can't reach either
+    (``codex_sandbox.step_denied_paths``). A watched turn keeps those: the user may ask
+    it to push with their SSH key.
+    """
+    denied = [Path(path) for path in private_brains]
+    if _codex_unwatched(workflow):
+        denied += codex_sandbox.step_denied_paths()
+    return denied
+
+
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def _review_evidence(workflow: dict[str, Any] | None, data_dir: Path) -> Path | None:
+    """The evidence folder a reviewer turn may read: the one its own run's worker saved.
+
+    Rem marks a reviewer turn with ``reviewsRunEvidence``; the folder is
+    ``scratch_cleanup.evidence_folder`` for the turn's ``runId``. The rest of the data
+    folder, and every other run's scratch folder, stays hidden. Only a real folder at
+    that very path counts: a worker that left a link there in place of its evidence
+    folder gets the reviewer nothing, so it can't point the reviewer's sandbox at a
+    folder it would otherwise hide.
+    """
+    from gofer.ui.scratch_cleanup import evidence_folder
+
+    managed_task = (workflow or {}).get("remManagedTask") or {}
+    run_id = managed_task.get("runId")
+    if managed_task.get("reviewsRunEvidence") is not True or not isinstance(run_id, str):
+        return None
+    if not _RUN_ID.fullmatch(run_id):
+        return None
+    folder = evidence_folder(Path(os.path.abspath(data_dir)), run_id)
+    try:
+        if folder.is_symlink() or not folder.is_dir() or folder.resolve() != folder:
+            return None
+    except OSError:
+        return None
+    return folder
+
+
 def _codex_data_writes(
     workflow: dict[str, Any] | None,
     scratch: Path | None,
     slot_env: dict[str, str],
-    data_dirs: Iterable[Path] = (),
-) -> list[Path] | None:
-    """Where in the data folder an unwatched Codex turn may write, or None for anywhere.
+    skills: Path | None = None,
+) -> list[Path]:
+    """Where in the data folder a Codex turn may write; the rest of it is read-only.
 
-    Rem marks the turns whose Claude Code shell it sandboxes (self-work and reviews);
-    organization worker turns (``organizationRun``) count too. Codex gets the same
-    allow-list there: its scratch folder and the command-slot folders queued tests
-    report progress and wait in. The guard adds a working folder inside the data
-    folder. An organization worker also writes its workspaces that sit inside one of
-    ``data_dirs``, such as its shared-repository checkout. Native Windows and Codex's
-    older settings ignore it.
+    Every Codex turn, watched or not, gets what a sandboxed Claude Code turn may write
+    there: its scratch folder and the command-slot folders queued tests report progress
+    and wait in. The guard adds a working folder inside the data folder. So no turn can
+    write the worktree setup approvals, git quarantine records, the usage ledger, Rem's
+    database or the settings. A turn you watch may also write ``skills``, Raticode's
+    skills folder, where ``Raticode rem skill new`` makes a skill. Native Windows and
+    Codex's older settings ignore it.
     """
-    context = workflow or {}
-    managed_task = context.get("remManagedTask") or {}
-    if managed_task.get("limitDataFolder") is not True and not context.get("organizationRun"):
-        return None
+    if skills is not None and not _codex_unwatched(workflow):
+        # Codex's sandbox can't open a folder that isn't there yet.
+        with contextlib.suppress(OSError):
+            skills.mkdir(parents=True, exist_ok=True)
+    else:
+        skills = None
     root = slot_env.get(COMMAND_SLOTS_ROOT_ENV)
     activity = slot_env.get(COMMAND_ACTIVITY_ENV)
     if scratch is not None:
         # Codex's sandbox can't open a folder that isn't there yet.
         scratch.mkdir(parents=True, exist_ok=True)
-    folders = [Path(os.path.abspath(folder)) for folder in data_dirs]
-    given = context.get("organizationWorkspacePaths")
-    workspaces = [
-        path
-        for path in (
-            Path(os.path.abspath(value))
-            for value in (given if isinstance(given, list) else [])
-            if isinstance(value, str) and os.path.isabs(value)
-        )
-        # Strictly inside: a workspace that is or holds a data folder opens none of it.
-        if any(path != folder and path.is_relative_to(folder) for folder in folders)
-    ]
     return [
         path
         for path in (
             scratch,
             Path(activity).parent if activity else None,
             Path(root) / "queue" if root else None,
-            *workspaces,
+            skills,
         )
         if path is not None and path.is_dir()
     ]
+
+
+def _write_limit_environment(scratch: Path | None) -> dict[str, str]:
+    """Test and tool caches and the runtime folder in a write-limited turn's scratch folder.
+
+    Temp files go to the turn's own temp folder (``temp_cleanup``), whose path is short
+    enough for the sockets some CLIs make in it, and the user's cache folder stays where
+    it is, so a provider still finds what it keeps there. The user's runtime folder is
+    hidden from the turn (``credential_mask.session_socket_folders``), so XDG_RUNTIME_DIR
+    names a folder in the scratch folder instead.
+    """
+    if scratch is None:
+        return {}
+    env = scratch_environment(scratch)
+    for name in ("TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME"):
+        env.pop(name, None)
+    runtime = scratch / "runtime"
+    with contextlib.suppress(OSError):
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        env["XDG_RUNTIME_DIR"] = str(runtime)
+    return env
 
 
 def _claude_allows_shell(command: list[str]) -> bool:
@@ -1324,9 +1415,7 @@ async def stream_workflow_chat(
     permission_mode: str | None = None,
     steering: CodexTurnControl | None = None,
     agent_instructions: str | None = None,
-    trusted_swarm_url: str | None = None,
     trusted_rem_threads_url: str | None = None,
-    trusted_organization_url: str | None = None,
     trusted_rem_artifacts_url: str | None = None,
     trusted_rem_wait_url: str | None = None,
     trusted_scratch_dir: Path | None = None,
@@ -1344,20 +1433,14 @@ async def stream_workflow_chat(
     # fork_from names the thread this one was forked from; with_chat_session uses it.
     # provider_profile names the account the turn runs as (provider_accounts.py).
     # account_data_dir is the data folder that account is in, when the turn runs with
-    # another data folder (an organization worker's runtime folder); default data_dir.
+    # another data folder; default data_dir.
     # library_data_dir is the data folder whose Second Brain library and Rem settings
     # say which brains are private, for such turns too; default account_data_dir.
     turn_started_at = monotonic()
     if cancel_event is not None and cancel_event.is_set():
         return
     messages = _without_narration(messages)
-    if provider not in {
-        "codex",
-        "claude_code",
-        "antigravity",
-        *ADDITIONAL_PROVIDERS,
-        *ACP_PROVIDERS,
-    }:
+    if provider not in ALL_CLI_PROVIDERS:
         raise ChatProviderError(f"Unknown provider '{provider}'")
     if provider_preference(provider).get("enabled") is False:
         raise ChatProviderError(
@@ -1379,7 +1462,7 @@ async def stream_workflow_chat(
     if cancel_event is not None and cancel_event.is_set():
         return
     binary = PROVIDER_BINARIES[provider]
-    binary_path = resolve_provider_executable(cast(ProviderName, provider))
+    binary_path = resolve_provider_executable(provider)
     if binary_path is None:
         raise ChatProviderError(cli_missing(binary))
 
@@ -1398,6 +1481,27 @@ async def stream_workflow_chat(
             raise ChatProviderError(f"{CLAUDE_SANDBOX_BLOCKED} {reason}")
         # Claude Code lets sandboxed commands write to every --add-dir folder.
         trust_data_dir = False
+    # The providers without a sandbox: the disk is read-only to the whole CLI, apart
+    # from the turn's own folders (credential_mask.WriteLimit). Off only in tests whose
+    # fake CLIs run without the mask (credential_mask.ENABLED).
+    write_limited = (
+        credential_mask.ENABLED
+        and provider in UNSANDBOXED_CLI_PROVIDERS
+        and managed_task.get("writeLimit") is True
+    )
+    if write_limited:
+        reason = credential_mask.write_limit_unavailable_reason(
+            provider=provider, data_dir=accounts_dir, env={**os.environ, **account_env}
+        )
+        if reason:
+            raise ChatProviderError(f"{WRITE_LIMIT_BLOCKED} {reason}")
+    # Such a turn can't reach the keychain: Copilot gets its sign-in from Raticode.
+    sign_in_env: dict[str, str] = {}
+    if write_limited and provider == "copilot":
+        try:
+            sign_in_env = keychain_sign_ins.copilot_environment()
+        except keychain_sign_ins.SignInMissing as exc:
+            raise ChatProviderError(f"{SIGN_IN_BLOCKED} {exc}") from None
     # Checked at the start of every turn, so turning Allow cloud processing off stops
     # a running thread at its next turn.
     library_dir = (library_data_dir or accounts_dir).resolve()
@@ -1544,7 +1648,7 @@ async def stream_workflow_chat(
         image_paths=image_paths,
         cli_extra_paths=[*([resolved_data_dir] if trust_data_dir else []), *extra_paths],
         cancel_event=cancel_event,
-        trusted_swarm_url=trusted_swarm_url,
+        hidden=private_brains,
     )
     command = _build_chat_command(
         provider=provider,
@@ -1560,9 +1664,7 @@ async def stream_workflow_chat(
         trust_data_dir=trust_data_dir,
         network_access=((workflow or {}).get("remManagedTask") or {}).get("networkAccess") is True,
         read_only=((workflow or {}).get("remManagedTask") or {}).get("readOnly") is True,
-        trusted_swarm_url=trusted_swarm_url,
         trusted_rem_threads_url=trusted_rem_threads_url,
-        trusted_organization_url=trusted_organization_url,
         trusted_rem_artifacts_url=trusted_rem_artifacts_url,
         trusted_rem_wait_url=trusted_rem_wait_url,
         resources=turn.resources,
@@ -1574,18 +1676,101 @@ async def stream_workflow_chat(
         # Lets the hook queue tests that PATH wrappers can't see, like .venv/bin/pytest.
         claude_settings.update(claude_hook_settings(gofer_cli_path))
     sandbox_env: dict[str, str] = {}
-    if sandboxed:
+    # A worktree's shared .git folders, where the sandbox may leave mount points too.
+    git_stub_dirs: list[Path] = []
+    git_access: claude_sandbox.WorktreeGitAccess | None = None
+    # Where a worktree turn's new git objects go until they are checked and copied in.
+    quarantine: git_quarantine.ObjectQuarantine | None = None
+    # A write-limited turn's writable and read-only paths, less its temp folder.
+    limit_writes: list[Path | None] = []
+    limit_read_only: list[Path | None] = []
+    limit_env: dict[str, str] = {}
+    if sandboxed or write_limited:
         read_only_turn = managed_task.get("readOnly") is True
+        # The data folders the library and the account are in are hidden too.
+        other_data_dirs = [
+            folder for folder in (library_dir, accounts_dir) if folder != resolved_data_dir
+        ]
         scratch = trusted_scratch_dir
         if scratch is not None:
             scratch.mkdir(parents=True, exist_ok=True)
-            sandbox_env = claude_sandbox.sandbox_environment(scratch, read_only=read_only_turn)
+            if sandboxed:
+                sandbox_env = claude_sandbox.sandbox_environment(scratch, read_only=read_only_turn)
         slots_root = Path(slot_env[COMMAND_SLOTS_ROOT_ENV]) if slot_env else None
         activity = slot_env.get(COMMAND_ACTIVITY_ENV)
         # A worktree's commits go to the repository's shared .git folder, granted only
-        # when that repository lists the worktree back, less its hooks and config.
-        git_common = None if read_only_turn else claude_sandbox.git_common_dir(resolved_working_dir)
-        git_controls = claude_sandbox.git_control_paths(resolved_working_dir, git_common)
+        # when that repository lists the worktree back, and then only the parts its
+        # branch needs: its own worktree folder and its branch's ref. New objects go
+        # to the turn's own folder (git_quarantine), never the shared objects folder.
+        git_access = (
+            None
+            if read_only_turn
+            else claude_sandbox.worktree_git_access(
+                resolved_working_dir,
+                branch=_managed_branch(managed_task, "worktreeBranch"),
+                landing=_managed_branch(managed_task, "landingBranch"),
+            )
+        )
+        accesses = [git_access] if git_access is not None else []
+        for access in accesses:
+            git_stub_dirs += access.stub_folders
+        if accesses:
+            # The shared objects folders are read-only: new objects go to the turn's own.
+            quarantine = _start_quarantine(
+                scratch, [access.common_dir for access in accesses], library_dir
+            )
+    if write_limited:
+        # Like the sandbox below: the run folder unless the turn is read-only, its
+        # scratch folder, queued tests' folders, the git paths its branch needs and its
+        # own objects folder. The shared objects folder and the git wrapper stay
+        # read-only, and so does Raticode's own code in a folder it may write.
+        slot_folders = [
+            Path(activity).parent if activity else None,
+            slots_root / "queue" if slots_root else None,
+        ]
+        for folder in slot_folders:
+            if folder is not None:
+                # Bound only when there: the turn's queued tests can't make them.
+                folder.mkdir(parents=True, exist_ok=True)
+        own_folders = [] if read_only_turn else [resolved_working_dir]
+        # A plain checkout's .git folder is inside a folder the turn writes, so without
+        # this its hooks, config, info and commondir would be the turn's to change, and
+        # git run later outside the turn runs what they name. They stay read-only, as do
+        # its linked worktrees' admin files and .git files (checkout_git_limits); refs,
+        # objects and the index stay writable so commits work.
+        dot_gits: dict[Path, None] = {}
+        for folder in own_folders:
+            dot_git = claude_sandbox.checkout_git_folder(folder)
+            if dot_git is not None and any(
+                dot_git.is_relative_to(o.resolve()) for o in own_folders
+            ):
+                dot_gits[dot_git] = None
+        checkout_gits = [
+            claude_sandbox.checkout_git_limits(dot_git, own_folders) for dot_git in dot_gits
+        ]
+        limit_writes = [
+            *own_folders,
+            scratch,
+            *slot_folders,
+            *(path for access in accesses for path in access.writable),
+            quarantine.folder if quarantine is not None else None,
+            *(path for limits in checkout_gits for path in limits.writable),
+        ]
+        limit_read_only = [
+            *(path for access in accesses for path in access.protected),
+            *(path for limits in checkout_gits for path in limits.read_only),
+            *trusted_code.protected_code(limit_writes),
+        ]
+        limit_env = _write_limit_environment(scratch)
+        limit_env.update(sign_in_env)
+        if git_access is not None:
+            # Automatic gc packs refs, which needs parts of .git the turn can't write.
+            from gofer.rattish.agent_sandbox import run_git_environment
+
+            limit_env.update(run_git_environment({**os.environ, **slot_env, **limit_env}))
+        if quarantine is not None:
+            limit_env.update(quarantine.environment({**os.environ, **slot_env, **limit_env}))
+    if sandboxed:
         try:
             settings = claude_sandbox.sandbox_settings(
                 root=resolved_working_dir,
@@ -1596,30 +1781,71 @@ async def stream_workflow_chat(
                     # Queued tests report progress and take a place in line here.
                     Path(activity).parent if activity else None,
                     slots_root / "queue" if slots_root else None,
-                    git_common,
+                    *(path for access in accesses for path in access.writable),
+                    quarantine.folder if quarantine is not None else None,
                 ],
                 # Wrappers, slot locks and queue settings; not the hook, which
                 # Claude Code runs outside the sandbox.
-                visible=[slots_root / name for name in ("bin", "slots", "config.json")]
-                if slots_root
-                else [],
+                visible=[
+                    *(
+                        [slots_root / name for name in ("bin", "slots", "config.json")]
+                        if slots_root
+                        else []
+                    ),
+                    # The git wrapper first on the turn's PATH (git_quarantine).
+                    quarantine.wrapper if quarantine is not None else None,
+                    # A reviewer reads the files its run's worker saved as evidence.
+                    _review_evidence(workflow, resolved_data_dir),
+                ],
                 protected=[
                     *(
                         path
                         for path in _unique_existing_directories(extra_paths)
                         if path.resolve() != resolved_working_dir.resolve()
                     ),
-                    *git_controls,
+                    *(path for access in accesses for path in access.protected),
+                    # Processes outside the sandbox run it too, so the turn never changes it.
+                    quarantine.wrapper if quarantine is not None else None,
                 ],
                 # Every private brain on this computer (_private_brains_in_turn).
                 hidden=private_brains,
+                other_data_dirs=other_data_dirs,
             )
         except ValueError as exc:
+            await _finish_quarantine(quarantine)
             raise ChatProviderError(str(exc)) from exc
-        settings["permissions"]["deny"] += claude_sandbox.git_control_deny_rules(git_controls)
+        if quarantine is not None and quarantine.wrapper is not None:
+            settings["permissions"]["deny"] += claude_sandbox.code_deny_rules([quarantine.wrapper])
+        for access in accesses:
+            # The Edit and Write tools may change no more of .git than the shell. Claude
+            # Code mounts these rules read-only for the shell too, so a rule on all of
+            # .git would hide the worktree's own folders and fail every commit.
+            settings["permissions"]["deny"] += claude_sandbox.git_control_deny_rules(
+                claude_sandbox.git_edit_protected_paths(access)
+            )
         claude_settings.update(settings)
         # A project's own Claude settings could name hooks, which run outside the sandbox.
         command += claude_sandbox.project_instruction_args(resolved_working_dir)
+    codex_objects: list[Path] = []
+    if (
+        provider == "codex"
+        and permission_mode not in {"read-only", "plan"}
+        and managed_task.get("readOnly") is not True
+        and (codex_common := claude_sandbox.git_common_dir(resolved_working_dir)) is not None
+    ):
+        # Codex's profile keeps the shared objects folder read-only (credential_guard),
+        # and its commits write their objects to a folder of the turn's own instead.
+        quarantine = _start_quarantine(trusted_scratch_dir, [codex_common], library_dir)
+        if quarantine is not None:
+            # The shared objects and every turn's git wrapper, first on that turn's PATH
+            # and run by processes outside its sandbox too: this turn may write a folder
+            # that holds them, such as a project folder around Raticode's data folder,
+            # so it could otherwise rewrite another turn's.
+            codex_objects = [
+                codex_common / "objects",
+                *([quarantine.wrapper.parent] if quarantine.wrapper is not None else []),
+            ]
+            command[-1:-1] = ["--add-dir", str(quarantine.folder)]
     if provider == "claude_code":
         # No turn's Read, Edit or Write tools reach any provider account's folder, the
         # paired-device keys, site grants or a headless secrets folder.
@@ -1648,7 +1874,7 @@ async def stream_workflow_chat(
     fork_from = _session.fork_from if _session else None
     if native_id and provider == "codex":
         command[-1:-1] = ["resume", native_id]
-    elif native_id and provider in {"claude_code", "cursor"}:
+    elif native_id and provider in RESUME_OPTION_PROVIDERS:
         command += ["--resume", native_id]
     elif native_id and provider == "opencode":
         command[opencode_options:opencode_options] = ["--session", native_id]
@@ -1665,9 +1891,17 @@ async def stream_workflow_chat(
     process_env: dict[str, str] = dict(slot_env)
     process_env.update(account_env)
     if (workflow or {}).get("remBlockGitPush") is True:
-        # Organization employees (and other managed agents) may commit but never push.
+        # Managed agents may commit but never push.
         process_env.update(git_push_blocked_environment())
     process_env.update(sandbox_env)
+    if git_access is not None:
+        # Automatic gc packs refs, which needs parts of .git the turn can't write.
+        from gofer.rattish.agent_sandbox import run_git_environment
+
+        process_env.update(run_git_environment({**os.environ, **process_env}))
+    if quarantine is not None:
+        # Its git wrapper goes first on the PATH the turn would otherwise get.
+        process_env.update(quarantine.environment({**os.environ, **process_env}))
     if provider == "codex":
         # Codex reads Raticode's tool tokens from here, never from its arguments.
         process_env.update(codex_mcp_token_env(turn.resources))
@@ -1681,19 +1915,42 @@ async def stream_workflow_chat(
         process_env = {**process_env, **scratch_environment(trusted_scratch_dir)}
     if provider == "codex":
         # Codex's commands can't read or write any credential folder, including the
-        # account folders in the data folder this turn may otherwise write.
+        # account folders in the data folder, nor any private brain, nor, when nobody
+        # watches the turn, ~/.ssh, the other home credential stores and the session
+        # sockets (_codex_denied).
+        # The rest of the data folder is read-only apart from the turn's own parts of it
+        # (_codex_data_writes). Files the profile can't hold are covered for the whole
+        # Codex process (codex_sandbox.split_denied).
         command = codex_sandbox.credential_guard(
             command,
             data_dir=resolved_data_dir,
             codex_home=Path(account_env["CODEX_HOME"]) if "CODEX_HOME" in account_env else None,
-            data_writable=_codex_data_writes(
-                workflow,
-                trusted_scratch_dir,
-                slot_env,
-                # A worker's own data folder and Raticode's, which holds its checkouts.
-                data_dirs=[resolved_data_dir, library_dir],
+            extra_denied=_codex_denied(workflow, private_brains),
+            data_writable=_with_quarantine(
+                _codex_data_writes(
+                    workflow,
+                    trusted_scratch_dir,
+                    slot_env,
+                    skills=skills_dir(resolved_data_dir),
+                ),
+                quarantine,
             ),
+            read_only_paths=codex_objects,
+            # A reviewer reads the files its run's worker saved as evidence.
+            readable=[
+                folder
+                for folder in [_review_evidence(workflow, resolved_data_dir)]
+                if folder is not None
+            ],
         )
+        if _codex_unwatched(workflow):
+            # Its commands can't reach the session sockets, so the variables naming them
+            # go too; Codex keeps the bus when its sign-in is in the keyring.
+            process_env = codex_sandbox.session_environment(
+                command,
+                process_env,
+                codex_home=Path(account_env["CODEX_HOME"]) if "CODEX_HOME" in account_env else None,
+            )
     if provider == "claude_code":
         # Remove Co-authored-by lines: Claude Code's sandbox replaces GIT_CONFIG_PARAMETERS
         # in its shell, so its commits also get the hook through GIT_CONFIG_COUNT.
@@ -1703,7 +1960,7 @@ async def stream_workflow_chat(
     project_tracker = _ChatProjectTracker(project_root)
     project_before = (
         _capture_chat_project(project_root)
-        if provider in {"codex", "claude_code"}
+        if provider in TOOL_TRACE_EDIT_PROVIDERS
         else project_tracker.start()
     )
     turn_edits = _ChatTurnEdits(project_root, project_before)
@@ -1715,7 +1972,7 @@ async def stream_workflow_chat(
         if now - last_preview < CHAT_CHANGE_PREVIEW_INTERVAL:
             return None
         last_preview = now
-        if provider not in {"codex", "claude_code"}:
+        if provider not in TOOL_TRACE_EDIT_PROVIDERS:
             return _preview_chat_changes(project_root, project_before, project_tracker)
         if project_root is None:
             return None
@@ -1750,13 +2007,13 @@ async def stream_workflow_chat(
                 project_root,
                 project_before,
                 resolved_data_dir,
-                snapshots=turn_edits.snapshots() if provider in {"codex", "claude_code"} else None,
+                snapshots=turn_edits.snapshots() if provider in TOOL_TRACE_EDIT_PROVIDERS else None,
             ),
         }
 
     def remember_payload(payload: dict[str, Any]) -> None:
         # Stream traces immediately; retain only terminal text and usage metadata.
-        # Long swarm turns must not accumulate every command and protocol event.
+        # Long turns must not accumulate every command and protocol event.
         from gofer.subscriptions.usage import provider_payload_usage
 
         previous = provider_payloads[0] if provider_payloads else {}
@@ -1809,23 +2066,78 @@ async def stream_workflow_chat(
         if provider == "claude_code"
         else None
     )
+    record_events = partial(
+        _provider_record_events,
+        provider=provider,
+        model=model,
+        effort=effort,
+        include_agent_messages=include_agent_messages,
+        claude_trace_state=claude_trace_state,
+        remember_payload=remember_payload,
+        live_usage=live_usage,
+        turn_edits=turn_edits,
+        preview_changes=preview_changes,
+    )
     if (stream_turn := _provider_turn_stream(provider)) is not None:
-        async with aclosing(stream_turn(turn, command, turn_metadata, project_tracker)) as events:
-            async for event in events:
-                yield event
+        # These providers have no sandbox of their own: their temp files go to a folder
+        # of this turn's on disk, removed when it ends, instead of a RAM-backed /tmp.
+        temp_turn = temp_cleanup.turn_started()
+        limit_stubs: list[claude_sandbox.MountStubs] = []
+        try:
+            temp_env = temp_cleanup.turn_temp_environment(temp_turn)
+            turn = replace(turn, temp_env=temp_env)
+            if write_limited:
+                temp_folder = temp_env.get("TMPDIR")
+                try:
+                    limit = credential_mask.write_limit(
+                        provider,
+                        writable=[*limit_writes, Path(temp_folder) if temp_folder else None],
+                        read_only=limit_read_only,
+                        # Raticode's data folder, which the turn can read but not write.
+                        stub_source=library_dir / credential_mask.STUB_SOURCE_FOLDER,
+                        # Where a Raticode Grok account the turn runs as is kept.
+                        data_dir=accounts_dir,
+                        env={**os.environ, **account_env},
+                    )
+                except credential_mask.WriteLimitUnavailable as exc:
+                    # A program file made a link since the check before the turn.
+                    raise ChatProviderError(f"{WRITE_LIMIT_BLOCKED} {exc}") from None
+                limit_stubs = credential_mask.track_placeholders(limit.stub_folders())
+                turn = replace(turn, write_limit=limit, limit_env=limit_env)
+            async with aclosing(
+                stream_turn(turn, command, turn_metadata, project_tracker)
+            ) as events:
+                async for event in events:
+                    yield event
+        finally:
+            credential_mask.release_placeholders(limit_stubs)
+            temp_cleanup.turn_finished(temp_turn)
+            # A stopped or failed turn's objects too, before anything reads its git. Last,
+            # so a turn cancelled while it waits has done its other cleanup.
+            await _finish_quarantine(quarantine)
         return
     try:
         exec_command, private_config = _private_mcp_config(provider, command)
     except OSError as exc:
         project_tracker.close()
+        await _finish_quarantine(quarantine)
         raise ChatProviderError(f"Could not prepare '{binary}' CLI: {exc}") from exc
     # The sandbox leaves empty mount points in the folder Claude Code starts in.
-    stub_root = claude_sandbox.track_mount_stubs(process_cwd) if sandboxed else None
+    stub_root = claude_sandbox.track_mount_stubs(process_cwd, git_stub_dirs) if sandboxed else None
     # Files this turn's commands leave in /tmp are kept until it ends, then swept.
     temp_turn = temp_cleanup.turn_started()
+    if not sandboxed and "TMPDIR" not in process_env:
+        # Claude Code's sandbox picks its commands' TMPDIR itself, and a read-only Codex
+        # turn has its scratch folder. Every other turn gets a folder of its own on disk,
+        # removed when the turn ends; Codex's profile lets its commands write TMPDIR.
+        process_env = {**process_env, **temp_cleanup.turn_temp_environment(temp_turn)}
     try:
         exec_command, stdin = _prompt_via_stdin(
-            provider, exec_command, env=process_env, data_dir=resolved_data_dir
+            provider,
+            exec_command,
+            env=process_env,
+            data_dir=resolved_data_dir,
+            hidden=private_brains,
         )
         provider_stream: AsyncIterator[Any] = stream_subprocess(
             exec_command,
@@ -1845,6 +2157,7 @@ async def stream_workflow_chat(
                 env=process_env,
                 cancel_event=cancel_event,
                 max_output_bytes=turn.max_output_bytes,
+                hidden=private_brains,
             )
         async for event in provider_stream:
             if event["type"] == "chunk":
@@ -1866,48 +2179,17 @@ async def stream_workflow_chat(
                     if payload is None and line.lstrip().startswith(("{", "[")):
                         parse_error = "Provider emitted malformed JSON output"
                     if payload is not None:
-                        # Parse the complete record first; bound only retained trace content.
-                        payload = _retained_provider_payload(payload)
-                        remember_payload(payload)
                         if _session and (payload.get("session_id") or payload.get("thread_id")):
                             _session.observe(
                                 {"sessionId": payload.get("session_id") or payload.get("thread_id")}
                             )
-                        if usage_event := live_usage():
-                            yield usage_event
-                        for trace in _provider_trace_entries(
-                            provider,
-                            payload,
-                            claude_trace_state,
-                            include_agent_messages=include_agent_messages,
-                        ):
-                            if trace.get("kind") == "text_delta":
-                                yield _text_delta_event(trace, provider, model, effort)
-                                continue
-                            turn_edits.observe(trace)
-                            yield {
-                                "type": "thought",
-                                "provider": provider,
-                                "model": model,
-                                "effort": effort,
-                                "stream": chunk_stream,
-                                "text": trace.get("body") or trace["title"],
-                                "trace": trace,
-                            }
-                            if trace.get("title") == "Edit" and trace.get("phase") == "result":
-                                changes = preview_changes()
-                                if changes is not None:
-                                    yield {
-                                        "type": "changes",
-                                        "provider": provider,
-                                        "model": model,
-                                        "effort": effort,
-                                        "changes": changes,
-                                    }
-                        continue
+                        for record_event in record_events(payload, stream=chunk_stream):
+                            yield record_event
                 continue
 
             returncode = event["returncode"] if event["returncode"] is not None else 1
+            # Before anything reads the worktree's git, including the turn's own result.
+            await _finish_quarantine(quarantine)
             stdout = "".join(stdout_chunks)
             stderr = "".join(stderr_chunks)
             for pending_stream, pending in stream_buffers.items():
@@ -1917,39 +2199,8 @@ async def stream_workflow_chat(
                 if payload is None and pending.lstrip().startswith(("{", "[")):
                     parse_error = INCOMPLETE_JSON_RECORD
                 if payload is not None:
-                    payload = _retained_provider_payload(payload)
-                    remember_payload(payload)
-                    if usage_event := live_usage():
-                        yield usage_event
-                    for trace in _provider_trace_entries(
-                        provider,
-                        payload,
-                        claude_trace_state,
-                        include_agent_messages=include_agent_messages,
-                    ):
-                        if trace.get("kind") == "text_delta":
-                            yield _text_delta_event(trace, provider, model, effort)
-                            continue
-                        turn_edits.observe(trace)
-                        yield {
-                            "type": "thought",
-                            "provider": provider,
-                            "model": model,
-                            "effort": effort,
-                            "stream": pending_stream,
-                            "text": trace.get("body") or trace["title"],
-                            "trace": trace,
-                        }
-                        if trace.get("title") == "Edit" and trace.get("phase") == "result":
-                            changes = preview_changes()
-                            if changes is not None:
-                                yield {
-                                    "type": "changes",
-                                    "provider": provider,
-                                    "model": model,
-                                    "effort": effort,
-                                    "changes": changes,
-                                }
+                    for record_event in record_events(payload, stream=pending_stream):
+                        yield record_event
             provider_error = _provider_error_message(provider_payloads)
             answer = _provider_final_message(provider, provider_payloads)
             if (
@@ -2003,11 +2254,16 @@ async def stream_workflow_chat(
             await close_stream()
         if stub_root is not None:
             if removed := claude_sandbox.release_mount_stubs(stub_root):
-                log.info("Removed %d sandbox mount points from %s", len(removed), stub_root)
+                log.info("Removed %d sandbox mount points from %s", len(removed), stub_root.root)
         project_tracker.close()
         if private_config is not None:
             shutil.rmtree(private_config, ignore_errors=True)
+        # Before the copy-back: the quarantine is in the scratch folder, not the turn's temp
+        # folder, and a turn cancelled while it waits must still end its temp folder.
         temp_cleanup.turn_finished(temp_turn)
+        # A stopped or failed turn's objects too; a no-op once copied back. Last, so a turn
+        # cancelled while it waits has done all its other cleanup.
+        await _finish_quarantine(quarantine)
 
 
 @dataclass(frozen=True)
@@ -2034,7 +2290,19 @@ class _ProviderTurn:
     # turn trusts it, the data folder.
     cli_extra_paths: list[Path]
     cancel_event: threading.Event | None
-    trusted_swarm_url: str | None
+    # Folders the CLI's mask covers too: every private brain (_private_brains_in_turn).
+    hidden: list[Path]
+    # TMPDIR, TMP and TEMP for the turn's own temp folder (temp_cleanup).
+    temp_env: dict[str, str] = field(default_factory=dict)
+    # An unattended turn's writable folders (credential_mask.WriteLimit), and its caches,
+    # git object quarantine and git settings.
+    write_limit: credential_mask.WriteLimit | None = None
+    limit_env: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def env(self) -> dict[str, str] | None:
+        """The provider's extra environment: command slots, temp folder and limits."""
+        return {**self.slot_env, **self.temp_env, **self.limit_env} or None
 
     @property
     def native_id(self) -> str | None:
@@ -2062,6 +2330,17 @@ def _provider_turn_stream(provider: str) -> _TurnStream | None:
     return None
 
 
+def _antigravity_sign_in_error(error: str) -> str:
+    """An unattended Antigravity turn's error, naming the sign-in when the keyring failed.
+
+    Antigravity keeps its sign-in in the keyring, which a write-limited turn can't reach
+    (keychain_sign_ins), and no variable can hand it a saved sign-in.
+    """
+    if not keychain_sign_ins.ANTIGRAVITY_KEYRING.search(error):
+        return error
+    return f"{SIGN_IN_BLOCKED} {keychain_sign_ins.ANTIGRAVITY_SIGN_IN_MISSING} ({error})"
+
+
 async def _stream_antigravity_turn(
     turn: _ProviderTurn,
     command: list[str],
@@ -2078,15 +2357,18 @@ async def _stream_antigravity_turn(
         permission_mode=turn.permission_mode,
         executable=turn.binary_path,
         resources=turn.resources,
-        env=turn.slot_env or None,
+        env=turn.env,
         cancel_event=turn.cancel_event,
         max_output_bytes=turn.max_output_bytes,
-        trusted_swarm_url=turn.trusted_swarm_url,
         second_brain_cli_path=turn.second_brain_cli_path,
+        hidden=turn.hidden,
+        write_limit=turn.write_limit,
     )
     try:
         async for event in agy_source:
             metadata = turn_metadata() if event["type"] in {"final", "error"} else {}
+            if event["type"] == "error" and turn.write_limit is not None:
+                event = {**event, "error": _antigravity_sign_in_error(str(event.get("error")))}
             yield {
                 **metadata,
                 **event,
@@ -2120,11 +2402,12 @@ async def _stream_acp_turn(
         image_paths=turn.image_paths,
         resources=turn.resources,
         # A Grok account's GROK_HOME, with XAI_API_KEY and its other sign-ins dropped.
-        env={**turn.slot_env, **turn.account_env} or None,
+        env={**(turn.env or {}), **turn.account_env} or None,
         cancel_event=turn.cancel_event,
         max_output_bytes=turn.max_output_bytes,
-        trusted_swarm_url=turn.trusted_swarm_url,
         second_brain_cli_path=turn.second_brain_cli_path,
+        hidden=turn.hidden,
+        write_limit=turn.write_limit,
     )
     try:
         async for event in acp_source:
@@ -2160,10 +2443,9 @@ async def _stream_cli_provider_turn(
             provider,
             prompt_command,
             turn.resources,
-            env=turn.slot_env or None,
+            env=turn.env,
             read_only=((turn.workflow or {}).get("remManagedTask") or {}).get("readOnly") is True,
             structured_output="remManagedTask" in (turn.workflow or {}),
-            trusted_swarm_url=turn.trusted_swarm_url,
             extra_paths=_unique_existing_directories(turn.cli_extra_paths),
             second_brain_cli_path=turn.second_brain_cli_path,
             session_dir=turn.session_dir,
@@ -2176,6 +2458,8 @@ async def _stream_cli_provider_turn(
                 cancel_event=turn.cancel_event,
                 max_output_bytes=turn.max_output_bytes,
                 stdin=stdin,
+                hidden=turn.hidden,
+                write_limit=turn.write_limit,
             )
             try:
                 async for event in source:
@@ -2211,6 +2495,57 @@ def _text_delta_event(
         "text": trace["text"],
         "deltaStreamId": trace["streamId"],
     }
+
+
+def _provider_record_events(
+    payload: dict[str, Any],
+    *,
+    stream: str,
+    provider: str,
+    model: str,
+    effort: str | None,
+    include_agent_messages: bool,
+    claude_trace_state: _ClaudeTraceState | None,
+    remember_payload: Callable[[dict[str, Any]], None],
+    live_usage: Callable[[], dict[str, Any] | None],
+    turn_edits: _ChatTurnEdits,
+    preview_changes: Callable[[], dict[str, Any] | None],
+) -> Iterator[dict[str, Any]]:
+    """Turn one parsed provider record into usage, thought and changes events."""
+    # Parse the complete record first; bound only retained trace content.
+    payload = _retained_provider_payload(payload)
+    remember_payload(payload)
+    if usage_event := live_usage():
+        yield usage_event
+    for trace in _provider_trace_entries(
+        provider,
+        payload,
+        claude_trace_state,
+        include_agent_messages=include_agent_messages,
+    ):
+        if trace.get("kind") == "text_delta":
+            yield _text_delta_event(trace, provider, model, effort)
+            continue
+        turn_edits.observe(trace)
+        yield {
+            "type": "thought",
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "stream": stream,
+            "text": trace.get("body") or trace["title"],
+            "trace": trace,
+        }
+        if trace.get("title") == "Edit" and trace.get("phase") == "result":
+            changes = preview_changes()
+            if changes is not None:
+                yield {
+                    "type": "changes",
+                    "provider": provider,
+                    "model": model,
+                    "effort": effort,
+                    "changes": changes,
+                }
 
 
 def _retained_provider_payload(value: Any) -> Any:
@@ -2779,11 +3114,6 @@ def _file_change_detail(changes: Any) -> str | None:
     return ", ".join(paths[:3]) if paths else None
 
 
-def provider_payload() -> dict[str, Any]:
-    """Backward-compatible alias for the shared provider capability payload."""
-    return provider_capabilities_payload()
-
-
 def ensure_local_gofer_cli(data_dir: Path) -> Path | None:
     """Copy the Raticode CLI into a trusted helper directory for assistant use."""
     helper = _prepare_local_gofer_cli(data_dir)
@@ -3038,15 +3368,14 @@ def _build_chat_command(
     resources: AgentResources | None = None,
     second_brain_cli_path: Path | None = None,
     permission_mode: str | None = None,
-    trusted_swarm_url: str | None = None,
     trusted_rem_threads_url: str | None = None,
-    trusted_organization_url: str | None = None,
     trusted_rem_artifacts_url: str | None = None,
     trusted_rem_wait_url: str | None = None,
     network_access: bool = False,
     read_only: bool = False,
     trust_data_dir: bool = True,
     codex_home: Path | None = None,
+    tool_free: bool = False,
 ) -> list[str]:
     """Build a provider command.
 
@@ -3054,8 +3383,12 @@ def _build_chat_command(
     account; its config.toml's MCP servers are the ones the turn switches off.
 
     trust_data_dir=False leaves the app data folder out of the extra writable
-    directories. Swarm agents use it so they can't edit the swarm database or
-    other agents' worktrees.
+    directories, for turns that must not edit Raticode's databases or other
+    workers' worktrees.
+
+    tool_free=True gives Claude Code no tools at all (``--tools ""``), no MCP servers
+    and no allow rules, for a call whose whole input is in its prompt, such as a
+    compaction summary. ``resources`` is then ignored for Claude Code.
     """
     if image_paths and provider not in IMAGE_ATTACHMENT_PROVIDERS:
         raise ChatProviderError(image_attachment_refusal(provider))
@@ -3074,7 +3407,7 @@ def _build_chat_command(
         return acp_command(provider, binary_path)
     if provider in ADDITIONAL_PROVIDERS:
         provider_permission_args(provider, permission_mode)
-        if provider not in {"cursor", "copilot"} and effort and effort != "cli-default":
+        if provider not in ADDITIONAL_EFFORT_PROVIDERS and effort and effort != "cli-default":
             raise ChatProviderError(
                 f"{provider} does not support a separate effort option; "
                 "use a provider-native model ID"
@@ -3157,22 +3490,6 @@ def _build_chat_command(
                         "-c",
                         f'mcp_servers.{server_name}.tools.{tool}.approval_mode="approve"',
                     ]
-            # The caller supplies this URL from the running turn's private tool
-            # server, never from editable resource configuration alone.
-            if trusted_swarm_url is not None and any(
-                server.enabled
-                and server.name == "swarm"
-                and server.type == "http"
-                and server.url == trusted_swarm_url
-                for server in resources.mcpServers
-            ):
-                swarm_name = codex_mcp_server_names(resources, working_dir, codex_home)["swarm"]
-                command += [
-                    "-c",
-                    f'mcp_servers.{swarm_name}.enabled_tools=["swarm_action"]',
-                    "-c",
-                    f'mcp_servers.{swarm_name}.tools.swarm_action.approval_mode="approve"',
-                ]
             if trusted_rem_artifacts_url is not None and any(
                 server.enabled
                 and server.name == "rem_artifacts"
@@ -3205,22 +3522,6 @@ def _build_chat_command(
                     f'mcp_servers.{wait_server}.enabled_tools=["sleep"]',
                     "-c",
                     f'mcp_servers.{wait_server}.tools.sleep.approval_mode="approve"',
-                ]
-            if trusted_organization_url is not None and any(
-                server.enabled
-                and server.name == "organizations"
-                and server.type == "http"
-                and server.url == trusted_organization_url
-                for server in resources.mcpServers
-            ):
-                org_server = codex_mcp_server_names(resources, working_dir, codex_home)[
-                    "organizations"
-                ]
-                command += [
-                    "-c",
-                    f'mcp_servers.{org_server}.enabled_tools=["organization_action"]',
-                    "-c",
-                    f'mcp_servers.{org_server}.tools.organization_action.approval_mode="approve"',
                 ]
             if trusted_rem_threads_url is not None and any(
                 server.enabled
@@ -3257,6 +3558,19 @@ def _build_chat_command(
             provider, "dontAsk" if permission_mode is None else permission_mode
         ),
     ]
+    if tool_free:
+        # No file tools, no shell and no MCP servers, as Rem's own conversation and
+        # report calls run (rem_home_provider, brain_reports): nothing to read with.
+        command += ["--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+        # Nor the project's own .claude settings, as unattended turns run: the call starts
+        # in the thread's folder, and that folder's hooks would run outside any sandbox.
+        command += list(claude_sandbox.PROJECT_SETTING_SOURCES)
+        command += ["-p", prompt]
+        if model and model != "cli-default":
+            command += ["--model", model]
+        if effort:
+            command += ["--effort", effort]
+        return command
     allowed_tools = ["Read"] if read_only else ["Read", "Edit", "Write"]
     if resources is not None:
         command += resource_cli_args(provider, resources, working_dir, read_only=read_only)
@@ -3309,13 +3623,15 @@ def _prompt_via_stdin(
     *,
     env: dict[str, str] | None = None,
     data_dir: Path | None = None,
+    hidden: Iterable[Path] = (),
 ) -> tuple[list[str], bytes | None]:
     """Move a CLI prompt from argv to stdin, and keep the CLI out of credential folders.
 
     Linux rejects any single argument over 128 KB, and long Rem threads exceed it.
     A Codex or Claude Code command whose own sandbox doesn't hide Raticode's credential
     folders (Claude Code turns the user watches, Codex with full access) starts inside
-    ``credential_mask``; ``env`` names the account folder the CLI keeps.
+    ``credential_mask``; ``env`` names the account folder the CLI keeps, and ``hidden``
+    folders (private brains) are covered too.
     """
     if provider == "codex":
         # Every Codex exec Raticode starts keeps out of the credential folders; a
@@ -3323,12 +3639,12 @@ def _prompt_via_stdin(
         guarded = codex_sandbox.credential_guard(command, data_dir=data_dir)
         exec_command, stdin = codex_exec_input(guarded)
         return credential_mask.mask_unsandboxed(
-            provider, exec_command, env=env, data_dir=data_dir, check=guarded
+            provider, exec_command, env=env, data_dir=data_dir, check=guarded, hidden=hidden
         ), stdin
     if provider == "claude_code":
         exec_command, stdin = claude_print_input(command)
         return credential_mask.mask_unsandboxed(
-            provider, exec_command, env=env, data_dir=data_dir, check=command
+            provider, exec_command, env=env, data_dir=data_dir, check=command, hidden=hidden
         ), stdin
     if provider in ADDITIONAL_PROVIDERS:
         return cli_prompt_input(provider, command)
@@ -3375,19 +3691,23 @@ def _private_brains_in_turn(
     library_dir: Path,
     sandboxed: bool,
 ) -> list[Path]:
-    """Private brains this turn's sandbox must hide.
+    """Private brains this turn's sandbox or mask must hide.
 
     A brain with Allow cloud processing off reaches only providers on localhost. A
-    project that is or sits inside one is refused. One that holds one runs only as a
-    sandboxed Claude Code turn, which hides the brain from the shell and every file
-    tool; any other turn is refused, since nothing else can hide it. A sandboxed turn
-    hides every other private brain too, wherever its folder is, because its shell
-    reads the whole computer except what it denies. The Second Brain folder the turn
-    was given (Settings > Memory, or an organization's knowledge folder) was approved
-    when the user chose it and never counts.
+    project that is or sits inside one is refused. One that holds one runs only where
+    Raticode can hide the brain: a sandboxed Claude Code turn (its sandbox and file tool
+    rules), or, on Linux with bubblewrap, any other turn, whose Codex permission profile
+    denies the brain or whose whole CLI starts in ``credential_mask`` with the brain
+    covered. Elsewhere (macOS, Windows, no bubblewrap) such a turn is refused. A turn
+    that hides brains hides every other private brain too, wherever its folder is,
+    because its commands read the whole computer except what is denied. The Second
+    Brain folder the turn was given (Settings > Memory) was approved when the user chose
+    it and never counts.
     """
     from gofer.ui.brain_privacy import PrivateBrainError, turn_private_brains
 
+    # Every other turn's commands run in Codex's profile or the mask (_hiding_reason).
+    reason = None if sandboxed else _hiding_reason()
     folders = [
         # Rem's own chat runs in the data folder, which is no project.
         *([] if working_dir.resolve() == data_dir else [working_dir]),
@@ -3401,20 +3721,35 @@ def _private_brains_in_turn(
             provider={"id": provider, "profile": provider_profile},
             data_dir=library_dir,
             approved=[str(root) for root in approved if root],
-            everywhere=sandboxed,
+            everywhere=reason is None,
         )
     except PrivateBrainError as exc:
         raise ChatProviderError(str(exc)) from exc
-    if found and not sandboxed:
+    if found and reason is not None:
         name, root = found[0]
         raise ChatProviderError(
             f"This project holds the Second Brain {name} ({root}), which doesn't allow "
-            "cloud processing, and only Claude Code's sandbox (self-work and reviews) can "
-            "hide it. Turn on "
+            f"cloud processing, and this turn can't hide it: {reason}. Turn on "
             f"Allow cloud processing in {name}'s Brain settings, or use a provider on "
             "localhost."
         )
     return [root for _name, root in found]
+
+
+def _hiding_reason() -> str | None:
+    """Why a turn outside Claude Code's sandbox can't hide folders, or None when it can.
+
+    Raticode hides them only on Linux with bubblewrap. A Codex turn with Raticode's
+    permission profile denies them there (``codex_sandbox.credential_guard``); every
+    other turn starts inside ``credential_mask``, which covers them: Claude Code turns
+    the user watches, Codex with full access or its older sandbox settings, and Cursor,
+    Copilot, OpenCode, Antigravity and Grok.
+    """
+    if not credential_mask.ENABLED:
+        return "Raticode's folder mask is off"
+    if not sys.platform.startswith("linux"):
+        return "Raticode hides folders from this provider only on Linux"
+    return credential_mask.unavailable_reason()
 
 
 def _skill_read_paths(workflow: dict[str, Any] | None) -> list[Path]:
@@ -3467,6 +3802,46 @@ def _selected_workflow_context(workflow: dict[str, Any]) -> dict[str, Any] | Non
         ),
         None,
     )
+
+
+def _start_quarantine(
+    scratch: Path | None, repositories: list[Path], data_dir: Path
+) -> git_quarantine.ObjectQuarantine | None:
+    """A worktree turn's own folder for new git objects, in its scratch folder.
+
+    A turn with no scratch folder gets one in the data folder, beside the records
+    ``git_quarantine.recover_abandoned`` reads after a stopped backend.
+    """
+    parent = scratch or data_dir / git_quarantine.RECORDS_FOLDER / "folders"
+    try:
+        return git_quarantine.start(parent, repositories, data_dir=data_dir)
+    except OSError as exc:
+        raise ChatProviderError(f"Could not prepare the turn's git objects folder: {exc}") from exc
+
+
+async def _finish_quarantine(quarantine: git_quarantine.ObjectQuarantine | None) -> None:
+    """Check and copy a turn's new git objects into its repositories, then remove them.
+
+    In a worker thread: a big pack's check takes minutes, and the backend's other
+    requests go on meanwhile.
+    """
+    if quarantine is not None:
+        await git_quarantine.copy_back_off_loop(quarantine)
+
+
+def _with_quarantine(
+    writes: list[Path], quarantine: git_quarantine.ObjectQuarantine | None
+) -> list[Path]:
+    """Codex's writable data-folder paths, plus the turn's object folder when it has one."""
+    if quarantine is None:
+        return writes
+    return [*writes, quarantine.folder]
+
+
+def _managed_branch(managed_task: dict[str, Any], key: str) -> str | None:
+    """A branch name Raticode put in the turn's managed task, such as its worktree's."""
+    value = managed_task.get(key)
+    return value if isinstance(value, str) and value else None
 
 
 def _unique_existing_directories(paths: list[Path]) -> list[Path]:
@@ -3638,8 +4013,11 @@ async def _summarize_chat_messages(
         "errors, unresolved tasks, and important assistant outputs. Omit chatter.\n\n"
         f"{transcript}"
     )
-    # Summarizing needs no tools: the transcript is in the prompt. Without this the
-    # summarizer could edit the project it runs in.
+    # Summarizing needs no tools: the transcript is in the prompt, and a transcript can
+    # carry text that tries to steer the summarizer. Claude Code gets no tools at all.
+    # Codex always has a shell, so its read-only sandbox loses what an unattended Codex
+    # turn's does: the home credential stores, the headless owner token and the session
+    # sockets (codex_sandbox.step_denied_paths), beside Raticode's credential folders.
     command = _build_chat_command(
         provider=provider,
         model=model,
@@ -3652,9 +4030,12 @@ async def _summarize_chat_messages(
         permission_mode="read-only" if provider == "codex" else None,
         read_only=True,
         trust_data_dir=False,
+        tool_free=True,
     )
     if provider == "codex":
-        command = codex_sandbox.credential_guard(command, data_dir=data_dir)
+        command = codex_sandbox.credential_guard(
+            command, data_dir=data_dir, extra_denied=codex_sandbox.step_denied_paths()
+        )
     from gofer.core.usage_ledger import record_invocation
     from gofer.subscriptions.usage import provider_payload_usage
 
@@ -3662,7 +4043,8 @@ async def _summarize_chat_messages(
     usage_status = "failed"
     try:
         command, stdin = _prompt_via_stdin(provider, command, data_dir=data_dir)
-        child_env = env_with_executable_on_path(binary_path)
+        # Compaction runs in Raticode's memory-limited slice, as the turn does.
+        child_env = env_with_executable_on_path(binary_path, slice_environment())
         with (
             # Cursor, Copilot and OpenCode get their per-run settings with every tool
             # off, and start outside the credential folders, as their turns do.
@@ -3679,6 +4061,10 @@ async def _summarize_chat_messages(
         ) as (command, child_env):
             if provider in ADDITIONAL_PROVIDERS:
                 command = credential_mask.masked_command(command, data_dir=data_dir)
+            if provider == "codex":
+                # Its commands can't reach the session sockets, so the variables naming
+                # them go too; Codex keeps the bus when its sign-in is in the keyring.
+                child_env = codex_sandbox.session_environment(command, child_env)
             returncode, stdout, stderr = await run_subprocess(
                 command,
                 stdin=stdin,
@@ -3858,7 +4244,7 @@ def measured_chat_prompt(
         )
     resources = AgentResources.model_validate((workflow or {}).get("remResources") or {})
     workflow_context = _compact_workflow_context(workflow)
-    cli_context = _gofer_cli_prompt_context(gofer_cli_path)
+    cli_context = _gofer_cli_prompt_context(gofer_cli_path, provider, workflow)
     docs_context = _rattish_docs_prompt_context()
     transcript = "\n".join(
         f"{message.get('role', 'user').upper()}: {message.get('body', '')}" for message in messages
@@ -4045,7 +4431,11 @@ Context contains reference data; the request contains the conversation with its 
     return prompt, event
 
 
-def _gofer_cli_prompt_context(gofer_cli_path: Path | None) -> str:
+def _gofer_cli_prompt_context(
+    gofer_cli_path: Path | None,
+    provider: str | None = None,
+    workflow: dict[str, Any] | None = None,
+) -> str:
     if gofer_cli_path is None:
         return (
             "Raticode CLI automation is unavailable because no verified local `Raticode` "
@@ -4053,13 +4443,30 @@ def _gofer_cli_prompt_context(gofer_cli_path: Path | None) -> str:
             "directory. If a bare `Raticode` command is unavailable, explain that CLI "
             "validation could not be run."
         )
-
-    return (
+    cli = (
         "Raticode CLI: use this exact executable path for all Raticode CLI commands "
         f"instead of relying on PATH: {gofer_cli_path}\n"
-        f"To set up skills or MCP servers for Rem threads, use `{gofer_cli_path} rem skill new`, "
-        f"`rem skill add`, or `rem mcp add` (see `{gofer_cli_path} rem --help`). They work with "
-        "every provider and appear in Thread tools, where the user turns them on per thread."
+    )
+    if provider != "codex":
+        return cli + (
+            f"To set up skills or MCP servers for Rem threads, use `{gofer_cli_path} rem "
+            f"skill new`, `rem skill add`, or `rem mcp add` (see `{gofer_cli_path} rem --help`). "
+            "They work with every provider and appear in Thread tools, where the user turns "
+            "them on per thread."
+        )
+    # A Codex turn's commands can't write Rem's skill and MCP server list, and only a
+    # turn someone watches may write the skills folder (_codex_data_writes).
+    if _codex_unwatched(workflow):
+        return cli + (
+            "From this Codex turn, `rem skill new`, `rem skill add` and `rem mcp add` can't "
+            "change Rem's skills or MCP servers: the user adds those in Thread tools or from "
+            "their own terminal."
+        )
+    return cli + (
+        f"To set up a skill for Rem threads, use `{gofer_cli_path} rem skill new` (see "
+        f"`{gofer_cli_path} rem --help`); it appears in Thread tools, where the user turns it "
+        "on per thread. From this Codex turn, `rem skill add` and `rem mcp add` can't change "
+        "Rem's list: the user adds those in Thread tools or from their own terminal."
     )
 
 
@@ -4099,8 +4506,6 @@ def _compact_all_workflows_context(context: dict[str, Any]) -> str:
             f"- {item['name']}: {item['root']}"
             for item in (context.get("remThreads") or {}).get("projects", [])
         )
-    if context.get("remOrganizationInstructions"):
-        lines.append(str(context["remOrganizationInstructions"]))
     lines.append("Open files:")
     open_files = context.get("openFiles") or []
     paths = [path for path in open_files if isinstance(path, str) and path]

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests.helpers.git import git
 from tests.unit.test_cli_api_commands import (  # noqa: F401 - fixtures
     Backend,
     backend,
@@ -23,12 +23,6 @@ Node change:
   type: bash-command
   command: echo changed > notes.txt
 """
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
 
 
 @pytest.fixture

@@ -51,11 +51,10 @@ def _check(schema: Any, value: Any, path: str, problems: list[str]) -> None:
     label = path or "the arguments"
     if not _type_matches(schema, value):
         message = f"{label} must be {describe(schema)}; got {_kind(value)}."
-        if isinstance(value, str) and set(_types(schema)) & {"array", "object"}:
+        if set(_types(schema)) & {"array", "object"} and _is_json_text(value):
             message += " Send the value itself, not JSON text."
-        elif _types(schema) == ["array"] and isinstance(schema.get("items"), dict):
-            if _type_matches(schema["items"], value):
-                message += " Wrap a single item in an array."
+        elif "array" in _types(schema) and _item_accepts(schema.get("items"), value):
+            message += " Wrap a single item in an array."
         problems.append(message)
         return
     if "enum" in schema and not any(_same(value, option) for option in schema["enum"]):
@@ -71,6 +70,25 @@ def _check(schema: Any, value: Any, path: str, problems: list[str]) -> None:
         _check_array(schema, value, path, problems)
     if isinstance(value, dict):
         _check_object(schema, value, path, problems)
+
+
+def _is_json_text(value: Any) -> bool:
+    """True for a string holding a JSON array or object, like '["a"]'."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return False
+    return isinstance(parsed, list | dict)
+
+
+def _item_accepts(items: Any, value: Any) -> bool:
+    if not isinstance(items, dict):
+        return False
+    problems: list[str] = []
+    _check(items, value, "", problems)
+    return not problems
 
 
 def _check_array(schema: dict[str, Any], value: list[Any], path: str, problems: list[str]) -> None:

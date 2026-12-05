@@ -65,14 +65,12 @@ export function inUseLineValue(use) {
 }
 
 /**
- * Where a use's Change link goes: Settings > Rem, on Rem's Accounts row or on self-work's
- * Accounts, with the provider's own picker focused when it's there.
+ * Where a use's Change link goes: Settings > Rem, on Rem's Accounts row with the provider's
+ * own picker focused, or for self-work, Rem's settings in the Rem plugin ({ remId }), where
+ * each Rem's self-work Accounts are.
  */
 export function changeLinkTarget(use) {
-  if (use.id === "self_work") return {
-    category: "assistant",
-    selectors: [`#self-work-account-${use.provider}`, '[data-testid="self-work-accounts"]', '[data-testid="self-work-settings"]'],
-  };
+  if (use.id === "self_work") return { remId: "rem" };
   return {
     category: "assistant",
     selectors: [`[data-setting-row="providerAccounts"] [data-provider-account="${use.provider}"] select`, '[data-setting-row="providerAccounts"]'],

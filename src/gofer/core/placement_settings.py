@@ -1,24 +1,21 @@
-"""Placement settings: which computers Rem and each organization run their workers on.
+"""Placement settings: which computers Rem runs its workers on.
 
-Each consumer (Rem, and each organization) has a strategy:
+Each consumer (Rem) has a strategy:
 
 - ``overflow`` fills one computer up to its worker limit, then the next.
 - ``balanced`` spreads workers evenly across the computers that still have room.
 - ``manual`` uses only the computers the user assigned to it, one or more.
 
-A computer can be in several manual lists only on purpose: every consumer that has
-it must mark it shared. So Rem can have one computer, organization A two others, and
-organizations B and C can share a fourth, while A's computers stay A's alone.
+A computer in a manual list can be marked shared, for consumers added later.
 
 The settings live in the computer registry's store (``computers.json`` in the data
 folder, under ``placement``) as ``{"order": [computer IDs], "consumers": {ID:
-{"strategy", "computers", "shared"}}}``. Rem's consumer ID is ``rem``; an
-organization's is ``org:<organization ID>``. ``order`` is the user's order of
-computers, which overflow fills in turn; computers it doesn't name come after, in
-the registry's order. Saving checks each computer against the registry and each
-organization against the ones that exist. A computer unpaired after it was assigned
-stays in the list and shows in ``missing_computers``; a deleted organization stops
-showing and is dropped at the next save. This module only keeps the settings;
+{"strategy", "computers", "shared"}}}``. Rem's consumer ID is ``rem``. ``order`` is
+the user's order of computers, which overflow fills in turn; computers it doesn't name
+come after, in the registry's order. Saving checks each computer against the registry.
+A computer unpaired after it was assigned stays in the list and shows in
+``missing_computers``. Entries of other consumers, such as the retired organizations'
+``org:<ID>``, are dropped at the next save. This module only keeps the settings;
 choosing a computer reads them.
 """
 
@@ -33,17 +30,12 @@ from gofer.core import computers as registry
 STRATEGIES = ("overflow", "balanced", "manual")
 DEFAULT_STRATEGY = "overflow"
 REM = "rem"
-ORGANIZATION_PREFIX = "org:"
 # A manual list longer than this is a mistake; Raticode pairs far fewer computers.
 MAX_COMPUTERS = 64
 
 
 class PlacementError(ValueError):
     """A placement the settings refuse, with the reason in words."""
-
-
-def organization_consumer(organization_id: str) -> str:
-    return f"{ORGANIZATION_PREFIX}{organization_id}"
 
 
 def _ids(value: Any, field: str) -> list[str]:
@@ -99,22 +91,8 @@ def _placement(store: Mapping[str, Any]) -> tuple[list[Any], dict[str, dict[str,
     return (list(order) if isinstance(order, list) else []), entries
 
 
-def _organizations(organizations: Iterable[Mapping[str, Any]]) -> dict[str, str]:
-    """Consumer ID to name for each organization."""
-    names: dict[str, str] = {}
-    for item in organizations:
-        oid = item.get("id")
-        if isinstance(oid, str) and oid:
-            names[organization_consumer(oid)] = str(item.get("name") or "Organization")
-    return names
-
-
 def _computers(computers: Iterable[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
     return {str(c["id"]): c for c in computers if isinstance(c.get("id"), str) and c["id"]}
-
-
-def _name(consumer: str, names: Mapping[str, str]) -> str:
-    return "Rem" if consumer == REM else names.get(consumer, "an organization")
 
 
 def validate(
@@ -124,20 +102,13 @@ def validate(
     shared: Any = None,
     *,
     known_computers: Iterable[Mapping[str, Any]],
-    organizations: Iterable[Mapping[str, Any]],
-    others: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Check one consumer's placement and return the entry as it would be saved.
-
-    ``others`` holds the saved entries by consumer ID, for the sharing rule: a
-    computer in two manual lists needs every consumer that has it to mark it shared.
-    """
-    names = _organizations(organizations)
+    """Check one consumer's placement and return the entry as it would be saved."""
     if not isinstance(consumer, str) or not consumer.strip():
-        raise PlacementError("Send consumer: rem or org:<organization ID>")
+        raise PlacementError("Send consumer: rem")
     consumer = consumer.strip()
-    if consumer != REM and consumer not in names:
-        raise PlacementError(f"No consumer {consumer}; use rem or org:<organization ID>")
+    if consumer != REM:
+        raise PlacementError(f"No consumer {consumer}; use rem")
     if strategy not in STRATEGIES:
         raise PlacementError(f"strategy must be one of {', '.join(STRATEGIES)}")
     chosen = _ids(computers, "computers")
@@ -155,23 +126,6 @@ def validate(
     outside = [c for c in marked if c not in chosen]
     if outside:
         raise PlacementError(f"Shared computer {outside[0]} isn't one of this placement's")
-    for computer in chosen:
-        label = str(known[computer].get("name") or computer)
-        for key, entry in others.items():
-            if key == consumer or (key != REM and key not in names):
-                continue
-            if entry.get("strategy") != "manual" or computer not in entry.get("computers", []):
-                continue
-            if computer not in marked:
-                raise PlacementError(
-                    f"{label} is already assigned to {_name(key, names)}; mark it shared "
-                    "to let both use it"
-                )
-            if computer not in entry.get("shared", []):
-                raise PlacementError(
-                    f"{label} is assigned to {_name(key, names)} without sharing; mark it "
-                    "shared there first"
-                )
     return {"strategy": "manual", "computers": chosen, "shared": marked}
 
 
@@ -194,8 +148,7 @@ def notice(
 
     Work starts only on this computer for now (``placement_eligibility.not_yet``): a
     paired desktop takes a waiting research or conversation task only when the user
-    picks Run there, and an organization's ticket only through a fleet execution target
-    there. So a manual placement without this computer saves, but its work waits.
+    picks Run there. So a manual placement without this computer saves, but its work waits.
     """
     if not entry or entry.get("strategy") != "manual":
         return ""
@@ -204,34 +157,27 @@ def notice(
         return ""
     paired = [str(known[c].get("name") or "Desktop") for c in computers if c in known]
     picked = f"only {_joined(paired)}" if paired else "only unpaired computers"
-    if consumer == REM:
-        return (
-            f"Rem's work starts only on this computer for now, so with {picked} picked, every "
-            "task waits. A waiting research or conversation task can still go to "
-            f"{_joined(paired) if paired else 'a paired desktop'} when you pick Run there."
-        )
-    where = "there" if paired else "on a paired desktop"
     return (
-        f"Organization workers start only on this computer for now, so with {picked} picked, "
-        f"its tickets wait unless they run through a fleet execution target {where}."
+        f"Rem's work starts only on this computer for now, so with {picked} picked, every "
+        "task waits. A waiting research or conversation task can still go to "
+        f"{_joined(paired) if paired else 'a paired desktop'} when you pick Run there."
     )
 
 
 def _view(
     entries: Mapping[str, Mapping[str, Any]],
     known: Mapping[str, Mapping[str, Any]],
-    names: Mapping[str, str],
     order: Iterable[Any] = (),
 ) -> dict[str, Any]:
     consumers = []
-    for key in (REM, *names):
+    for key in (REM,):
         entry = entries.get(key)
         computers = list(entry["computers"]) if entry else []
         consumers.append(
             {
                 "consumer": key,
-                "kind": "rem" if key == REM else "organization",
-                "name": _name(key, names),
+                "kind": "rem",
+                "name": "Rem",
                 "strategy": entry["strategy"] if entry else DEFAULT_STRATEGY,
                 # False until the user saves a placement for this consumer.
                 "saved": entry is not None,
@@ -276,12 +222,11 @@ def read(
     data_dir: Path,
     *,
     known_computers: Iterable[Mapping[str, Any]],
-    organizations: Iterable[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Rem's and each organization's placement, with the computers they can use."""
+    """Rem's placement, with the computers it can use."""
     with registry._lock:
         order, entries = _placement(registry._load(data_dir))
-    return _view(entries, _computers(known_computers), _organizations(organizations), order)
+    return _view(entries, _computers(known_computers), order)
 
 
 def save(
@@ -292,12 +237,9 @@ def save(
     shared: Any = None,
     *,
     known_computers: Iterable[Mapping[str, Any]],
-    organizations: Iterable[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Validate and save one consumer's placement, then return every placement."""
     known = list(known_computers)
-    orgs = list(organizations)
-    names = _organizations(orgs)
     with registry._lock:
         store = registry._load(data_dir)
         order, entries = _placement(store)
@@ -307,17 +249,15 @@ def save(
             computers,
             shared,
             known_computers=known,
-            organizations=orgs,
-            others=entries,
         )
         entries[str(consumer).strip()] = entry
         store["placement"] = {
             "order": order,
-            # A deleted organization's entry goes with this save.
-            "consumers": {k: v for k, v in entries.items() if k == REM or k in names},
+            # Other consumers' entries, such as the retired organizations', go with this save.
+            "consumers": {k: v for k, v in entries.items() if k == REM},
         }
         registry._save(data_dir, store)
-    return _view(entries, _computers(known), names, order)
+    return _view(entries, _computers(known), order)
 
 
 def validate_order(order: Any, *, known_computers: Iterable[Mapping[str, Any]]) -> list[str]:
@@ -343,18 +283,16 @@ def save_order(
     order: Any,
     *,
     known_computers: Iterable[Mapping[str, Any]],
-    organizations: Iterable[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Validate and save the user's order of computers, then return every placement."""
     known = list(known_computers)
-    names = _organizations(organizations)
     chosen = validate_order(order, known_computers=known)
     with registry._lock:
         store = registry._load(data_dir)
         _, entries = _placement(store)
         store["placement"] = {
             "order": chosen,
-            "consumers": {k: v for k, v in entries.items() if k == REM or k in names},
+            "consumers": {k: v for k, v in entries.items() if k == REM},
         }
         registry._save(data_dir, store)
-    return _view(entries, _computers(known), names, chosen)
+    return _view(entries, _computers(known), chosen)

@@ -175,3 +175,45 @@ def test_a_system_command_reading_is_reused_for_a_moment(monkeypatch: pytest.Mon
     now[0] += command_slots._COMMAND_CACHE_SECONDS
     command_slots._command_output(argv)
     assert len(runs) == 3
+
+
+def test_mac_memory_pressure_holds_new_work_and_counts_as_critical_at_its_top_level(
+    mac, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/proc/meminfo is Linux-only, so swap never held anything back on a Mac before."""
+    monkeypatch.setattr(command_slots, "_mac_vm_stat", lambda: VM_STAT)
+    monkeypatch.setattr(command_slots, "_mac_pressure_level", lambda: "1\n")
+    assert command_slots.memory_hold() is None
+    assert command_slots.memory_critical(available=8 * 1024**3, total=16 * 1024**3) is None
+    monkeypatch.setattr(command_slots, "_mac_pressure_level", lambda: "2\n")
+    assert command_slots.memory_hold() == "macOS reports memory pressure"
+    assert command_slots.memory_critical(available=8 * 1024**3, total=16 * 1024**3) is None
+    monkeypatch.setattr(command_slots, "_mac_pressure_level", lambda: "4\n")
+    assert command_slots.memory_hold() == "macOS reports critical memory pressure"
+    assert command_slots.memory_critical(available=8 * 1024**3, total=16 * 1024**3) == (
+        "macOS reports critical memory pressure"
+    )
+
+
+def test_windows_commit_charge_stands_in_for_swap(windows, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Near its commit limit (memory plus page file) Windows can't hand out memory."""
+    gb = 1024**3
+
+    def status(limit_used: float) -> tuple[int, int, int, int]:
+        return (50, 8 * gb, 40 * gb, int(40 * gb * (1 - limit_used)))
+
+    monkeypatch.setattr(command_slots, "_windows_global_memory", lambda: status(0.5))
+    assert command_slots.memory_hold() is None
+    assert command_slots.memory_critical(available=8 * gb, total=32 * gb) is None
+    monkeypatch.setattr(command_slots, "_windows_global_memory", lambda: status(0.85))
+    assert command_slots.memory_hold() == (
+        "85% of the memory and page file Windows can promise is in use"
+    )
+    assert command_slots.memory_critical(available=8 * gb, total=32 * gb) is None
+    monkeypatch.setattr(command_slots, "_windows_global_memory", lambda: status(0.95))
+    assert "95%" in (command_slots.memory_critical(available=8 * gb, total=32 * gb) or "")
+    monkeypatch.setattr(command_slots, "_windows_global_memory", lambda: None)
+    assert command_slots.memory_hold() is None
+    # The two older readings still come from the same call.
+    monkeypatch.setattr(command_slots, "_windows_global_memory", lambda: status(0.5))
+    assert command_slots._windows_memory_status() == (50, 8 * gb)

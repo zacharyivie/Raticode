@@ -150,7 +150,7 @@ class LiveGeckoBrowserTest {
             waitFor("the service stopped") { gecko.playing.isEmpty() && !serviceForeground() }
         } finally {
             instrumentation.runOnMainSync { GeckoBrowser.peek()?.stopSound(); BrowserRuntime.get(app).setEngine(BrowserRules.ENGINE_RATICODE) }
-            NavBarPrefs.save(app, listOf("Rem", "Threads", "Organizations", "Swarms"))
+            NavBarPrefs.save(app, listOf("Rem", "Threads"))
             compose.runOnUiThread { client.disconnect(); owners.clear() }
         }
     }

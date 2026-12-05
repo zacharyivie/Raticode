@@ -147,16 +147,27 @@ function sortKey({ task }, group) {
 // Newest first while comparing strings.
 const invertIso = iso => (iso ? String(9e15 - Date.parse(iso)).padStart(16, "0") : "9");
 
-// Header line: what Rem is up to, in one short phrase.
-export function statusLine(tasks = [], now = new Date()) {
-  const kinds = tasks.filter(task => !task.deleted_at).map(task => taskActivity(task, now).kind);
-  const running = kinds.filter(kind => kind === "running" || kind === "queued").length;
-  const attentionTasks = tasks.filter(task => !task.deleted_at && taskActivity(task, now).kind === "attention");
-  const attention = attentionTasks.filter(task => task.last_run?.needs_user !== false).length;
-  if (attention) return `${plural(attention, "thing needs", "things need")} you`;
-  if (running) return `Working on ${plural(running, "thing", "things")}`;
-  if (kinds.some(kind => kind === "scheduled")) return "All caught up";
-  return "Here when you need me";
+// How many tasks need the user: the "2 things need you" behind the side pane's header,
+// the badge on Rem's rail button and the one on the app icon, so all three agree.
+// A run that stopped with an update only (needs_user false) doesn't count.
+export function needsYouCount(tasks = [], now = new Date()) {
+  return tasks.filter(task => !task.deleted_at && taskActivity(task, now).kind === "attention" && task.last_run?.needs_user !== false).length;
+}
+export const needsYouText = count => `${plural(count, "thing needs", "things need")} you`;
+
+// How many things each Rem is working on now, by Rem id: its own tasks with a run going or
+// queued to start, as the Working on group counts them. A Rem with none isn't listed. Each
+// picture in the Rem strip shows its Rem's number.
+export function workingCounts(tasks = [], now = new Date()) {
+  const counts = {};
+  for (const task of tasks) {
+    if (task.deleted_at) continue;
+    const kind = taskActivity(task, now).kind;
+    if (kind !== "running" && kind !== "queued") continue;
+    const id = task.rem_id || "rem";
+    counts[id] = (counts[id] || 0) + 1;
+  }
+  return counts;
 }
 const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 
@@ -239,11 +250,6 @@ export function messageStamp(iso, now = new Date()) {
   };
 }
 
-// Task updates are new messages; acknowledgements remain in their original place.
-export function conversationMessages(messages = []) {
-  return messages;
-}
-
 export function taskMessages(messages = [], taskId) {
   return messages.filter(message => message.work?.task_id === taskId);
 }
@@ -272,19 +278,6 @@ export function taskRecap(text = "") {
   if (sentence > 40) return short.slice(0, sentence + 1);
   const space = short.lastIndexOf(" ");
   return `${short.slice(0, space > 0 ? space : short.length)}…`;
-}
-
-// Messages grouped under day separators, in sequence order. A message without a usable
-// date stays with the messages around it; only leading ones get an "Earlier" group.
-export function messagesByDay(messages = [], now = new Date()) {
-  const groups = [];
-  for (const message of messages) {
-    const label = dayLabel(message.created_at, now);
-    const current = groups.at(-1);
-    if (current && (!label || current.label === label)) current.messages.push(message);
-    else groups.push({ key: message.id, label: label || "Earlier", messages: [message] });
-  }
-  return groups;
 }
 
 // The live state of work a message refers to, preferring current task data
@@ -358,19 +351,88 @@ export function workStatus(work, tasks = []) {
   };
 }
 
-// Chat rows: cards one self-work pass started together (same self_work.batch, one after
-// another) form one row, so a pass that starts several jobs is one message, not several.
-// Everything else is its own row.
-export function chatRows(messages = []) {
-  const rows = [];
-  for (const message of messages) {
-    const batch = message.role === "rem" && message.kind !== "task_update" && message.work ? message.self_work?.batch || "" : "";
-    const last = rows.at(-1);
-    if (batch && last?.batch === batch) last.messages.push(message);
-    else rows.push(batch ? { key: message.id, batch, messages: [message] } : { key: message.id, message });
+// Rem's chat in rows, the way a Teams channel shows it. A message that replies to another
+// joins the replies of its group's root (reply_root, which the desktop works out when the
+// message is written: rem_chat_replies), and the group is one row: the root with its
+// replies folded under it. The row stands where the group's newest message is, so a group
+// someone answers moves down to the end of the chat. [extras] are roots and replies the
+// desktop sent from outside the loaded messages, so every group is whole. A message the
+// user is still sending joins the group of the message it replies to.
+export function replyGroups(messages = [], extras = []) {
+  const byId = new Map();
+  for (const message of extras) byId.set(message.id, message);
+  for (const message of messages) byId.set(message.id, message);
+  const groupOf = new Map();
+  const members = new Map();
+  for (const message of byId.values()) {
+    let root = message.reply_root || "";
+    if (!root && message.pending && message.refers_to) {
+      const target = byId.get(message.refers_to);
+      root = target ? target.reply_root || target.id : "";
+    }
+    if (!root || root === message.id || !byId.has(root)) continue;
+    groupOf.set(message.id, root);
+    if (!members.has(root)) members.set(root, []);
+    members.get(root).push(message);
   }
-  return rows.map(row => (row.batch && row.messages.length === 1 ? { key: row.key, message: row.messages[0] } : row));
+  // Replies in the order the desktop lists them, then any it doesn't know yet (unsent ones).
+  for (const [root, replies] of members) {
+    const order = new Map((byId.get(root).replies?.ids || []).map((id, index) => [id, index]));
+    const rank = message => (order.has(message.id) ? order.get(message.id) : order.size);
+    members.set(root, replies.map((message, index) => [message, index]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([message]) => message));
+  }
+  return { byId, groupOf, members };
 }
+
+// Rows for the chat: { key, message, at } for a message on its own, { key, root, replies, at }
+// for a group. `at` is the message the row stands at, whose day it is shown under.
+export function replyRows(messages = [], extras = [], groups = replyGroups(messages, extras)) {
+  const { byId, groupOf, members } = groups;
+  const rootOf = message => groupOf.get(message.id) || (members.has(message.id) ? message.id : "");
+  const last = new Map();
+  messages.forEach((message, index) => { const root = rootOf(message); if (root) last.set(root, index); });
+  const rows = [];
+  messages.forEach((message, index) => {
+    const root = rootOf(message);
+    if (!root) rows.push({ key: message.id, message, at: message });
+    else if (last.get(root) === index) rows.push({ key: `replies-${root}`, root: byId.get(root), replies: members.get(root), at: message });
+  });
+  return rows;
+}
+
+// Rows under day separators, each under the day of the message it stands at. A row
+// without a usable date stays with the rows around it; only leading ones get "Earlier".
+export function rowsByDay(rows = [], now = new Date()) {
+  const groups = [];
+  for (const row of rows) {
+    const label = dayLabel(row.at?.created_at, now);
+    const current = groups.at(-1);
+    if (current && (!label || current.label === label)) current.rows.push(row);
+    else groups.push({ key: row.key, label: label || "Earlier", rows: [row] });
+  }
+  return groups;
+}
+
+// Every task a group of replies carries, as the root shows them: the newest card of each,
+// leaving out the root's own task, whose card the root shows. Its files, once each.
+export function replySummary(root) {
+  const summary = root?.replies || {};
+  const own = root?.work?.task_id;
+  return {
+    tasks: (summary.tasks || []).filter(work => work?.task_id && work.task_id !== own),
+    files: summary.files || [],
+  };
+}
+
+// The chat message a click on a task in the side pane scrolls to: the one that started its
+// newest run (message_id, from the desktop), or else the newest card for it in [messages].
+export function taskMessageId(task, messages = []) {
+  if (task?.message_id) return task.message_id;
+  const card = messages.findLast(message => message.work?.task_id === task?.id && message.kind !== "task_update");
+  return card?.id || "";
+}
+
+export const repliesLabel = count => `${count} ${count === 1 ? "reply" : "replies"}`;
 
 // The report Rem posts when a self-work period ends: one row per thing it worked on, with
 // how that went. A row opens its task like a task card does, or its thread when the task
@@ -395,18 +457,17 @@ export function selfWorkReportItems(message, tasks = []) {
   });
 }
 
-const SELF_WORK_KINDS = [["ticket", "ticket", "tickets"], ["triage", "backlog ranking", "backlog rankings"], ["research", "research run", "research runs"]];
-
-// The line above a self-work batch: "Started 3 things while you were away: 2 tickets and 1 research run."
-export function selfWorkBatchLine(messages = []) {
-  const counts = new Map();
-  for (const message of messages) {
-    const kind = message.self_work?.kind || message.work?.self_work || "ticket";
-    counts.set(kind, (counts.get(kind) || 0) + 1);
-  }
-  const parts = SELF_WORK_KINDS.filter(([kind]) => counts.get(kind)).map(([kind, one, many]) => `${counts.get(kind)} ${counts.get(kind) === 1 ? one : many}`);
-  const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0] || `${messages.length} tasks`;
-  return `Started ${messages.length} things while you were away: ${list}.`;
+// The report's numbers, as the desktop laid them out (rem_self_work_stats.rows): the
+// headline, then label and value rows in a fixed order, with each project's own row after
+// them. Null for a report from an older desktop, which shows its text instead.
+export function selfWorkReportStats(message) {
+  const report = message?.kind === "self_work_report" ? message.self_work_report : null;
+  if (!Array.isArray(report?.rows) || !report.rows.length) return null;
+  const rows = report.rows.filter(row => row && typeof row === "object" && row.label).map((row, index) => ({
+    key: String(row.key || index), label: String(row.label), value: String(row.value ?? ""), group: row.group === "projects" ? "projects" : "",
+  }));
+  const [title, ...span] = String(report.headline || "Self-work report").split(": ");
+  return { title, span: span.join(": "), rows: rows.filter(row => !row.group), projects: rows.filter(row => row.group === "projects") };
 }
 
 // Several messages can refer to one run: its start, an acknowledgement and its
@@ -422,6 +483,32 @@ export function latestWorkMessageIds(messages = []) {
     } else if (work?.task_id) latest.set(`task:${work.task_id}`, message.id);
   }
   return new Set(latest.values());
+}
+
+// Where "Go to result" under a task's start card leads: start message ID → the newest
+// update Raticode posted when that run finished (kind task_update, the same run_id, later
+// in the chat). The start is the run's first card that isn't an update, as the backend
+// picks it (rem_home_store.task_start_message); an update that replies to another of the
+// run's cards (refers_to) counts for that card too. A run with no update yet has no entry,
+// and neither does an update that says the run is still going.
+export function taskResultMessageIds(messages = []) {
+  const starts = new Map();
+  const cards = new Map();
+  const results = new Map();
+  for (const message of messages) {
+    const run = message?.work?.run_id;
+    if (!run) continue;
+    if (message.kind !== "task_update") {
+      if (!starts.has(run)) starts.set(run, message.id);
+      cards.set(message.id, run);
+      continue;
+    }
+    if (RUN_STATES[message.work.state]?.active) continue;
+    const start = starts.get(run);
+    if (start) results.set(start, message.id);
+    if (message.refers_to && message.refers_to !== start && cards.get(message.refers_to) === run) results.set(message.refers_to, message.id);
+  }
+  return results;
 }
 
 // Unchecked criteria are not failures, so "0 of 5 passed" would mislead when

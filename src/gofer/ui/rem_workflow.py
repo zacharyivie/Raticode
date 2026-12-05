@@ -32,6 +32,8 @@ ABSENT_GRACE_SECONDS = 60.0
 # The most of a worker's final answer a task node passes on.
 RESULT_LIMIT = 20000
 STORE_FILE = "rem-home.sqlite3"
+# How much of a task node's extra instructions its run keeps to name them to the worker.
+INSTRUCTIONS_START = 120
 
 
 class RemWorkflowError(Exception):
@@ -55,20 +57,59 @@ class RemWorkflowError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class WorkflowOrigin:
-    """The workflow run and node behind a Rem request, shown in Rem's chat and runs."""
+    """The workflow run and node behind a Rem request, shown in Rem's chat and runs.
+
+    ``started_by`` names the triggers (``webhook``, ``file``) that started the run, whose
+    content someone other than the user may have written; empty for any other start.
+    """
 
     workflow_id: str
     run_id: str
     node_id: str
     name: str = ""
+    started_by: tuple[str, ...] = ()
 
-    def document(self) -> dict[str, str]:
-        return {
+    def document(self) -> dict[str, Any]:
+        document: dict[str, Any] = {
             "id": self.workflow_id,
             "name": self.name or self.workflow_id,
             "run_id": self.run_id,
             "node_id": self.node_id,
         }
+        if self.started_by:
+            document["started_by"] = list(self.started_by)
+        return document
+
+
+def task_worker_provider(data_dir: Path, task_id: str | None = None) -> str | None:
+    """The provider Rem would start a worker on: the task's own choice, or Rem's setting.
+
+    Reads Rem's store without opening it for writing, so the Triggers section can ask
+    while it polls. None when Rem has never been used in ``data_dir`` or can't be read.
+    """
+    path = data_dir / STORE_FILE
+    if not path.is_file():
+        return None
+    try:
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return None
+    try:
+        row = db.execute("SELECT body FROM settings WHERE key='config'").fetchone()
+        config = json.loads(row[0]) if row else {}
+        task: dict[str, Any] = {}
+        if task_id:
+            found = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
+            task = json.loads(found[0]) if found else {}
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    finally:
+        db.close()
+    # As worker_config picks it: the task's provider wins over Rem's.
+    provider = (task if isinstance(task, dict) else {}).get("provider") or (
+        config if isinstance(config, dict) else {}
+    ).get("provider")
+    return str(provider or "codex")
 
 
 @dataclass(slots=True)
@@ -187,8 +228,9 @@ def submit_prompt(
         )
     identity = request_id or f"workflow-{uuid4().hex}"
     workflow: dict[str, Any] = {**origin.document(), "allow_actions": allow_actions}
-    if outside_input:
-        workflow["outside_input"] = [str(kind) for kind in outside_input]
+    outside = tuple(outside_input) or origin.started_by
+    if outside:
+        workflow["outside_input"] = [str(kind) for kind in outside]
     entry = {
         "id": identity,
         "body": text,
@@ -370,6 +412,10 @@ def start_task(
                 f"{origin.name or origin.workflow_id}.",
             )
         run["workflow_origin"] = origin.document()
+        if extra:
+            # The run's prompt labels them like the user's follow-ups; their start lets
+            # the worker's instructions point at them (rem_run_prompts).
+            run["workflow_origin"]["instructions_start"] = extra[:INSTRUCTIONS_START]
         store.put(db, "runs", run)
         return {"run": run, "attached": False}
 

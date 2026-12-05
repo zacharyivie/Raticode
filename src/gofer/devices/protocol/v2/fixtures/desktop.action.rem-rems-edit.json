@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000304",
+  "id": "10000000-0000-4000-8000-000000000304",
+  "sequence": 304,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.rems.change",
+    "params": {
+      "action": "edit",
+      "rem_id": "hamtaro-1a2b",
+      "enabled": true,
+      "auto_approve_proposals": true,
+      "confirm_auto_approve": true,
+      "config": {
+        "provider": "codex",
+        "provider_accounts": {
+          "codex": "spare"
+        }
+      },
+      "revision": 1
+    }
+  }
+}

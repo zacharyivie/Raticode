@@ -13,6 +13,7 @@ import re
 import socket
 import stat
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +27,7 @@ from typer.testing import CliRunner
 from gofer.cli import client_options as opts
 from gofer.cli.client import (
     AGENT_SESSION_ENVS,
+    MAX_TOKEN_BYTES,
     ApiClient,
     ApiError,
     CliError,
@@ -51,6 +53,7 @@ from gofer.cli.client import (
 )
 from gofer.cli.commands.api import complete_api_path, complete_method
 from gofer.cli.main import app
+from tests.helpers.unix_sockets import skip_without_unix_sockets
 
 runner = CliRunner()
 
@@ -168,7 +171,7 @@ def test_api_paths_cannot_leave_the_local_api(raw: str) -> None:
 
 def test_revision_field_follows_each_api_convention() -> None:
     assert revision_field("/rem/kanban/ticket") == "expected_revision"
-    assert revision_field("/organizations") == "expectedRevision"
+    assert revision_field("/second-brains") == "expectedRevision"
     assert revision_field("/rattish/workflows/x/document") == "expectedRevision"
 
 
@@ -188,10 +191,10 @@ def test_request_ids_and_revisions_are_injected_where_the_api_reads_them() -> No
         "POST", "/rem/messages", {"request_id": "mine"}, None, "rid-2", None
     )
     assert json.loads(encoded or b"")["request_id"] == "mine"
-    # Organization actions read expectedRevision inside params.
+    # Action-style bodies read expectedRevision inside params.
     _, _, encoded = client._prepare(
         "POST",
-        "/organizations",
+        "/second-brains",
         {"action": "configure", "params": {"reason": "sync"}},
         None,
         None,
@@ -384,6 +387,124 @@ def test_missing_token_file_is_an_auth_error(tmp_path: Path) -> None:
     with pytest.raises(CliError) as caught:
         discover_endpoint(token_file=tmp_path / "nope", data_dir=tmp_path, env={})
     assert caught.value.exit_code == ExitCode.AUTH
+
+
+def _token_file_refusal(path: Path, tmp_path: Path) -> CliError:
+    with pytest.raises(CliError) as caught:
+        discover_endpoint(token_file=path, data_dir=tmp_path, env={})
+    assert caught.value.exit_code == ExitCode.AUTH
+    return caught.value
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_a_fifo_token_file_is_refused_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    fifo = tmp_path / "token-fifo"
+    os.mkfifo(fifo, 0o600)
+    outcome: list[BaseException] = []
+
+    def read() -> None:
+        try:
+            discover_endpoint(token_file=fifo, data_dir=tmp_path, env={})
+        except BaseException as exc:  # noqa: BLE001 - handed to the test thread
+            outcome.append(exc)
+
+    started = time.monotonic()
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout=2)
+    elapsed = time.monotonic() - started
+    if reader.is_alive():
+        # The reader is stuck in open(); a writer showing up releases it.
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(timeout=5)
+        pytest.fail("Reading a FIFO token file waited for a writer")
+    assert elapsed < 2
+    assert len(outcome) == 1 and isinstance(outcome[0], CliError)
+    assert outcome[0].code == "token_unreadable"
+    assert outcome[0].exit_code == ExitCode.AUTH
+    assert "not a regular file" in outcome[0].message
+
+
+def test_a_folder_as_token_file_is_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    assert _token_file_refusal(folder, tmp_path).code == "token_unreadable"
+
+
+def test_an_oversized_token_file_is_refused(tmp_path: Path) -> None:
+    big = tmp_path / "big-token"
+    big.write_text("a" * (MAX_TOKEN_BYTES + 1))
+    big.chmod(0o600)
+    refusal = _token_file_refusal(big, tmp_path)
+    assert refusal.code == "token_unreadable"
+    assert "too large" in refusal.message
+
+
+def test_a_token_file_that_is_not_utf8_is_refused(tmp_path: Path) -> None:
+    binary = tmp_path / "binary-token"
+    binary.write_bytes(b"\xff\xfe\x00token")
+    binary.chmod(0o600)
+    refusal = _token_file_refusal(binary, tmp_path)
+    assert refusal.code == "token_unreadable"
+    assert refusal.message == f"The token file {binary} isn't UTF-8 text."
+
+
+def test_an_unreadable_token_file_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked = tmp_path / "locked-token"
+    locked.write_text("t")
+    locked.chmod(0o600)
+    real_open = os.open
+
+    def deny(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path) == locked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny)
+    refusal = _token_file_refusal(locked, tmp_path)
+    assert refusal.code == "token_unreadable"
+    assert "Permission denied" in refusal.message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file owners")
+def test_a_token_file_another_user_owns_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    theirs = tmp_path / "their-token"
+    theirs.write_text("t")
+    theirs.chmod(0o600)
+    owner = theirs.stat().st_uid
+    if owner == 0:
+        pytest.skip("root-owned token files are allowed on purpose")
+    monkeypatch.setattr(os, "getuid", lambda: owner + 1)
+    refusal = _token_file_refusal(theirs, tmp_path)
+    assert refusal.code == "insecure_token_file"
+    assert "belongs to another user" in refusal.message
+
+
+def test_cli_with_a_folder_as_token_file_exits_with_auth_and_no_traceback(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    result = _invoke(
+        "api",
+        "GET",
+        "/health",
+        "--token-file",
+        str(folder),
+        "--endpoint",
+        "http://127.0.0.1:9",
+        "--data-dir",
+        str(tmp_path),
+    )
+    assert result.exit_code == ExitCode.AUTH, (result.stdout, result.stderr, result.exception)
+    assert _envelope(result)["error"]["code"] == "token_unreadable"
+    for stream in (result.stdout, result.stderr):
+        assert "Traceback" not in stream
+        assert "IsADirectoryError" not in stream
 
 
 def test_remove_api_files_only_removes_its_own(tmp_path: Path) -> None:
@@ -616,6 +737,7 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[st
         steering=server.chat_steering,
         authorize=server._authorize_rem_home,
         start=False,
+        quiet_seconds=0,
     )
     server.rem_home = service
     service._lease()
@@ -1122,17 +1244,19 @@ def test_follow_reports_a_stream_error_event(
     assert final["error"]["message"] == "provider failed"
 
 
-def test_unix_socket_transport(tmp_path: Path) -> None:
-    if not hasattr(socket, "AF_UNIX"):
-        pytest.skip("Unix sockets are unavailable")
+def test_unix_socket_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skip_without_unix_sockets()
     from socketserver import ThreadingUnixStreamServer
 
     class UnixHandler(_StreamHandler):
         def address_string(self) -> str:
             return "local"
 
-    socket_path = tmp_path / "api.sock"
-    server = ThreadingUnixStreamServer(str(socket_path), UnixHandler)
+    # A socket path is at most 108 bytes on Linux, and a sandboxed check's temporary
+    # folder can be longer than that. A path relative to the working folder is not.
+    monkeypatch.chdir(tmp_path)
+    socket_path = "api.sock"
+    server = ThreadingUnixStreamServer(socket_path, UnixHandler)
     server.seen = []  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1175,7 +1299,7 @@ def test_typer_exit_codes_pass_through_run_command() -> None:
         ("POST", "/rem/context", {}, False),
         ("POST", "/workflows/w1/run", {}, False),
         ("POST", "/chat/stream", {}, False),
-        ("POST", "/organizations", {"action": "configure"}, False),
+        ("POST", "/second-brains", {"action": "configure"}, False),
     ],
 )
 def test_only_endpoints_with_receipts_dedupe_request_ids(

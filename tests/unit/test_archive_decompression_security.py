@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import io
 import struct
 import zipfile
@@ -11,7 +10,6 @@ from typing import Any
 import pytest
 
 from gofer.rattish.bundles import BUNDLE_MANIFEST, preview_rattish_bundle
-from gofer.ui.organization_packages import read_zip
 
 
 def _underreported_archive(compression: int) -> bytes:
@@ -33,10 +31,9 @@ def _underreported_archive(compression: int) -> bytes:
     return bytes(raw)
 
 
-@pytest.mark.parametrize("consumer", ["rattish", "organization"])
 @pytest.mark.parametrize("compression", [zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
 def test_imports_bound_decompression_with_forged_size_headers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consumer: str, compression: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compression: int
 ) -> None:
     raw = _underreported_archive(compression)
     original = zipfile._get_decompressor  # type: ignore[attr-defined]
@@ -59,15 +56,8 @@ def test_imports_bound_decompression_with_forged_size_headers(
     )
     bundle = tmp_path / "forged.zip"
     bundle.write_bytes(raw)
-    if consumer == "organization":
-        if compression == zipfile.ZIP_DEFLATED:
-            assert set(read_zip(base64.b64encode(raw).decode()).values()) == {"QQ=="}
-        else:
-            with pytest.raises(ValueError, match="Unsupported organization ZIP member"):
-                read_zip(base64.b64encode(raw).decode())
-    else:
-        with pytest.raises(ValueError):
-            preview_rattish_bundle(bundle)
+    with pytest.raises(ValueError):
+        preview_rattish_bundle(bundle)
     if compression == zipfile.ZIP_DEFLATED:
         assert allocations
         assert max(allocations) <= zipfile.ZipExtFile.MIN_READ_SIZE

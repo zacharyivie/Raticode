@@ -13,9 +13,7 @@
 .rem-side-home { display: flex; flex: 1; min-width: 0; align-items: center; gap: 10px; padding: 6px; border-radius: 10px; text-align: left; }
 .rem-side-home:hover { background: rgb(var(--color-ink) / .07); }
 .rem-side-home[aria-current] { background: rgb(var(--color-menu-active)); }
-.rem-side-home > span:last-child { min-width: 0; }
-.rem-side-home strong { display: block; font-size: 13px; font-weight: 600; line-height: 1.2; }
-.rem-side-home small { display: block; font-size: 11px; color: rgb(var(--color-muted)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rem-side-home strong { display: block; min-width: 0; font-size: 13px; font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rem-side-avatar { display: grid; place-items: center; width: 32px; height: 32px; flex-shrink: 0; border-radius: 50%; background: #dce5df; color: #2a3d36; }
 .rem-side-icon { display: grid; place-items: center; width: 30px; height: 30px; flex-shrink: 0; border-radius: 6px; color: rgb(var(--color-muted)); }
 .rem-side-icon:hover { background: rgb(var(--color-ink) / .08); color: rgb(var(--color-ink)); }
@@ -141,7 +139,8 @@
 .rem-menu [role=menuitem][data-danger], .rem-menu [role=menuitem][data-danger] > svg { color: var(--rem-danger, #b91c1c); }
 
 /* ---------- Workspace ---------- */
-.rem-home {
+/* The Conversations pane beside the chat takes the same palette, so the plugin reads as one. */
+.rem-home, .rem-conversations {
   --rem-bg: #eee9df;
   --rem-panel: #f5f1e9;
   --rem-raised: #fbf9f5;
@@ -161,6 +160,8 @@
   --rem-attention-soft: #fbeccb;
   --rem-danger: #b91c1c;
   --rem-danger-soft: #fbe3e3;
+}
+.rem-home {
   container: rem-home / inline-size;
   display: flex;
   flex: 1;
@@ -172,7 +173,7 @@
   font-size: 13px;
   line-height: 1.5;
 }
-.dark .rem-home {
+.dark .rem-home, .dark .rem-conversations {
   --rem-bg: #18181a;
   --rem-panel: #1e1e21;
   --rem-raised: #232327;
@@ -197,10 +198,12 @@
 .rem-home button:focus-visible, .rem-home input:focus-visible, .rem-home select:focus-visible, .rem-home textarea:focus-visible { outline: 2px solid var(--rem-accent) !important; outline-offset: 2px; }
 .rem-home svg { flex-shrink: 0; }
 
-.rem-home-header { display: flex; align-items: center; gap: 11px; height: 56px; flex-shrink: 0; padding: 0 20px; border-bottom: 1px solid var(--rem-soft-line); }
-.rem-home-title { min-width: 0; flex: 1; }
-.rem-home-title h2 { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.2; }
-.rem-home-title p { margin: 0; font-size: 11.5px; color: var(--rem-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rem-home-header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 11px; min-height: 56px; flex-shrink: 0; padding: 4px 20px 4px 14px; border-bottom: 1px solid var(--rem-soft-line); }
+/* The Rem strip leads the header. Too many Rems for the width wrap onto more rows, and the
+   buttons move under them, kept at the right; nothing scrolls sideways. */
+.rem-home-rems { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.rem-home-rems .rem-strip { flex-wrap: wrap; }
+.rem-home-rems + .rem-home-search { margin-left: auto; }
 .rem-clear-confirm { flex-shrink: 0; margin: 16px 20px; padding: 16px; border: 1px solid var(--rem-line); border-radius: 12px; background: var(--rem-raised); color: var(--rem-ink); }
 .rem-clear-confirm h3 { margin: 0 0 8px; font-size: 14px; }
 .rem-clear-confirm p { margin: 0 0 14px; max-width: 640px; color: var(--rem-muted); font-size: 13px; line-height: 1.5; }
@@ -242,7 +245,6 @@
 .rem-memory-note[data-undone] ul { text-decoration: line-through; }
 .rem-memory-note p { flex-basis: 100%; margin: 0; color: var(--rem-danger); }
 .rem-face { display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0; border-radius: 50%; background: var(--rem-sage); color: var(--rem-sage-ink); }
-.rem-face[data-size=lg] { width: 34px; height: 34px; }
 .rem-face-space { width: 28px; flex-shrink: 0; }
 .rem-preview-pill { display: inline-flex; align-items: center; gap: 8px; height: 26px; padding: 0 4px 0 10px; border-radius: 999px; background: var(--rem-attention-soft); color: var(--rem-attention); font-size: 11px; font-weight: 600; }
 .rem-preview-pill button { height: 20px; padding: 0 8px; border-radius: 999px; background: var(--rem-raised); color: var(--rem-ink); font-weight: 500; }
@@ -259,6 +261,7 @@
 .rem-bubble-files [data-attachment-kind] { border-color: color-mix(in srgb, var(--rem-bubble-ink) 22%, transparent); background: color-mix(in srgb, var(--rem-bubble-ink) 7%, transparent); color: var(--rem-bubble-ink); white-space: normal; }
 .rem-bubble-files .attachment-name { color: inherit; }
 .rem-bubble-files .attachment-meta { color: inherit; opacity: .7; }
+.rem-bubble-files [data-attachment-gone] { border-color: color-mix(in srgb, var(--rem-bubble-ink) 28%, transparent); color: color-mix(in srgb, var(--rem-bubble-ink) 78%, transparent); }
 .rem-stream { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; }
 .rem-stream-inner { display: flex; flex-direction: column; min-height: 100%; width: min(680px, 100%); margin: 0 auto; padding: 12px 20px 24px; }
 .rem-day { display: flex; flex-direction: column; gap: 4px; }
@@ -284,11 +287,25 @@
 .rem-msg-failed { margin: 4px 4px 0; font-size: 11.5px; color: var(--rem-danger); }
 .rem-msg-failed button { text-decoration: underline; font-weight: 600; }
 .rem-msg-waiting { margin: 4px 4px 0; font-size: 11.5px; color: var(--rem-muted); }
+/* Edit under the user's last message after they cancelled Rem's reply to it, and Edit and Take
+   back under a message Rem hasn't read. Always shown, unlike the hover actions, since they are
+   the way to fix the message before Rem answers it. */
+.rem-msg-edit { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px; border-radius: 6px; color: var(--rem-accent); font-size: 11.5px; font-weight: 600; }
+.rem-msg-edit:hover:not(:disabled) { background: var(--rem-accent-soft); }
+.rem-msg-edit:disabled { opacity: .6; }
+/* Above the message box while the user edits that message. */
+.rem-editing { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 4px 4px 4px 10px; border-left: 3px solid var(--rem-accent); border-radius: 4px 8px 8px 4px; background: var(--rem-accent-soft); font-size: 12px; color: var(--rem-ink); }
+.rem-editing > svg { flex-shrink: 0; color: var(--rem-accent); }
+.rem-editing > span { flex: 1; min-width: 0; }
 .rem-msg-source { font-size: 11.5px; color: var(--rem-muted); }
 .rem-msg-body { min-width: 0; flex: 1; padding-top: 3px; font-size: 14px; line-height: 1.55; }
 .rem-msg[data-follows] .rem-msg-body { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--rem-soft-line); }
 .rem-msg-time { display: block; margin-top: 2px; color: var(--rem-muted); font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .rem-msg[data-role=user] .rem-msg-time { margin: 3px 4px 0; text-align: right; }
+/* One check after the time while Rem hasn't read the message, two once it has. It sits
+   just after the time, closer than the footer's gap. */
+.rem-msg-read { display: inline-flex; margin: 0 4px 0 -10px; color: var(--rem-muted); }
+.rem-msg-read[data-read] { color: var(--rem-accent); }
 .rem-markdown { color: var(--rem-ink); overflow-wrap: anywhere; }
 .rem-markdown a { color: var(--rem-accent); text-decoration: underline; text-underline-offset: 2px; }
 
@@ -305,10 +322,27 @@
 .rem-work[data-tone=success] { --tone: var(--rem-success); --tone-soft: var(--rem-success-soft); }
 .rem-work[data-tone=attention] { --tone: var(--rem-attention); --tone-soft: var(--rem-attention-soft); }
 .rem-work[data-tone=danger] { --tone: var(--rem-danger); --tone-soft: var(--rem-danger-soft); }
-.rem-work:has(.rem-work-tickets) { flex-wrap: wrap; }
+.rem-work:is(:has(.rem-work-tickets), :has(.rem-work-result)) { flex-wrap: wrap; }
 .rem-work-tickets { flex-basis: 100%; min-width: 0; padding: 6px 0 2px 40px; border-top: 1px dashed var(--rem-soft-line); margin-top: 2px; }
-.rem-batch-line { margin: 0; }
+/* Go to result: the last row of a start card once its task has posted its result below. */
+.rem-work-result { flex-basis: 100%; order: 4; display: flex; padding: 4px 0 0 32px; border-top: 1px dashed var(--rem-soft-line); margin-top: 2px; }
+.rem-work-result button { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 7px; color: var(--rem-accent); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.rem-work-result button:hover { background: var(--rem-accent-soft); }
 .rem-sw-verified { margin: 6px 0 0; padding: 4px 6px; font-size: 12.5px; font-weight: 600; color: var(--rem-ink); font-variant-numeric: tabular-nums; }
+.rem-sw-stats-card { display: grid; gap: 6px; max-width: 560px; }
+.rem-sw-headline { margin: 0; font-size: 13px; line-height: 1.4; color: var(--rem-ink); }
+.rem-sw-headline span { color: var(--rem-muted); }
+.rem-sw-headline span::before { content: " · "; }
+.rem-sw-group { margin: 4px 0 0; font-size: 11.5px; font-weight: 600; letter-spacing: .02em; color: var(--rem-muted); }
+.rem-sw-stats { display: grid; margin: 0; border: 1px solid rgb(var(--color-ink) / .1); border-radius: 8px; overflow: hidden; font-size: 12.5px; }
+.rem-sw-stat { display: grid; grid-template-columns: minmax(9.5em, 40%) 1fr; gap: 12px; padding: 4px 10px; }
+.rem-sw-stat:nth-child(even) { background: rgb(var(--color-ink) / .035); }
+.rem-sw-stat dt { color: var(--rem-muted); }
+.rem-sw-stat dd { margin: 0; color: var(--rem-ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.rem-sw-tasks { margin: 6px 0 0; font-size: 12.5px; }
+.rem-sw-tasks > summary { width: fit-content; padding: 2px 6px; border-radius: 6px; color: var(--rem-muted); cursor: pointer; }
+.rem-sw-tasks > summary:hover { color: var(--rem-ink); }
+.rem-sw-tasks > summary:focus-visible { outline: 2px solid var(--rem-accent); outline-offset: 1px; }
 .rem-sw-report { display: grid; gap: 2px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; }
 .rem-sw-report button, .rem-sw-report-row { display: flex; align-items: baseline; gap: 8px; width: 100%; min-width: 0; padding: 3px 6px; border: 0; border-radius: 6px; background: none; color: var(--rem-ink); font: inherit; text-align: left; }
 .rem-sw-report button { cursor: pointer; }
@@ -320,9 +354,6 @@
 .rem-sw-report li[data-tone=success] small { color: var(--rem-success); }
 .rem-sw-report li[data-tone=attention] small { color: var(--rem-attention); }
 .rem-sw-report li[data-tone=danger] small { color: var(--rem-danger); }
-.rem-batch { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 0; list-style: none; }
-.rem-batch > li { margin: 0; border-radius: 12px; }
-.rem-batch > li:focus-visible { outline: 2px solid var(--rem-accent); outline-offset: 2px; }
 .rem-work-glyph { display: grid; place-items: center; width: 30px; height: 30px; flex-shrink: 0; border-radius: 9px; background: var(--tone-soft); color: var(--tone); }
 .rem-work-main { display: block; flex: 1; min-width: 0; padding: 2px 4px; border-radius: 6px; text-align: left; }
 .rem-work-main:not(:disabled):hover strong { text-decoration: underline; text-underline-offset: 2px; }
@@ -340,18 +371,26 @@
 .rem-files button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rem-files small { flex-shrink: 0; color: var(--rem-muted); font-size: 11px; }
 /* Pictures and videos on a reply: inline, opening large on click. */
-.rem-media-list { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; max-width: 520px; }
-.rem-media { display: flex; flex-direction: column; gap: 6px; width: min(360px, 100%); margin: 0; }
-.rem-media .rem-media-frame { position: relative; display: block; overflow: hidden; width: 100%; padding: 0; border: 1px solid var(--rem-soft-line); border-radius: 10px; background: var(--rem-raised); cursor: zoom-in; }
+/* Several pictures and videos are a grid of equal tiles; one on its own shows larger. */
+.rem-media-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; max-width: 592px; }
+.rem-media { display: flex; flex-direction: column; gap: 4px; width: 180px; min-width: 0; max-width: calc(50% - 4px); margin: 0; }
+.rem-media-list[data-single] .rem-media { max-width: 100%; }
+.rem-media-list[data-single] .rem-media { width: min(360px, 100%); }
+.rem-media .rem-media-frame { position: relative; display: block; overflow: hidden; width: 100%; aspect-ratio: 4 / 3; padding: 0; border: 1px solid var(--rem-soft-line); border-radius: 10px; background: var(--rem-raised); cursor: zoom-in; }
+.rem-media-list[data-single] .rem-media[data-kind="image"] .rem-media-frame { aspect-ratio: auto; }
 .rem-media[data-kind="video"] .rem-media-frame { aspect-ratio: 16 / 9; background: #000; cursor: pointer; }
+.rem-media-list:not([data-single]) .rem-media[data-kind="video"] .rem-media-frame { aspect-ratio: 4 / 3; }
+.rem-media-list:not([data-single]) .rem-media .rem-media-frame video { object-fit: cover; }
 .rem-media .rem-media-frame:focus-visible { outline: 2px solid var(--rem-accent); outline-offset: 2px; }
-.rem-media .rem-media-frame img { display: block; width: 100%; max-height: 320px; object-fit: contain; }
+.rem-media .rem-media-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.rem-media-list[data-single] .rem-media .rem-media-frame img { height: auto; max-height: 320px; object-fit: contain; }
 .rem-media .rem-media-frame video { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
 .rem-media-play { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; }
 .rem-media-play svg { box-sizing: content-box; padding: 13px 12px 13px 14px; border-radius: 50%; background: rgb(0 0 0 / .62); transition: background .15s; }
 .rem-media .rem-media-frame:hover .rem-media-play svg { background: var(--rem-accent); }
 .rem-media-duration { position: absolute; right: 8px; bottom: 8px; padding: 1px 6px; border-radius: 4px; background: rgb(0 0 0 / .62); color: #fff; font-size: 11px; font-variant-numeric: tabular-nums; }
-.rem-media-loading { display: block; width: 100%; aspect-ratio: 16 / 10; border-radius: 10px; background: var(--rem-raised); animation: rem-media-pulse 1.4s ease-in-out infinite; }
+.rem-media-loading { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 10px; background: var(--rem-raised); animation: rem-media-pulse 1.4s ease-in-out infinite; }
+.rem-media-list:not([data-single]) .rem-media-note { aspect-ratio: 4 / 3; }
 .rem-media-note { display: flex; align-items: center; gap: 8px; padding: 12px; border: 1px dashed var(--rem-line); border-radius: 10px; color: var(--rem-muted); font-size: 12.5px; }
 .rem-media figcaption { display: flex; }
 .rem-media figcaption button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--rem-accent); font-size: 12.5px; }
@@ -594,9 +633,9 @@
 .rem-search mark { border-radius: 3px; padding: 0 1px; background: color-mix(in srgb, var(--rem-accent) 24%, transparent); color: inherit; font-weight: 600; }
 .rem-search-more { margin: 0 6px 6px; padding: 7px; border-radius: 8px; font-size: 12.5px; color: var(--rem-accent); }
 .rem-search-more:hover:not(:disabled) { background: rgb(var(--color-ink) / .06); }
-.rem-msg[data-found], .rem-batch > li[data-found] { animation: rem-found 2.4s ease-out; border-radius: 8px; }
+.rem-msg[data-found] { animation: rem-found 2.4s ease-out; border-radius: 8px; }
 @keyframes rem-found { 0%, 35% { background: color-mix(in srgb, var(--rem-accent) 16%, transparent); } 100% { background: transparent; } }
-@media (prefers-reduced-motion: reduce) { .rem-msg[data-found], .rem-batch > li[data-found] { animation: none; background: color-mix(in srgb, var(--rem-accent) 12%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .rem-msg[data-found] { animation: none; background: color-mix(in srgb, var(--rem-accent) 12%, transparent); } }
 ::highlight(rem-found) { background-color: color-mix(in srgb, #4f46e5 30%, transparent); }
 /* Each of Rem's projects under Objectives: a folded child with its own list and share. */
 .rem-project-objectives-list { margin: 4px 2px 0; padding-top: 3px; border-top: 1px solid rgb(var(--color-line) / .7); }
@@ -618,3 +657,165 @@
 .rem-project-effort span:first-child { margin-right: auto; }
 .rem-project-effort input { width: 44px; height: 22px; padding: 0 5px; border: 1px solid rgb(var(--color-line)); border-radius: 5px; background: transparent; color: rgb(var(--color-ink)); font-size: 11.5px; text-align: right; font-variant-numeric: tabular-nums; }
 .rem-project-effort input:focus { outline: 2px solid rgb(var(--color-brand) / .5); outline-offset: 0; }
+
+/* Several Rems: each Rem's picture, the row of pictures that filters the chat, the author
+   line at the start of a Rem's run of messages, the small routed note and the "@" list. */
+.rem-picture { position: relative; display: inline-grid; place-items: center; flex-shrink: 0; overflow: hidden; border-radius: 50%; background: var(--rem-sage, #dce5df); }
+.rem-picture img { width: 100%; height: 100%; object-fit: cover; }
+.rem-picture[data-picture=slate] { background: var(--rem-soft-line, #ddd); }
+.rem-face-picture { background: transparent; }
+.rem-strip { display: flex; align-items: center; gap: 4px; }
+.rem-strip-item { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; min-width: 52px; padding: 4px 6px 3px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--rem-muted); font-size: 11px; line-height: 1.2; cursor: pointer; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+.rem-strip-item:hover { background: var(--rem-raised); color: var(--rem-ink); }
+.rem-strip-item[aria-pressed=true] { border-color: var(--rem-accent); background: var(--rem-accent-soft); color: var(--rem-ink); font-weight: 600; }
+span.rem-strip-item { cursor: default; }
+span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
+/* A Rem at work: a ring in its own skin colour (--rem-skin, set per picture) that swells and
+   fades, moved with transform and opacity only. With reduced motion it stays still. */
+.rem-strip-picture { position: relative; display: inline-grid; place-items: center; border-radius: 50%; }
+.rem-strip-picture::before { content: ""; position: absolute; inset: -3px; border: 2px solid var(--rem-skin, var(--rem-accent)); border-radius: 50%; opacity: 0; pointer-events: none; transition: opacity .2s ease; }
+.rem-strip-item[data-busy] .rem-strip-picture::before { opacity: 1; animation: rem-strip-busy 1.6s ease-in-out infinite; }
+@keyframes rem-strip-busy { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.14); opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .rem-strip-item[data-busy] .rem-strip-picture::before { animation: none; } }
+/* How many things the Rem is working on, over its picture: white on a dark veil, readable
+   over any part of any picture (the veil keeps even pure white under it at 5.7:1). */
+.rem-strip-count { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 50%; background: rgb(0 0 0 / .6); color: #fff; font-size: 13px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; text-shadow: 0 1px 2px rgb(0 0 0 / .6); pointer-events: none; }
+.rem-strip-name { max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rem-strip-add { display: grid; place-items: center; width: 30px; height: 30px; margin-left: 2px; border: 1px dashed var(--rem-line); border-radius: 50%; background: transparent; color: var(--rem-muted); cursor: pointer; }
+.rem-strip-add:hover { border-style: solid; color: var(--rem-ink); }
+.rem-strip-showing { margin: 0 0 0 auto; color: var(--rem-muted); font-size: 11.5px; white-space: nowrap; }
+.rem-strip-showing button { padding: 0; border: 0; background: none; color: var(--rem-accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.rem-msg-author { display: block; margin-bottom: 1px; color: var(--rem-ink); font-size: 12px; font-weight: 600; line-height: 1.3; }
+.rem-msg-routed { margin: 2px 4px 0; color: var(--rem-muted); font-size: 10.5px; line-height: 1.3; text-align: right; letter-spacing: .01em; }
+.rem-filter-empty { margin: 24px auto; color: var(--rem-muted); font-size: 12.5px; text-align: center; }
+.rem-mentions { display: grid; gap: 1px; width: min(260px, 100%); margin: 0 0 6px; padding: 4px; border: 1px solid var(--rem-line); border-radius: 10px; background: var(--rem-raised); box-shadow: 0 6px 20px rgb(0 0 0 / .08); list-style: none; }
+.rem-mentions li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; color: var(--rem-ink); font-size: 12.5px; cursor: pointer; }
+.rem-mentions li[aria-selected=true] { background: var(--rem-accent-soft); }
+.rem-mentions small { margin-left: auto; color: var(--rem-muted); font-size: 10.5px; }
+.rems-picture-choice { display: grid; place-items: center; padding: 2px; border: 2px solid transparent; border-radius: 50%; background: transparent; cursor: pointer; }
+.rems-picture-choice[aria-checked=true] { border-color: rgb(var(--color-brand, 79 70 229)); }
+.rems-picture-choice:focus-visible { outline: 2px solid rgb(var(--color-brand, 79 70 229)); outline-offset: 2px; }
+
+/* ---------- One Rem at a time: side pane, badges and the settings pane ---------- */
+/* The pictures at the top of the side pane and the settings pane are the chat's strip, in
+   the region's own palette. */
+.rem-side-strip, .rem-settings-pane {
+  --rem-line: rgb(var(--color-line));
+  --rem-soft-line: rgb(var(--color-line) / .6);
+  --rem-ink: rgb(var(--color-ink));
+  --rem-muted: rgb(var(--color-muted));
+  --rem-raised: rgb(var(--color-ink) / .07);
+  --rem-accent: rgb(var(--color-brand));
+  --rem-accent-soft: rgb(var(--color-brand) / .14);
+}
+.rem-side-strip { flex-shrink: 0; flex-wrap: wrap; gap: 2px; padding: 8px 8px 4px; border-bottom: 1px solid var(--rem-soft-line); }
+.rem-side-strip .rem-strip-item { min-width: 46px; padding: 4px 4px 3px; }
+.rem-side-strip .rem-strip-name { max-width: 58px; }
+.rem-self-works { display: grid; }
+.rem-self-works[data-count]:not([data-count="1"]) .rem-self-work { margin-bottom: 4px; }
+.rem-self-work-toggle .rem-badge { margin-left: auto; }
+.rem-self-work-toggle .rem-self-work-mode + .rem-badge { margin-left: 6px; }
+
+/* Who is responsible for an objective or task: a small name tag. */
+.rem-badge { display: inline-flex; align-items: center; gap: 3px; max-width: 96px; height: 15px; padding: 0 5px 0 2px; border: 1px solid rgb(var(--color-line)); border-radius: 999px; background: rgb(var(--color-surface) / .6); color: rgb(var(--color-ink)); font-size: 10px; font-weight: 500; line-height: 13px; vertical-align: middle; white-space: nowrap; flex: none; }
+.rem-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rem-badge .rem-picture { flex: none; }
+.rem-task-text small .rem-badge { margin-right: 5px; }
+.rem-objective-text small.rem-objective-meta { display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+
+/* One Rem's settings in the side pane, in place of the threads. */
+.rem-settings-pane { display: flex; flex-direction: column; min-height: 0; height: 100%; background: rgb(var(--color-surface)); color: rgb(var(--color-ink)); }
+.rem-settings-pane-header { display: flex; align-items: center; gap: 8px; height: 48px; flex-shrink: 0; padding: 0 10px; border-bottom: 1px solid var(--rem-soft-line); }
+.rem-settings-pane-header h2 { min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.rem-settings-pane-face { display: grid; place-items: center; width: 24px; height: 24px; flex: none; color: rgb(var(--color-muted)); }
+.rem-settings-pane-strip { flex-shrink: 0; flex-wrap: wrap; padding: 8px 10px; border-bottom: 1px solid var(--rem-soft-line); }
+.rem-settings-pane-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
+.rem-settings-pane-hint { margin: 8px 2px; font-size: 12px; color: rgb(var(--color-muted)); }
+
+/* A message with replies, as a Teams channel shows a post: what its replies carry now, then
+   "3 replies", which opens them below, set in under the message. */
+.rem-reply-group { display: flex; flex-direction: column; gap: 4px; }
+.rem-reply-summary { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 2px 0 2px 38px; }
+.rem-reply-group:has(> .rem-msg[data-role=user]:first-child) .rem-reply-summary { align-items: flex-end; margin-left: 0; }
+.rem-reply-tasks { display: flex; flex-direction: column; gap: 2px; width: min(520px, 100%); margin: 0; padding: 0; list-style: none; }
+.rem-reply-task { --tone: var(--rem-muted); display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 10px 4px 6px; border: 1px solid var(--rem-soft-line); border-radius: 10px; background: var(--rem-raised); text-align: left; }
+.rem-reply-tasks > li[data-tone=active] .rem-reply-task { --tone: var(--rem-accent); }
+.rem-reply-tasks > li[data-tone=success] .rem-reply-task { --tone: var(--rem-success); }
+.rem-reply-tasks > li[data-tone=attention] .rem-reply-task { --tone: var(--rem-attention); }
+.rem-reply-tasks > li[data-tone=danger] .rem-reply-task { --tone: var(--rem-danger); }
+.rem-reply-task:hover:not(:disabled) { border-color: var(--tone); }
+.rem-reply-task strong { flex: 1; min-width: 0; overflow: hidden; font-size: 12.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.rem-reply-task small { flex-shrink: 0; color: var(--tone); font-size: 11.5px; }
+.rem-reply-files { width: min(520px, 100%); }
+.rem-reply-toggle { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 8px; color: var(--rem-accent); font-size: 12.5px; font-weight: 600; }
+.rem-reply-toggle:hover { background: var(--rem-accent-soft); }
+.rem-replies { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 6px 38px; padding-left: 12px; border-left: 2px solid var(--rem-soft-line); }
+.rem-reply-task .rem-work-glyph { width: 22px; height: 22px; border-radius: 7px; background: transparent; }
+
+/* The Conversations pane beside Rem's chat (RemConversations): conversation threads listed
+   like Rem threads, and one thread read only with Reply under each message. Its colours are
+   the Rem workspace's (above), a step lighter than the chat in both themes. */
+.rem-conversations { background: var(--rem-panel); color: var(--rem-ink); }
+.rem-conversations :is(button, input):focus-visible { outline: 2px solid var(--rem-accent); outline-offset: -2px; }
+.rem-conversations-head { display: flex; align-items: center; gap: 8px; height: 54px; flex-shrink: 0; padding: 0 10px 0 14px; border-bottom: 1px solid var(--rem-soft-line); }
+.rem-conversations-head > svg { color: var(--rem-muted); }
+.rem-conversations-head h2 { flex: 1; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rem-conversations .rem-side-icon { color: var(--rem-muted); }
+.rem-conversations .rem-side-icon:hover { background: color-mix(in srgb, var(--rem-ink) 8%, transparent); color: var(--rem-ink); }
+.rem-conversations-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: 10px 8px 16px; }
+.rem-conversations-empty { padding: 16px 10px; font-size: 12px; line-height: 1.55; color: var(--rem-muted); }
+.rem-conversations .rem-thread-group + .rem-thread-group { margin-top: 16px; padding-top: 12px; border-top-color: var(--rem-soft-line); }
+.rem-conversations .rem-thread-group-header { margin-bottom: 6px; }
+.rem-conversations :is(.rem-thread-group-title, .rem-thread-group-action) { color: var(--rem-muted); }
+.rem-conversations .rem-thread-count { background: color-mix(in srgb, var(--rem-ink) 8%, transparent); color: var(--rem-muted); }
+.rem-conversations .rem-thread-group[data-thread-group="unread"] .rem-thread-count { background: var(--rem-accent-soft); color: var(--rem-ink); }
+.rem-conversations .rem-thread-group-action:hover { background: color-mix(in srgb, var(--rem-ink) 6%, transparent); color: var(--rem-ink); }
+/* One listed thread: its name and time, then who wrote in it, who started it and its replies.
+   --row-bg is the row's own colour, so the pictures' rings cut cleanly into it. */
+.rem-conversation-rows { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.rem-conversation-row { --row-bg: var(--rem-panel); position: relative; display: flex; align-items: center; border-radius: 10px; background: var(--row-bg); }
+@media (prefers-reduced-motion: no-preference) { .rem-conversation-row { transition: background-color .14s ease; } }
+.rem-conversation-row:hover, .rem-conversation-row:focus-within { --row-bg: color-mix(in srgb, var(--rem-ink) 5%, var(--rem-panel)); }
+.rem-conversation-row[data-current] { --row-bg: color-mix(in srgb, var(--rem-accent) 11%, var(--rem-panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rem-accent) 30%, transparent); }
+.rem-conversation-open { display: grid; flex: 1; min-width: 0; gap: 6px; padding: 10px 4px 10px 11px; border-radius: 10px; text-align: left; }
+.rem-conversation-line { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 20px; }
+.rem-conversation-title { flex: 1; min-width: 0; overflow: hidden; color: var(--rem-ink); font-size: 13px; font-weight: 500; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.rem-conversation-title[data-unread] { font-weight: 650; }
+.rem-conversation-time { flex-shrink: 0; color: var(--rem-muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rem-conversation-pictures { position: relative; display: inline-flex; flex-shrink: 0; align-items: center; }
+.rem-conversation-pictures > :is(.rem-picture, .rem-conversation-more-rems) { box-shadow: 0 0 0 2px var(--row-bg); }
+.rem-conversation-pictures > :is(.rem-picture, .rem-conversation-more-rems) + :is(.rem-picture, .rem-conversation-more-rems) { margin-left: -6px; }
+.rem-conversation-more-rems { position: relative; display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--rem-ink) 12%, var(--rem-panel)); color: var(--rem-ink); font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rem-conversation-starter { display: inline-block; flex-shrink: 1; min-width: 0; max-width: 10em; height: 20px; padding: 0 8px; overflow: hidden; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.rem-conversation-starter[data-by=user] { background: var(--rem-bubble); color: var(--rem-bubble-ink); }
+.rem-conversation-starter[data-by=rem] { background: var(--rem-sage); color: var(--rem-sage-ink); }
+.rem-conversation-replies { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; color: var(--rem-muted); font-size: 11px; white-space: nowrap; }
+.rem-conversation-state { display: grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0; margin-left: auto; color: var(--rem-accent); }
+.rem-conversation-dot { display: block; width: 8px; height: 8px; border-radius: 50%; background: var(--rem-accent); }
+.rem-conversation-menu { opacity: 0; margin-right: 4px; align-self: flex-start; margin-top: 6px; }
+.rem-conversation-row:hover .rem-conversation-menu, .rem-conversation-row:focus-within .rem-conversation-menu, .rem-conversation-menu[data-open] { opacity: 1; }
+@media (hover: none) { .rem-conversation-menu { opacity: 1; } }
+.rem-conversation-row[data-renaming] { display: block; padding: 8px 10px; --row-bg: color-mix(in srgb, var(--rem-ink) 5%, var(--rem-panel)); }
+.rem-conversation-rename { display: flex; gap: 6px; }
+.rem-conversation-rename input { flex: 1; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--rem-line); border-radius: 7px; background: var(--rem-raised); color: inherit; font-size: 12.5px; }
+.rem-conversation-rename input:focus { border-color: var(--rem-accent); }
+.rem-conversation-rename button { height: 30px; padding: 0 12px; border-radius: 7px; background: rgb(var(--color-brand-solid)); color: rgb(var(--color-on-brand)); font-size: 12px; font-weight: 500; }
+.rem-conversation-rename-hint { margin: 5px 0 0; font-size: 11px; color: var(--rem-muted); }
+.rem-conversation-more { width: 100%; margin-top: 4px; padding: 8px 11px; border-radius: 8px; text-align: left; font-size: 12px; color: var(--rem-muted); }
+.rem-conversation-more:hover { background: color-mix(in srgb, var(--rem-ink) 5%, transparent); color: var(--rem-ink); }
+/* One thread, opened: each message on its own, yours on a soft bubble tint. */
+.rem-conversation-thread ol { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.rem-conversation-message { padding: 10px 12px; border-radius: 10px; }
+.rem-conversation-message:first-child { padding-bottom: 14px; margin-bottom: 4px; border-bottom: 1px solid var(--rem-soft-line); border-radius: 10px 10px 0 0; }
+.rem-conversation-message[data-role=user] { background: color-mix(in srgb, var(--rem-bubble) 55%, var(--rem-panel)); }
+.rem-conversation-meta { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+.rem-conversation-meta strong { font-weight: 600; }
+.rem-conversation-meta time { color: var(--rem-muted); font-size: 11px; }
+.rem-conversation-body { margin: 5px 0 0; font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 12; -webkit-box-orient: vertical; overflow: hidden; }
+.rem-conversation-task { margin: 6px 0 0; font-size: 11px; color: var(--rem-muted); }
+.rem-conversation-task[data-tone=attention] { color: var(--rem-attention); }
+.rem-conversation-task[data-tone=danger] { color: var(--rem-danger); }
+.rem-conversation-reply { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; height: 24px; padding: 0 7px; margin-left: -7px; border-radius: 6px; font-size: 11px; color: var(--rem-muted); }
+.rem-conversation-reply:hover, .rem-conversation-reply:focus-visible { background: color-mix(in srgb, var(--rem-ink) 7%, transparent); color: var(--rem-ink); }
+.rem-conversation-reply-all { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 34px; margin-top: 12px; border: 1px solid var(--rem-line); border-radius: 9px; background: var(--rem-raised); font-size: 12px; font-weight: 500; }
+.rem-conversation-reply-all:hover, .rem-conversation-reply-all:focus-visible { border-color: var(--rem-accent); color: var(--rem-accent); }

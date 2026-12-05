@@ -38,11 +38,11 @@ Each paired phone has its own switches in **Settings > Devices**:
 | Switch | What it allows |
 | --- | --- |
 | **Sync desktop threads with this phone** | Threads, history, projects and the model list sync to the phone. On by default for new phones. |
-| **Allow approvals and swarm controls** | Answer workflow and swarm approvals, and pause, resume, stop and message swarms. Needs thread sync. |
-| **Use Raticode from this phone** | Rem's chat and tasks, Organizations, the global board, Files, Source control, workflows, desktop settings, usage and the developer log. Includes approvals and swarm controls. Needs thread sync. |
+| **Allow workflow approvals** | Answer workflow approvals. Needs thread sync. |
+| **Use Raticode from this phone** | Rem's chat and tasks, the global board, Files, Source control, workflows, desktop settings, usage and the developer log. Includes approvals. Needs thread sync. |
 | **Let this phone wake this computer** | Shows **Wake computer** on the phone. Needs the two switches above and a Linux computer. |
 
-With **Use Raticode from this phone** on, the phone counts as you at the computer. It can approve what you can approve there, including organization requests that run workers without a sandbox or add secrets, starting swarms and organizations whose agents have full access, and Bypass or Full access on threads. Raticode doesn't add extra phone-only checks for these.
+With **Use Raticode from this phone** on, the phone counts as you at the computer. It can approve what you can approve there, including Bypass or Full access on threads. Raticode doesn't add extra phone-only checks for these.
 
 ## Suspicious requests lock the phone
 
@@ -78,7 +78,7 @@ Turning the switch off stops the checks but leaves a locked phone locked. An old
 - The app connects to its saved computer when you open it and reconnects when Wi-Fi returns. If the computer's address changes or is blocked, use **More › Connection › Set desktop address**.
 - When the computer joins another network or gets a new address, Raticode moves its phone connection to the new address within about half a minute, on the same port, without a restart. It only moves once the new address has held for two checks in a row, and it never listens on more than one Wi-Fi address. **Settings > Devices** then shows a notice with the new address, which you can dismiss. Phones connected through Tailscale stay connected and save the new address on their next sync, a few seconds later, for the next time they use Wi-Fi. Other phones need it entered under **Set desktop address**. A pairing QR code that was showing is withdrawn, because it names the old address. Losing the network altogether changes nothing: Raticode keeps the old address and works again when it comes back. It also stays put while the computer still has the old address, for example when you plug in Ethernet beside Wi-Fi or turn on a VPN that carries all traffic: it moves only once that address is gone.
 - **Enable background sync** (under **Background & notifications** in the connection settings) keeps the connection open while the app is in the background, with a visible Android notification. Without it, leaving the app disconnects and opening it reconnects. Alerts and replies only arrive while connected; there is no push service.
-- Each phone's synced history on the computer is capped at 64 MB, and a single thread at 8 MB or 10,000 messages. Threads past those limits stay off the phone.
+- Each phone keeps up to 64 MB of your threads, and a single thread can be up to 8 MB or 10,000 messages. When the 64 MB is full, the phone keeps your newest threads: to make room for a new or growing thread, Raticode takes archived threads off the phone first, then the threads you haven't used for longest. Pinned threads, threads you started on the phone and threads with a turn running always stay. A thread taken off the phone stays on the computer unchanged, and goes back to the phone once it is newer than what the phone keeps, for example after you send it a message. **Settings > Devices** says how many older threads are on the computer only. A thread past the single-thread limit stays off the phone, and **Settings > Devices** names it as too long to share with the phone. The other threads keep syncing, and Raticode tries that thread again each time it changes.
 
 ## Away from home with Tailscale
 
@@ -114,7 +114,8 @@ It needs a Linux computer whose firmware allows Wake-on-LAN, and the phone on th
 - **Pairing waits at authentication:** check that **Phone and desktop pairing** is on and the computer's firewall allows the device port, before reinstalling anything.
 - **Can't connect:** make sure both devices are on the same Wi-Fi (not a guest network), then try **Set desktop address** with the address shown under **Connection and troubleshooting** in **Settings > Devices**. If the computer just changed networks, give it half a minute to move.
 - **"Raticode could not listen for phones there" in the log:** another program holds the device port on the computer's new address. Raticode keeps the old address and tries again every 15 seconds; close the other program or restart Raticode.
-- **New threads don't appear:** the phone's 64 MB history share may be full; archive or delete old threads on the computer.
+- **An older thread is missing on the phone:** the phone keeps your newest threads within its 64 MB, so older ones stay on the computer only. Archiving doesn't free room, because archived threads still go to the phone. Pin a thread to keep it on the phone, or send it a message on the computer to bring it back.
+- **A thread is too long to share with the phone:** that thread is over 8 MB or has more than 10,000 messages, so it stays on the computer. Start a new thread to carry on from the phone.
 - **A feature says to update the computer:** update Raticode on the computer; the phone and desktop are released separately.
 
 Once the phone is paired, read [Rem on the phone](./rem.md) and [Projects, boards and workflows on the phone](./workspace.md). To protect the app itself, see [App lock and Child lock](./locks.md).

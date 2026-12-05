@@ -2,7 +2,7 @@
 
 The placement engine (gofer.core.placement_engine) skips a computer with an
 ``unusable`` reason. For a paired desktop that reason comes from here, for each start
-Rem or an organization places. Every check only reads: the registry's reading of the
+Rem places. Every check only reads: the registry's reading of the
 desktop (gofer.core.computers) and the catalog it shared with this computer. Nothing
 here grants anything; a missing grant only makes the desktop unusable for that start.
 
@@ -20,9 +20,8 @@ and the first that fails is the reason, naming the computer:
    (gofer.core.repository_fingerprint) as the start's project here. With two or more,
    the one with the same folder name wins; otherwise none does. A start never falls
    back to another project there.
-7. For an organization, the owner made a fleet execution target on that desktop for
-   the ticket's worker, for that project. For a Rem task the user pinned there, only
-   a research or conversation task runs on another computer for now.
+7. For a Rem task the user pinned there, only a research or conversation task runs on
+   another computer for now.
 
 Only a Rem task the user pinned to that desktop runs there (gofer.ui.rem_remote_tasks):
 when every check passes it is usable. Any other start that passes every check stays
@@ -50,17 +49,12 @@ REFUSED = "refused"
 class Start:
     """What one start needs from a computer.
 
-    ``targets`` is None for Rem. For an organization it holds the organization's
-    execution targets, and ``worker_id`` and ``worker_name`` name the ticket's worker.
     ``pinned`` is a Rem task the user pinned to a computer, and ``read_only`` says it
     is a research or conversation task.
     """
 
     provider: str | None = None
     project_root: str | None = None
-    worker_id: str | None = None
-    worker_name: str | None = None
-    targets: tuple[Mapping[str, Any], ...] | None = None
     pinned: bool = False
     read_only: bool = True
 
@@ -154,25 +148,10 @@ def check(
     matched = matches[0]
     project_id = str(matched.get("id") or "")
     there = str(matched.get("name") or project)
-    if start.targets is None and start.pinned and not start.read_only:
+    if start.pinned and not start.read_only:
         return Eligibility(
             False, "Only research and conversation tasks run on other computers for now"
         )
-    if start.targets is not None:
-        worker = start.worker_name or "this worker"
-        mine = [
-            t
-            for t in start.targets
-            if t.get("kind") == "fleet"
-            and t.get("deviceId") == reading.get("id")
-            and start.worker_id in (t.get("employees") or [])
-        ]
-        if not mine:
-            return Eligibility(False, f"No execution target on {name} is granted to {worker}")
-        if not any(t.get("projectId") == project_id for t in mine):
-            return Eligibility(
-                False, f"{worker}'s execution target on {name} is for another project than {there}"
-            )
     return Eligibility(True, None, project_id, there)
 
 
@@ -194,6 +173,6 @@ def reason_for(
     answer = check(reading, start, fingerprint)
     if not answer.usable:
         return str(answer.reason)
-    if start.pinned and start.targets is None:
+    if start.pinned:
         return None
     return not_yet(name, answer.project_name)

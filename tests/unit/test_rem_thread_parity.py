@@ -37,7 +37,7 @@ def skill(root: Path, name: str, description: str) -> dict[str, Any]:
 
 
 def thread_defaults(tmp_path: Path) -> dict[str, Any]:
-    """Settings > Thread tools, as the desktop snapshots it for a new thread."""
+    """Settings > Rem > Rem resources, as the desktop snapshots it for a new thread."""
     return {
         "shell": True,
         "web": True,
@@ -147,18 +147,19 @@ def test_rem_research_and_review_keep_skills_but_stay_read_only(
         assert reviewer["permission_mode"] == "read-only"
 
 
-def test_rem_tasks_use_the_users_browser_and_swarm_settings(rem: RemHome, tmp_path: Path):
+def test_rem_tasks_use_the_users_browser_setting(rem: RemHome, tmp_path: Path):
     observed = capture(rem)
+    # Settings from before swarms were removed still carry swarm_access; it is dropped.
     rem.configure({"provider": "codex", "browser_target": "external", "swarm_access": False})
+    with rem.store.read() as db:
+        assert "swarm_access" not in rem.store.setting(db, "config")
     task = rem.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
     wait_run(rem, task["id"], {"succeeded", "blocked"})
     for options in observed:
         assert options["workflow"]["remBrowser"] == {"target": "external"}
-        assert options["workflow"]["remSwarmAccess"]["enabled"] is False
+        assert "remSwarmAccess" not in options["workflow"]
     with pytest.raises(ValueError):
         rem.configure({"provider": "codex", "browser_target": "anywhere"})
-    with pytest.raises(ValueError):
-        rem.configure({"provider": "codex", "swarm_access": "yes"})
 
 
 def test_a_worktree_skill_replaces_rems_temporary_worktree(
@@ -206,17 +207,19 @@ def test_a_worktree_skill_replaces_rems_temporary_worktree(
         run = wait_run(rem, task["id"], {"succeeded", "blocked"})
         assert run["state"] == "succeeded", run
         assert not run.get("worktree_note")
+    # Raticode made each task its own change worktree under the skill, from local main.
+    roots = {options["workflow"]["projectRoot"] for options in workers}
+    assert len(roots) == 2
     for options in workers:
-        assert options["workflow"]["projectRoot"] == str(project)
+        assert Path(options["workflow"]["projectRoot"]).parent == project / ".worktrees"
         instructions = options["agent_instructions"]
         assert "temporary git worktree" not in instructions
-        assert "The enabled worktree-dev-flow skill" in instructions
-        assert "keep working in the worktree by absolute path" in instructions
-        # Landing is part of finishing, even where the branch is the checkout's own.
-        assert "with one exception: landing" in instructions
-        assert "isn't finished until its branch has landed" in instructions
-        assert "local main, the project's recorded decision" in instructions
+        assert "Raticode already made this task's git worktree" in instructions
+        assert "following the project's worktree-dev-flow skill" in instructions
+        assert "from local main at" in instructions
+        assert "isn't finished until its branch has landed" not in instructions
     assert "rem/" not in git(project, "branch")
+    # Neither task committed anything, so their worktrees and branches went at the end.
     assert git(project, "worktree", "list").count("\n") == 0
 
 
@@ -233,7 +236,7 @@ def test_rem_omits_worktree_guidance_without_a_worktree_skill(rem: RemHome, tmp_
 
 def test_rem_task_source_adds_read_only_fleet_status():
     from gofer.ui.server import GoferUiServer
-    from tests.unit.test_swarm_tools import request
+    from tests.unit.test_tool_server import request
 
     tools: list[str] = []
 
@@ -263,7 +266,7 @@ def test_rem_task_source_adds_read_only_fleet_status():
     assert "fleet_send" not in tools
 
 
-def test_unattended_rem_tasks_get_no_fleet_or_organizations_tools(monkeypatch):
+def test_unattended_rem_tasks_get_no_fleet_tools(monkeypatch):
     import gofer.ui.server as server_module
     from gofer.ui.server import GoferUiServer
 
@@ -274,7 +277,7 @@ def test_unattended_rem_tasks_get_no_fleet_or_organizations_tools(monkeypatch):
         yield {"type": "final", "message": {"body": "ok"}}
 
     async def device_source(**kwargs: Any):
-        raise AssertionError("self-work must not reach the fleet or Organizations path")
+        raise AssertionError("self-work must not reach the fleet path")
         yield {}
 
     monkeypatch.setattr(server_module, "stream_workflow_chat", chat_source)
@@ -293,7 +296,6 @@ def test_unattended_rem_tasks_get_no_fleet_or_organizations_tools(monkeypatch):
 
     assert asyncio.run(run())[-1]["type"] == "final"
     assert seen[0]["workflow"]["remResources"]["mcpServers"] == []
-    assert "trusted_organization_url" not in seen[0]
 
 
 def test_unattended_rem_tasks_get_only_the_propose_only_social_tools(monkeypatch, tmp_path):

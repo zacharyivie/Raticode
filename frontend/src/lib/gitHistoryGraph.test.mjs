@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { layoutHistoryGraph, filterHistory, commitLabels, commitStats } from "./gitHistoryGraph.js";
+import { layoutHistoryGraph, filterHistory, commitLabels, commitStats, unavailableHistoryNote } from "./gitHistoryGraph.js";
 
 const commits = [
   { hash: "merge", subject: "match merge", parents: ["local", "remote"] },
@@ -50,4 +50,14 @@ test("commit line counts describe exactly what git reported", () => {
   for (const missing of [{}, { insertions: 5 }, { insertions: 5, deletions: null }, { insertions: "5", deletions: 1 }, { insertions: -1, deletions: 0 }, { insertions: 1.5, deletions: 0 }]) {
     assert.equal(commitStats(missing), null, "Missing or invalid counts must show nothing rather than +0");
   }
+});
+
+test("the unavailable note names branches and tags History can't show yet", () => {
+  assert.equal(unavailableHistoryNote([]), "");
+  assert.equal(unavailableHistoryNote(undefined), "");
+  assert.equal(unavailableHistoryNote([{ name: "task-branch", type: "local" }]), "1 branch isn't shown yet: task-branch. Its newest commit is still with a worker.");
+  assert.equal(unavailableHistoryNote([{ name: "a", type: "local" }, { name: "origin/b", type: "remote" }]), "2 branches aren't shown yet: a, origin/b. Their newest commits are still with a worker.");
+  assert.equal(unavailableHistoryNote([{ name: "v2", type: "tag" }]), "1 tag isn't shown yet: v2. Its commit is still with a worker.");
+  assert.equal(unavailableHistoryNote([{ name: "a", type: "local" }, { name: "v2", type: "tag" }]), "2 branches and tags aren't shown yet: a, v2. Their commits are still with a worker.");
+  assert.equal(unavailableHistoryNote(["a", "b", "c", "d", "e"].map(name => ({ name, type: "local" }))), "5 branches aren't shown yet: a, b, c and 2 more. Their newest commits are still with a worker.");
 });

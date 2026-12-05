@@ -182,8 +182,6 @@ const PLUGIN_DESTINATIONS = Object.freeze([
   { pluginId: "source-control", label: "Go to Source control", keywords: ["git", "changes", "branches", "commits", "worktrees", "history"] },
   { pluginId: "kanban", label: "Go to Kanban", keywords: ["board", "tickets"] },
   { pluginId: "posts", label: "Go to Posts", description: "Experimental" },
-  { pluginId: "swarms", label: "Go to Swarms", keywords: ["agents", "teams"] },
-  { pluginId: "organizations", label: "Go to Organizations" },
   { pluginId: "second-brain", label: "Go to Second Brain" },
 ].map(Object.freeze));
 
@@ -239,7 +237,7 @@ function ticketItems(tickets) {
       group: "Ticket",
       label: String(ticket.title ?? "").trim() || key,
       description: status ? `${key} · ${status}` : key,
-      keywords: [bare, ticket.organization_name].filter(Boolean),
+      keywords: [bare],
       exactNames: [key.toLowerCase(), bare.toLowerCase()],
       closed: closed(ticket),
     };

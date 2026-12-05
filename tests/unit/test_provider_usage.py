@@ -1016,6 +1016,10 @@ def test_antigravity_groups_keep_each_quota_and_reject_bad_fractions():
         (0, {"status": "SUCCESS", "num_turns": 0}, "unsupported"),
         (1, {"status": "ERROR"}, "auth_required"),
         (0, "not json", "auth_required"),
+        (1, {"status": "ERROR", "error": "Please sign in to Antigravity"}, "auth_required"),
+        # A timed-out check or a network error isn't a lost sign-in, and mustn't say so.
+        (124, "", "unavailable"),
+        (1, {"status": "ERROR", "error": "dial tcp: network is unreachable"}, "unavailable"),
     ],
 )
 async def test_antigravity_reads_local_usage_command_without_a_prompt(

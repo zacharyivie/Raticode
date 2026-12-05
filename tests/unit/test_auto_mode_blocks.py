@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from gofer.ui import rem_auto_mode as auto_mode
-from gofer.ui.organizations import AUTO_MODE_BRIEF, checkin_brief
 from gofer.ui.rem_home import transient
 from gofer.ui.rem_kanban import rem_assignment
 from tests.unit.test_rem_kanban import add, at, set_options, settle, tick, ticket
@@ -191,18 +190,10 @@ def test_a_locked_database_is_a_temporary_failure() -> None:
     assert not transient(ValueError("can't be completed without sign-in"))
 
 
-def test_organization_workers_are_told_not_to_wait_for_sign_off_in_auto_mode() -> None:
-    plain = checkin_brief(["/p/x"], ["X-1 (failed)"])
-    assert AUTO_MODE_BRIEF not in plain and "If it needs the user or" in plain
-    auto = checkin_brief(["/p/x"], ["X-1 (failed)"], auto=True)
-    assert AUTO_MODE_BRIEF in auto
-    assert "credentials, an account, a payment" in auto
-
-
 # On the board -------------------------------------------------------------------------------
 
 
-# Not the organization assign: gives Rem its kanban projects.
+# Gives Rem its kanban projects.
 def assign(home: Any, *roots: Path) -> None:
     with home.store.read() as db:
         config = home.store.setting(db, "config")

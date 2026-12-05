@@ -31,7 +31,7 @@ Open the model picker in Rem and pick from the provider's catalog.
 
 The page has two parts:
 
-- **Coding apps**: the CLIs Rem, threads and Organizations run. They come first.
+- **Coding apps**: the CLIs Rem, threads and workflows run. They come first.
 - **For workflows only**: [local model servers](#workflow-providers) and [classification models](#classification-models), which only workflow nodes use. Each is folded into one closed line with a short summary, such as **Local model servers** "1 server" or **Classification models** "Jev: key saved". Choose a line to open its form.
 
 Searching Settings for an app's name, such as "Claude", or for words such as "sign in", "accounts", "default model", "effort", "executable", "app location" or "version" opens this page.
@@ -76,15 +76,15 @@ Each provider's details in **Settings > Providers** list the models it reported,
 | Where | What it sets |
 | --- | --- |
 | **Settings > Providers** | Enabled providers, executable paths, [which models show in model menus](#hide-models-from-menus), provider-specific defaults |
-| **Settings > Rem** | Default provider, model and effort for new tasks and threads. Threads with their own choices keep them. |
-| **Settings > Rem > Accounts** | Which [account](#several-accounts) each provider's work uses, such as your Claude Code, Codex or Grok account |
-| **Settings > Rem > Rem chat provider** | Who writes replies in Rem's home chat. Leave it on **Same as tasks and threads**, or pick a faster model or lower effort so chat answers quickly while tasks keep a stronger model. |
+| **Settings > Rem > Models and accounts** | Default provider, model and effort for new tasks and threads. Threads with their own choices keep them. |
+| **Settings > Rem > Models and accounts > Accounts** | Which [account](#several-accounts) each provider's work uses, such as your Claude Code, Codex or Grok account |
+| **Settings > Rem > Models and accounts > Rem chat provider** | Who writes replies in Rem's home chat. Leave it on **Same as tasks and threads**, or pick a faster model or lower effort so chat answers quickly while tasks keep a stronger model. |
 
 ### Which default wins
 
 An app's **Default model** and **Default effort** in **Settings > Providers** apply to Rem's tasks, chat and self-work, and to tasks started from the phone, unless **Settings > Rem** names a model or effort of its own.
 
-- **Settings > Rem > Default model** and **Rem chat model** start on **Automatic (*model*)**, which names the model the app's default picks, such as "Automatic (claude-opus-5-5)". Pick a model there to use it instead; pick **Automatic** again to go back to the app's default.
+- **Settings > Rem > Models and accounts > Default model** and **Rem chat model** start on **Automatic (*model*)**, which names the model the app's default picks, such as "Automatic (claude-opus-5-5)". Pick a model there to use it instead; pick **Automatic** again to go back to the app's default.
 - A task that names its own provider, model or effort keeps them. A task on another app than Rem's default provider starts from that app's defaults.
 - A default model you [hide from menus](#hide-models-from-menus) is skipped, and the app picks its own model.
 - A default effort applies only when the model that runs offers it, and only to the app's default model, or to any model when the app has no default model saved.
@@ -123,7 +123,7 @@ A Codex account's folder is the `CODEX_HOME` for everything Codex does as that a
 1. Open **Settings > Providers** and open the provider's details, such as **Claude Code**'s. Its accounts are listed there, under **Claude Code accounts**. The row itself shows how many accounts it has. There's no separate accounts section.
 2. Choose **Add account**. The account's options appear:
    - **Account name**: a short name, such as `work`.
-   - **Import my ...**: start the account with your shared setup, listed in the table above. It's copied from the provider's own folder (`~/.claude` or `~/.codex`) unless you type another folder or pick one with **Choose folder...**, such as a team's shared skills folder. Nothing else is copied: no sign-in, history or sessions. For Codex, `config.toml` is copied without the settings that choose or hold a sign-in (such as `forced_login_method`, `cli_auth_credentials_store`, `model_provider` and `model_providers`) and without any token, key, header or `env` value, and `auth.json` is never copied.
+   - **Import my ...**: start the account with your shared setup, listed in the table above. It's copied from the provider's own folder (`~/.claude` or `~/.codex`) unless you type another folder or pick one with **Choose folder...**, such as a skills folder you keep somewhere else. Nothing else is copied: no sign-in, history or sessions. For Codex, `config.toml` is copied without the settings that choose or hold a sign-in (such as `forced_login_method`, `cli_auth_credentials_store`, `model_provider` and `model_providers`) and without any token, key, header or `env` value, and `auth.json` is never copied.
    - **Sign in now**: on by default. Turn it off to add the account now and choose **Sign in** on its row later.
 3. Choose **Add and sign in**. The provider's own sign-in opens your browser (`claude auth login`, `codex login` or `grok login`). Approve the sign-in there. The account changes to **Signed in** by itself.
 
@@ -151,8 +151,8 @@ If the provider refuses the sign-in, the account shows the provider's own messag
 
 *New in Raticode 0.6.0.* Each provider's accounts in **Settings > Providers** show which account its work uses, read from the choices you already saved:
 
-- **Threads, tasks and Rem's replies** sits on the account chosen in [Settings > Rem > Accounts](#choose-which-account-runs).
-- **Self-work** sits on the account [self-work's runs](#choose-self-work-s-account) use. When self-work follows Rem's setting, it sits on the same account.
+- **Threads, tasks and Rem's replies** sits on the account chosen in [Settings > Rem > Models and accounts > Accounts](#choose-which-account-runs).
+- **Self-work** sits on the account [self-work's runs](#choose-self-work-s-account) use. When self-work follows Rem's setting, it sits on the same account. Its **Change** opens Rem's settings pane in the Rem plugin.
 
 When the choice isn't one account, a line above the accounts says so instead, and no account is labelled:
 
@@ -164,7 +164,7 @@ When the choice isn't one account, a line above the accounts says so instead, an
 
 A chosen account that's signed out keeps its label, followed by "(needs sign-in)", because Rem skips it until it's signed in again. A provider with no accounts and nothing chosen shows only its "No extra accounts" note.
 
-**Change** next to each label opens **Settings > Rem** on the provider's picker: **Accounts** for threads, tasks and Rem's replies, or self-work's own **Accounts**. Nothing is stored on the Providers page itself.
+**Change** next to each label opens where that choice is made: **Settings > Rem** on the provider's picker, unfolding **Models and accounts > Accounts**, for threads, tasks and Rem's replies; or Rem's [settings pane](./rems.md#each-rem-s-settings) for **Self-work**'s own **Accounts**. Nothing is stored on the Providers page itself.
 
 ### Sign an account in from the phone
 
@@ -202,7 +202,7 @@ Grok reports no email or account ID, so a Grok account shows no email or plan, a
 
 ### Choose which account runs
 
-**Settings > Rem > Accounts** has one choice per provider with accounts: **Claude Code account**, **Codex account** and **Grok account**. It applies to that provider's threads, Rem tasks, self-work and Rem's own replies. A thread's own choice and [self-work's own choice](#choose-self-work-s-account) win over it. The phone has the same choices under **Desktop settings > Rem**.
+**Settings > Rem > Models and accounts > Accounts** has one choice per provider with accounts: **Claude Code account**, **Codex account** and **Grok account**. It applies to that provider's threads, Rem tasks, self-work and Rem's own replies. A thread's own choice and [self-work's own choice](#choose-self-work-s-account) win over it. The phone has the same choices under **Desktop settings > Rem**.
 
 | Choice | What runs |
 | --- | --- |
@@ -218,9 +218,9 @@ Your own choice wins: a task created with an account (`provider_profile` in the 
 
 ### Choose self-work's account
 
-*New in Raticode 0.6.0.* **Settings > Rem > Self-work** has its own **Accounts** choice per provider, so the work Rem starts on its own can run on a different account from your chat and threads: **Rem's setting** (the default), **Default sign-in**, **Choose by usage** or one account.
+*New in Raticode 0.6.0.* The **Self-work** group of each Rem's [settings pane](./rems.md#each-rem-s-settings) in the Rem plugin has its own **Accounts** choice per provider, so the work Rem starts on its own can run on a different account from your chat and threads: **Rem's setting** (the default), **Default sign-in**, **Choose by usage** or one account.
 
-A run self-work started uses the task's own account first, then this choice, then **Settings > Rem > Accounts**. Rem's chat, threads and tasks you create keep using Rem's setting. The phone's **Desktop settings › Rem self-work** and `Raticode selfwork set --account PROVIDER=ACCOUNT` change the same choice. See [Which account self-work uses](./board.md#which-account-self-work-uses).
+A run self-work started uses the task's own account first, then this choice, then **Settings > Rem > Models and accounts > Accounts**. Rem's chat, threads and tasks you create keep using Rem's setting. The phone's **Desktop settings › Rem self-work** and `Raticode selfwork set --account PROVIDER=ACCOUNT` change the same choice. See [Which account self-work uses](./board.md#which-account-self-work-uses).
 
 ### Self-work on accounts
 
@@ -229,9 +229,10 @@ A run self-work started uses the task's own account first, then this choice, the
 - **Daily cap.** **Weekly allowance per day** counts how much of that account's own weekly allowance rose while self-work ran on it, separately for each account. A run on `work` counts against `work` only. A Grok account has no weekly allowance, so the cap counts its credits instead, scaled to the credits period: 10% of a week is about 2.3% of a 30-day month's credits a day.
 - **Rate limit use** reads that account's own stored windows.
 - **Before starting a task**, self-work checks the account Rem would run it on: [self-work's own choice](#choose-self-work-s-account) for the provider, else Rem's setting. With one account chosen, self-work starts nothing new while that account is at a limit. With **Choose by usage**, self-work skips accounts at the daily cap or at the rate-limit percent and starts the task on the one with the most room left of those still open. It starts nothing when every signed-in account is at a limit; only when no account is signed in at all do its runs use the default sign-in. The run records which accounts it skipped and why, such as "home reached the daily cap of 15%".
-- **Default sign-in.** With the default sign-in chosen, or no accounts, the limits read the default sign-in as before.
+- **Default sign-in.** With the default sign-in chosen, or no accounts, the limits read the default sign-in of the provider the Rem's tasks use: Codex's for a Rem set to Codex, never Claude Code's.
+- **Each Rem.** Each [Rem](./rems.md) counts only its own self-work, on its own providers and accounts, and a run self-work starts uses the account choice of the Rem that started it.
 
-The status line and **Settings > Rem > Self-work** name the account, such as "Today self-work used about 12% of work's weekly allowance; its daily cap is 15%." Other accounts self-work used that day follow, such as "Also today: about 3% of home's."
+The status line and the **Self-work** group of Rem's [settings pane](./rems.md#each-rem-s-settings) name the account, such as "Today self-work used about 12% of work's weekly allowance; its daily cap is 15%." Other accounts self-work used that day follow, such as "Also today: about 3% of home's."
 
 ### Choose a thread's account
 
@@ -239,7 +240,7 @@ The status line and **Settings > Rem > Self-work** name the account, such as "To
 
 | Choice | What runs |
 | --- | --- |
-| **Rem's setting** | Whatever **Settings > Rem > Accounts** says for the provider. The menu shows it, such as **Choose by usage**. This is where every thread starts |
+| **Rem's setting** | Whatever **Settings > Rem > Models and accounts > Accounts** says for the provider. The menu shows it, such as **Choose by usage**. This is where every thread starts |
 | **Default sign-in** | The provider's usual sign-in, even when Rem's setting names an account |
 | An account | That account. The menu shows whether it's signed in and its last weekly and 5-hour reading, such as "Week 42% · 5h 10% used, 2 h ago" |
 
@@ -288,11 +289,11 @@ Grok has a sandbox of its own (`grok --sandbox`), but it's off by default and Ra
 | Linux with bubblewrap, from 0.6.0 | No. Every Grok process Raticode starts (turns, Rem's replies, the sign-in and usage checks) runs inside bubblewrap, where the whole `grok-accounts` folder is empty and read-only. Only the turn's own account folder is put back, so Grok can use its sign-in. The other accounts' folders, and `claude-accounts`, `codex-accounts`, `devices` and `browser-grants`, stay empty. |
 | macOS, Windows, or Linux without bubblewrap | Yes. Grok's shell runs with your full access and can read any account's folder, including its `auth.json`. |
 
-In the turn's own folder, the files that start programs or loosen what Grok asks first stay read-only: `config.toml`, `hooks`, `hooks-paths`, `managed_config.toml`, `requirements.toml`, `sandbox.toml`, `trusted_folders.toml`, the plugin folders, `workflows`, `lsp.json`, `pager.toml`, `statusline.sh` and `bin`. If `config.toml` is missing, Raticode creates it empty first, so the turn can't create one that a later run reads. The turn can still read its own `auth.json`, as a turn on the default sign-in can read `~/.grok/auth.json`.
+In the turn's own folder, the files that start programs or loosen what Grok asks first stay read-only: `config.toml`, `hooks`, `hooks-paths`, `managed_config.toml`, `requirements.toml`, `sandbox.toml`, `trusted_folders.toml`, the plugin folders, `workflows`, `lsp.json`, `pager.toml`, `statusline.sh` and `bin`. If `config.toml` is missing, Raticode creates it empty first, so the turn can't create one that a later run reads. The same goes for the rest of the list: a missing folder, such as `hooks` or `workflows`, is created empty and read-only, and a missing file, such as `trusted_folders.toml`, is covered by an empty read-only placeholder that Raticode removes when the turn ends. *New in 0.7.0.* The turn can still read its own `auth.json`, as a turn on the default sign-in can read `~/.grok/auth.json`.
 
 How this was checked: Raticode's tests start a stand-in `grok` through the same code path and check the bubblewrap arguments: the `grok-accounts` folder is covered, only the turn's account is bound back, and the files above are read-only. Bubblewrap itself couldn't run where those tests ran, so the mask wasn't exercised against the real `grok` there. Grok 1.0.89 itself was run with an empty `GROK_HOME`: it answered `_x.ai/billing` with error -32000 "Authentication required" and wrote `config.toml` into the folder.
 
-Not built yet: accounts for other providers, an account per organization worker, and starting a Claude Code account's sign-in from the phone.
+Not built yet: accounts for other providers and starting a Claude Code account's sign-in from the phone.
 
 ## Conversation continuity
 
@@ -303,13 +304,22 @@ Changing provider or model keeps the Raticode thread.
 - For a large handoff, Raticode can summarize earlier history for the new provider. The full history stays saved.
 - If a native session is unavailable, Rem reports the error instead of quietly replaying everything into a fresh session.
 
+## Antigravity
+
+Raticode runs your installed, unmodified `agy` in its headless stream-json mode. `agy` reads its own sign-in from your system keyring. Raticode never reads, copies, stores or sends that sign-in, and Antigravity has no Raticode accounts: Google's Antigravity Additional Terms of Service forbid using its sign-in outside `agy`.
+
+- **Models and effort.** `agy models` lists each effort as its own model ID, such as `gemini-4-neon-high` and `gemini-4-neon-xhigh`. Raticode shows one model with an **Effort** menu: Low, Medium, High and Extra High (`xhigh`), whichever the model lists. *Extra High is new in 0.7.0; before, an `-xhigh` ID showed as a separate model with no effort.* Which models appear, Gemini 4 Neon included, depends on your Antigravity plan; refresh providers after it changes.
+- **Saved conversations.** `agy` saves every turn as a conversation, which `agy conversations list` shows. Rem's chat replies and decisions, voice tidy, commit message drafts and Second Brain research delete theirs when the call ends, with `agy conversations clean`, because they are never resumed and Rem's prompts carry its memories. Threads and Rem's tasks keep theirs so the next turn can resume it. *New in 0.7.0.*
+- **Usage.** Usage readings come from `agy`'s own `/usage` command. A check that times out, or that `agy` answers with an error that isn't about signing in, shows as unavailable with that reason instead of **Sign in required**. *New in 0.7.0.*
+- **Unattended work.** Self-work and reviews can't reach the keyring, so an Antigravity turn there fails and its ticket shows Blocked. See [What unattended turns on Cursor, Copilot, OpenCode, Antigravity and Grok can write](../advanced/security.md#what-unattended-turns-on-cursor-copilot-opencode-antigravity-and-grok-can-write) for using an API key instead.
+
 ## Workflow providers
 
 [Agent](../nodes/agent.md) nodes set their provider and model in `workflow.rattish`, not from Rem's picker. Workflow API profiles and coding CLI subscriptions are configured separately, so an API profile doesn't automatically work in Rem chat. The same goes for [local model servers](../setup.md#local-model-servers) such as Ollama: they're for workflow agent nodes, not Rem chat. See [Provider setup](../setup.md). In **Settings > Providers** they're under **For workflows only > Local model servers**.
 
 ## Classification models
 
-Jev, TypeSafe's yes/no and multiple-choice classifier, has its own card under **Classification models** in **Settings > Providers** (from 0.5.5). From 0.6.0 it sits under **For workflows only**, folded until you open it. It isn't a coding provider: it answers a question with a label and a score instead of writing text, so it never appears in Rem's model picker, Organizations or agent nodes. Workflows use it through the [jev node](../nodes/jev.md). See [Jev classifier](../workflows/jev.md).
+Jev, TypeSafe's yes/no and multiple-choice classifier, has its own card under **Classification models** in **Settings > Providers** (from 0.5.5). From 0.6.0 it sits under **For workflows only**, folded until you open it. It isn't a coding provider: it answers a question with a label and a score instead of writing text, so it never appears in Rem's model picker or agent nodes. Workflows use it through the [jev node](../nodes/jev.md). See [Jev classifier](../workflows/jev.md).
 
 ## Usage and billing
 

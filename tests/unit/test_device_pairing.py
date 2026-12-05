@@ -1115,6 +1115,47 @@ def test_device_refusals_name_their_cause_and_log_once(tmp_path, monkeypatch, ca
     ]
 
 
+def test_oversized_device_body_and_sharing_off_get_readable_refusals(tmp_path, monkeypatch):
+    """Both used to answer "Check identity, expiry and the unlocked OS credential store"."""
+    from gofer.ui import server as server_module
+    from tests.unit import test_ui_server as harness
+
+    server = harness._fake_server(tmp_path / "data")
+    actions: list[str] = []
+
+    class Devices:
+        application = None
+
+        def action(self, body):
+            actions.append(body["action"])
+            raise PairingError("workspace_sharing_disabled")
+
+    server.devices = Devices()
+    monkeypatch.setattr(harness, "_fake_server", lambda *_args, **_kwargs: server)
+    oversized = (
+        b'{"action": "workspace_exchange", "messages": ["'
+        + b"x" * server_module.DEVICE_ACTION_MAX_BODY_BYTES
+        + b'"]}'
+    )
+    too_large = harness._request(tmp_path, "POST", "/api/devices", body=oversized)
+    sharing_off = harness._request(
+        tmp_path, "POST", "/api/devices", body={"action": "workspace_poll", "device_id": "phone"}
+    )
+    assert actions == ["workspace_poll"], "The oversized body never reaches the device service"
+    answers = {
+        "device_request_too_large": too_large,
+        "workspace_sharing_disabled": sharing_off,
+    }
+    for code, answer in answers.items():
+        assert answer.status == 400
+        payload = cast(dict[str, str], answer.json())
+        assert payload["code"] == code
+        assert payload["error"] == server_module.DEVICE_REFUSAL_MESSAGES[code]
+        assert "credential store" not in payload["error"]
+    assert "10 MB" in cast(dict[str, str], too_large.json())["error"]
+    assert "Sync desktop threads" in cast(dict[str, str], sharing_off.json())["error"]
+
+
 @pytest.mark.parametrize(
     ("invited", "claimed"), [("controller", "desktop"), ("desktop", "controller")]
 )

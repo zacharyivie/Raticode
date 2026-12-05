@@ -3,7 +3,7 @@ import {
   ArrowDown, ArrowUp, Check, Copy, Eraser, FolderOpen, FolderPlus, GitBranch, GitCommitHorizontal, GitMerge,
   Minus, MoreHorizontal, Plus, RefreshCw, Trash2, X,
 } from "lucide-react";
-import { filterHistory, layoutHistoryGraph } from "../lib/gitHistoryGraph.js";
+import { filterHistory, layoutHistoryGraph, unavailableHistoryNote } from "../lib/gitHistoryGraph.js";
 import { mainWorktreePath } from "../lib/useSourceControl.js";
 import { timeAgo } from "../lib/timeText.js";
 import { pathKey as normalizeWorkspacePath, joinWorkspacePath, samePath, workspaceBasename } from "../lib/workspacePaths.js";
@@ -138,7 +138,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                 <input aria-label="Worktree branch" className="h-7 w-full rounded border border-line bg-white px-2 text-[11px] outline-none focus:border-indigo-500" placeholder="Branch name" required value={worktreeBranch} onChange={(event) => setWorktreeBranch(event.target.value)} />
                 <button className="flex h-7 w-full items-center gap-1.5 rounded border border-line bg-white px-2 text-left text-[11px] text-muted hover:text-ink" type="button" onClick={chooseWorktreeFolder}><FolderOpen size={12} /><span className="min-w-0 flex-1 truncate">{worktreeFolder || "Choose an empty folder"}</span></button>
                 <label className="flex items-center gap-1.5 text-[10px] text-muted"><input checked={worktreeCreateBranch} disabled={Boolean(worktreeStartPoint)} type="checkbox" onChange={(event) => setWorktreeCreateBranch(event.target.checked)} />Create a new branch</label>
-                <button className="h-7 w-full rounded bg-brand text-[11px] font-semibold text-white disabled:opacity-40" disabled={!worktreeBranch.trim() || !worktreeFolder} type="submit">Add worktree</button>
+                <button className="h-7 w-full rounded bg-brand-solid text-[11px] font-semibold text-on-brand disabled:opacity-40" disabled={!worktreeBranch.trim() || !worktreeFolder} type="submit">Add worktree</button>
               </form>
             ) : null}
             {worktrees.loading && !worktrees.items.length ? <p className="py-2 text-[11px] text-muted">Loading worktrees...</p> : null}
@@ -227,9 +227,10 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
               </button>
             </div>
             <div className="mb-2 space-y-1.5">
-              <HistoryBranchFilter refs={gitHistory.refs || []} selection={historyRefs} onChange={selection => { if (selection === historyRefs) return; setHistoryRefs(selection); setHistoryLimit(100); setGitHistory(current => ({ ...current, commits: [], loading: true })); }} />
+              <HistoryBranchFilter refs={gitHistory.refs || []} unavailable={gitHistory.unavailable || []} selection={historyRefs} onChange={selection => { if (selection === historyRefs) return; setHistoryRefs(selection); setHistoryLimit(100); setGitHistory(current => ({ ...current, commits: [], loading: true })); }} />
               <input aria-label="Filter commit history" type="search" placeholder="Filter message, author, branch, or ID" className="h-7 w-full rounded border border-line bg-white px-2 text-[11px] text-ink placeholder:text-muted focus-visible:outline-brand" value={historyQuery} onChange={event => setHistoryQuery(event.target.value)} />
             </div>
+            {unavailableHistoryNote(gitHistory.unavailable) ? <p role="status" className="mb-2 text-[11px] leading-4 text-muted">{unavailableHistoryNote(gitHistory.unavailable)}</p> : null}
             {gitHistory.loading && !gitHistory.commits.length ? <p className="py-2 text-[11px] text-muted">Loading history...</p> : null}
             {!gitHistory.loading && !gitHistory.active ? <p className="py-2 text-[11px] text-muted">This project is not a Git repository.</p> : null}
             {!gitHistory.loading && gitHistory.active && !gitHistory.commits.length ? <p className="py-6 text-center text-xs text-muted">{historyRefs?.length === 0 ? "Select branches to show their history." : historyRefs ? "No commits in this selection." : "No commits yet."}</p> : null}
@@ -260,7 +261,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                       <span className="min-w-0 flex-1">
                         <span className={`block text-[11px] font-medium leading-4 text-ink ${isExpanded ? "whitespace-pre-wrap break-words" : "truncate"}`}>{isExpanded ? (commit.message || commit.subject) : commit.subject}</span>
                         <GitHistoryRefs commit={commit} />
-                        <span className="scm-history-meta text-[9px] leading-3 text-muted">
+                        <span className="scm-history-meta text-[10px] leading-3 text-muted">
                           <span className="scm-history-author" title={commit.author}>{commit.author}</span>
                           <span className="scm-history-when">
                             <span aria-hidden="true">·</span>
@@ -305,7 +306,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                   <button type="button" aria-label="Generate commit message with Rem" aria-busy={generatingMessage} title={generatingMessage ? "Rem is drafting your commit message" : "Generate a commit message with Rem"} className="rem-action-button absolute right-1 top-1 grid h-8 w-8 place-items-center rounded border border-line bg-canvas text-ink hover:text-brand focus-visible:outline-brand disabled:opacity-40" disabled={gitBusy || loadingCommitJob || generatingMessage || !stagedCount || sourceControl.entries.some(entry => entry.status === "!")} onClick={() => void generateCommitMessage()}><RemActionIcon /><span className="sr-only">{generatingMessage ? "Generating…" : "Generate with Rem"}</span></button>
                   <textarea id="scm-commit-message" aria-label="Commit message" placeholder="Describe your changes…" rows={2} className="scm-commit-message w-full pr-11 resize-none rounded border border-line bg-white px-2 py-1 text-xs focus-visible:outline" value={commitMessage} onChange={(event) => editCommitMessage(event.target.value)} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && commitMessage.trim() && !gitOperationBusy && stagedCount) { event.preventDefault(); void changeSourceControl("commit", commitMessage); } }} />
                   </div>
-                  <button type="submit" className="h-8 w-full rounded bg-brand text-[11px] font-semibold text-white disabled:opacity-40" disabled={loadingCommitJob || generatingMessage || gitStatusPending || gitOperationBusy || !commitMessage.trim() || !stagedCount || sourceControl.entries.some(entry => entry.status === "!")}>{gitOperationBusy ? "Working…" : `Commit ${stagedCount} staged file${stagedCount === 1 ? "" : "s"}`}</button>
+                  <button type="submit" className="h-8 w-full rounded bg-brand-solid text-[11px] font-semibold text-on-brand disabled:opacity-40" disabled={loadingCommitJob || generatingMessage || gitStatusPending || gitOperationBusy || !commitMessage.trim() || !stagedCount || sourceControl.entries.some(entry => entry.status === "!")}>{gitOperationBusy ? "Working…" : `Commit ${stagedCount} staged file${stagedCount === 1 ? "" : "s"}`}</button>
                   <p className="text-[11px] text-muted">Only staged files will be committed. Unresolved conflicts block commits.</p>
                 </form>
 
@@ -336,7 +337,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
           <p className="text-xs text-muted">Start at {branchRequest.hash.slice(0, 8)}</p>
           <label className="block text-xs">Branch name<input autoFocus aria-label="New branch name" className="mt-1 h-9 w-full rounded border border-line bg-canvas px-2 text-sm focus-visible:outline" value={branchDraft} onChange={event => setBranchDraft(event.target.value)} /></label>
           {gitError ? <p role="alert" className="text-xs text-red-700">{gitError}</p> : null}
-          <div className="flex justify-end gap-2"><button type="button" disabled={gitBusy} onClick={() => setBranchRequest(null)} className="rounded border border-line px-3 py-2 text-xs">Cancel</button><button type="submit" disabled={gitBusy || !branchDraft.trim()} className="rounded bg-brand px-3 py-2 text-xs text-white disabled:opacity-40">Checkout branch</button></div>
+          <div className="flex justify-end gap-2"><button type="button" disabled={gitBusy} onClick={() => setBranchRequest(null)} className="rounded border border-line px-3 py-2 text-xs">Cancel</button><button type="submit" disabled={gitBusy || !branchDraft.trim()} className="rounded bg-brand-solid px-3 py-2 text-xs text-on-brand disabled:opacity-40">Checkout branch</button></div>
         </form>
       </Dialog> : null}
       {historyMenu && sidebarView === "source-control" && sourceTab === "history" ? <WorktreeContextMenu {...historyMenu} operations={historyOperations} disabled={gitBusy} onClose={() => setHistoryMenu(null)} onSelect={kind => void historyAction(kind)} /> : null}

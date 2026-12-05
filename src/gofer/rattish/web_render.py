@@ -11,6 +11,7 @@ scripts can't reach this computer or the local network either. The proxy listens
 
 from __future__ import annotations
 
+import contextlib
 import os
 import selectors
 import shutil
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.parse import urlsplit
 
+from gofer.core.command_slots import scoped_command, slice_environment
 from gofer.ui.link_previews import PreviewError, PrivateAddressError, public_address
 
 Resolver = Callable[..., Any]
@@ -240,7 +242,8 @@ class GuardProxy:
             else:
                 try:
                     parsed = urlsplit(target)
-                    host, port = parsed.hostname or "", parsed.port or 80
+                    host = parsed.hostname or ""
+                    port = 80 if parsed.port is None else parsed.port
                 except ValueError:
                     _reply(client, 400, "The proxy couldn't read the address.")
                     return
@@ -418,13 +421,16 @@ def _reply(sock: socket.socket, status: int, message: str) -> None:
 
 
 def _read_capped(stream: IO[bytes], limit: int, sink: list[bytes], tail: bool = False) -> None:
-    """Keep the first (or, with ``tail``, last) ``limit`` bytes and drain the rest."""
+    """Keep the first (or, with ``tail``, last) ``limit`` bytes, drain the rest and close."""
     kept = b""
     try:
         while chunk := stream.read(65536):
             kept = (kept + chunk)[-limit:] if tail else kept + chunk[: max(limit - len(kept), 0)]
     except (OSError, ValueError):
         pass
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
     sink.append(kept)
 
 
@@ -507,7 +513,8 @@ def render_page(
                 popen_options["start_new_session"] = True
             try:
                 process = subprocess.Popen(
-                    args,
+                    # In Raticode's memory-limited slice, like the turns and steps.
+                    scoped_command(args, {**env, **slice_environment()}),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -556,6 +563,13 @@ def render_page(
                 process.wait()
                 for reader in readers:
                     reader.join(timeout=5)
+                # Each reader closed its pipe at the end. One still reading means a
+                # process outside the browser's group holds the pipe, and closing it under
+                # that read would wait for the read.
+                for reader, stream in zip(readers, (process.stdout, process.stderr), strict=True):
+                    if not reader.is_alive():
+                        with contextlib.suppress(OSError, ValueError):
+                            stream.close()
             refused = proxy.refused
     finally:
         shutil.rmtree(workspace, ignore_errors=True)

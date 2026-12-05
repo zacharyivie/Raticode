@@ -26,7 +26,9 @@ def read_before(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("The site took too long to send the page")
-        if sock is not None:
+        # After a Connection: close response's whole body arrives, the response closes
+        # its file and with it the socket, so there is nothing left to time.
+        if sock is not None and not response.isclosed():
             sock.settimeout(remaining)
         chunk = response.read1(min(CHUNK_BYTES, limit - len(data)))
         if not chunk:

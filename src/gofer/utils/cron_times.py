@@ -1,6 +1,6 @@
 """The next time a cron schedule runs, read the way cron(8) reads the day clocks go back.
 
-Triggers, Rem's Custom cron tasks and organization routines all ask this one helper, so a
+Triggers and Rem's Custom cron tasks both ask this one helper, so a
 schedule means the same times wherever it is saved.
 
 When clocks go back, an hour of local time happens twice. A fixed-time schedule, such as

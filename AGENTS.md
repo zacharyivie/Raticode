@@ -44,24 +44,42 @@ npm run test:serial   # everything in one process
   repository root or worktree. It runs `ruff check src tests`, `mypy src tests`,
   the repository-wide test files in its `REPO_WIDE_TESTS` list (CLI parity, the
   scripting contract, the website address and mobile download, the phone
-  protocol, no credential on the command line, `tests/unit/test_check_dev.py`),
-  the tests of changed modules, `scripts/check-website-docs.py`, `scripts/check-commit-messages.py`,
+  protocol, no credential on the command line, no provider group typed out
+  outside `src/gofer/core/provider_groups.py`, `tests/unit/test_check_dev.py`),
+  the changed test files and the tests that import a changed `src/gofer` or
+  `tests/helpers` module, `scripts/check-website-docs.py`, `scripts/check-commit-messages.py`,
   `scripts/check-dead-code.py`, `mobile/android/scripts/check-contract.py` and
   `scripts/check-protocol-compat.py`, plus `npm run lint` in `frontend/` when
-  `git diff --name-only dev...HEAD` lists a file under `frontend/`, and prints one
-  PASS or FAIL line for each. SKIP marks the protocol compat check in a clone
-  without `v*` tags and the frontend lint when no frontend file changed. The
-  frontend lint fails when `frontend/node_modules` is missing: run `npm ci` in
-  `frontend/` first, or link the main checkout's `node_modules` into a worktree.
+  `git diff --name-only dev...HEAD` lists a file under `frontend/` and the
+  frontend tests of changed files (below), and prints one PASS or FAIL line for
+  each. SKIP marks the protocol compat check in a clone without `v*` tags and the
+  frontend lint when no frontend file changed. The frontend lint and tests fail
+  when `frontend/node_modules` is missing: run `npm ci` in `frontend/` first, or
+  link the main checkout's `node_modules` into a worktree.
+- The "frontend tests of changed files" check runs, in `frontend/` with
+  `npm run test:serial`'s flags plus `--test-force-exit`, every changed
+  `frontend/src/**/*.test.mjs` and `frontend/electron/**/*.test.cjs` file and
+  every such test file whose relative `require()` or `import` names a changed
+  file under `frontend/src` or `frontend/electron` (direct importers only). The
+  real-browser, Xvfb and git files in `run-tests.cjs`'s `SEPARATE` list are left
+  out and named in a SKIP line: run `npm test` for those. More than 60 matching
+  files prints SKIP and the full-suite rule. It uses nvm's Node for `.nvmrc`
+  when installed, else `node` from `PATH`.
   Don't land while any line says FAIL. It takes about a minute. The phone's
   Gradle interop tests in `contract-check.yml` stay CI-only. It doesn't run
   `npm audit`, which needs the network.
 - The "tests of changed modules" check runs, with the same pytest flags and
-  workers, every test file under `tests/` that imports a `src/gofer/**/*.py`
-  module `git diff --name-only dev...HEAD` lists (`import gofer.a.b`,
-  `from gofer.a.b import ...` or `from gofer.a import b`), less the files in
-  `REPO_WIDE_TESTS`. It prints SKIP when no such module changed or no test imports
-  one, and when more than 150 files match; then run the full suite (below).
+  workers, these test files from what `git diff --name-only dev...HEAD` lists,
+  less the files in `REPO_WIDE_TESTS`: every test file under `tests/` that
+  imports a changed `src/gofer/**/*.py` module (`import gofer.a.b`,
+  `from gofer.a.b import ...` or `from gofer.a import b`), every changed
+  `tests/**/test_*.py` file that still exists, and every test file that imports a
+  changed `tests/helpers` module the same ways or names its file (tests that run a
+  helper as a script). It prints SKIP when none of those changed or no test imports
+  one. It also prints SKIP and points you to the full suite (below) when more than
+  150 files match, or when the branch changes a `conftest.py`,
+  `tests/helpers/__init__.py` or a helper that a `conftest.py` imports or lists in
+  `pytest_plugins`.
 - `scripts/check-dead-code.py` fails when a function, class, method or UPPER_CASE
   module constant in `src/gofer`, an export in `frontend/src` or `frontend/electron`, or a frontend
   module has no callers anywhere in the repository (tests and browser tests

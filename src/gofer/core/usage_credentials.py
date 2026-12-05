@@ -330,7 +330,7 @@ def save_usage_credentials(
             # Save first. A failed DB write leaves a revision mismatch, so old
             # measurements cannot be presented as belonging to the new account.
             store.put(account, json.dumps({"revision": revision, "values": updated}))
-            with usage_db(data_dir) as db:
+            with usage_db(data_dir, write=True) as db:
                 db.execute(
                     "INSERT OR REPLACE INTO usage_meta VALUES (?, ?)",
                     ("reporting:" + _scope(provider, profile), revision),

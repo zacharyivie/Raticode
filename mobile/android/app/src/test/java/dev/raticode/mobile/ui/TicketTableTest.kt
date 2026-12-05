@@ -21,8 +21,8 @@ import org.junit.Test
 /** In a table cell a ticket key shows only the key, as a link, and its column is wide enough for it; pills stay elsewhere. */
 class TicketTableTest {
     private val parser = Parser.builder().extensions(listOf(TablesExtension.create())).build()
-    private val ticket = RemTicket("t137", "REM-137", "Read web page can render JavaScript pages", "done", "rem", "")
-    private val other = RemTicket("t9", "AGE-9", "Agent eval", "in_progress", "organization", "org")
+    private val ticket = RemTicket("t137", "REM-137", "Read web page can render JavaScript pages", "done")
+    private val other = RemTicket("t9", "AGE-9", "Agent eval", "in_progress")
     private val tickets = mapOf(ticket.key to ticket, other.key to other)
     private val placeholder = Placeholder(10.sp, 10.sp, PlaceholderVerticalAlign.TextCenter)
     private val inline = tickets.keys.flatMap { listOf(ticketInlineId(it), ticketKeyInlineId(it)) }.associateWith { InlineTextContent(placeholder) {} }

@@ -24,13 +24,15 @@ export function setupCandidate(status) {
 export function setupTone(setup) {
   if (!setup) return null;
   if (setup.status === "passed") return setup.version === "approved-earlier" ? "attention" : "success";
-  return setup.status === "needs_approval" ? "attention" : "danger";
+  return setup.status === "needs_approval" || setup.status === "commands_not_run" ? "attention" : "danger";
 }
 
 export function setupTitle(setup) {
   if (!setup) return "";
   if (setup.status === "needs_approval") return "Project setup is waiting for your approval";
   if (setup.status === "failed") return "Project setup failed";
+  // A branch with a worker's earlier commits: its commands never run outside the sandbox.
+  if (setup.status === "commands_not_run") return "Project setup's commands didn't run";
   return setup.version === "approved-earlier" ? "Ran the earlier approved setup" : "Project setup finished";
 }
 
@@ -44,4 +46,13 @@ export function stepLabel(step) {
 // Whether the run's result should offer the review: a version is waiting for approval.
 export function needsReview(setup) {
   return Boolean(setup && (setup.status === "needs_approval" || setup.version === "approved-earlier"));
+}
+
+// The review's warning above the commands: what they may change on this computer
+// (backend: worktree_setup.command_access), then the ask to trust them. Full access when
+// the backend doesn't say, as before it said anything.
+export function commandWarning(status) {
+  const access = status?.commandAccess?.summary
+    || "Setup commands run as you with full access on this computer, outside the agent’s sandbox.";
+  return `${access} They run in every new worktree of this project. Approve it only if you trust them.`;
 }

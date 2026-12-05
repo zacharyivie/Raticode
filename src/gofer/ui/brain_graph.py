@@ -3,8 +3,8 @@
 Everything here keeps two kinds of relationship apart:
 
 - Evidence: something a file says (a link, front matter, a folder) or something
-  Raticode saw happen (a Rem run saved a report, a thread read a note, an
-  organization ticket read or quoted it). These are facts and say where they
+  Raticode saw happen (a Rem run saved a report, a thread read a note). These are
+  facts and say where they
   came from.
 - Suggestions: similarity between documents, from local embeddings when the
   brain has related-meaning search on, or from shared distinctive words when it
@@ -22,7 +22,7 @@ import math
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -359,46 +359,87 @@ def conversations(root: Path) -> list[dict[str, Any]]:
 # --------------------------------------------------------------- provenance
 
 
-def receipts(data_dir: Path) -> list[dict[str, Any]]:
-    """Saved-report receipts from Rem's run store, read without taking a write lock."""
+# The run fields a receipt uses. JSON bodies can be large (a run keeps its whole
+# transcript), so SQLite picks these out instead of Python parsing every body.
+RECEIPT_FIELDS = (
+    "id",
+    "task_id",
+    "thread_id",
+    "recipe.title",
+    "recipe.project_dir",
+    "config.provider",
+    "config.model",
+    "started_at",
+    "finished_at",
+    "artifacts",
+)
+
+
+def _read_only(data_dir: Path) -> sqlite3.Connection | None:
     database = data_dir / "rem-home.sqlite3"
     if not database.is_file():
-        return []
-    found = []
+        return None
     try:
-        db = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
+        return sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
     except sqlite3.Error:
+        return None
+
+
+def receipts(data_dir: Path, runs: Collection[str] | None = None) -> list[dict[str, Any]]:
+    """Saved-report receipts from Rem's run store, read without taking a write lock.
+
+    `runs` limits the read to those run IDs; None reads every run.
+    """
+    if runs is not None and not runs:
         return []
+    db = _read_only(data_dir)
+    if db is None:
+        return []
+    columns = ", ".join(f"json_extract(body, '$.{field}')" for field in RECEIPT_FIELDS)
+    # CASE keeps json_extract off a malformed body, which would fail the whole query.
+    query = (
+        f"SELECT {columns} FROM runs WHERE"
+        " CASE WHEN json_valid(body) THEN json_array_length(body, '$.artifacts') END > 0"
+    )
+    params: tuple[str, ...] = ()
+    if runs is not None:
+        query += " AND id IN (SELECT value FROM json_each(?))"
+        params = (json.dumps(sorted(runs)),)
+    found: list[dict[str, Any]] = []
     try:
-        titles = {}
-        for row in db.execute("SELECT id, body FROM tasks"):
+        rows = db.execute(query, params).fetchall()
+        untitled = sorted({str(row[1]) for row in rows if row[1] and not row[3]})
+        titles: dict[str, str] = {}
+        if untitled:
+            for task_id, title in db.execute(
+                "SELECT id, CASE WHEN json_valid(body) THEN json_extract(body, '$.title') END"
+                " FROM tasks WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(untitled),),
+            ):
+                titles[str(task_id)] = str(title or "")
+        for run_id, task_id, thread_id, title, project, provider, model, *times, saved in rows:
             try:
-                titles[row[0]] = str(json.loads(row[1]).get("title") or "")
-            except ValueError:
+                artifacts = json.loads(saved)
+            except (TypeError, ValueError):
                 continue
-        for row in db.execute("SELECT body FROM runs"):
-            try:
-                run = json.loads(row[0])
-            except ValueError:
-                continue
-            for artifact in run.get("artifacts") or []:
+            for artifact in artifacts if isinstance(artifacts, list) else []:
+                if not isinstance(artifact, dict):
+                    continue
                 if artifact.get("superseded") or not artifact.get("path"):
                     continue
-                recipe, config = run.get("recipe") or {}, run.get("config") or {}
+                started_at, finished_at = times
                 found.append(
                     {
                         "path": str(artifact["path"]),
                         "sha256": str(artifact.get("sha256") or ""),
-                        "runId": str(run.get("id") or ""),
-                        "taskId": str(run.get("task_id") or ""),
-                        "threadId": str(run.get("thread_id") or ""),
-                        "taskTitle": str(
-                            recipe.get("title") or titles.get(run.get("task_id")) or ""
-                        ),
-                        "projectRoot": str(recipe.get("project_dir") or ""),
-                        "provider": str(config.get("provider") or ""),
-                        "model": str(config.get("model") or ""),
-                        "at": str(run.get("finished_at") or run.get("started_at") or ""),
+                        "runId": str(run_id or ""),
+                        "taskId": str(task_id or ""),
+                        "threadId": str(thread_id or ""),
+                        "taskTitle": str(title or titles.get(str(task_id)) or ""),
+                        "projectRoot": str(project or ""),
+                        "provider": str(provider or ""),
+                        "model": str(model or ""),
+                        "at": str(finished_at or started_at or ""),
                     }
                 )
     except sqlite3.Error:
@@ -406,6 +447,36 @@ def receipts(data_dir: Path) -> list[dict[str, Any]]:
     finally:
         db.close()
     return found
+
+
+def saved_runs(data_dir: Path, after: int | None) -> tuple[int, set[str] | None]:
+    """How far Rem's event log goes, and the runs that saved a report after `after`.
+
+    Rem writes an artifact.saved event with each report receipt, in the same write
+    as the receipt, so a run named here already holds it. Returns (newest event
+    seq, run IDs). The run IDs are None when every run needs reading: on the first
+    check (`after` is None) or when the log restarted below `after`. A later check
+    of a store that can't be read gives (`after`, an empty set) and tries again next
+    time.
+    """
+    unread: tuple[int, set[str] | None] = (after or 0, None if after is None else set())
+    db = _read_only(data_dir)
+    if db is None:
+        return unread
+    try:
+        newest = int(db.execute("SELECT MAX(seq) FROM events").fetchone()[0] or 0)
+        if after is None or newest < after:
+            return newest, None
+        rows = db.execute(
+            "SELECT CASE WHEN json_valid(body) THEN json_extract(body, '$.run_id') END"
+            " FROM events WHERE seq > ? AND seq <= ? AND kind = 'artifact.saved'",
+            (after, newest),
+        ).fetchall()
+    except sqlite3.Error:
+        return unread
+    finally:
+        db.close()
+    return newest, {str(row[0]) for row in rows if row[0]}
 
 
 def conversation_mentions(root: Path, paths: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -800,87 +871,3 @@ def topic_layout(
         "shown": len(rows),
         "total": len(members),
     }
-
-
-# ------------------------------------------------------- organizations bridge
-
-
-def organization_references(organizations: list[dict[str, Any]], root: Path) -> dict[str, Any]:
-    """Organization knowledge that comes from or was copied into this brain.
-
-    Returns, per brain-relative path, the tickets that read the note (observed) and the
-    claims that quote it (asserted, with Raticode's current check of the quote), plus
-    the organization that wrote a mirrored note.
-    """
-    from gofer.ui.organization_knowledge import claim_state, ticket_key
-
-    used: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    made: dict[str, dict[str, Any]] = {}
-    resolved_root = root.resolve()
-    for org in organizations:
-        config, runtime = org.get("config") or {}, org.get("runtime") or {}
-        tasks = {task["id"]: task for task in runtime.get("tasks", [])}
-        entry_paths: dict[str, str] = {}
-        for entry in (runtime.get("knowledge") or {}).values():
-            for field, relation in (("source", "imported"), ("mirror", "mirrored")):
-                value = (entry.get(field) or {}).get("path")
-                if not value:
-                    continue
-                try:
-                    relative = Path(value).resolve().relative_to(resolved_root).as_posix()
-                except (OSError, ValueError):
-                    continue
-                entry_paths[entry["id"]] = relative
-                if relation == "mirrored":
-                    task = tasks.get(entry.get("taskId") or "")
-                    made[relative] = {
-                        "organization": config.get("name", ""),
-                        "organizationId": org["id"],
-                        "entryId": entry["id"],
-                        "author": entry.get("author", ""),
-                        "ticket": ticket_key(config, task) if task else "",
-                        "at": entry.get("createdAt", ""),
-                    }
-        if not entry_paths:
-            continue
-        for link in (runtime.get("links") or {}).values():
-            if link.get("removed") or not str(link.get("from", "")).startswith("ticket:"):
-                continue
-            target = str(link.get("to", "")).removeprefix("kb:")
-            task = tasks.get(str(link["from"]).removeprefix("ticket:"))
-            if target in entry_paths and task:
-                used[entry_paths[target]].append(
-                    {
-                        "kind": "ticket",
-                        "basis": "observed" if link.get("kind") == "read" else "asserted",
-                        "relation": "read" if link.get("kind") == "read" else "linked",
-                        "organization": config.get("name", ""),
-                        "organizationId": org["id"],
-                        "taskId": task["id"],
-                        "ticket": ticket_key(config, task),
-                        "title": task.get("title", ""),
-                        "at": link.get("at", ""),
-                    }
-                )
-        for claim in (runtime.get("claims") or {}).values():
-            evidence = claim.get("evidence") or {}
-            if evidence.get("kind") != "quote" or evidence.get("entryId") not in entry_paths:
-                continue
-            task = tasks.get(claim.get("taskId") or "")
-            state = claim_state(org, claim)
-            used[entry_paths[evidence["entryId"]]].append(
-                {
-                    "kind": "claim",
-                    "basis": "asserted",
-                    "relation": "quoted",
-                    "organization": config.get("name", ""),
-                    "organizationId": org["id"],
-                    "taskId": claim.get("taskId", ""),
-                    "ticket": ticket_key(config, task) if task else "",
-                    "title": claim.get("text", ""),
-                    "quote": evidence.get("quote", ""),
-                    "state": state.get("state", "none"),
-                    "at": claim.get("at", ""),
-                }
-            )
-    return {"used": dict(used), "made": made}

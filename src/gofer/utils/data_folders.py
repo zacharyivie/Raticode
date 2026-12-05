@@ -1,7 +1,7 @@
 """Folders Raticode creates and manages inside its data folder.
 
 This is the one list of them. Workflow discovery skips them, so a checkout or scratch
-folder that Rem or an organization keeps here can't show up as a workflow, and bundle
+folder that Rem keeps here can't show up as a workflow, and bundle
 import refuses to write assets into them. tests/unit/test_data_folders.py fails when code
 names a new folder in the data folder that is neither here nor on its short allow-list.
 """
@@ -27,6 +27,8 @@ MANAGED_DATA_FOLDERS = frozenset(
         "headless",
         "logs",
         "node-cache",
+        # The retired Organizations feature's folders, until organization_retirement
+        # removes them after its one-time export.
         "organization-repositories",
         "organization-runs",
         "organization-shared-worktrees",

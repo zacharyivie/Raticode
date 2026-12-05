@@ -31,7 +31,7 @@ object LiveNotifications {
         return manager.areNotificationsEnabled() && manager.getNotificationChannel("desktop-messages")?.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    /** Generic approval alert. Its text never names the workflow, swarm or request. */
+    /** Generic approval alert. Its text never names the workflow or request. */
     fun showApproval(context: Context) {
         if (!enabled(context) || !allowed(context)) return
         val manager = context.getSystemService(NotificationManager::class.java)

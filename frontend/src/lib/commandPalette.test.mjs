@@ -69,7 +69,7 @@ test("the palette lists every keybinding command with its current key", () => {
 test("actions without keys cover settings sections, workflows, triggers and plugins", () => {
   const items = actionPaletteItems();
   const labels = items.map((item) => item.label);
-  for (const label of ["New workflow", "All workflow runs", "Pause all triggers", "Go to Posts", "Go to Organizations", "Go to Second Brain", "Go to Browser tabs"]) {
+  for (const label of ["New workflow", "All workflow runs", "Pause all triggers", "Go to Posts", "Go to Second Brain", "Go to Browser tabs"]) {
     assert.ok(labels.includes(label), `missing ${label}`);
   }
   for (const section of SETTINGS_SECTIONS) assert.ok(labels.includes(`Settings: ${section.label}`));
@@ -78,13 +78,12 @@ test("actions without keys cover settings sections, workflows, triggers and plug
   assert.ok(!paused.includes("Pause all triggers"));
   assert.equal(new Set(items.map((item) => item.id)).size, items.length, "ids are unique");
   assert.equal(items.find((item) => item.label === "Go to Posts").description, "Experimental");
-  assert.equal(items.find((item) => item.label === "Go to Organizations").description, undefined);
 });
 
 test("the palette can go to every plugin in the activity rail, and the obvious words find them", () => {
   const goTo = actionPaletteItems().filter((item) => item.group === "Go to");
   const byPlugin = new Map(goTo.map((item) => [item.pluginId, item]));
-  for (const id of ["rem", "workflows", "files", "search", "source-control", "kanban", "swarms"]) {
+  for (const id of ["rem", "workflows", "files", "search", "source-control", "kanban", "posts"]) {
     assert.equal(byPlugin.get(id)?.actionId, `open.${id}`, `missing Go to for ${id}`);
   }
   // Every rail plugin has one, named as the rail names it.
@@ -93,10 +92,10 @@ test("the palette can go to every plugin in the activity rail, and the obvious w
     if (plugin.id !== "browser") assert.equal(byPlugin.get(plugin.id).label, `Go to ${plugin.label}`);
   }
   assert.equal(byPlugin.get("kanban").label, "Go to Kanban");
-  // App.jsx drops plugins that aren't available: Swarms waits for Feature Preview.
+  // App.jsx drops plugins that aren't available: Posts waits for Feature Preview.
   const shown = (plugins) => goTo.filter((item) => pluginAvailable(plugins, item.pluginId)).map((item) => item.pluginId);
-  assert.ok(!shown(DEFAULT_APP_SETTINGS.plugins).includes("swarms"));
-  assert.ok(shown({ ...DEFAULT_APP_SETTINGS.plugins, preview: { swarms: true } }).includes("swarms"));
+  assert.ok(!shown(DEFAULT_APP_SETTINGS.plugins).includes("posts"));
+  assert.ok(shown({ ...DEFAULT_APP_SETTINGS.plugins, preview: { posts: true } }).includes("posts"));
   for (const [query, label] of [["git", "Go to Source control"], ["tickets", "Go to Kanban"], ["kanban", "Go to Kanban"], ["explorer", "Go to File explorer"], ["find", "Go to Search"]]) {
     assert.equal(rankItems(goTo, query)[0]?.label, label, `"${query}" finds ${label}`);
   }
@@ -176,7 +175,7 @@ test("quick open lists board tickets by title, with the key and column, open one
     { ticket_id: "t-12", key: "REM-12", title: "Tidy the settings page", status: "blocked", updated_at: "2026-11-10T10:00:00Z" },
     { ticket_id: "t-120", key: "REM-120", title: "Shorter log lines", status: "todo", updated_at: "2026-11-21T10:00:00Z" },
     { ticket_id: "t-gone", key: "REM-9", title: "Old idea", status: "cancelled", updated_at: "2026-11-22T10:00:00Z" },
-    { ticket_id: "t-org", key: "ENG-4", title: "Release checklist", status: "in_progress", organization_name: "Acme", updated_at: "2026-11-01T10:00:00Z" },
+    { ticket_id: "t-org", key: "REM-4", title: "Release checklist", status: "in_progress", updated_at: "2026-11-01T10:00:00Z" },
     { ticket_id: "", key: "REM-99", title: "No id" },
   ];
   const items = quickOpenItems({ tickets });
@@ -194,7 +193,6 @@ test("quick open lists board tickets by title, with the key and column, open one
   }
   assert.equal(rankItems(items, "settings page")[0].id, "ticket:t-12", "a word from the title finds it");
   assert.equal(rankItems(items, "tidy")[0].id, "ticket:t-12");
-  assert.equal(rankItems(items, "acme")[0].id, "ticket:t-org", "an organization's name finds its tickets");
   // A title word shared by an open and a Done ticket lists the open one first.
   const release = rankItems(items, "release").filter((item) => item.kind === "ticket").map((item) => item.id);
   assert.deepEqual(release, ["ticket:t-org", "ticket:t-done"]);

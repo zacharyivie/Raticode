@@ -34,7 +34,8 @@ object ChatPreviews {
     /** A small bitmap from the desktop's data URL, downsampled so a card thumbnail stays cheap. */
     fun thumbnail(dataUrl: String): Bitmap? {
         val match = DATA_URL.matchEntire(dataUrl) ?: return null
-        val data = java.util.Base64.getDecoder().decode(match.groupValues[2])
+        // The regex passes any run of base64 characters; bad padding or a stray "=" is refused here, not thrown.
+        val data = runCatching { java.util.Base64.getDecoder().decode(match.groupValues[2]) }.getOrNull() ?: return null
         if (data.isEmpty() || data.size > MAX_THUMB_BYTES) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(data, 0, data.size, bounds)

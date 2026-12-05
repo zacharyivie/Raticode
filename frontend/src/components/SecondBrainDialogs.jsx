@@ -1,7 +1,7 @@
 import SecondBrainProvider, { useResearchSelection } from "./SecondBrainProvider.jsx";
 import { useEffect, useState } from "react";
 import { AlertTriangle, CircleCheck, FolderOpen, Library, ShieldCheck, Sparkles, FileArchive, Files, Quote } from "lucide-react";
-import { formatBytes, parseDateBound, searchLibrary, wordDiff, libraryDay, SUMMARY_MAX, summaryPatch, folderRuleFor } from "../lib/secondBrain.js";
+import { parseDateBound, searchLibrary, wordDiff, libraryDay, SUMMARY_MAX, summaryPatch, folderRuleFor } from "../lib/secondBrain.js";
 import { dateTime } from "../lib/timeText.js";
 import { useSecondBrain, viewFor, closeDialog, openDialog, createBrain, removeBrain, updateBrain, createCollection, updateCollection, addToCollection, navigate, saveSearch, documentById, blockById, updateReportCitation, updateClaim, updateReport, updateDocument, confirmReplacement, resolveHealth, startTask, notify, openDocument, captureSource, libraryFor, uid, getState, isSampleLibrary, previewAbsoluteLinks, historySize, passageCount, useDocumentHistory } from "../lib/secondBrainStore.js";
 import { brainRequest } from "../lib/secondBrainApi.js";
@@ -9,6 +9,7 @@ import { DraftInput, Modal, Segmented, TypeIcon, askRem } from "./SecondBrainPar
 import { ReportBuilder, reportsAffectedBy } from "./SecondBrainReports.jsx";
 import { useBackupEstimate } from "./SecondBrainBackups.jsx";
 import { archiveLabel, packageFit } from "../lib/secondBrainBackups.js";
+import { formatBytes } from "../lib/sizeText.js";
 
 const basename = path => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
 async function browse(options, current) {
@@ -78,7 +79,7 @@ function ImportBrain({ onClose }) {
   const here = identity === "restore-here";
   const restoreHere = () => { setIdentity("restore-here"); if (destination === defaultDestination) setDestination(registered.root); };
   const run = () => { onClose(); void startTask({ kind: "import", label: `${here ? "Restoring" : "Importing"} “${preview.name}”`, path: file, destination, identity, duplicates }); };
-  return <Modal wide={step === "preview"} title={step === "choose" ? "Import brain" : `Import “${preview.name}”`} description={step === "choose" ? "Import a Raticode brain package (.zip). Nothing is written until you review the preview." : `${preview.format} · exported ${libraryDay(preview.exported)} · ${formatBytes(preview.size)}`} onClose={onClose}
+  return <Modal wide={step === "preview"} title={step === "choose" ? "Import brain" : `Import “${preview.name}”`} description={step === "choose" ? "Import a Raticode brain package (.zip). Nothing is written until you review the preview." : `${preview.format} · exported ${libraryDay(preview.exported)} · ${formatBytes(preview.size, "Unknown size")}`} onClose={onClose}
     footer={step === "choose" ? <Footer onCancel={onClose} confirm="Preview import" disabled={!file.trim() || checking} onConfirm={previewImport} /> : <><button type="button" className="sb-button" onClick={() => setStep("choose")}>Back</button><Footer onCancel={onClose} confirm={here ? "Restore" : "Import"} onConfirm={run} note="Import runs in the background and can be cancelled." /></>}>
     {step === "choose" ? <>
       <PathField label="Package" directory={false} value={file} onChange={setFile} placeholder="/home/you/Downloads/field-research.zip" />
@@ -133,7 +134,7 @@ function ExportBrain({ purpose: initialPurpose = "complete", collectionId, onClo
   const size = store.documents.filter(doc => doc.brainId === brain.id).reduce((sum, doc) => sum + doc.size, 0);
   const snapshotSize = store.documents.filter(doc => doc.brainId === brain.id).reduce((sum, doc) => sum + historySize(doc), 0);
   return <Modal wide title={`Export ${brain.name}`} description="Choose what the export is for. Each option includes different data." onClose={onClose}
-    footer={<Footer onCancel={onClose} confirm="Export" disabled={purpose === "collection" && !collection} note={`Estimated size ${formatBytes((purpose !== "collection" && fit ? fit.size : size) + (snapshots && purpose !== "documents" ? snapshotSize : 0))}`} onConfirm={() => { onClose(); void startTask({ kind: "export", label: `Exporting ${brain.name}`, destination, purpose, collectionId: collection, snapshots, verify, conversations: includeConversations }); }} />}>
+    footer={<Footer onCancel={onClose} confirm="Export" disabled={purpose === "collection" && !collection} note={`Estimated size ${formatBytes((purpose !== "collection" && fit ? fit.size : size) + (snapshots && purpose !== "documents" ? snapshotSize : 0), "Unknown size")}`} onConfirm={() => { onClose(); void startTask({ kind: "export", label: `Exporting ${brain.name}`, destination, purpose, collectionId: collection, snapshots, verify, conversations: includeConversations }); }} />}>
     <div className="sb-option-cards" role="radiogroup" aria-label="Export purpose">{options.map(([id, title, text, Icon]) => <label key={id} className="sb-option-card" data-checked={purpose === id || undefined}><input type="radio" name="sb-export" checked={purpose === id} onChange={() => setPurpose(id)} /><Icon size={18} aria-hidden="true" /><strong>{title}</strong><small>{text}</small></label>)}</div>
     {purpose === "collection" ? <label className="sb-field"><span>Collection</span><select value={collection} onChange={event => setCollection(event.target.value)}>{collections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label> : null}
     {purpose !== "documents" ? <>

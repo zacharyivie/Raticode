@@ -123,46 +123,12 @@ export function localTimeZone() {
   }
 }
 
-/** The short age for badges and tight rows: "now", "5 min", "3 h", "4 d". */
-export function compactAge(value, now = Date.now()) {
-  const seconds = secondsSince(value, now);
-  if (!Number.isFinite(seconds)) return "";
-  if (seconds < MINUTE) return "now";
-  if (seconds < HOUR) return `${Math.floor(seconds / MINUTE)} min`;
-  if (seconds < DAY) return `${Math.floor(seconds / HOUR)} h`;
-  return `${Math.floor(seconds / DAY)} d`;
-}
-
 /** How long something ran: "45s", "5m 3s", "2h 4m". */
 export function runLength(seconds) {
   const value = Math.max(0, Math.round(Number(seconds) || 0));
   if (value < MINUTE) return `${value}s`;
   if (value < HOUR) return `${Math.floor(value / MINUTE)}m ${value % MINUTE}s`;
   return `${Math.floor(value / HOUR)}h ${Math.floor((value % HOUR) / MINUTE)}m`;
-}
-
-// --- Duration fields ---------------------------------------------------------------------
-
-/** The units a duration field offers, largest last, as [name, seconds]. */
-export const DURATION_UNITS = [["minutes", MINUTE], ["hours", HOUR], ["days", DAY]];
-
-/**
- * How a duration field shows saved seconds: in the largest unit that divides them evenly,
- * otherwise in minutes (a fraction for leftover seconds). Blank stays blank.
- */
-export function durationParts(seconds) {
-  if (seconds == null || String(seconds).trim() === "") return { amount: "", unit: "minutes" };
-  const value = Number(seconds);
-  if (!Number.isFinite(value)) return { amount: String(seconds), unit: "minutes" };
-  const [unit, size] = [...DURATION_UNITS].reverse().find(([, size]) => value !== 0 && value % size === 0) || DURATION_UNITS[0];
-  return { amount: String(value / size), unit };
-}
-
-/** The seconds a duration field saves, as a string: "" when blank, "NaN" when it isn't a number. */
-export function durationSeconds(amount, unit) {
-  if (String(amount ?? "").trim() === "") return "";
-  const size = DURATION_UNITS.find(([name]) => name === unit)?.[1] ?? MINUTE;
-  return String(Math.round(Number(amount) * size));
 }
 
 // --- Date and time fields ----------------------------------------------------------------
@@ -175,19 +141,6 @@ export function toLocalInput(iso) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-/**
- * The ISO time for a date and time field's value, with this computer's offset at that
- * moment ("2026-11-18T10:00:00-07:00"), or null when it is empty or invalid.
- */
-export function localInputToOffsetIso(value) {
-  if (!value) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  const offset = -date.getTimezoneOffset();
-  const zone = `${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${zone}`;
 }
 
 /** The current time as a Date, refreshed every intervalMs so relative times keep counting. */

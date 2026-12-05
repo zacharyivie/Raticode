@@ -13,16 +13,9 @@ import pytest
 
 from gofer.ui import rem_decisions as decisions
 from gofer.ui import rem_project_scan as scan
+from tests.helpers.git import git
 from tests.unit.test_rem_decisions import Store
 from tests.unit.test_rem_home import home as home
-
-IDENTITY = ["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"]
-
-
-def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *IDENTITY, *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
 
 
 def make(root: Path, files: dict[str, str], *, branch: str = "main") -> Path:

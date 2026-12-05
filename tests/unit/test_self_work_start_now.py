@@ -83,6 +83,45 @@ def test_start_and_turn_on_are_read_as_different_requests(text, action):
     assert self_work_shortcut(text) == action
 
 
+def test_exact_self_work_commands_answer_without_a_chat_model_call(board, monkeypatch):
+    home, _, _ = board
+    set_options(home, enabled=False)
+    at(home, 1)
+    calls: list[str] = []
+    real = home._generate
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(str(kwargs.get("call")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(home, "_generate", counted)
+
+    def message(request: str) -> dict[str, Any]:
+        return next(
+            m for m in home.store.conversation()["messages"] if m["id"] == f"reply-{request}"
+        )
+
+    # Free-form words go to the model, which reads them as start_now.
+    asked = chat(home, "free", "Get going on your own work please", {"action": "start_now"})
+    assert calls.count("chat_reply") == 1 and "meta" in message("free")
+    off = chat(home, "off", "turn off self-work")
+    assert home.self_work.view()["settings"]["enabled"] is False
+    # The exact command gets the same answer and the same setting, with no model call.
+    exact = chat(home, "go", "Start self work now.")
+    assert exact == asked, (exact, asked)
+    assert home.self_work.view()["state"]["started_now_at"]
+    status = chat(home, "ask", "is self-work on?")
+    assert status and status != "Sure."
+    again = chat(home, "off-again", "turn off self-work")
+    assert again == off
+    assert calls.count("chat_reply") == 1, calls
+    # Nothing claims a model wrote these replies.
+    assert all("meta" not in message(r) for r in ("off", "go", "ask", "off-again"))
+    # Every other message still goes to the model.
+    assert chat(home, "chat", "Thanks, how is it going?") == "Sure."
+    assert calls.count("chat_reply") == 2, calls
+
+
 def test_start_self_work_now_while_it_is_already_on_starts_work_without_the_wait(board):
     home, _, _ = board
     add(home, "First")

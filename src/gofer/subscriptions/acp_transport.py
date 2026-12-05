@@ -15,13 +15,18 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
 from gofer.core.command_slots import scoped_command
-from gofer.core.credential_mask import account_folders, masked_command
+from gofer.core.credential_mask import (
+    WriteLimit,
+    account_folders,
+    masked_command,
+    placeholders_cleared,
+)
 from gofer.utils.process import (
     _terminate_process_tree,
     build_subprocess_env,
@@ -324,6 +329,8 @@ async def open_acp_transport(
     request_handler: RequestHandler | None = None,
     content_length_framing: bool = False,
     allow_missing_jsonrpc: bool = False,
+    hidden: Iterable[Path] = (),
+    write_limit: WriteLimit | None = None,
 ) -> AsyncIterator[AcpTransport]:
     if (
         not command
@@ -334,42 +341,49 @@ async def open_acp_transport(
     if cancel_event is not None and cancel_event.is_set():
         raise AcpTransportError("ACP turn cancelled before launch")
     child_env = build_subprocess_env(env_with_executable_on_path(command[0], env))
-    spawn = asyncio.create_task(
-        asyncio.create_subprocess_exec(
-            # ACP providers have no sandbox: Raticode's credential folders are hidden,
-            # apart from the provider account folder the child runs as (GROK_HOME).
-            *scoped_command(masked_command(command, keep=account_folders(child_env)), child_env),
-            cwd=cwd,
-            env=child_env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=os.name != "nt",
-            limit=max_output_bytes + 1 if max_output_bytes is not None else sys.maxsize,
+    # ACP providers have no sandbox: Raticode's credential folders are hidden, apart
+    # from the provider account folder the child runs as (GROK_HOME).
+    launched = masked_command(
+        command, keep=account_folders(child_env), hidden=hidden, write_limit=write_limit
+    )
+    # The placeholder files its mask leaves go after the child ends.
+    with placeholders_cleared(launched):
+        spawn = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *scoped_command(launched, child_env),
+                cwd=cwd,
+                env=child_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=os.name != "nt",
+                limit=max_output_bytes + 1 if max_output_bytes is not None else sys.maxsize,
+            )
         )
-    )
-    try:
-        process = await asyncio.shield(spawn)
-    except asyncio.CancelledError:
-        # Cancellation can arrive after the OS spawned the child but before
-        # asyncio returned its handle. Recover the handle and reap that child.
-        process, _ = await _settle(spawn)
-        abandoned = AcpTransport(process, max_output_bytes=max_output_bytes, request_handler=None)
-        await abandoned.close()
-        raise
-    transport = AcpTransport(
-        process,
-        max_output_bytes=max_output_bytes,
-        request_handler=request_handler,
-        content_length_framing=content_length_framing,
-        allow_missing_jsonrpc=allow_missing_jsonrpc,
-    )
-    transport._tasks = [
-        asyncio.create_task(transport._read()),
-        asyncio.create_task(transport._read_stderr()),
-        asyncio.create_task(transport._watch(cancel_event, timeout)),
-    ]
-    try:
-        yield transport
-    finally:
-        await transport.close()
+        try:
+            process = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            # Cancellation can arrive after the OS spawned the child but before
+            # asyncio returned its handle. Recover the handle and reap that child.
+            process, _ = await _settle(spawn)
+            abandoned = AcpTransport(
+                process, max_output_bytes=max_output_bytes, request_handler=None
+            )
+            await abandoned.close()
+            raise
+        transport = AcpTransport(
+            process,
+            max_output_bytes=max_output_bytes,
+            request_handler=request_handler,
+            content_length_framing=content_length_framing,
+            allow_missing_jsonrpc=allow_missing_jsonrpc,
+        )
+        transport._tasks = [
+            asyncio.create_task(transport._read()),
+            asyncio.create_task(transport._read_stderr()),
+            asyncio.create_task(transport._watch(cancel_event, timeout)),
+        ]
+        try:
+            yield transport
+        finally:
+            await transport.close()

@@ -30,7 +30,6 @@ class RemViewModel @JvmOverloads constructor(
     var storageLocked by mutableStateOf(false); private set
     var notice by mutableStateOf<String?>(null); private set
     val paired get() = state.demo
-    val swarms = DemoFixtures.swarms
     init {
         viewModelScope.launch {
             try { state = vaultOperation { vault.load().also { vault.cleanup(it) } }; persistedState = state }

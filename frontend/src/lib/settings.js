@@ -87,6 +87,9 @@ export const KEYBINDING_COMMANDS = [
   { id: "view.code", label: "Show code editor", group: "Application", scope: "global", defaultBinding: "Mod+Digit2" },
   { id: "view.toggleProjectPane", label: "Toggle project pane", group: "View", scope: "global", defaultBinding: "Ctrl+KeyB" },
   { id: "view.toggleAssistantPane", label: "Toggle Rem", group: "View", scope: "global", defaultBinding: "Ctrl+KeyL" },
+  // A focused terminal or code editor keeps the key (the shell's reverse search), and
+  // a web tab on show reloads its page with it (App.jsx handleApplicationShortcut).
+  { id: "view.reloadWindow", label: "Reload window", group: "View", scope: "global", defaultBinding: "Mod+KeyR" },
   { id: "workflow.run", label: "Run workflow", group: "Workflow", scope: "global", defaultBinding: "Mod+Enter" },
   // Ctrl+Alt+V, or Command+Option+V on a Mac. Pressing it again while listening means Done.
   { id: "voice.dictate", label: "Dictate a message", group: "Rem", scope: "global", defaultBinding: "Mod+Alt+KeyV" },
@@ -134,6 +137,8 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
     archivedThreadRetention: "never",
     // Desktop notifications for replies, approvals and Rem tasks while Raticode isn't focused.
     backgroundNotices: true,
+    // The count of things that need you on the dock or taskbar icon. The Rem rail badge stays either way.
+    appIconBadge: true,
   },
   appearance: {
     theme: "system",
@@ -194,7 +199,6 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   },
   assistant: {
     defaultScope: "current-directory",
-    swarmAccessEnabled: true,
     avatarEnabled: true,
     avatarAnimated: true,
     autoHideThoughts: true,
@@ -271,7 +275,6 @@ export function normalizeAppSettings(value = {}) {
   const storedVersion = Number(value?.version) || 1;
   settings.version = 2;
   settings.assistant.defaultScope = enumValue(settings.assistant.defaultScope, ["current-directory", "global"], "current-directory");
-  settings.assistant.swarmAccessEnabled = settings.assistant.swarmAccessEnabled !== false;
   settings.assistant.avatarEnabled = settings.assistant.avatarEnabled !== false;
   settings.assistant.avatarAnimated = settings.assistant.avatarAnimated !== false;
   settings.assistant.autoHideThoughts = settings.assistant.autoHideThoughts !== false;
@@ -282,11 +285,12 @@ export function normalizeAppSettings(value = {}) {
     settings.assistant[key] = Math.round(boundedNumber(settings.assistant[key], 0, 16, 0));
   }
   settings.general.autosave = settings.general.autosave !== false;
-  settings.general.initialActivity = enumValue(value?.general?.initialActivity, ["rem", "workflows", "files", "search", "source-control", "kanban", "posts", "organizations", "second-brain"], value?.general?.defaultView === "code" ? "files" : "workflows");
+  settings.general.initialActivity = enumValue(value?.general?.initialActivity, ["rem", "workflows", "files", "search", "source-control", "kanban", "posts", "second-brain"], value?.general?.defaultView === "code" ? "files" : "workflows");
   // Retain the old field for older installations reading these settings.
   settings.general.defaultView = settings.general.initialActivity === "workflows" ? "graph" : "code";
   settings.general.checkForUpdates = settings.general.checkForUpdates !== false;
   settings.general.backgroundNotices = settings.general.backgroundNotices !== false;
+  settings.general.appIconBadge = settings.general.appIconBadge !== false;
   settings.general.archivedThreadRetention = enumValue(String(settings.general.archivedThreadRetention), ARCHIVE_RETENTION_OPTIONS.map(([id]) => id), "never");
   settings.appearance.theme = enumValue(settings.appearance.theme, ["system", "light", "dark"], "system");
   settings.appearance.reducedMotion = enumValue(settings.appearance.reducedMotion, ["system", "on", "off"], "system");
@@ -390,7 +394,7 @@ export function settingBinding(settings, commandId) {
 // one gesture and migrate previously accepted, unusable chords to their defaults.
 export const CHORD_COMMAND_IDS = new Set([
   "palette.commands", "palette.quickOpen", "settings.open", "file.open", "project.open", "browser.open", "browser.reopenClosedTab", "view.graph", "view.code",
-  "view.toggleProjectPane", "view.toggleAssistantPane", "workflow.run", "voice.dictate",
+  "view.toggleProjectPane", "view.toggleAssistantPane", "view.reloadWindow", "workflow.run", "voice.dictate",
 ]);
 
 export function normalizedBinding(binding, platform = globalThis.navigator?.platform ?? "") {

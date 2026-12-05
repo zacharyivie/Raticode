@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from gofer.core.agent import AgentResult
+from gofer.core.provider_groups import ALL_CLI_PROVIDERS
+from gofer.core.provider_groups import UNSANDBOXED_CLI_PROVIDERS as UNSANDBOXED_CLI_PROVIDERS
 from gofer.core.provider_profiles import ResolvedProviderSettings
 from gofer.core.resources import DEFAULT_RESOURCE_LIMITS
 from gofer.core.thoughts import summarize_thought
@@ -23,11 +25,6 @@ from gofer.utils.terminal_text import plain_terminal_text
 
 # Records that end a provider's turn: Claude Code's result and Codex's turn events.
 TERMINAL_RECORDS = frozenset({"result", "turn.completed", "turn.failed"})
-
-
-# CLI providers with no sandbox Raticode can configure; gofer.core.credential_mask hides
-# Raticode's credential folders from them instead.
-UNSANDBOXED_CLI_PROVIDERS = frozenset({"cursor", "copilot", "opencode", "antigravity", "grok"})
 
 
 class Subscription(ABC):
@@ -127,7 +124,7 @@ class Subscription(ABC):
             # (codex_sandbox.credential_guard); the CLI's own folder goes on PATH.
             child_env = env_with_executable_on_path(inner_command(cmd)[0], env)
             provider_id = str(getattr(self, "provider", ""))
-            if provider_id in {*UNSANDBOXED_CLI_PROVIDERS, "claude_code", "codex"}:
+            if provider_id in ALL_CLI_PROVIDERS:
                 from gofer.core.credential_mask import mask_unsandboxed, strict_mcp_args
 
                 step_env = {**os.environ, **(env or {})}
@@ -137,7 +134,16 @@ class Subscription(ABC):
                     cmd = strict_mcp_args(cmd, step_env)
                 # A step with no sandbox of its own (other providers, Claude Code with
                 # sandbox: off, Codex with full access) can't see the credential folders.
-                cmd = mask_unsandboxed(provider_id, cmd, env=step_env)
+                # A sandboxed Codex step whose config keeps Codex's older sandbox settings
+                # (codex_sandbox.legacy_reason) gets its private brains covered here.
+                hidden = provider_settings.hidden_folders if provider_settings else []
+                cmd = mask_unsandboxed(provider_id, cmd, env=step_env, hidden=hidden)
+            if provider_id == "codex":
+                from gofer.core.codex_sandbox import session_environment
+
+                # The step's commands can't reach the session sockets
+                # (codex_sandbox.step_denied_paths), so the variables naming them go too.
+                child_env = session_environment(cmd, child_env)
             if getattr(self, "provider", None) == "claude_code":
                 from gofer.core.commit_attribution import count_hook_environment
 

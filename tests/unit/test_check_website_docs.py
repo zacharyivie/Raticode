@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from tests.helpers.git import git
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,31 +78,27 @@ def test_fix_and_tests_only_pass(gate: Any) -> None:
     assert gate.evaluate(["tests/unit/test_api.py"], ["feat: more tests"])[0]
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
-
-
 def test_main_compares_branch_with_base(gate: Any, tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q", "-b", "dev")
-    _git(repo, "config", "user.email", "t@example.invalid")
-    _git(repo, "config", "user.name", "T")
+    git(repo, "init", "-q", "-b", "dev")
+    git(repo, "config", "user.email", "t@example.invalid")
+    git(repo, "config", "user.name", "T")
     (repo / "README").write_text("x\n")
-    _git(repo, "add", "README")
-    _git(repo, "commit", "-qm", "chore: start")
-    _git(repo, "checkout", "-qb", "feature")
+    git(repo, "add", "README")
+    git(repo, "commit", "-qm", "chore: start")
+    git(repo, "checkout", "-qb", "feature")
     app = repo / "src/gofer/new.py"
     app.parent.mkdir(parents=True)
     app.write_text("x = 1\n")
-    _git(repo, "add", "src")
-    _git(repo, "commit", "-qm", "feat: a new feature")
+    git(repo, "add", "src")
+    git(repo, "commit", "-qm", "feat: a new feature")
     assert gate.main(["--repo", str(repo)]) == 1
 
     page = repo / "website/docs/new.md"
     page.parent.mkdir(parents=True)
     page.write_text("# New\n")
-    _git(repo, "add", "website")
-    _git(repo, "commit", "-qm", "chore: document it")
+    git(repo, "add", "website")
+    git(repo, "commit", "-qm", "chore: document it")
     assert gate.main(["--repo", str(repo)]) == 0
     assert gate.main(["--repo", str(repo), "--base", "missing-branch"]) == 2

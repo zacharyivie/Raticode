@@ -102,6 +102,37 @@ def test_an_incomplete_audit_report_fails(gate: Any) -> None:
     assert failures == ["npm audit did not produce a complete report."]
 
 
+def _release(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("-")[0].split("."))
+
+
+# Advisories fixed by moving the lockfile rather than by an exception: (package,
+# first affected release, first fixed release). npm ci must never install a copy in
+# between. Peer-only entries are left out because frontend/.npmrc omits peers.
+FIXED_IN_LOCKFILE = [
+    ("GHSA-c6wh-w8c3-cv3g", "glob", "0.0.0", "14.0.6"),
+    ("GHSA-qxr8-q827-836c", "glob", "0.0.0", "14.0.6"),
+    ("GHSA-3924-r96c-gp9w", "minimatch", "11.0.6", "11.0.10"),
+]
+
+
+def test_installed_build_tools_skip_releases_with_advisories_the_lockfile_fixed() -> None:
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text(encoding="utf8"))
+    npmrc = (ROOT / "frontend/.npmrc").read_text(encoding="utf8").splitlines()
+    assert "omit=peer" in npmrc
+
+    affected = []
+    for path, entry in lock["packages"].items():
+        name = path.rpartition("node_modules/")[2]
+        if not path or entry.get("peer") or "version" not in entry:
+            continue
+        for advisory, package, first, fixed in FIXED_IN_LOCKFILE:
+            if name == package and _release(first) <= _release(entry["version"]) < _release(fixed):
+                affected.append(f"{path} {entry['version']} ({advisory})")
+
+    assert affected == []
+
+
 def test_reviewed_exceptions_are_explained_and_short_lived() -> None:
     document = json.loads((ROOT / "frontend/npm-audit-exceptions.json").read_text(encoding="utf8"))
 

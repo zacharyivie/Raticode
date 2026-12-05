@@ -1,6 +1,6 @@
 ---
 title: Documentation
-description: Learn Raticode, from your first project to repeatable workflows and agent teams.
+description: Learn Raticode, from your first project to repeatable workflows and Rem's own work while you're away.
 pageClass: docs-layout
 ---
 
@@ -17,6 +17,7 @@ New here? [Getting started](./getting-started.md) covers install, provider, proj
 | Install the app or CLI | [Installation](./installation.md) |
 | Connect a coding provider | [Provider setup](./setup.md) |
 | Hand work to Rem | [Rem's home and tasks](./rem/home.md) |
+| Add Rems with their own projects and models | [Several Rems](./rem/rems.md) |
 | Chat in your own threads | [Chat and threads](./rem/chat.md) |
 | See every ticket in one place | [Global board and self-work](./rem/board.md) |
 | Build reusable automation | [Rattish language](./workflows/rattish.md) |
@@ -24,8 +25,6 @@ New here? [Getting started](./getting-started.md) covers install, provider, proj
 | Choose the right workflow step | [Node reference](./nodes/index.md) |
 | Share a workflow with another computer | [Import and export](./studio/sharing.md) |
 | Save knowledge and reports | [Second Brain](./knowledge/second-brain.md) |
-| Run an agent organization | [Organizations](./advanced/organizations.md) |
-| Coordinate a team | [Swarms](./advanced/swarms.md) |
 | Use Raticode from your phone | [Raticode Mobile](./mobile/index.md) |
 | Find a setting | [Settings](./reference/settings.md) |
 | Fix a setup problem | [Troubleshooting](./reference/troubleshooting.md) |
@@ -54,7 +53,7 @@ These pages cover Raticode desktop and mobile as they are in the source. A recen
 | Status | Features |
 | --- | --- |
 | **Available** in the desktop app | The studio (editors, Source control, terminal, the Browser plugin), Rem's home and tasks, threads, the global Kanban board and self-work, workflows and triggers, reports, and the `Raticode` CLI |
-| **Experimental**, off until you turn it on in **Settings > Developer > Feature Preview** | Phone and desktop pairing (and with it the desktop fleet), [Organizations](./advanced/organizations.md), [Swarms](./advanced/swarms.md), [Second Brain](./knowledge/second-brain.md), [Social posts](./advanced/posts.md) |
+| **Experimental**, off until you turn it on in **Settings > Developer > Feature Preview** | Phone and desktop pairing (and with it the desktop fleet), [Second Brain](./knowledge/second-brain.md), [Social posts](./advanced/posts.md) |
 | **Platform limits** | Desktop builds: Apple Silicon Macs, x64 Windows, x64 Linux. Mac builds are signed and notarized from 0.5.3 on ([installation](./installation.md#macos)); Windows builds are not code-signed. Raticode (gecko) and waking a computer from the phone need Linux. |
-| **Not released yet** | Signed Windows builds are planned. The AUR packages `raticode-bin` and `raticode-cli-bin` are ready but unpublished ([Arch Linux](./installation.md#arch-linux-aur)). |
+| **Planned** | Signed Windows builds. The AUR packages `raticode-bin` and `raticode-cli-bin` are ready but unpublished ([Arch Linux](./installation.md#arch-linux-aur)). |
 

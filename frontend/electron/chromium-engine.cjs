@@ -17,12 +17,15 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { cookieMatchesSite } = require("./browser-policy.cjs");
+const { exitBeforeReady, streamDrained } = require("./browser-exit.cjs");
 
 const LAUNCH_TIMEOUT_MS = 45000;
 const COMMAND_TIMEOUT_MS = 60000;
 const IDLE_SHUTDOWN_MS = 5 * 60 * 1000;
 const STOP_TIMEOUT_MS = 10000;
 const MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
+// How long a start that lost its pipe waits for the browser's exit.
+const EXIT_AFTER_CLOSE_MS = 2000;
 
 // Site permissions a windowless browser could never ask about. Like Firefox
 // mode, they are refused in every tab while Raticode controls the browser.
@@ -255,6 +258,14 @@ function createChromiumEngine({
   const name = browser.name;
   const article = /^[aeiou]/i.test(name) ? "an" : "a";
 
+  // Raticode never turns the sandbox off with --no-sandbox, so a browser
+  // that can't start it gets a reason the user can look up.
+  function exitReason(code, signal, stderr) {
+    const reason = exitBeforeReady(name, code, signal, stderr);
+    if (!reason.includes("No usable sandbox")) return reason;
+    return `${reason} ${name} can't start its sandbox on this computer, which Ubuntu 23.10 and later cause by restricting unprivileged user namespaces.`;
+  }
+
   function profileDir() {
     return path.join(dataDir, browser.profileFolder);
   }
@@ -343,7 +354,10 @@ function createChromiumEngine({
     processHandle.stderr?.on("data", (chunk) => { stderr = (stderr + chunk).slice(-8000); });
     const failed = new Promise((_, reject) => {
       processHandle.once("error", (error) => reject(new Error(`Could not start ${name}: ${error.message}`)));
-      processHandle.once("exit", (code) => reject(new Error(`${name} exited before it was ready (${code ?? "signal"}). ${tail(stderr)}`.trim())));
+      processHandle.once("exit", async (code, signal) => {
+        await streamDrained(processHandle.stderr);
+        reject(new Error(exitReason(code, signal, stderr)));
+      });
     });
     failed.catch(() => {});
     processHandle.once("exit", (code, signal) => {
@@ -360,11 +374,12 @@ function createChromiumEngine({
       name,
       onEvent: (method, params, sessionId) => route(method, params, sessionId),
       onClose: () => {
-        if (generation !== thisGeneration || stopping) return;
+        // While starting, the failure below says why and stops the process.
+        if (generation !== thisGeneration || stopping || connection !== next) return;
         try { processHandle.kill(); } catch { /* Already gone. */ }
       },
     });
-    const ready = (async () => {
+    const handshake = (async () => {
       const info = await next.send("Browser.getVersion", {});
       version = String(info.product || "").split("/")[1] || "";
       userAgent = String(info.userAgent || "");
@@ -380,6 +395,14 @@ function createChromiumEngine({
       fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
       await next.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: stagingDir, eventsEnabled: true });
     })();
+    // A browser that stops at start closes the pipe just before it exits.
+    // Its exit says why; "closed the connection" doesn't.
+    const ready = handshake.catch(async (error) => {
+      if (!next.closed) throw error;
+      const exit = await Promise.race([failed.catch((reason) => reason), delay(EXIT_AFTER_CLOSE_MS)]);
+      throw exit || error;
+    });
+    ready.catch(() => {});
     try {
       await Promise.race([ready, failed, new Promise((_, reject) => {
         const timer = setTimeout(() => reject(new Error(`${name} did not start in time.`)), LAUNCH_TIMEOUT_MS);
@@ -611,9 +634,8 @@ function cookieParam(cookie) {
   };
 }
 
-function tail(text) {
-  const lines = String(text || "").trim().split("\n").filter(Boolean);
-  return lines.slice(-3).join(" ").slice(0, 500);
+function delay(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 module.exports = {

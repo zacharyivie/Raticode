@@ -43,7 +43,7 @@ function Refusal({ children }) {
 const MAX_WORKERS = 16;
 
 // Settings > Computers: each computer with its load and the user's order of them,
-// then where Rem and each organization run their workers. This computer's row also
+// then where Rem runs its workers. This computer's row also
 // sets its worker limit (assistant.maxWorkers) when onMaxWorkers is given.
 export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {}) {
   const [computers, setComputers] = useState(null);
@@ -116,7 +116,7 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
       <section aria-labelledby="computers-list-heading">
         <h3 id="computers-list-heading" className="text-xs font-semibold text-ink">Your computers</h3>
         <p className="mt-1 max-w-[60ch] text-[10px] leading-4 text-muted">
-          This computer and each desktop paired with it. Work starts on this computer for now. A paired desktop takes work only when you pick Run there on waiting work, or through an organization's fleet execution target. Set this computer's worker limit on its row. Change a paired desktop's limit in Raticode on that desktop.
+          This computer and each desktop paired with it. Work starts on this computer for now. A paired desktop takes work only when you pick Run there on waiting work. Set this computer's worker limit on its row. Change a paired desktop's limit in Raticode on that desktop.
         </p>
         <ol className="mt-3 divide-y divide-line rounded-lg border border-line">
           {listed.map((computer, index) => {
@@ -155,9 +155,6 @@ export default function ComputersSettings({ maxWorkers = 0, onMaxWorkers } = {})
       </section>
       <section aria-labelledby="computers-placement-heading">
         <h3 id="computers-placement-heading" className="text-xs font-semibold text-ink">Where work runs</h3>
-        <p className="mt-1 max-w-[60ch] text-[10px] leading-4 text-muted">
-          A computer can be picked for two organizations, or for Rem and an organization, only when both mark it Shared.
-        </p>
         <ul className="mt-3 divide-y divide-line rounded-lg border border-line">
           {placement.consumers.map((consumer) => (
             <ConsumerRow
@@ -209,7 +206,7 @@ function WorkerLimit({ computer, onCommit, value }) {  const auto = computer.def
       <div className="min-w-0 flex-1">
         <p className="text-xs font-medium text-ink">Worker limit</p>
         <p className="mt-0.5 max-w-[60ch] text-[10px] leading-4 text-muted" data-testid="worker-limit-help">
-          How many workers run here at once. It counts Rem tasks, self-work, phone turns, organization workers, swarm turns and work from other desktops. Each idle worker uses about 0.5 GB of memory, and all of them share your provider's usage limits. 0 = Auto, which picks {picks} from this computer's cores and memory.
+          How many workers run here at once. It counts Rem tasks, self-work, phone turns and work from other desktops. Each idle worker uses about 0.5 GB of memory, and all of them share your provider's usage limits. 0 = Auto, which picks {picks} from this computer's cores and memory.
         </p>
       </div>
       <div className="w-20 shrink-0">
@@ -229,7 +226,7 @@ function ConsumerRow({ busy, computers, consumer, draft, names, onChange, refusa
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <p className="text-xs font-medium text-ink">{consumer.name}</p>
-          <p className="text-[10px] text-muted">{consumer.kind === "rem" ? "Rem's tasks" : "Organization"}{consumer.saved ? "" : " · default"}</p>
+          <p className="text-[10px] text-muted">Rem's tasks{consumer.saved ? "" : " · default"}</p>
         </div>
         <select
           aria-label={`Where ${consumer.name} runs`}

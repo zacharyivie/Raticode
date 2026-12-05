@@ -130,8 +130,9 @@ test("browser service rejects requests for another host name", async () => {
   }
 });
 
-test("the legacy connection file is removed", () => {
+test("the legacy connection file is removed", (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-browser-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const legacy = path.join(dataDir, LEGACY_CONNECTION_FILE);
   fs.writeFileSync(legacy, JSON.stringify({ token: "a".repeat(64) }));
   removeLegacyAgentBrowserConnection(dataDir);
@@ -392,9 +393,11 @@ test("full access lets Rem act without approval prompts, even in shared tabs", a
   assert.equal(commands.includes("Runtime.evaluate"), true);
 });
 
-test("uploads are limited to the task's folders", () => {
+test("uploads are limited to the task's folders", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-upload-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "agent-outside-"));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
   const file = path.join(root, "report.pdf");
   fs.writeFileSync(file, "pdf");
   fs.mkdirSync(path.join(root, "folder"));

@@ -13,6 +13,7 @@ from typing import Any
 import typer
 
 from gofer.cli.output import fail, require_format
+from gofer.utils.size_text import size_text
 
 app = typer.Typer(
     help=(
@@ -59,14 +60,6 @@ def _resolve_workflow_id(
     return workflow_id
 
 
-def _size(value: int) -> str:
-    if value < 1024:
-        return f"{value} B"
-    if value < 1024 * 1024:
-        return f"{value / 1024:.1f} KB"
-    return f"{value / (1024 * 1024):.1f} MB"
-
-
 def _emit(payload: dict[str, Any], output_format: str, text: str) -> None:
     if output_format == "json":
         typer.echo(json.dumps(payload, sort_keys=True, separators=(",", ":")))
@@ -98,8 +91,8 @@ def show(
             "maxBytes": stats.max_bytes,
         },
         output_format,
-        f"{safe_id}: {stats.entries} saved answer(s), {_size(stats.bytes)} "
-        f"of {_size(stats.max_bytes)}.",
+        f"{safe_id}: {stats.entries} saved answer(s), {size_text(stats.bytes)} "
+        f"of {size_text(stats.max_bytes)}.",
     )
 
 

@@ -35,9 +35,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import dev.raticode.mobile.live.ChatLink
 import dev.raticode.mobile.live.FileKind
 import dev.raticode.mobile.live.FileKinds
 import dev.raticode.mobile.live.FileTransfers
+import dev.raticode.mobile.live.LinkSource
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.MediaPreview
 import dev.raticode.mobile.live.PreviewMode
@@ -64,15 +66,41 @@ internal class AttachmentHost(
     val canFetch: () -> Boolean = { false },
     /** Fetches an attachment of a Rem chat message: (message ID, attachment, without a tap). */
     val fetch: (String, RemFile, Boolean) -> Unit = { _, _, _ -> },
+    /** The start of an HTML file, up to the page preview's limit. */
+    val readPage: (String, (TextPreview?) -> Unit) -> Unit = readText,
+    /** Downloads holding linked files, by link key, and the link keys the desktop refused to send without a tap. */
+    val linkCopies: () -> Map<String, String> = { emptyMap() },
+    val linkRefusals: () -> Set<String> = { emptySet() },
+    /** Whether the desktop sends linked files, and a fetch of a linked picture without a tap: (link, source, size). */
+    val canFetchLinks: () -> Boolean = { false },
+    val fetchLink: (ChatLink.File, LinkSource, Long) -> Unit = { _, _, _ -> },
 ) {
     companion object {
         @androidx.annotation.RequiresApi(29)
         fun of(client: LiveClient, open: (String, String) -> Unit) = AttachmentHost({ client.files }, { client.mediaPreviews },
             client::requestMediaPreview, client::openImage, client::readMedia, client::readText, open, { client.connected },
             { client.attachmentCopies }, { client.attachmentFetches }, { client.attachmentFiles },
-            { message, file, auto -> if (auto) client.autoFetchAttachment(message, file) else client.fetchAttachment(message, file) })
+            { message, file, auto -> if (auto) client.autoFetchAttachment(message, file) else client.fetchAttachment(message, file) },
+            client::readPage, linkCopies = { client.linkCopies }, linkRefusals = { client.linkRefusals },
+            canFetchLinks = { client.fileLinks && client.connected }, fetchLink = client::autoFetchLink)
     }
 }
+
+/**
+ * This phone's usable copy of an attachment: its own upload while it holds it (or is still sending it), otherwise,
+ * when [fetched] copies count, a copy fetched from the desktop.
+ */
+internal fun AttachmentHost?.localCopy(id: String, fetched: Boolean): LiveClient.LiveFile? {
+    val files = this?.files?.invoke().orEmpty()
+    val own = files.firstOrNull { it.id == id }
+    // A copy fetched from the desktop stands in once the phone's own upload is gone or never was.
+    val copy = if (!fetched) null else this?.copies?.invoke()?.get(id)?.let { copy -> files.firstOrNull { it.id == copy } }
+    val ownUsable = own != null && (FileTransfers.holds(own.direction, own.state) || (own.direction == "upload" && own.state == "receiving"))
+    return if (ownUsable || copy == null) own else copy
+}
+
+/** Width of an equal picture tile in a message's grid: two fit side by side in a phone's chat column. */
+internal val PictureTileWidth = 128.dp
 internal val LocalAttachments = staticCompositionLocalOf<AttachmentHost?> { null }
 
 /**
@@ -83,14 +111,11 @@ internal val LocalAttachments = staticCompositionLocalOf<AttachmentHost?> { null
  * when tapped.
  */
 @Composable
-internal fun AttachmentTile(id: String, name: String, size: Long, onRemove: (() -> Unit)? = null, messageId: String? = null) {
+internal fun AttachmentTile(id: String, name: String, size: Long, onRemove: (() -> Unit)? = null, messageId: String? = null,
+                            grid: Boolean = false, onView: (() -> Unit)? = null, wide: Boolean = false) {
     val host = LocalAttachments.current
-    val files = host?.files?.invoke().orEmpty()
-    val own = files.firstOrNull { it.id == id }
-    // A copy fetched from the desktop stands in once the phone's own upload is gone or never was.
-    val copy = if (messageId == null || onRemove != null) null else host?.copies?.invoke()?.get(id)?.let { copy -> files.firstOrNull { it.id == copy } }
-    val ownUsable = own != null && (FileTransfers.holds(own.direction, own.state) || (own.direction == "upload" && own.state == "receiving"))
-    val local = if (ownUsable || copy == null) own else copy
+    val local = host.localCopy(id, messageId != null && onRemove == null)
+    val copy = local?.takeIf { it.id != id }
     val fileId = local?.id ?: id
     val held = local != null && FileTransfers.holds(local.direction, local.state)
     val mode = FileKinds.previewMode(name)
@@ -113,17 +138,19 @@ internal fun AttachmentTile(id: String, name: String, size: Long, onRemove: (() 
     LaunchedEffect(id, remote?.fetchable, fetch) {
         if (visual && remote?.fetchable == true && fetch == null) host?.fetch?.invoke(messageId!!, file, true)
     }
-    LaunchedEffect(held, openWhenReady) { if (held && openWhenReady) { openWhenReady = false; open = true } }
+    LaunchedEffect(held, openWhenReady) { if (held && openWhenReady) { openWhenReady = false; if (onView != null && mode == PreviewMode.IMAGE) onView() else open = true } }
     val moving = upload?.takeIf { sending } ?: download
     AttachmentTileView(name, size, bitmap, mode, sending = sending || download != null || fetch == RemAttachments.Fetch.Asking && remote != null ||
         (onRemove != null && local == null),
         missing = onRemove == null && !held && !sending && download == null && remote == null, onOpen = {
-            if (remote?.fetchable == true) { openWhenReady = true; host?.fetch?.invoke(messageId!!, file, false) }
+            // A picture this phone holds opens with the message's other pictures when the message shows them as a set.
+            if (held && onView != null) onView()
+            else if (remote?.fetchable == true) { openWhenReady = true; host?.fetch?.invoke(messageId!!, file, false) }
             else if (remote == null || remote.note.isNotEmpty()) open = true
         }, onRemove = onRemove,
         progress = moving?.let { UploadQueue.progress(it.state, it.bytes, it.size) },
         failed = onRemove != null && upload?.state in setOf("failed", "cancelled"), offline = (sending || download != null) && !connected,
-        meta = remote?.meta, downloading = download != null)
+        meta = remote?.meta, downloading = download != null, grid = grid, wide = wide)
     if (open) AttachmentPreview(host, fileId, name, local, held, mode, bitmap, remote?.note, onClose = { open = false })
 }
 
@@ -154,7 +181,8 @@ internal fun percent(progress: Float) = "${(progress * 100).toInt().coerceIn(0, 
 @Composable
 internal fun AttachmentTileView(name: String, size: Long, thumbnail: ImageBitmap?, mode: PreviewMode, sending: Boolean, missing: Boolean,
                                 onOpen: () -> Unit, onRemove: (() -> Unit)? = null, progress: Float? = null, failed: Boolean = false,
-                                offline: Boolean = false, meta: String? = null, downloading: Boolean = false) {
+                                offline: Boolean = false, meta: String? = null, downloading: Boolean = false, grid: Boolean = false,
+                                wide: Boolean = false) {
     val ink = LocalContentColor.current
     val upload = uploadMeta(progress.takeIf { sending }, failed, offline, downloading)
     val meta = when {
@@ -164,37 +192,51 @@ internal fun AttachmentTileView(name: String, size: Long, thumbnail: ImageBitmap
         upload != null -> upload
         else -> "${FileKinds.label(name)} · ${fileBytes(size)}"
     }
-    val large = onRemove == null && thumbnail != null && !sending && !failed
+    // In a message's grid every picture and video is the same card, loaded or not; elsewhere a card once its picture shows.
+    val large = onRemove == null && (grid || thumbnail != null && !sending && !failed)
     Surface(shape = RoundedCornerShape(10.dp), color = ink.copy(alpha = .07f), border = BorderStroke(1.dp, ink.copy(alpha = .22f)),
-        modifier = Modifier.testTag("attachmentTile")) {
+        // A [wide] row fills its column, so a message's file rows line up at one width.
+        modifier = (if (wide) Modifier.fillMaxWidth() else Modifier).testTag("attachmentTile")) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val tap = Modifier.clickable(onClickLabel = "Preview", role = Role.Button, onClick = onOpen)
                 .semantics { contentDescription = "$name, $meta" }
-            if (large) Column(tap.width(160.dp)) {
-                Thumbnail(thumbnail, mode, Modifier.size(160.dp, 112.dp))
-                Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) { Caption(name, meta) }
-            } else Row(tap.padding(4.dp).padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            if (large) {
+                val width = if (grid) PictureTileWidth else 160.dp
+                Column(tap.width(width)) {
+                    Box(Modifier.size(width, if (grid) 96.dp else 112.dp).clip(RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp))) {
+                        Thumbnail(thumbnail, mode, Modifier.fillMaxSize(), name)
+                        TileOverlay(failed, sending, progress)
+                    }
+                    Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) { Caption(name, meta, if (failed) MaterialTheme.colorScheme.error else null) }
+                }
+            } else Row((if (wide) Modifier.weight(1f) else Modifier).then(tap).padding(4.dp).padding(end = 6.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(44.dp).clip(RoundedCornerShape(7.dp))) {
                     Thumbnail(thumbnail, mode, Modifier.fillMaxSize(), name)
-                    if (failed) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = Alignment.Center) {
-                        Icon(ThreadIcons.Failed, null, Modifier.size(20.dp), tint = Color.White)
-                    }
-                    else if (sending) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f)), contentAlignment = Alignment.Center) {
-                        if (progress == null) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                        else {
-                            // Fills smoothly between the desktop's confirmations, which come every 16 KiB.
-                            val shown by animateFloatAsState(progress, tween(500, easing = LinearEasing), label = "upload")
-                            CircularProgressIndicator({ shown }, Modifier.size(30.dp).testTag("uploadRing"), color = Color.White,
-                                strokeWidth = 3.dp, trackColor = Color.White.copy(alpha = .3f), gapSize = 0.dp)
-                        }
-                    }
+                    TileOverlay(failed, sending, progress)
                 }
                 Column(Modifier.widthIn(max = 150.dp)) { Caption(name, meta, if (failed) MaterialTheme.colorScheme.error else null) }
             }
             if (onRemove != null) IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) {
                 Icon(ThreadIcons.Close, "Remove $name", Modifier.size(14.dp))
             }
+        }
+    }
+}
+
+/** A stopped upload's mark, or an upload or download's progress, over a tile's thumbnail. */
+@Composable
+private fun BoxScope.TileOverlay(failed: Boolean, sending: Boolean, progress: Float?) {
+    if (failed) Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = Alignment.Center) {
+        Icon(ThreadIcons.Failed, null, Modifier.size(20.dp), tint = Color.White)
+    }
+    else if (sending) Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .45f)), contentAlignment = Alignment.Center) {
+        if (progress == null) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+        else {
+            // Fills smoothly between the desktop's confirmations, which come every 16 KiB.
+            val shown by animateFloatAsState(progress, tween(500, easing = LinearEasing), label = "upload")
+            CircularProgressIndicator({ shown }, Modifier.size(30.dp).testTag("uploadRing"), color = Color.White,
+                strokeWidth = 3.dp, trackColor = Color.White.copy(alpha = .3f), gapSize = 0.dp)
         }
     }
 }
@@ -237,7 +279,8 @@ internal fun KindBadge(name: String, modifier: Modifier = Modifier, large: Boole
 }
 
 /**
- * What tapping a tile opens: a picture full screen, the video player, the text, or another app for other files.
+ * What tapping a tile opens: a picture full screen, the video player, an HTML page as it looks, the text, or another
+ * app for other files.
  * A file this phone doesn't hold says why instead.
  */
 @Composable
@@ -262,6 +305,8 @@ private fun AttachmentPreview(host: AttachmentHost?, id: String, name: String, l
         PreviewMode.VIDEO -> VideoPlayerDialog(name, poster, load = { done -> host.readMedia(id, done) }, onClose = onClose,
             onOpenElsewhere = { onClose(); host.open(id, name) })
         PreviewMode.TEXT -> TextPreviewDialog(name, load = { done -> host.readText(id, done) }, onClose = onClose,
+            onOpenElsewhere = { onClose(); host.open(id, name) })
+        PreviewMode.PAGE -> PagePreviewDialog(name, load = { done -> host.readPage(id, done) }, onClose = onClose,
             onOpenElsewhere = { onClose(); host.open(id, name) })
         // Other files open straight in the app the phone uses for them; with none, Open offers Save instead.
         PreviewMode.OTHER -> LaunchedEffect(id) { onClose(); host.open(id, name) }
@@ -290,6 +335,36 @@ internal fun TextPreviewDialog(name: String, load: ((TextPreview?) -> Unit) -> U
                             lineHeight = 19.sp)
                     }
                     if (shown.truncated) Text("Showing the first 256 KB. Open it in another app to see the rest.", Modifier.padding(12.dp),
+                        color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            ViewerBar(name, onClose) { TextButton(onClick = onOpenElsewhere, colors = ViewerButton) { Text("Open in another app") } }
+        }
+    }
+}
+
+/**
+ * An HTML file drawn as a page, full screen, in the same locked-down web view the file viewer uses: no scripts, nothing
+ * from the network, and links don't navigate. Only the first 5 MB is read.
+ */
+@Composable
+internal fun PagePreviewDialog(name: String, load: ((TextPreview?) -> Unit) -> Unit, onClose: () -> Unit, onOpenElsewhere: () -> Unit) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        var loaded by remember { mutableStateOf(false) }
+        var page by remember { mutableStateOf<TextPreview?>(null) }
+        LaunchedEffect(Unit) { load { page = it; loaded = true } }
+        Box(Modifier.fillMaxSize().background(Color(0xFF141416)).testTag("pagePreview")) {
+            val shown = page
+            when {
+                !loaded -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), color = Color.White, strokeWidth = 2.dp)
+                shown == null -> Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("$name doesn't look like a web page, so it can't be shown here.", color = Color.White, textAlign = TextAlign.Center)
+                    OutlinedButton(onClick = onOpenElsewhere) { Text("Open in another app", color = Color.White) }
+                }
+                else -> Column(Modifier.fillMaxSize().statusBarsPadding().padding(top = 56.dp).navigationBarsPadding()) {
+                    WebPreview(shown.text, "Page: $name", Modifier.weight(1f))
+                    if (shown.truncated) Text("Showing the first 5 MB. Open it in another app to see the rest.", Modifier.padding(12.dp),
                         color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.labelSmall)
                 }
             }

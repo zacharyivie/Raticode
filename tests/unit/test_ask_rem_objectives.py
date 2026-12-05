@@ -9,9 +9,7 @@ rules. Fake providers and isolated data only.
 from __future__ import annotations
 
 import json
-import subprocess
 import threading
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +19,7 @@ from gofer.ui import rem_objectives as objectives
 from gofer.ui.headless import agent_request_refusal
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_provider import ProviderFailure
+from tests.helpers.git import git
 from tests.unit.test_rem_kanban import add, api_server, project_of
 from tests.unit.test_rem_kanban import board as board
 
@@ -65,15 +64,6 @@ def finished(home: RemHome) -> dict[str, Any]:
 
 def own(home: RemHome) -> list[dict[str, Any]]:
     return list(home.self_work.objectives(project=project_of(home))["items"])
-
-
-def git(root: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", *args],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    )
 
 
 def test_whole_session_goals_pass_and_narrow_ones_are_refused():

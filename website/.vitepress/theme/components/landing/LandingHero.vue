@@ -39,7 +39,7 @@ const primaryLabel = computed(() => {
       </h1>
 
       <p class="hero-lede">
-        Self-work, Organizations and scheduled workflows run when you're away.
+        Self-work and scheduled workflows run when you're away.
       </p>
 
       <div class="hero-actions">

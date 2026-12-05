@@ -22,6 +22,8 @@ Choose **New thread**, check the project scope and composer settings, then send.
 
 Unsent text in a thread's composer, or in a new thread's, is kept on this computer until you send or clear it, so it's still there after a restart, an update or a reload. Attachments aren't kept. Deleting a thread removes its unsent text.
 
+Right-click a misspelled word in the composer, or in any other text field, to pick one of up to five spelling suggestions or **Add to dictionary**. Right-clicking a text field also offers **Undo**, **Redo**, **Cut**, **Copy**, **Paste** and **Select all**. Right-click selected text in a reply to **Copy** it, and a web link to **Open link in new tab** or **Copy link address**. The file tree, editor, terminal, graph, Source Control and thread list keep their own right-click menus. *New in 0.7.0.*
+
 <AppScreenshot name="rem-thread" caption="A thread in the Rem pane, scoped to its project. Show thoughts expands the steps the agent took; the composer below picks the provider, model and effort." />
 
 ## Organize threads
@@ -67,7 +69,7 @@ Each provider keeps its own native session. Switching back to a provider restore
 
 The answer appears word by word as the provider writes it. When Rem then runs a tool, the text so far moves into the thoughts above.
 
-- Tool activity and intermediate thoughts sit in collapsible groups. **Settings > Rem > Auto-hide thoughts** folds finished groups after the reply.
+- Tool activity and intermediate thoughts sit in collapsible groups. **Settings > Rem > Chat and threads > Auto-hide thoughts** folds finished groups after the reply.
 - Turn summaries show timing and, where supported, file changes.
 - When Rem used the web, cards under the reply list the pages it cited, read and found, with titles and thumbnails. YouTube links become video cards. Rem can also show images from pages it read.
 - Cards and images open in Raticode's browser. The backend fetches previews from public addresses only, never from this computer or your local network.
@@ -112,12 +114,14 @@ Workflow [notification](../nodes/notification.md) nodes and workflow shortcuts s
 
 ## Edit, resend or fork
 
-Edit your latest message to replace the conversation from that point and send it again. This starts a new native branch for the revised history. It doesn't undo workspace changes from the original turn.
+Edit your latest message to replace the conversation from that point and send it again. This starts a new native branch for the revised history. Changes Rem made to project files in the original turn stay.
 
 **Fork thread from here**, on a message or reply, tries another approach in a separate thread.
 
 - A fork from your message resends that request once.
 - The original thread stays as it was.
 - The new thread starts its own provider session.
+
+Both work from a paired phone too; see [Threads on the phone](../mobile/rem.md#threads).
 
 See [Attachments](./attachments.md), [Tools, skills and MCP](./resources.md), and [Conversation archive](../knowledge/archive.md).

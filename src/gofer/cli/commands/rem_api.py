@@ -16,9 +16,18 @@ from urllib.parse import quote
 import typer
 
 from gofer.cli import client_options as opts
-from gofer.cli.client import ApiClient, CliError, CommandResult, ExitCode, Output, wait_until
+from gofer.cli.client import (
+    ApiClient,
+    CliError,
+    CommandResult,
+    ExitCode,
+    Output,
+    parse_duration,
+    wait_until,
+)
 from gofer.cli.commands import _backend as backend
 from gofer.cli.commands._resources import write_private_text
+from gofer.cli.commands.rem_rems import rems_app
 
 # Rem run states that are still going (``rem_home_models.ACTIVE``).
 ACTIVE_RUNS = {"queued", "executing", "verifying", "repairing", "cancelling"}
@@ -41,6 +50,10 @@ runs_app = typer.Typer(
     no_args_is_help=True,
 )
 thread_app = typer.Typer(help="A Rem task's work thread.", no_args_is_help=True)
+landing_app = typer.Typer(
+    help="Where Rem tasks' finished work lands, and whether Raticode lands it.",
+    no_args_is_help=True,
+)
 
 
 def register(app: typer.Typer) -> None:
@@ -50,6 +63,10 @@ def register(app: typer.Typer) -> None:
         "the running backend; skill and mcp manage the library Rem threads can use."
     )
     app.command("say")(say)
+    app.command("cancel-reply")(cancel_reply)
+    app.command("read-now")(read_now)
+    app.command("conversation-thread")(conversation_thread)
+    app.command("take-back")(take_back)
     app.command("messages")(messages)
     app.command("search")(search)
     app.command("follow")(follow)
@@ -58,9 +75,11 @@ def register(app: typer.Typer) -> None:
     app.add_typer(settings_app, name="settings")
     app.add_typer(memories_app, name="memories")
     app.add_typer(decisions_app, name="decisions")
+    app.add_typer(landing_app, name="landing")
     app.add_typer(tasks_app, name="tasks")
     app.add_typer(runs_app, name="runs")
     app.add_typer(thread_app, name="thread")
+    app.add_typer(rems_app, name="rems")
 
 
 # Chat -----------------------------------------------------------------------------
@@ -76,6 +95,10 @@ def _answered(page: dict[str, Any], identity: str, seen: bool) -> bool:
     state = page["conversation"]
     if identity in state.get("waiting", []) or not seen:
         return False
+    batch = state.get("batch") or []
+    if identity in batch:
+        # Read together with other messages: answered once the newest of them is.
+        identity = batch[-1]
     return bool(state.get("processed") == identity or state.get("pending") != identity)
 
 
@@ -88,6 +111,14 @@ def say(
     file: Path | None = _FILE,
     refers_to: str | None = typer.Option(
         None, "--refers-to", help="ID of an earlier chat message this one replies to"
+    ),
+    replaces: str | None = typer.Option(
+        None,
+        "--replaces",
+        help=(
+            "ID of your message Rem hasn't read yet, or of your last message whose reply "
+            "you cancelled; this edit takes its place"
+        ),
     ),
     wait: bool = typer.Option(False, "--wait", help="Wait for Rem's reply and print it"),
     timeout: opts.Timeout = None,
@@ -104,11 +135,13 @@ def say(
         message = backend.read_body(text, file, "message").strip()
         if not message:
             raise backend.invalid("Write a message.")
-        limit = opts.timeout_value(timeout)
+        limit = parse_duration(timeout)
         cursor = _position(client) if wait else 0
         payload: dict[str, Any] = {"body": message}
         if refers_to:
             payload["refers_to"] = refers_to
+        if replaces:
+            payload["replaces"] = replaces
         accepted = client.post("/rem/messages", payload, request_id=identity)
         if not wait:
             return CommandResult(data=accepted, text=f"Sent {identity}.")
@@ -138,6 +171,126 @@ def say(
         return CommandResult(data={**accepted, "replies": replies}, text=lines)
 
     backend.run("rem say", output, (endpoint, token_file, data_dir), body, request_id=identity)
+
+
+def cancel_reply(
+    message: str | None = typer.Option(
+        None,
+        "--message",
+        help="Cancel only if Rem is still answering this message ID (rem say prints it)",
+    ),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Cancel the reply Rem is reading or thinking about, as Cancel in the chat does.
+
+    Tasks Rem already started keep running. Once Rem acts on its reply, nothing is cancelled.
+    """
+
+    def body(client: ApiClient, out: Output) -> CommandResult:
+        payload = {"message_id": message} if message else {}
+        result: dict[str, Any] = client.post("/rem/reply/cancel", payload)
+        text = (
+            f"Cancelled Rem's reply to {result['request_id']}."
+            if result.get("cancelled")
+            else "Rem isn't reading or thinking about a message it can still cancel."
+        )
+        return CommandResult(data=result, text=text)
+
+    backend.run("rem cancel-reply", output, (endpoint, token_file, data_dir), body)
+
+
+def read_now(
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Have Rem read your unread messages now, as Read now in the chat does.
+
+    Rem usually waits 10 seconds after your last message or keystroke. Every waiting message
+    is still read together. While Rem is replying nothing changes: it reads them next.
+    """
+
+    def body(client: ApiClient, out: Output) -> CommandResult:
+        result: dict[str, Any] = client.post("/rem/read-now", {})
+        read = result.get("read") or []
+        text = (
+            f"Rem is reading {len(read)} message{'s' if len(read) != 1 else ''} now."
+            if read
+            else "No messages are waiting for Rem to read, or Rem reads them after its reply."
+        )
+        return CommandResult(data=result, text=text)
+
+    backend.run("rem read-now", output, (endpoint, token_file, data_dir), body)
+
+
+def conversation_thread(
+    root_id: str = typer.Argument(..., help="The ID of the thread's first message"),
+    pin: bool | None = typer.Option(None, "--pin/--unpin", help="Pin or unpin the thread"),
+    name: str | None = typer.Option(
+        None, "--name", help="A new name; an empty name goes back to the default"
+    ),
+    read: bool | None = typer.Option(
+        None, "--read/--unread", help="Mark the thread read or unread"
+    ),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Pin, rename or mark read one conversation thread, as the Conversations pane does.
+
+    A conversation thread is a message in Rem's chat with the replies under it; `rem
+    messages` shows each message's reply_root, and the chat lists conversation_threads.
+    """
+
+    def body(client: ApiClient, out: Output) -> CommandResult:
+        change: dict[str, Any] = {}
+        if pin is not None:
+            change["pinned"] = pin
+        if name is not None:
+            change["title"] = name
+        if read is not None:
+            change["read"] = read
+        if not change:
+            raise typer.BadParameter("Give --pin, --unpin, --name, --read or --unread.")
+        result: dict[str, Any] = client.post(
+            f"/rem/conversation-threads/{backend.segment(root_id)}", change
+        )
+        thread = result.get("thread") or {}
+        return CommandResult(data=result, text=f"Changed “{thread.get('title') or root_id}”.")
+
+    backend.run("rem conversation-thread", output, (endpoint, token_file, data_dir), body)
+
+
+def take_back(
+    message_id: str = typer.Argument(..., help="The message's ID (rem say prints it)"),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Take back a message Rem hasn't read yet, as Take back in the chat does.
+
+    Rem never reads it, and its text is printed so nothing is lost. To change it and keep its
+    place instead, send the new text with rem say --replaces ID. Once Rem has read the
+    message this is refused: cancel the reply to change it.
+    """
+
+    def body(client: ApiClient, out: Output) -> CommandResult:
+        result: dict[str, Any] = client.post(
+            f"/rem/messages/{backend.segment(message_id)}/take-back", {}
+        )
+        taken = result.get("taken_back") or {}
+        text = f"Took back {message_id}. Rem won't read it."
+        if taken.get("body"):
+            text += f"\n{taken['body']}"
+        return CommandResult(data=result, text=text)
+
+    backend.run("rem take-back", output, (endpoint, token_file, data_dir), body)
 
 
 def messages(
@@ -233,7 +386,19 @@ def _kinds_lines(kinds: list[dict[str, Any]]) -> list[str]:
             f"{int(kind.get('failed') or 0):>5,} failed"
         )
         lines.extend(_version_lines(kind.get("versions")))
+        lines.extend(_fault_lines(kind.get("faults")))
     return lines
+
+
+def _fault_lines(faults: Any) -> list[str]:
+    """Which fields of a kind's answers didn't validate, most often first."""
+    found = [f for f in faults or [] if isinstance(f, dict) and f.get("loc")]
+    return [
+        f"    invalid {fault['loc']} ({fault.get('type') or 'unknown'})  "
+        f"{int(fault.get('calls') or 0):,} calls  "
+        f"{int(fault.get('fixed') or 0):,} fixed without asking again"
+        for fault in found
+    ]
 
 
 def _version_lines(versions: Any) -> list[str]:
@@ -286,9 +451,8 @@ def context(
         None,
         "--call",
         help="Rem's own calls of one kind: chat_reply, worker_answer, conversation, "
-        "task_update, self_work_plan, self_work_fit, self_work_stop, objective_ideas or "
-        "organization "
-        "(self_work for the records from before self-work's kinds were split)",
+        "task_update, self_work_plan, self_work_fit, self_work_stop, route or objective_ideas "
+        "(self_work for older records)",
     ),
     run_id: str | None = typer.Option(None, "--run", help="Rem's own calls about one task run"),
     output: opts.Output = opts.OutputFormat.json,
@@ -300,8 +464,8 @@ def context(
 
     Sizes only, no text. Without THREAD_ID it lists Rem's own tool-free calls: chat
     replies, answers to workers, conversation decisions, task updates, self-work's
-    objective planning, objective checks and stop checks, and organization request
-    reviews, with each kind's calls, re-asks and failures.
+    objective planning, objective checks and stop checks, with each kind's calls, re-asks
+    and failures.
     """
 
     def body(client: ApiClient, out: Output) -> CommandResult:
@@ -405,7 +569,7 @@ def follow(
             cursor = page["last"]
             return page["messages"], page["last"] < page["latest"]
 
-        printed = _stream(out, read, opts.timeout_value(timeout), interval)
+        printed = _stream(out, read, parse_duration(timeout), interval)
         return CommandResult(data={"events": printed, "last": cursor})
 
     backend.run("rem follow", output, (endpoint, token_file, data_dir), body)
@@ -449,7 +613,7 @@ def notices(
     token_file: opts.TokenFile = None,
     data_dir: opts.DataDir = None,
 ) -> None:
-    """Alerts for anything that needs you: stuck or finished tasks, proposals, organizations.
+    """Alerts for anything that needs you: stuck or finished tasks, proposals, workflows.
 
     workflow alerts are the notices notification nodes with channel: phone stored for
     the phone; each names its workflow_id and run_id. A run past 20 notices has one
@@ -482,7 +646,7 @@ def notices(
             events = [*([_dropped_notice(gone)] if gone else []), *found["notices"]]
             return [{**n, "cursor": position} for n in events], bool(found["more"])
 
-        printed = _stream(out, read, opts.timeout_value(timeout), interval)
+        printed = _stream(out, read, parse_duration(timeout), interval)
         return CommandResult(data={"events": printed, "cursor": position})
 
     backend.run("rem notices", output, (endpoint, token_file, data_dir), body)
@@ -601,6 +765,112 @@ _MEMORY_UNTIL = typer.Option(
         "after it Rem stops using it but keeps it listed"
     ),
 )
+
+
+def _project_folder(project: str) -> str:
+    """A --project folder as the backend keys it: resolved where the command was typed."""
+    return str(Path(project).expanduser().resolve())
+
+
+def _landing(data: dict[str, Any]) -> CommandResult:
+    def onoff(value: Any) -> str:
+        return "on" if value else "off"
+
+    lines = [
+        f"Automatic landing: {onoff(data.get('automatic'))} by default",
+        f"Default landing branch: {data.get('branch') or 'none'}",
+    ]
+    for item in data.get("projects", []):
+        where = {"decision": "its decision", "default": "the default"}.get(
+            str(item.get("branch_from")), ""
+        )
+        missing = item.get("default_missing") or (
+            item.get("branch") if item.get("branch_missing") else ""
+        )
+        lines.append(
+            f"{item.get('name')}: "
+            + (
+                f"{missing} isn't in this repository, so nothing lands here"
+                if missing
+                else f"lands on {item.get('branch') or 'no branch'}"
+            )
+            + (f" ({where})" if where else "")
+            + f", automatic landing {onoff(item.get('automatic'))}"
+            + (" (the default)" if item.get("automatic_from") == "default" else "")
+        )
+    if data.get("said"):
+        lines.insert(0, str(data["said"]))
+    return CommandResult(data=data, text="\n".join(lines))
+
+
+@landing_app.command("show")
+def landing_show(
+    project: str | None = typer.Option(
+        None, "--project", help="Show only this project folder instead of the open projects"
+    ),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Show the landing branch and automatic landing, by default and per open project."""
+    query = {"project": _project_folder(project)} if project else None
+    backend.run(
+        "rem landing show",
+        output,
+        (endpoint, token_file, data_dir),
+        lambda client, out: _landing(client.get("/rem/landing", query=query)),
+    )
+
+
+@landing_app.command("set")
+def landing_set(
+    project: str | None = typer.Option(
+        None,
+        "--project",
+        help="Change this project folder only; without it the defaults for every project change",
+    ),
+    automatic: str | None = typer.Option(
+        None,
+        "--automatic",
+        help="on or off; with --project, default makes the project follow the default again",
+    ),
+    branch: str | None = typer.Option(
+        None,
+        "--branch",
+        help=(
+            "The landing branch. With --project it becomes the project's landing branch "
+            "decision; without it, the default for projects with no decision ('' for none)"
+        ),
+    ),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Change where finished work lands, or turn automatic landing on or off."""
+    choices: dict[str | None, bool | None] = {"on": True, "off": False}
+    if project:
+        choices["default"] = None
+    body: dict[str, Any] = {"project": _project_folder(project)} if project else {}
+    if automatic is not None:
+        if automatic not in choices:
+            raise CliError(
+                "--automatic is on or off" + (", or default with --project" if project else ""),
+                code="usage",
+                exit_code=ExitCode.USAGE,
+            )
+        body["automatic"] = choices[automatic]
+    if branch is not None:
+        body["branch"] = branch
+    if set(body) <= {"project"}:
+        raise CliError("Give --automatic or --branch", code="usage", exit_code=ExitCode.USAGE)
+    backend.run(
+        "rem landing set",
+        output,
+        (endpoint, token_file, data_dir),
+        lambda client, out: _landing(client.put("/rem/landing", body)),
+    )
 
 
 @memories_app.command("list")
@@ -1207,7 +1477,7 @@ def decisions_add(
     if question:
         body["question"] = question
     if project:
-        body["project"] = str(Path(project).expanduser().resolve())
+        body["project"] = _project_folder(project)
     if record:
         if not project:
             raise CliError(
@@ -1258,7 +1528,7 @@ def decisions_paths(
         )
     body: dict[str, Any] = {"applies_to": applies_to or [], "forbids": forbids or []}
     if project:
-        body["project"] = str(Path(project).expanduser().resolve())
+        body["project"] = _project_folder(project)
     else:
         body["id"] = decision_id
 
@@ -1331,7 +1601,7 @@ def decisions_scan(
     and nothing runs. What it finds becomes decisions waiting for you, or Rem's
     provisional ones while self-work's auto mode is on. A decision in force never changes.
     """
-    body: dict[str, Any] = {"project": str(Path(project).expanduser().resolve())}
+    body: dict[str, Any] = {"project": _project_folder(project)}
     if preview:
         body["preview"] = True
     backend.run(
@@ -1636,7 +1906,7 @@ def tasks_run(
     identity = backend.request_id(request)
 
     def body(client: ApiClient, out: Output) -> CommandResult:
-        limit = opts.timeout_value(timeout)
+        limit = parse_duration(timeout)
         started = client.post(f"/rem/tasks/{backend.segment(task_id)}/run", {}, request_id=identity)
         if not wait:
             return CommandResult(data=started, text=f"Started run {started['run']['id']}.")
@@ -1660,7 +1930,7 @@ def tasks_wait(
     """Wait for a task's current run. Exits 0 succeeded, 7 needs you, 1 failed, 8 timeout."""
 
     def body(client: ApiClient, out: Output) -> CommandResult:
-        limit = opts.timeout_value(timeout)
+        limit = parse_duration(timeout)
         task = _task(client, task_id)
         run = task.get("active_run") or task.get("last_run")
         if not run:

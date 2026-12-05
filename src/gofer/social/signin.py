@@ -592,15 +592,8 @@ class SignInManager:
             values = query.get(key) or []
             return values[0] if len(values) == 1 else ""
 
+        # _listen already turned away any reply whose state isn't this sign-in's.
         label = session.spec.label
-        if not hmac.compare_digest(one("state").encode(), session.state.encode()):
-            self._finish(
-                session,
-                "failed",
-                "The reply didn't come from the sign-in Raticode started (its state didn't "
-                "match), so nothing was saved. Start the sign-in again.",
-            )
-            return "Sign-in refused", session.error, False
         error = one("error")
         if error:
             if error in {"access_denied", "user_denied", "user_cancelled_login"}:

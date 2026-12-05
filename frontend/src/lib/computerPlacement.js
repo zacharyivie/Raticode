@@ -1,5 +1,5 @@
-// Settings > Computers: the user's order of computers and where Rem and each
-// organization run their workers. The backend keeps both
+// Settings > Computers: the user's order of computers and where Rem runs its
+// workers. The backend keeps both
 // (gofer.core.placement_settings); these helpers only shape what the section sends
 // and shows.
 
@@ -71,13 +71,12 @@ export function stateText(computer) {
 export const KIND_WORDS = Object.freeze({
   rem: ["Rem task", "Rem tasks"],
   phone: ["phone turn", "phone turns"],
-  organizations: ["organization worker", "organization workers"],
-  swarms: ["swarm turn", "swarm turns"],
 });
 
 // A computer's running workers by kind in words, most first, such as
-// "2 organization workers, 1 Rem task, 1 swarm turn". Empty when it has no counts (an
-// older paired desktop shares only its total) or they don't add up to its total.
+// "2 Rem tasks, 1 phone turn". Empty when it has no counts (an
+// older paired desktop shares only its total) or they don't add up to its total, as when
+// an older desktop counts a kind of worker this version has no words for.
 export function runningBreakdown(computer) {
   const kinds = computer.state === "online" ? computer.running_by_kind : null;
   if (!kinds || typeof kinds !== "object") return "";
@@ -85,7 +84,7 @@ export function runningBreakdown(computer) {
   const counts = order
     .map((kind) => [kind, kinds[kind]])
     .filter(([, count]) => Number.isInteger(count) && count > 0);
-  const total = Object.values(kinds).reduce((sum, count) => sum + (Number.isInteger(count) ? count : 0), 0);
+  const total = counts.reduce((sum, [, count]) => sum + count, 0);
   if (total !== (computer.running_threads ?? 0)) return "";
   return counts
     .sort((a, b) => b[1] - a[1] || order.indexOf(a[0]) - order.indexOf(b[0]))

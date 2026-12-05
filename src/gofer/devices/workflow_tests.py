@@ -29,7 +29,6 @@ from typing import Any
 
 from gofer.devices.desktop_control import Refused
 
-READS = frozenset({"workflows.tests", "workflows.tests.estimate"})
 ACTIONS = frozenset({"workflows.tests.try", "workflows.tests.use_model"})
 CONFIRM_TRY = "Check the expected cost on your phone before trying the model."
 STALE = "The workflow changed since this try. Try the model again."

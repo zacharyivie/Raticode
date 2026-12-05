@@ -98,7 +98,7 @@
 .usage-chart-title { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; font-weight: 600; }
 .usage-chart-title > span { font-weight: 400; font-size: 11px; color: rgb(var(--color-muted)); }
 .usage-chart-frame { display: grid; grid-template-columns: 34px 1fr; gap: 6px; height: 170px; }
-.usage-chart-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; font-size: 9px; color: rgb(var(--color-muted)); font-variant-numeric: tabular-nums; transform: translateY(-.5em); height: calc(100% + 1em); margin-bottom: -1em; }
+.usage-chart-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; font-size: 10px; color: rgb(var(--color-muted)); font-variant-numeric: tabular-nums; transform: translateY(-.5em); height: calc(100% + 1em); margin-bottom: -1em; }
 .usage-chart-plot { position: relative; min-width: 0; border-bottom: 1px solid rgb(var(--color-line)); }
 .usage-chart-grid span { position: absolute; left: 0; right: 0; border-top: 1px dashed rgb(var(--color-line) / .7); }
 .usage-chart-bars { position: relative; display: flex; align-items: flex-end; gap: 2px; height: 100%; border-radius: 2px; }
@@ -119,7 +119,7 @@
 .usage-chart-segment[data-pattern=cross], .usage-chart-swatch[data-pattern=cross] { background-image: repeating-linear-gradient(45deg, var(--series-ink) 0 1px, transparent 1px 5px), repeating-linear-gradient(-45deg, var(--series-ink) 0 1px, transparent 1px 5px); }
 .usage-chart-segment[data-pattern=checks], .usage-chart-swatch[data-pattern=checks] { background-image: conic-gradient(var(--series-ink) 25%, transparent 0 50%, var(--series-ink) 0 75%, transparent 0); background-size: 6px 6px; }
 .usage-chart-segment[data-pattern=rings], .usage-chart-swatch[data-pattern=rings] { background-image: radial-gradient(circle, transparent 1.2px, var(--series-ink) 1.5px 2.3px, transparent 2.6px); background-size: 6px 6px; }
-.usage-chart-xaxis { display: flex; gap: 2px; margin-left: 40px; padding-top: 4px; font-size: 9px; color: rgb(var(--color-muted)); }
+.usage-chart-xaxis { display: flex; gap: 2px; margin-left: 40px; padding-top: 4px; font-size: 10px; color: rgb(var(--color-muted)); }
 .usage-chart-xaxis span { flex: 1 1 0; min-width: 0; overflow: visible; white-space: nowrap; }
 .usage-chart-tooltip { position: absolute; bottom: calc(100% - 8px); z-index: 2; transform: translateX(-50%); min-width: 190px; max-width: 260px; padding: 9px 11px; border: 1px solid rgb(var(--color-line)); border-radius: 6px; background: rgb(var(--color-surface)); box-shadow: 0 6px 22px rgb(0 0 0 / .18); font-size: 11px; pointer-events: none; }
 .usage-chart-tooltip[data-align=start] { transform: translateX(-12px); }

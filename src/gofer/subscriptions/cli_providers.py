@@ -13,14 +13,14 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 from gofer.core.agent import AgentResult
-from gofer.core.credential_mask import masked_command
+from gofer.core.credential_mask import WriteLimit, masked_command
 from gofer.core.cursor_models import cursor_model_id
 from gofer.core.prompt_envelope import AgentResources
 from gofer.core.provider_capabilities import (
@@ -28,10 +28,12 @@ from gofer.core.provider_capabilities import (
     ProviderId,
     resolve_provider_executable,
 )
+from gofer.core.provider_groups import ADDITIONAL_CLI_PROVIDERS
 from gofer.core.provider_profiles import ResolvedProviderSettings, validate_provider_settings
 from gofer.core.resources import DEFAULT_RESOURCE_LIMITS
 from gofer.core.usage_context import LiveCall
 from gofer.subscriptions.base import Subscription
+from gofer.subscriptions.event_stream import collect_stream, stream_result
 from gofer.subscriptions.tool_trace import normalize_tool_trace
 from gofer.subscriptions.usage import normalize_usage, track_invocation
 from gofer.utils.atomic_output import mkdir_without_links
@@ -39,7 +41,7 @@ from gofer.utils.process import env_with_executable_on_path, run_subprocess, str
 from gofer.utils.protocol import ProtocolLines, ProtocolRecordLimitError, retained_text
 from gofer.utils.terminal_text import plain_terminal_text
 
-ADDITIONAL_PROVIDERS = {"cursor", "copilot", "opencode"}
+ADDITIONAL_PROVIDERS = ADDITIONAL_CLI_PROVIDERS
 
 
 @dataclass
@@ -472,7 +474,6 @@ def cli_invocation(
     resources: AgentResources | None,
     *,
     env: dict[str, str] | None = None,
-    trusted_swarm_url: str | None = None,
     second_brain_cli_path: Path | None = None,
     extra_paths: list[Path] | None = None,
     session_dir: Path | None = None,
@@ -510,17 +511,7 @@ def cli_invocation(
                     if server.type == "stdio"
                     else {"url": server.url}
                 )
-                if server.name == "swarm":
-                    if (
-                        not trusted_swarm_url
-                        or server.type != "http"
-                        or server.url != trusted_swarm_url
-                    ):
-                        raise ValueError(
-                            "Swarm MCP endpoint does not match the trusted running turn"
-                        )
-                    grants[alias] = ["swarm_action"]
-                elif server.name == "second_brain":
+                if server.name == "second_brain":
                     if (
                         not second_brain_cli_path
                         or server.type != "stdio"
@@ -702,8 +693,15 @@ async def stream_cli(
     max_output_bytes: int | None = DEFAULT_RESOURCE_LIMITS.max_subprocess_output_bytes,
     stdin: bytes | None = None,
     on_usage: Callable[[dict[str, Any]], object] | None = None,
+    hidden: Iterable[Path] = (),
+    write_limit: WriteLimit | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Run one CLI turn. ``on_usage`` receives the turn's usage so far whenever it grows."""
+    """Run one CLI turn. ``on_usage`` receives the turn's usage so far whenever it grows.
+
+    ``hidden`` folders, such as private Second Brains, are covered like the credential
+    folders (``credential_mask.masked_command``), and ``write_limit`` keeps an unattended
+    turn's writes to its own folders.
+    """
     # Trust only the selected working directory for this invocation.
     # Tool permissions remain controlled by cli_invocation.
     if provider == "copilot":
@@ -715,7 +713,7 @@ async def stream_cli(
     stderr = ""
     source = stream_subprocess(
         # No sandbox of its own: Raticode's credential folders are hidden from it.
-        masked_command(command),
+        masked_command(command, hidden=hidden, write_limit=write_limit),
         stdin=stdin,
         cwd=cwd,
         env=env,
@@ -832,7 +830,7 @@ class CliSubscription(Subscription):
         )
 
     def is_available(self) -> bool:
-        return resolve_provider_executable(cast(ProviderId, self.provider)) is not None
+        return resolve_provider_executable(self.provider) is not None
 
     @track_invocation
     async def execute(
@@ -852,11 +850,6 @@ class CliSubscription(Subscription):
         start = time.monotonic()
         command = self._build_command(prompt, tools, mcp_servers, extra_paths, provider_settings)
         command, stdin = cli_prompt_input(self.provider, command)
-        thoughts: list[str] = []
-        final: dict[str, Any] = {
-            "exitCode": 1,
-            "error": "Provider ended without a completion event",
-        }
         if self.provider == "cursor":
             await check_cursor_plugins(command[0], cancel_event)
         # Inside a workflow run, usage the CLI reports mid-turn (OpenCode's steps,
@@ -873,33 +866,27 @@ class CliSubscription(Subscription):
             read_only=self.read_only,
             tool_free=self.tool_free,
         ) as (command, child_env):
-            async for event in stream_cli(
-                command,
-                self.provider,
-                cwd=working_dir,
-                env=child_env,
-                timeout=timeout,
-                cancel_event=live.cancel_event,
-                max_output_bytes=max_output_bytes,
-                stdin=stdin,
-                on_usage=live.report if live.observer is not None else None,
-            ):
-                if event["type"] == "thought":
-                    thoughts.append(event["text"])
-                    if on_thought:
-                        on_thought(event["text"])
-                else:
-                    final = event
-        text = (final.get("message") or {}).get("body") or final.get("error") or ""
-        if live.stopped:
-            text = live.stop_message()
-        return AgentResult(
-            agent_id="",
+            final, thoughts = await collect_stream(
+                stream_cli(
+                    command,
+                    self.provider,
+                    cwd=working_dir,
+                    env=child_env,
+                    timeout=timeout,
+                    cancel_event=live.cancel_event,
+                    max_output_bytes=max_output_bytes,
+                    stdin=stdin,
+                    on_usage=live.report if live.observer is not None else None,
+                ),
+                on_thought,
+            )
+        if final is None:
+            final = {"exitCode": 1, "error": "Provider ended without a completion event"}
+        # A turn the run's limits stopped fails with the stop's reason.
+        return stream_result(
+            final,
+            thoughts,
+            start,
+            text=live.stop_message() if live.stopped else None,
             success=not final.get("error") and not live.stopped,
-            output=text,
-            message=text,
-            exit_code=final["exitCode"],
-            duration_seconds=time.monotonic() - start,
-            thoughts=thoughts,
-            usage_metadata=final.get("usage", {}),
         )

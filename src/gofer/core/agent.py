@@ -14,7 +14,6 @@ from gofer.core.provider_profiles import (
     ResolvedProviderSettings,
     resolved_provider_env,
 )
-from gofer.core.usage import LlmPricing
 
 if TYPE_CHECKING:
     from gofer.subscriptions.base import Subscription
@@ -27,7 +26,6 @@ class AgentConfig(BaseModel):
     profile: str | None = None
     model: str | None = None
     effort: str | None = None
-    pricing: LlmPricing = Field(default_factory=LlmPricing)
     prompt_path: Path | None = None
     tools: list[str] = Field(default_factory=list)
     mcp_servers: list[str] = Field(default_factory=list)
@@ -67,7 +65,15 @@ class Agent:
         timeout: float | None = None,
         on_thought: Callable[[str], None] | None = None,
         provider_settings: ResolvedProviderSettings | None = None,
+        envelope: bool = True,
     ) -> AgentResult:
+        """Run the agent's prompt; ``envelope`` off sends it as built, without prompt_envelope.
+
+        The envelope quotes the prompt as a JSON string under a workflow-node instruction.
+        A caller whose prompt is already a JSON object of records, such as Rem's own
+        tool-free calls, turns it off: quoting it again escapes every quote, which costs
+        about one token per backslash, and the instruction doesn't apply to it.
+        """
         from gofer.prompts.manager import PromptManager
 
         ctx = context or {}
@@ -91,7 +97,11 @@ class Agent:
         if memory:
             prompt_text = format_agent_memory(memory, current_prompt)
         extra_paths = configured_extra_paths(self._config)
+        from gofer.core.command_slots import slice_environment
+
         effective_env = {
+            # Workflow agent steps and Rem's one-shot calls run in Raticode's slice too.
+            **slice_environment(),
             **(resolved_provider_env(provider_settings) if provider_settings else {}),
             **self._config.env,
         }
@@ -110,7 +120,7 @@ class Agent:
             ),
             request=prompt_text,
         )
-        if prompt_text.startswith("/") and not memory:
+        if (prompt_text.startswith("/") and not memory) or not envelope:
             launch_prompt = prompt_text
         result = await self._subscription.execute(
             prompt=launch_prompt,
@@ -160,9 +170,6 @@ def format_agent_memory(memory: list[dict[str, str]], current_prompt: str) -> st
             lines.append("")
     lines.extend(["Current request:", current_prompt])
     return "\n".join(lines).strip()
-
-
-_format_agent_memory = format_agent_memory
 
 
 def configured_extra_paths(

@@ -64,11 +64,6 @@ def segment(value: str) -> str:
     return quote(value, safe="")
 
 
-def agent_session() -> bool:
-    """Whether this command runs inside a provider turn Raticode started for Rem or a worker."""
-    return in_agent_session()
-
-
 def require_user(action: str) -> None:
     """Refuse decisions only the user may make when an agent is running the command.
 
@@ -76,7 +71,7 @@ def require_user(action: str) -> None:
     and its workers from approving their own proposals, marking their own tickets done
     or widening their own reach through the CLI. It is a guard, not a boundary.
     """
-    if agent_session():
+    if in_agent_session():
         raise CliError(
             f"Only you can {action}. This command is running inside a Raticode agent turn; "
             "run it from your own terminal or use the app.",

@@ -36,7 +36,6 @@ from gofer.cli.client import (
     OutputFormat,
     discover_endpoint,
     new_request_id,
-    parse_duration,
     run_command,
 )
 
@@ -57,7 +56,6 @@ __all__ = [
     "expected_revision_value",
     "request_id_value",
     "run_command",
-    "timeout_value",
 ]
 
 CLIENT_PANEL = "Backend connection"
@@ -115,7 +113,7 @@ ExpectedRevision = Annotated[
         "--expected-revision",
         help="Fail with exit 4 instead of overwriting if the record changed since this "
         "revision. Sent as expected_revision on /rem/ paths and expectedRevision "
-        "elsewhere (inside params for organizations); a number when it is all digits.",
+        "elsewhere (inside params for action-style bodies); a number when it is all digits.",
     ),
 ]
 Timeout = Annotated[
@@ -173,7 +171,7 @@ def request_id_value(value: str | None) -> str | None:
 
 
 def expected_revision_value(value: str | None) -> int | str | None:
-    """``--expected-revision``: digits become an int (organizations), others stay text."""
+    """``--expected-revision``: digits become an int, others stay text."""
     if value is None:
         return None
     text = value.strip()
@@ -184,7 +182,3 @@ def expected_revision_value(value: str | None) -> int | str | None:
             exit_code=ExitCode.USAGE,
         )
     return int(text) if text.isdigit() else text
-
-
-def timeout_value(value: str | None) -> float | None:
-    return parse_duration(value)

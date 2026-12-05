@@ -24,8 +24,8 @@ test("query syntax matches the shared table that Rem's Python parser also runs",
 });
 
 test("invalid clauses are reported with their text and never silently dropped", () => {
-  const parsed = parseQuery('colour:red published:soon "open phrase tag:ok');
-  assert.deepEqual(parsed.errors.map(error => error.text), ["colour:red", "published:soon", '"open phrase tag:ok']);
+  const parsed = parseQuery('tpye:red published:soon "open phrase tag:ok');
+  assert.deepEqual(parsed.errors.map(error => error.text), ["tpye:red", "published:soon", '"open phrase tag:ok']);
   assert.equal(parsed.date, null);
   assert.deepEqual(parsed.filters, {});
 });

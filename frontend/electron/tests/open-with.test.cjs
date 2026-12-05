@@ -15,8 +15,9 @@ function desktop(name, exec, mime, extra = "") {
   return `[Desktop Entry]\nType=Application\nName=${name}\nExec=${exec}\nMimeType=${mime}\n${extra}\n[Desktop Action new]\nName=Other\nExec=ignored\n`;
 }
 
-function linuxFixture() {
+function linuxFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "open-with-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home");
   const userApps = path.join(home, ".local", "share", "applications");
   const systemApps = path.join(root, "usr", "share", "applications");
@@ -51,8 +52,8 @@ function linuxFixture() {
   return { openWith, calls, spawned };
 }
 
-test("linux lists desktop entries for the file type with the system default first", async () => {
-  const { openWith } = linuxFixture();
+test("linux lists desktop entries for the file type with the system default first", async (t) => {
+  const { openWith } = linuxFixture(t);
   const apps = await openWith.listApps("/downloads/page.html");
   assert.deepEqual(apps, [
     { id: "firefox.desktop", name: "Firefox", isDefault: true },
@@ -61,8 +62,8 @@ test("linux lists desktop entries for the file type with the system default firs
   ]);
 });
 
-test("linux launches the chosen desktop entry with the file and rejects unknown apps", async () => {
-  const { openWith, spawned } = linuxFixture();
+test("linux launches the chosen desktop entry with the file and rejects unknown apps", async (t) => {
+  const { openWith, spawned } = linuxFixture(t);
   await openWith.openWith("/downloads/my page.html", "kate.desktop");
   assert.deepEqual(spawned.map(({ command, args }) => [command, ...args]), [["kate", "--user", "/downloads/my page.html"]]);
   assert.equal(spawned[0].options.detached, true);

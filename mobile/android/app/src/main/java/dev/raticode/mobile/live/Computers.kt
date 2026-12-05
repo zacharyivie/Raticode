@@ -24,7 +24,7 @@ data class Computer(
     val defaultMaxThreads: Int?,
     /** Why it takes no new worker for want of memory, such as "0.9 GB available"; null when it isn't held. */
     val memoryHold: String? = null,
-    /** Running workers by kind (rem, phone, organizations, swarms); null from an older paired desktop, which shares only its total. */
+    /** Running workers by kind (rem, phone); null from an older paired desktop, which shares only its total. */
     val runningByKind: Map<String, Int>? = null,
 )
 
@@ -32,9 +32,9 @@ data class ComputerList(val computers: List<Computer>, val checkedAt: Long, val 
     val thisComputer get() = computers.firstOrNull { it.thisComputer }
 }
 
-/** Where Rem or one organization runs its workers, as the desktop's `computers.placement` reports it. */
+/** Where Rem runs its workers, as the desktop's `computers.placement` reports it. */
 data class Placement(
-    /** `rem`, or `org:<organization ID>`. */
+    /** `rem`. */
     val consumer: String,
     val isRem: Boolean,
     val name: String,
@@ -70,17 +70,18 @@ object Computers {
     const val MAX_THREADS = 16
     const val UPDATE_DESKTOP = "Update Raticode on your computer to see its computers here."
 
-    /** Where Rem and each organization run: read on a desktop whose overview has `computer_placement`. */
+    /** Where Rem runs: read on a desktop whose overview has `computer_placement`. */
     const val PLACEMENT = "computers.placement"
     const val PLACE = "computers.place"
-    const val UPDATE_PLACEMENT = "Update Raticode on your computer to choose where Rem and organizations run."
+    const val UPDATE_PLACEMENT = "Update Raticode on your computer to choose where Rem runs."
     /** The strategies in the words desktop Settings › Computers uses. */
     val STRATEGIES = listOf(
         "overflow" to "Fill one computer, then the next",
         "balanced" to "Spread evenly",
         "manual" to "Only computers I pick",
     )
-    private val CONSUMER = Regex("^(rem|org:[A-Za-z0-9_-]+)$")
+    // A desktop from before Organizations was removed also lists each organization's placement; the phone leaves them out.
+    private val CONSUMER = Regex("^rem$")
     private val COMPUTER_ID = Regex("^[A-Za-z0-9-]{1,64}$")
 
     fun isOp(op: String) = op == READ || op == SET
@@ -107,7 +108,7 @@ object Computers {
             if (!CONSUMER.matches(consumer)) null else Placement(
                 consumer = consumer,
                 isRem = consumer == "rem",
-                name = c.optString("name").ifBlank { if (consumer == "rem") "Rem" else "Organization" }.take(80),
+                name = c.optString("name").ifBlank { "Rem" }.take(80),
                 strategy = strategy,
                 saved = c.optBoolean("saved"),
                 computers = c.strings("computers"),
@@ -214,24 +215,24 @@ object Computers {
     val KINDS = linkedMapOf(
         "rem" to ("Rem task" to "Rem tasks"),
         "phone" to ("phone turn" to "phone turns"),
-        "organizations" to ("organization worker" to "organization workers"),
-        "swarms" to ("swarm turn" to "swarm turns"),
     )
 
     /**
-     * Running workers by kind, most first, such as "2 organization workers, 1 Rem task, 1 swarm turn". Empty when
-     * offline, when an older desktop shares only its total, or when the counts don't add up to it.
+     * Running workers by kind, most first, such as "2 Rem tasks, 1 phone turn". Empty when
+     * offline, when an older desktop shares only its total, or when the counts don't add up to it, as when an older
+     * desktop counts a kind this phone doesn't list.
      */
     fun breakdownText(c: Computer): String {
         val kinds = c.runningByKind ?: return ""
-        if (!c.online || kinds.values.sum() != c.runningThreads) return ""
+        // A kind this phone has no words for, such as an older desktop's organizations, leaves only the total.
+        if (!c.online || kinds.values.sum() != c.runningThreads || kinds.any { it.value > 0 && it.key !in KINDS }) return ""
         val order = KINDS.keys.toList()
         return kinds.filter { it.value > 0 && it.key in KINDS }.entries
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { order.indexOf(it.key) })
             .joinToString(", ") { (kind, n) -> "$n ${if (n == 1) KINDS.getValue(kind).first else KINDS.getValue(kind).second}" }
     }
 
-    /** "None" offline, else the count, with its breakdown when the desktop shares one: "4: 2 organization workers, 1 Rem task". */
+    /** "None" offline, else the count, with its breakdown when the desktop shares one: "4: 3 Rem tasks, 1 phone turn". */
     fun runningText(c: Computer): String {
         if (!c.online) return "None"
         val words = breakdownText(c)

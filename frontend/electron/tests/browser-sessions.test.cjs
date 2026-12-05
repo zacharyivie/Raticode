@@ -1820,6 +1820,41 @@ test("with Firefox chosen, web tabs stream from Firefox and previews stay on Rat
   assert.deepEqual(firefox.sent("browsingContext.close").at(-1), { context: "context-1-user", promptUnload: false });
 });
 
+test("a streamed tab whose view goes away: Rem's own tab closes unless the view comes back, the user's tab stays", async (t) => {
+  const firefox = fakeFirefox();
+  const { browsers, event, sent } = harness({ policy: { engine: "firefox" }, firefox });
+  const state = browsers.createBrowser(event, { url: "https://example.com/", clientId: "tab-1" });
+  const rem = browsers.openAgentTab({ agent: "agent-0123456789", label: "Rem" });
+  await settle();
+  const remEvent = { sender: rem.owner };
+  const remContents = rem.contents;
+  const closed = () => sent("gofer:browser-agent-close").map((payload) => payload.id);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  // A remount within the grace period keeps Rem's tab.
+  assert.deepEqual(browsers.browserAction(remEvent, { id: rem.id, action: "view-detached" }), { ok: true });
+  t.mock.timers.tick(2000);
+  assert.deepEqual(browsers.browserAction(remEvent, { id: rem.id, action: "firefox-view", width: 800, height: 600, scale: 1, visible: true }), { ok: true });
+  t.mock.timers.tick(5000);
+  assert.deepEqual(closed(), []);
+  assert.equal(remContents.isDestroyed(), false);
+
+  // The user's tab never closes on its own.
+  assert.deepEqual(browsers.browserAction(event, { id: state.id, action: "view-detached" }), { ok: true });
+  t.mock.timers.tick(5000);
+  assert.equal(browsers.browserAction(event, { id: state.id, action: "stop" }).id, state.id);
+
+  // Rem's tab with no view for the whole grace period is gone.
+  browsers.browserAction(remEvent, { id: rem.id, action: "view-detached" });
+  t.mock.timers.tick(2999);
+  assert.deepEqual(closed(), []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(closed(), [rem.id]);
+  assert.equal(remContents.isDestroyed(), true);
+  t.mock.timers.reset();
+  browsers.browserAction(event, { id: state.id, action: "close" });
+});
+
 test("Rem's Firefox tabs keep its site rules, sign-in sharing and download setting", async () => {
   const firefox = fakeFirefox();
   const { browsers, sent } = harness({ policy: { engine: "firefox", remBlockedSites: ["bank.example"], remSignInSites: ["github.com"] }, firefox });

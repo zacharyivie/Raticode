@@ -947,7 +947,7 @@ def test_auto_mode_decides_reversible_questions_itself_and_keeps_working(
 def _decision_notices(home: RemHome, cursor: str) -> dict[str, Any]:
     from gofer.ui.rem_notices import read_notices
 
-    return read_notices(home, None, cursor, ["needs_you"])
+    return read_notices(home, cursor, ["needs_you"])
 
 
 def test_a_user_only_question_in_auto_mode_sends_one_needs_you_alert(home: RemHome, project: Path):
@@ -978,7 +978,7 @@ def test_a_user_only_question_in_auto_mode_sends_one_needs_you_alert(home: RemHo
     # The alert counts under Needs you only.
     from gofer.ui.rem_notices import read_notices
 
-    assert read_notices(home, None, start, ["finished", "proposals"])["notices"] == []
+    assert read_notices(home, start, ["finished", "proposals"])["notices"] == []
 
 
 def test_a_question_a_run_stops_for_or_rem_decides_sends_no_decision_alert(

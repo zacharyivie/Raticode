@@ -6,6 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveHistoryTest {
+    @Test fun anAcceptedEditCutsTheThreadFromTheEditedMessageAndKeepsTheEdit() {
+        val local = JSONArray("""[{"id":"ask-1","thread":"thread","text":"List","state":"Completed","history_index":0},
+          {"id":"p2","source_id":"ask-2","thread":"thread","text":"Close the oldest","state":"Completed","history_index":2},
+          {"id":"other","thread":"other","text":"Elsewhere","state":"Completed","history_index":3},
+          {"id":"r2","source_id":"reply-2","thread":"thread","text":"Closed","state":"Rem","history_index":3},
+          {"id":"edit","thread":"thread","text":"Close the newest","state":"Accepted by desktop"}]""")
+        val cut = LiveHistory.cutFrom(local, "thread", "ask-2", keep = "edit")
+        assertEquals(listOf("ask-1", "other", "edit"), (0 until cut.length()).map { cut.getJSONObject(it).getString("id") })
+        assertSame(local, LiveHistory.cutFrom(local, "thread", "gone", keep = "edit"))
+    }
+
     @Test fun refreshedMetadataReplacesOldPlainBubblesAndRemovedSummaryWithoutLosingPendingWork() {
         val local = JSONArray("""[{"id":"thought","thread":"thread","text":"bash","state":"Rem","history_index":0},
           {"id":"empty","thread":"thread","text":"","state":"Rem","history_index":1},

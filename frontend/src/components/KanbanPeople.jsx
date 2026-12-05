@@ -1,8 +1,11 @@
 import { useState } from "react";
 import { AlertTriangle, Plus, X } from "lucide-react";
 import { assignmentLine, avatarColor, initials } from "../lib/remKanban.js";
+import RemPicture from "./RemPicture.jsx";
 
+// A Rem shows its own picture; anyone else gets initials on a colour.
 export function PersonAvatar({ person, small = false }) {
+  if (person.kind === "rem") return <RemPicture rem={{ id: person.participant_id, picture: person.picture || "rem" }} size={small ? 20 : 30} />;
   return <span className={`oh-av ${small ? "" : "big"}`} style={{ background: avatarColor(person.participant_id) }} aria-hidden="true">{initials(person.name)}</span>;
 }
 
@@ -10,13 +13,13 @@ export function PersonAvatar({ person, small = false }) {
 export default function KanbanPeople({ board, onSave, onShow }) {
   const groups = [];
   for (const person of board.participants) {
-    const label = person.organization_name || "Coordinator";
+    const label = "Rems";
     let group = groups.find(item => item.label === label);
     if (!group) groups.push(group = { label, people: [] });
     group.people.push(person);
   }
   return <div className="oh-view kb-people">
-    <p className="oh-muted kb-people-lead">People work on their own only in the projects listed here. Work you ask Rem for directly isn&rsquo;t limited; an organization worker with projects stays inside them for all its work.</p>
+    <p className="oh-muted kb-people-lead">Each Rem works on its own only in the projects listed here, and only on tickets assigned to it. Work you ask a Rem for directly isn&rsquo;t limited. Add Rems in Settings › Rems.</p>
     {groups.map(group => <section key={group.label} aria-label={group.label} className="kb-people-group">
       <h2>{group.label}</h2>
       <ul>{group.people.map(person => <PersonRow key={person.participant_id} person={person} board={board} onSave={onSave} onShow={onShow} />)}</ul>
@@ -32,8 +35,8 @@ function PersonRow({ person, board, onSave, onShow }) {
   return <li className="kb-person" data-participant={person.participant_id}>
     <PersonAvatar person={person} />
     <div className="kb-person-who">
-      <button type="button" className="kb-person-name" onClick={() => onShow(person.participant_id)} title="Show this person's tickets">{person.name}</button>
-      <span className="oh-muted">{[person.title, person.paused ? "On hold" : ""].filter(Boolean).join(" · ") || "\u00a0"}</span>
+      <button type="button" className="kb-person-name" onClick={() => onShow(person.participant_id)} title={`Show ${person.name}'s tickets`}>{person.name}</button>
+      <span className="oh-muted">{[person.participant_id === "rem" ? "Default Rem" : person.title, person.paused ? "On hold" : ""].filter(Boolean).join(" · ") || "\u00a0"}</span>
     </div>
     <div className="kb-person-projects">
       {person.projects.map(root => {

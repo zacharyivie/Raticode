@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,8 +14,10 @@ from gofer.core import usage_limits as usage_limit
 from gofer.ui.rem_home import retry_suggestion
 from gofer.ui.rem_home_lookups import (
     FINISHED_LISTED,
+    FINISHED_SUMMARIZED,
     PROMPT_CHARS,
     SELF_WORK_PROMPT_CHARS,
+    WORKER_RESULT_CHARS,
     Lookup,
     RemLookups,
     brief_task,
@@ -26,15 +27,13 @@ from gofer.ui.rem_home_lookups import (
 )
 from gofer.ui.rem_home_recall import Recall
 from gofer.ui.rem_home_store import encode
-from gofer.ui.rem_thread_listing import DESKTOP_LISTED, FOUND_THREADS, desktop_listing
-
-
-def git(root: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.invalid", *args],
-        check=True,
-        capture_output=True,
-    )
+from gofer.ui.rem_thread_listing import (
+    DESKTOP_LISTED,
+    FOUND_THREADS,
+    desktop_listing,
+    workflow_listing,
+)
+from tests.helpers.git import git
 
 
 @pytest.fixture
@@ -312,7 +311,7 @@ def test_dismissed_and_self_work_tasks_keep_the_chat_prompt_small():
     assert entry["prompt"] == "Do it" and entry["prompt_cut"] is True
 
 
-def test_users_own_and_running_tasks_keep_full_entries():
+def test_users_own_tasks_keep_full_entries_and_running_ones_count_their_criteria():
     criteria = ["Tests pass"]
     own = task("own", state="blocked", prompt="U" * 5000, acceptance_criteria=criteria)
     # A board ticket the user moved to In progress is the user's work.
@@ -325,9 +324,12 @@ def test_users_own_and_running_tasks_keep_full_entries():
         active_run={"id": "a", "state": "executing", "self_work": {"kind": "triage"}},
     )
     entries = {t["id"]: t for t in task_listing([own, moved, running], CLOCK)["tasks"]}
-    for identity in ("own", "moved", "run"):
+    for identity in ("own", "moved"):
         assert entries[identity]["acceptance_criteria"] == criteria
         assert "acceptance_criteria_count" not in entries[identity]
+    # A running task's checks are the reviewer's; a task lookup reads them before an edit.
+    assert entries["run"]["acceptance_criteria_count"] == 1
+    assert "acceptance_criteria" not in entries["run"]
     assert len(entries["own"]["prompt"]) == len(entries["run"]["prompt"]) == PROMPT_CHARS
     assert entries["moved"]["prompt"] == "Do it" and "prompt_cut" not in entries["moved"]
 
@@ -352,11 +354,21 @@ def test_tasks_section_stays_bounded_however_many_tasks_finished():
     ]
     running = task("open", prompt="x" * 5000, active_run={"id": "a", "state": "executing"})
     listing = task_listing([*finished, running], CLOCK)
-    assert len(encode(listing)) < 30_000
+    assert len(encode(listing)) < 18_000
     briefs = [t for t in listing["tasks"] if t.get("brief")]
     # The 30 newest, newest first; the rest are counted, not listed.
     assert [t["id"] for t in briefs] == [str(n) for n in range(FINISHED_LISTED)]
     assert listing["finished_not_shown"] == 500 - FINISHED_LISTED
+    # The 10 newest with their summary, the others by title, so a request can still
+    # name one that finished earlier in a busy day.
+    assert all("last_run" in t for t in briefs[:FINISHED_SUMMARIZED])
+    assert briefs[FINISHED_SUMMARIZED] == {
+        "id": str(FINISHED_SUMMARIZED),
+        "title": briefs[0]["title"],
+        "state": "succeeded",
+        "finished_at": (CLOCK - timedelta(minutes=FINISHED_SUMMARIZED)).isoformat(),
+        "brief": True,
+    }
     [full] = [t for t in listing["tasks"] if not t.get("brief")]
     assert full["id"] == "open" and full["state"] == "executing"
     assert full["prompt_cut"] is True and len(full["prompt"]) <= PROMPT_CHARS
@@ -557,3 +569,36 @@ def test_threads_lookup_finds_desktop_and_task_threads_the_prompt_leaves_out():
     # Without a desktop snapshot or linked threads the lookup still answers.
     [empty] = lookups({}).run([Lookup(kind="threads")])
     assert empty["threads"] == [] and empty["note"]
+
+
+def test_a_tasks_worker_result_shows_its_start_and_the_lookup_reads_more():
+    long = task("long", state="blocked")
+    long["last_run"]["worker_result"] = "W" * 5000
+    brief = task("brief", state="blocked")
+    brief["last_run"]["worker_result"] = "Done."
+    entries = {t["id"]: t for t in task_listing([long, brief], CLOCK)["tasks"]}
+    assert entries["long"]["last_run"]["worker_result"] == "W" * WORKER_RESULT_CHARS
+    assert entries["long"]["last_run"]["worker_result_cut"] is True
+    assert entries["brief"]["last_run"]["worker_result"] == "Done."
+    assert "worker_result_cut" not in entries["brief"]["last_run"]
+    long["recent_runs"] = [long["last_run"]]
+    [read] = lookups({}, [long]).run([Lookup(kind="task", task_id="long")])
+    assert read["runs"][0]["worker_result"].startswith("W" * 2000)
+
+
+def test_workflows_are_listed_by_name_and_status_without_their_runs():
+    payloads = [
+        {
+            "id": "w1",
+            "name": "Nightly digest",
+            "projectRoot": "/work/shop",
+            "status": "ready",
+            "latestRun": {"id": "r1", "status": "failed", "error": "E" * 2000},
+            "path": "/work/shop/.raticode/workflows/w1/workflow.rattish",
+        },
+        {"id": "w2", "name": "Elsewhere", "projectRoot": "/work/other", "status": "ready"},
+        "not a workflow",
+    ]
+    assert workflow_listing(payloads, {"/work/shop"}) == [
+        {"id": "w1", "name": "Nightly digest", "projectRoot": "/work/shop", "status": "ready"}
+    ]

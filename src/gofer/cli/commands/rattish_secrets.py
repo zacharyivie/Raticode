@@ -33,14 +33,15 @@ _FORMAT_OPTION = typer.Option("text", "--format", help="Output format: text or j
 
 
 def _refuse_agent(action: str, output_format: str) -> None:
-    from gofer.cli.commands._backend import agent_session
+    from gofer.cli.client import in_agent_session
 
-    if agent_session():
+    if in_agent_session():
         raise fail(
             f"Only you can {action}. This command is running inside a Raticode agent turn; "
             "run it from your own terminal or use Workflow settings > Secrets.",
             output_format,
             code=5,
+            error_code="user_only",
         )
 
 

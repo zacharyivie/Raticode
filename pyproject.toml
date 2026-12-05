@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "raticode"
-version = "0.6.2"
+version = "0.7.0"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [{ name = "Raticode", email = "support@raticode.dev" }]
@@ -79,6 +79,8 @@ packages = ["src/gofer"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Each async fixture gets its own event loop, as every one in tests/ expects.
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["src"]
 # Keep temporary folders only for tests that failed.

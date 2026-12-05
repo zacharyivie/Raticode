@@ -2,9 +2,9 @@
 
 The phone reads the same alerts through ``rem.notices``, filtered to the requests it
 sent. Every request made through the desktop API is the user's own, so this read keeps
-the task updates that need the user or finished, plus self-work, organization and
-workflow alerts. Workflow alerts are the notices notification nodes with
-``channel: phone`` left in the computer's alert store (``gofer.core.phone_alerts``).
+the task updates that need the user or finished, plus self-work and workflow alerts.
+Workflow alerts are the notices notification nodes with ``channel: phone`` left in the
+computer's alert store (``gofer.core.phone_alerts``).
 """
 
 from __future__ import annotations
@@ -21,9 +21,10 @@ from gofer.devices.desktop_control import (
     _task_reason,
 )
 
-# Message position, self-work report position, organization event position or "-", then
-# the workflow alert position. A cursor from before workflow alerts has no last part; the
-# workflow position then starts from now.
+# Message position, self-work report position, "-" (where the retired organizations'
+# event position was, so older cursors still read), then the workflow alert position. A
+# cursor from before workflow alerts has no last part; the workflow position then starts
+# from now.
 _CURSOR = re.compile(r"c1\.([0-9]{1,16})\.([0-9]{1,16})\.([0-9]{1,16}|-)(?:\.([0-9]{1,16}))?")
 NOTICES = 200
 MESSAGE_PAGE = 300
@@ -75,6 +76,8 @@ def messages_page(store: Any, query: dict[str, list[str]]) -> dict[str, Any]:
             "pending": conversation.get("pending"),
             "processed": conversation.get("processed"),
             "waiting": [item.get("id") for item in conversation.get("waiting") or []],
+            # Messages Rem read together (rem_unread); one reply answers them all.
+            "batch": list(conversation.get("batch") or []),
         },
     }
 
@@ -89,7 +92,7 @@ def parse_include(value: str) -> list[str]:
     return include
 
 
-def read_notices(rem: Any, organizations: Any, cursor: str, include: list[str]) -> dict[str, Any]:
+def read_notices(rem: Any, cursor: str, include: list[str]) -> dict[str, Any]:
     """Alerts after ``cursor``, oldest first, and the cursor to read from next.
 
     Without a cursor nothing older is reported: the answer only says where now is, so a
@@ -101,15 +104,12 @@ def read_notices(rem: Any, organizations: Any, cursor: str, include: list[str]) 
             raise ValueError("Unknown alert cursor")
         after: int | None = int(match[1])
         report: int | None = int(match[2])
-        organization: int | None = None if match[3] == "-" else int(match[3])
         workflow: int | None = None if match[4] is None else int(match[4])
     else:
-        after = report = organization = workflow = None
+        after = report = workflow = None
     stored = rem.store.messages_after(after or 0, 0 if after is None else 300)
     latest = int(stored["latest"])
     reports = rem.self_work.alerts_after(report)
-    manager = organizations if organizations is not None and organizations.enabled else None
-    orgs = manager.alerts_after(organization) if manager is not None else None
     data_dir = getattr(rem, "data_dir", None)
     workflows: dict[str, Any] = (
         PhoneAlertStore(Path(data_dir)).after(workflow)
@@ -141,20 +141,16 @@ def read_notices(rem: Any, organizations: Any, cursor: str, include: list[str]) 
                     "thread_id": str(work.get("thread_id") or ""),
                 }
             )
-    alerts = [*reports["alerts"], *(orgs["alerts"] if orgs else []), *workflows["alerts"]]
+    alerts = [*reports["alerts"], *workflows["alerts"]]
     found.extend(_source_notice(a) for a in alerts if a["reason"] in include)
     found.sort(key=_notice_when)
-    org_last = "-" if orgs is None else str(orgs["last"])
     return {
-        "cursor": f"c1.{last}.{reports['last']}.{org_last}.{workflows['last']}",
+        "cursor": f"c1.{last}.{reports['last']}.-.{workflows['last']}",
         "include": include,
         "notices": found[-NOTICES:],
         "skipped": max(0, len(found) - NOTICES),
         # Workflow notices removed from the computer's store before this read reached them.
         "dropped": workflows.get("dropped", 0) if "workflow" in include else 0,
         # More is stored after this cursor; read again at once.
-        "more": last < latest
-        or reports["more"]
-        or bool(orgs and orgs["more"])
-        or workflows["more"],
+        "more": last < latest or reports["more"] or workflows["more"],
     }

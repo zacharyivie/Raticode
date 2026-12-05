@@ -3,8 +3,8 @@ import { test } from "node:test";
 import { canHighlight, codeLanguage, tokenize } from "./highlight.js";
 import { chartScale, chartSummary, parseRemChart } from "./remChart.js";
 import {
-  bodyWithoutCardLinks, checksSummary, collapseLimits, elapsedLabel, latestRemMessageId, latestSuggestionMessageId, messageCopyText, referenceLines,
-  remPresence, replyTarget, replyMeta, resultActions, runSteps, shouldCollapse, stepText,
+  bodyWithoutCardLinks, checksSummary, collapseLimits, editableCancelledRequest, elapsedLabel, latestRemMessageId, latestSuggestionMessageId, messageCopyText, newestEditableMessage, referenceLines,
+  replyTarget, replyMeta, resultActions, runSteps, shouldCollapse, stepText, turnStatus,
 } from "./remRich.js";
 
 test("long messages fold to about a third of the screen, and only when that hides a useful amount", () => {
@@ -85,12 +85,15 @@ test("a reply links any message and shows a short preview of it", () => {
   assert.equal(referenceLines(null), null);
 });
 
-test("presence names what Rem is doing", () => {
-  assert.deepEqual(remPresence({ replying: true, turnLabel: "Reading earlier messages" }), { state: "thinking", label: "Reading earlier messages…" });
-  assert.equal(remPresence({ status: "1 thing needs you" }).state, "attention");
-  assert.equal(remPresence({ status: "Working on 2 things" }).state, "working");
-  assert.equal(remPresence({ offline: true }).label, "Not connected");
-  assert.equal(remPresence({ status: "All caught up" }).state, "idle");
+test("a screen reader hears a retry notice as written and other labels as what Rem is doing", () => {
+  assert.equal(turnStatus(""), "Rem is replying");
+  assert.equal(turnStatus(undefined), "Rem is replying");
+  assert.equal(turnStatus("Reading earlier messages"), "Rem is reading earlier messages");
+  const notice = "Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)";
+  assert.equal(turnStatus(notice), notice);
+  assert.equal(turnStatus("Rem and Pax are waiting for you to finish typing"), "Rem and Pax are waiting for you to finish typing");
+  assert.equal(turnStatus("Pax is waiting for more messages"), "Pax is waiting for more messages");
+  assert.equal(turnStatus("Waiting for more messages"), "Rem is waiting for more messages");
 });
 
 test("follow-ups belong to the newest Rem message only", () => {
@@ -187,4 +190,34 @@ test("a paused run holds its step without reading as stopped, and offers Resume"
   const task = { id: "t", last_run: { id: "r", state: "paused" } };
   const message = { role: "rem", kind: "task_update", work: { task_id: "t", run_id: "r" } };
   assert.deepEqual(resultActions(message, [task]).map(action => action.label), ["Resume"]);
+});
+
+test("after Cancel, only the user's last message whose reply was cancelled offers Edit", () => {
+  const asked = { id: "ask", role: "user", body: "Summarize the repo" };
+  const cancelled = { id: "reply-ask", role: "rem", body: "Cancelled.", cancelled: true };
+  assert.equal(editableCancelledRequest([asked, cancelled], { turn_state: "idle" }), "ask");
+  // Task updates after it don't change that: it is still the user's last message.
+  assert.equal(editableCancelledRequest([asked, cancelled, { id: "finished-r-0", role: "rem", kind: "task_update" }]), "ask");
+  // Answered, not cancelled.
+  assert.equal(editableCancelledRequest([asked, { id: "reply-ask", role: "rem", body: "Done." }]), "");
+  // Still waiting for its reply, or Rem is replying.
+  assert.equal(editableCancelledRequest([asked]), "");
+  assert.equal(editableCancelledRequest([asked, cancelled], { turn_state: "replying" }), "");
+  // A message sent after it, even one still sending, makes it no longer the last.
+  assert.equal(editableCancelledRequest([asked, cancelled, { id: "next", role: "user", body: "Hi" }]), "");
+  assert.equal(editableCancelledRequest([asked, cancelled, { id: "next", role: "user", body: "Hi", pending: true }]), "");
+  assert.equal(editableCancelledRequest([]), "");
+});
+
+test("the Up arrow edits the newest message that shows Edit", () => {
+  const read = { id: "read", role: "user", body: "Seen", read_at: "2026-12-04T10:00:00Z" };
+  const first = { id: "u1", role: "user", body: "One", unread: true };
+  const second = { id: "u2", role: "user", body: "Two", unread: true, source: "phone" };
+  const queued = { id: "after-1", role: "user", body: "Queued", unread: true, source: "after" };
+  const failed = { id: "u3", role: "user", body: "Didn't send", unread: true, failed: true };
+  assert.equal(newestEditableMessage([read, first, second, queued, failed]), "u2");
+  assert.equal(newestEditableMessage([read]), "");
+  // The message whose reply was cancelled.
+  assert.equal(newestEditableMessage([read, { id: "reply-read", role: "rem", cancelled: true }], "read"), "read");
+  assert.equal(newestEditableMessage([]), "");
 });

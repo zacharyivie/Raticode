@@ -105,6 +105,40 @@ def test_bindings_follow_the_desktop_apps_rules() -> None:
     assert binding_identity("Mod+Alt+KeyR", "darwin") != binding_identity("Ctrl+Alt+KeyR", "darwin")
 
 
+BINDING_CASES = json.loads(
+    (Path(__file__).parents[1] / "fixtures/workflow-shortcut-bindings.json").read_text(
+        encoding="utf-8"
+    )
+)
+# How each refusal reason in the case file reads in clean_binding's error.
+REFUSAL_WORDS = {
+    "empty": "^Record a key combination",
+    "sequence": "single key combination, not a sequence",
+    "unknown_modifier": "^Unknown modifier",
+    "key": "can't be used for a shortcut in every app",
+    "needs_modifier": "^Add Ctrl, Alt or another modifier",
+}
+
+
+@pytest.mark.parametrize("case", BINDING_CASES["bindings"], ids=lambda case: case["binding"])
+def test_bindings_match_the_shared_case_file(case: dict[str, str]) -> None:
+    # frontend/src/lib/workflowShortcuts.test.mjs runs the same cases through bindingProblem.
+    if "ok" in case:
+        assert clean_binding(case["binding"]) == case["ok"]
+    else:
+        with pytest.raises(ShortcutError, match=REFUSAL_WORDS[case["refused"]]):
+            clean_binding(case["binding"])
+
+
+@pytest.mark.parametrize(
+    "pair", BINDING_CASES["pairs"], ids=lambda pair: f"{pair['left']} vs {pair['right']}"
+)
+def test_binding_pairs_match_the_shared_case_file(pair: dict[str, Any]) -> None:
+    for platform in ("linux", "darwin"):
+        same = binding_identity(pair["left"], platform) == binding_identity(pair["right"], platform)
+        assert same is pair[platform], platform
+
+
 def test_store_keeps_one_private_shortcut_per_workflow(tmp_path: Path) -> None:
     store = ShortcutStore(tmp_path)
     first = store.set("wf-one", "Ctrl+Alt+KeyR", None)

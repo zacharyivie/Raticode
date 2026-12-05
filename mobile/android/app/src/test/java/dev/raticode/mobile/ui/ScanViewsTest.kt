@@ -3,7 +3,6 @@ package dev.raticode.mobile.ui
 import dev.raticode.mobile.live.Kanban
 import dev.raticode.mobile.live.KanbanBoard
 import dev.raticode.mobile.live.KanbanTicket
-import dev.raticode.mobile.live.OrganizationTask
 import dev.raticode.mobile.live.TicketWait
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,9 +51,8 @@ class ScanViewsTest {
         assertEquals(-1, ScanText.stepOf(null))
     }
 
-    private fun ticket(id: String, key: String, status: String, waits: List<TicketWait> = emptyList(), org: String = "") =
-        KanbanTicket(id, if (org.isBlank()) Kanban.SCOPE_REM else Kanban.SCOPE_ORG, org, if (org.isBlank()) "" else "Acme", key, "Ticket $key", "", status, "medium",
-            if (org.isBlank()) Kanban.REM else "", if (org.isBlank()) "Rem" else "", false, "", "", "", "", "", 1, false, "", waitsFor = waits)
+    private fun ticket(id: String, key: String, status: String, waits: List<TicketWait> = emptyList()) =
+        KanbanTicket(id, key, "Ticket $key", "", status, "medium", Kanban.REM, "Rem", false, "", "", "", "", "", 1, false, "", waitsFor = waits)
 
     @Test fun waitedOnByListsTicketsThatWaitForThisOneOpenFirst() {
         val target = ticket("a", "REM-196", "done")
@@ -63,9 +61,7 @@ class ScanViewsTest {
             ticket("b", "REM-210", "done", listOf(wait)),
             ticket("c", "REM-202", "todo", listOf(wait)),
             ticket("d", "REM-203", "cancelled", listOf(wait)),
-            ticket("e", "REM-204", "todo"),
-            // Same ticket ID on another organization's board isn't this one.
-            ticket("f", "ACM-1", "todo", listOf(TicketWait("a", "ACM-0", "x", "done")), org = "acme")), emptyList(), 0)
+            ticket("e", "REM-204", "todo")), 0)
         assertEquals(listOf("REM-202", "REM-210"), Kanban.waitedOnBy(board, target).map { it.key })
     }
 
@@ -76,26 +72,5 @@ class ScanViewsTest {
         assertEquals("Errand", Kanban.kindLabel("errand"))
         assertEquals("Custom", Kanban.kindLabel("custom"))
         assertEquals("Critical", Kanban.priorityLabel("critical"))
-    }
-
-    private fun task(status: String, running: Boolean = false, approval: Boolean = false, review: Boolean = false) =
-        OrganizationTask("t", "Ship it", "", status, "medium", "", 1, running, approval, review, false, "", "", "", emptyList())
-
-    private fun actions(task: OrganizationTask) = orgTicketActions(task, dev.raticode.mobile.live.OrganizationModel.columnOf(task.status), {}, {}, {}, {})
-
-    @Test fun reviewPutsAcceptAndRequestChangesFirstAndKeepsEveryOtherAction() {
-        val all = actions(task("in_review", review = true))
-        assertEquals(listOf("Accept", "Request changes", "Move", "Comment", "Cancel ticket"), all.map { it.label })
-        // Cancel never takes a pinned slot.
-        assertTrue(all.last().destructive)
-    }
-
-    @Test fun aPlanWaitingForApprovalLeadsWithApprovePlan() {
-        assertEquals(listOf("Approve plan", "Start next", "Move", "Comment", "Cancel ticket"), actions(task("todo", approval = true)).map { it.label })
-    }
-
-    @Test fun aFinishedTicketOffersReopenAndNoCancel() {
-        assertEquals(listOf("Reopen", "Move", "Comment"), actions(task("done")).map { it.label })
-        assertEquals(listOf("Reopen", "Comment"), actions(task("cancelled")).map { it.label })
     }
 }

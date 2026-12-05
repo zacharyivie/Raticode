@@ -13,6 +13,7 @@ A project is a folder on your computer. Raticode reads its files, runs commands 
 Choose **Open Project** (**File > Open Project...**, or **Open project...** in the project dropdown) and pick a folder. Recent projects are listed for a quick return.
 
 - The workspace controls show the active project. Check it before running a workflow or terminal command.
+- The window's title names what's in front and the project's folder, such as `● App.jsx — Raticode — Raticode` (the dot means unsaved changes), a workflow's name in the graph view, or `Rem — Raticode` with no project open. The taskbar, window lists and screen sharing show it, so it never holds thread titles, message text, page titles or full paths (from 0.7.0).
 - Editor files and workflow tabs can stay open while you move between projects. An open tab is just a file reference, not a request for Rem to look at it.
 - Opening a project doesn't install its dependencies or sign in its providers.
 
@@ -53,7 +54,7 @@ my-project/
 - **IDs.** Its ID comes from its folder name (`jev-demo`). If that ID is taken, the folder's path in the project is used (`rattish-starters-jev-demo`), then a number. A workflow keeps its ID once it has one. Delete or move its file and the old entry goes away the next time the project is checked.
 - **Running it.** It runs, opens in the studio, takes tests, triggers and inputs like any other workflow, and relative paths start from the project folder. Its compiled build, run records, test results and agent memory are kept in Raticode's data folder, so running it never writes into your source tree. Editing its graph layout saves `workflow.metadata.json` next to it.
 - **Deleting it.** **Delete** removes only its `workflow.rattish` and `workflow.metadata.json`. Other files in that folder stay.
-- **Skipped folders.** Raticode never searches version control folders (`.git`), dependencies and virtual environments (`node_modules`, `.venv`, `venv`, any folder with a `pyvenv.cfg`), build output (`build`, `dist`, `.next`, `.vitepress` and similar), caches (`__pycache__`, `.cache`, any folder with a `CACHEDIR.TAG`), editor folders (`.idea`, `.vscode`), the folders of a workflow inside `.raticode`, and Raticode's own copies of projects: `.worktrees`, `rem-worktrees`, `organization-worktrees` and any Git worktree checked out inside the project, so a worktree copy of a workflow isn't listed twice. Raticode's own data folder is skipped too.
+- **Skipped folders.** Raticode never searches version control folders (`.git`), dependencies and virtual environments (`node_modules`, `.venv`, `venv`, any folder with a `pyvenv.cfg`), build output (`build`, `dist`, `.next`, `.vitepress` and similar), caches (`__pycache__`, `.cache`, any folder with a `CACHEDIR.TAG`), editor folders (`.idea`, `.vscode`), the folders of a workflow inside `.raticode`, and Raticode's own copies of projects: `.worktrees`, `rem-worktrees` and any Git worktree checked out inside the project, so a worktree copy of a workflow isn't listed twice. Raticode's own data folder is skipped too.
 - **Links.** It doesn't follow folder or file links, and refuses a registered path that passes through one.
 - **Limits.** The search stops 12 folders deep, after 20,000 folders or at 500 workflows. On the Raticode repository it takes about 16 ms. `Raticode rattish list --project PATH` reports `discoveryLimited` when a limit was hit.
 
@@ -79,4 +80,4 @@ The desktop app treats folders and files you pick as permission for its own file
 
 Provider sandboxes, workflow path rules and the app's file permissions each cover different things. The resource picker doesn't restrict every process your user account can start.
 
-For parallel Git work in isolation, use [worktrees in Source control](./source-control.md) or [Swarms](../advanced/swarms.md). A [setup file](./worktree-setup.md) prepares the worktrees Rem, Organizations and Swarms create.
+For parallel Git work in isolation, use [worktrees in Source control](./source-control.md). A [setup file](./worktree-setup.md) prepares the worktrees Rem creates.

@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.raticode.mobile.live.*
 import kotlinx.coroutines.delay
@@ -55,22 +56,21 @@ private const val TICKET = "ticket:"
 private const val PERSON = "person:"
 
 private fun columnTone(column: String?) = when (column) {
-    "running" -> OrgTone.RUN; "review" -> OrgTone.WAIT; "blocked" -> OrgTone.BAD; "done" -> OrgTone.DONE; else -> OrgTone.IDLE
+    "running" -> PillTone.RUN; "review" -> PillTone.WAIT; "blocked" -> PillTone.BAD; "done" -> PillTone.DONE; else -> PillTone.IDLE
 }
 
 private fun entryTone(tone: String) = when (tone) {
-    "bad" -> OrgTone.BAD; "done" -> OrgTone.DONE; "review" -> OrgTone.WAIT; "run" -> OrgTone.RUN; else -> OrgTone.IDLE
+    "bad" -> PillTone.BAD; "done" -> PillTone.DONE; "review" -> PillTone.WAIT; "run" -> PillTone.RUN; else -> PillTone.IDLE
 }
 
 /**
- * Every organization's tickets and Rem's in one place, what Rem proposes, and Rem's self-work. Each section shows what the
- * desktop last said, and the desktop decides every change.
+ * Rem's tickets in one place, what Rem proposes, and Rem's self-work. Each section shows what the desktop last said, and
+ * the desktop decides every change.
  */
 @RequiresApi(29)
 @Composable
 internal fun KanbanPage(client: LiveClient, tab: String, onTab: (String) -> Unit, onBack: (() -> Unit)? = null,
-                        openTicket: String? = null, onTicketOpened: () -> Unit = {}, onSelfWorkSettings: () -> Unit = {},
-                        onOrganization: (String) -> Unit = {}) {
+                        openTicket: String? = null, onTicketOpened: () -> Unit = {}, onSelfWorkSettings: () -> Unit = {}) {
     // An open ticket or the new-ticket form, kept while the user switches apps.
     var top by rememberSaveable { mutableStateOf<String?>(null) }
     // A ticket pill in Rem's chat opens its ticket here; one no longer on the board says so on its page.
@@ -86,23 +86,27 @@ internal fun KanbanPage(client: LiveClient, tab: String, onTab: (String) -> Unit
     DisposableEffect(screenKey) { client.openDesktop(op, history ?: org.json.JSONObject()); onDispose { client.openDesktop(null) } }
     BackHandler(enabled = top != null) { top = null }
     val busy = op in client.desktopBusy || Kanban.BOARD in client.desktopBusy || !client.connected
-    val board = client.desktopViews[Kanban.BOARD] as? KanbanBoard
-    // A saved organization, person or project that is gone shows everything for that filter; the others stay.
+    // The desktop's last board, and the board as shown: with each change still saving already on its ticket.
+    val answered = client.desktopViews[Kanban.BOARD] as? KanbanBoard
+    val board = remember(answered, client.kanbanChanges) { Kanban.shownBoard(answered, client.kanbanChanges) }
+    // A saved person or project that is gone shows everything for that filter; the others stay.
     val filters = board?.let { BoardFilters.live(saved, it) } ?: saved
     val open = top
     // Moves from the board and a ticket's page say what they did once the board shows them, with Undo where it applies.
-    val moves = remember(client) { KanbanMoves { client.desktopAction(Kanban.TICKET, it) } }
+    val moves = remember(client) { KanbanMoves { client.kanbanChange(it) } }
     val opened = history?.let { (client.desktopViews[Kanban.timelineKey(it)] as? TicketTimeline)?.ticket }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().testTag("kanbanPage")) {
+            // A refused change went back; this says what and why until it's dismissed.
+            client.kanbanRefused?.let { KanbanRefusal(it, client::dismissKanbanRefusal) }
             when {
                 open == NEW -> KanbanNewTicket(client, board, busy) { top = null }
                 open.orEmpty().startsWith(PERSON) -> KanbanPersonPage(client, board, open!!.removePrefix(PERSON), busy, onTicket = { top = TICKET + it },
-                    onBoard = { p -> val (s, a) = Kanban.boardFilterFor(p); setFilters(filters.copy(scope = s, assignee = a, project = Kanban.ALL, column = "todo")); onTab(KanbanTabs.BOARD); top = null }) { top = null }
-                open != null -> KanbanTicketPage(client, board, open.removePrefix(TICKET), busy, moves, onOrganization, onPerson = { top = PERSON + it }, onOpenTicket = { top = TICKET + it }) { top = null }
+                    onBoard = { p -> setFilters(filters.copy(assignee = Kanban.boardFilterFor(p), project = Kanban.ALL, column = "todo")); onTab(KanbanTabs.BOARD); top = null }) { top = null }
+                open != null -> KanbanTicketPage(client, board, open.removePrefix(TICKET), busy, moves, onPerson = { top = PERSON + it }, onOpenTicket = { top = TICKET + it }) { top = null }
                 else -> {
                     val status = when { !client.connected -> "Offline"; board == null -> "On your computer"
-                        else -> "${board.tickets.count(Kanban::onBoard)} tickets, every organization and Rem" }
+                        else -> "${board.tickets.count(Kanban::onBoard)} tickets" }
                     Header("Global board", status, onBack) {
                         TextButton(onClick = { top = NEW }, enabled = board != null && !busy && client.kanban == true, modifier = Modifier.testTag("kanbanNew")) { Text("New") }
                     }
@@ -134,7 +138,8 @@ internal fun KanbanPage(client: LiveClient, tab: String, onTab: (String) -> Unit
             }
         }
         // One notice for the board and a ticket's page, kept above the page's pinned actions.
-        KanbanMoveNotice(moves, listOfNotNull(opened) + board?.tickets.orEmpty(), client.requestError != null,
+        // A move's notice waits for the desktop's answer, not for the change shown on the tap.
+        KanbanMoveNotice(moves, listOfNotNull(opened) + answered?.tickets.orEmpty(), client.requestError != null || client.kanbanRefused != null,
             Modifier.align(Alignment.BottomCenter).padding(bottom = if (open.orEmpty().startsWith(TICKET)) 72.dp else 8.dp))
     }
 }
@@ -212,21 +217,18 @@ private fun KanbanUnsupported(client: LiveClient) {
 @Composable
 private fun BoardTab(board: KanbanBoard, busy: Boolean, filters: GlobalBoardFilters, moves: KanbanMoves,
                      onFilters: (GlobalBoardFilters) -> Unit, onOpen: (String) -> Unit, onNew: () -> Unit) {
-    val (scope, assignee, project) = filters
+    val (assignee, project) = filters
     val pager = rememberPagerState(initialPage = Kanban.COLUMNS.indexOf(filters.column).coerceAtLeast(0)) { Kanban.COLUMNS.size }
     val current by rememberUpdatedState(filters)
     LaunchedEffect(pager.currentPage) { Kanban.COLUMNS[pager.currentPage].let { if (it != current.column) onFilters(current.copy(column = it)) } }
     val tasks = rememberCoroutineScope()
     var moving by remember { mutableStateOf<KanbanTicket?>(null) }
-    val shown = remember(board, scope, assignee, project) { Kanban.shown(board, scope, assignee, project) }
+    val shown = remember(board, assignee, project) { Kanban.shown(board, assignee, project) }
     val projects = Kanban.projectFilters(board)
-    val scopes = Kanban.scopes(board)
-    val people = Kanban.assigneeFilters(board, scope)
+    val people = Kanban.assigneeFilters(board)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            ChoiceMenu(scopes.firstOrNull { it.first == scope }?.second ?: "Everything", "Whose tickets", scopes, scope, MENU.testTag("kanbanScopeFilter"), active = scope != Kanban.ALL) {
-                onFilters(filters.copy(scope = it, assignee = Kanban.ANY)) }
             ChoiceMenu(people.firstOrNull { it.first == assignee }?.second ?: "Anyone", "Assigned to", people, assignee, MENU.testTag("kanbanAssigneeFilter"), active = assignee != Kanban.ANY) {
                 onFilters(filters.copy(assignee = it)) }
             if (projects.isNotEmpty()) ChoiceMenu(projects.firstOrNull { it.first == project }?.second ?: "Any project", "Project", projects, project, MENU.testTag("kanbanProjectFilter"),
@@ -240,7 +242,7 @@ private fun BoardTab(board: KanbanBoard, busy: Boolean, filters: GlobalBoardFilt
                 val n = shown.count { Kanban.column(it) == name }
                 FilterChip(pager.currentPage == index, { tasks.launch { pager.animateScrollToPage(index) } },
                     label = { Text("${Kanban.COLUMN_LABELS[name]} $n") }, modifier = Modifier.testTag("kanbanColumn-$name"),
-                    leadingIcon = { Box(Modifier.size(8.dp).clip(CircleShape).background(orgColors(columnTone(name)).first)) })
+                    leadingIcon = { Box(Modifier.size(8.dp).clip(CircleShape).background(toneColors(columnTone(name)).first)) })
             }
         }
         HorizontalPager(pager, Modifier.weight(1f).testTag("kanbanBoard"), beyondViewportPageCount = 1) { page ->
@@ -255,7 +257,7 @@ private fun BoardTab(board: KanbanBoard, busy: Boolean, filters: GlobalBoardFilt
                     "backlog" -> "Backlog is empty."
                     else -> "No tickets here."
                 }, Modifier.padding(8.dp)) }
-                items(cards, key = { it.uid }) { t -> KanbanCard(t, onOpen = { onOpen(t.uid) }, onMove = { moving = t }) }
+                items(cards, key = { it.uid }) { t -> KanbanCard(t, onOpen = { onOpen(t.uid) }, onMove = { moving = t }, people = board.participants) }
                 if (board.earlier > 0) item { Note("${board.earlier} older tickets are on your computer.", Modifier.padding(8.dp)) }
             }
         }
@@ -267,10 +269,10 @@ private fun BoardTab(board: KanbanBoard, busy: Boolean, filters: GlobalBoardFilt
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun KanbanCard(ticket: KanbanTicket, onOpen: () -> Unit, onMove: (() -> Unit)? = null) {
+private fun KanbanCard(ticket: KanbanTicket, onOpen: () -> Unit, onMove: (() -> Unit)? = null, people: List<KanbanParticipant> = emptyList()) {
     val block = Kanban.blockText(ticket)
     val paused = ticket.paused.isNotBlank()
-    val stripe = when { paused -> orgColors(OrgTone.WAIT).first; block.isNotBlank() -> orgColors(OrgTone.BAD).first; ticket.running -> orgColors(OrgTone.RUN).first; Kanban.column(ticket) == "review" -> orgColors(OrgTone.WAIT).first; else -> null }
+    val stripe = when { paused -> toneColors(PillTone.WAIT).first; block.isNotBlank() -> toneColors(PillTone.BAD).first; ticket.running -> toneColors(PillTone.RUN).first; Kanban.column(ticket) == "review" -> toneColors(PillTone.WAIT).first; else -> null }
     val shape = RoundedCornerShape(10.dp)
     Surface(shape = shape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp)
         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape).clip(shape)
@@ -281,31 +283,30 @@ private fun KanbanCard(ticket: KanbanTicket, onOpen: () -> Unit, onMove: (() -> 
             Column(Modifier.weight(1f).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (ticket.key.isNotBlank()) Text(ticket.key, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Pill(ticket.owner, if (ticket.isRem) OrgTone.ACCENT else OrgTone.IDLE, Modifier.weight(1f, fill = false))
                     Spacer(Modifier.weight(1f))
-                    if (ticket.priority in setOf("critical", "high")) Pill(ticket.priority.replaceFirstChar { it.uppercase() }, if (ticket.priority == "critical") OrgTone.BAD else OrgTone.WAIT)
+                    if (ticket.priority in setOf("critical", "high")) Pill(ticket.priority.replaceFirstChar { it.uppercase() }, if (ticket.priority == "critical") PillTone.BAD else PillTone.WAIT)
                 }
                 Text(ticket.title, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium), maxLines = 3, overflow = TextOverflow.Ellipsis)
                 // Paused isn't stuck: a calm pill in words, and its reason without the red.
-                if (paused) Pill(RunPause.label(ticket.paused), OrgTone.WAIT, Modifier.testTag("kanbanPaused"))
-                if (ticket.autoApproved) Pill("Auto-approved", OrgTone.IDLE, Modifier.testTag("kanbanCardAutoApproved"))
-                if (ticket.proposedOn.isNotBlank()) Pill("From ${ticket.proposedOn}", OrgTone.IDLE, Modifier.testTag("kanbanCardProposedOn"))
-                if (ticket.guardrail) Pill(Kanban.GUARDRAIL, OrgTone.IDLE, Modifier.testTag("kanbanCardGuardrail"))
-                Kanban.violatesLine(ticket).takeIf { it.isNotBlank() }?.let { Pill(it, OrgTone.BAD, Modifier.testTag("kanbanCardViolates")) }
-                if (block.isNotBlank()) Text(block, style = MaterialTheme.typography.bodySmall, color = if (paused) MaterialTheme.colorScheme.onSurfaceVariant else orgColors(OrgTone.BAD).first, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (paused) Pill(RunPause.label(ticket.paused), PillTone.WAIT, Modifier.testTag("kanbanPaused"))
+                if (ticket.autoApproved) Pill("Auto-approved", PillTone.IDLE, Modifier.testTag("kanbanCardAutoApproved"))
+                if (ticket.proposedOn.isNotBlank()) Pill("From ${ticket.proposedOn}", PillTone.IDLE, Modifier.testTag("kanbanCardProposedOn"))
+                if (ticket.guardrail) Pill(Kanban.GUARDRAIL, PillTone.IDLE, Modifier.testTag("kanbanCardGuardrail"))
+                Kanban.violatesLine(ticket).takeIf { it.isNotBlank() }?.let { Pill(it, PillTone.BAD, Modifier.testTag("kanbanCardViolates")) }
+                if (block.isNotBlank()) Text(block, style = MaterialTheme.typography.bodySmall, color = if (paused) MaterialTheme.colorScheme.onSurfaceVariant else toneColors(PillTone.BAD).first, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 // A cancelled ticket it waits for needs the user; otherwise a quiet line says what comes first.
-                if (ticket.waitNotice.isNotBlank()) Text(ticket.waitNotice, Modifier.testTag("kanbanCardWaitNotice"), style = MaterialTheme.typography.bodySmall, color = orgColors(OrgTone.WAIT).first, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (ticket.waitNotice.isNotBlank()) Text(ticket.waitNotice, Modifier.testTag("kanbanCardWaitNotice"), style = MaterialTheme.typography.bodySmall, color = toneColors(PillTone.WAIT).first, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 else Kanban.waitsLine(ticket).takeIf { it.isNotBlank() }?.let { Text(it, Modifier.testTag("kanbanCardWaits"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 // The self-work objective it advances, or that self-work leaves it; the page says more.
                 Kanban.objectiveLine(ticket)?.let { line ->
                     Row(Modifier.testTag("kanbanCardObjective"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(ThreadIcons.Target, null, Modifier.size(12.dp), tint = if (line.off) MaterialTheme.colorScheme.onSurfaceVariant else orgColors(OrgTone.ACCENT).first)
+                        Icon(ThreadIcons.Target, null, Modifier.size(12.dp), tint = if (line.off) MaterialTheme.colorScheme.onSurfaceVariant else toneColors(PillTone.ACCENT).first)
                         Text(line.short, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                if (ticket.running) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = "Running" }, color = orgColors(OrgTone.RUN).first)
+                if (ticket.running) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = "Running" }, color = toneColors(PillTone.RUN).first)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { AssigneeLine(ticket) }
+                    Box(Modifier.weight(1f)) { AssigneeLine(ticket, people) }
                     if (ticket.project.isNotBlank()) Text(ticket.project, Modifier.widthIn(max = 140.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -314,12 +315,12 @@ private fun KanbanCard(ticket: KanbanTicket, onOpen: () -> Unit, onMove: (() -> 
 }
 
 @Composable
-private fun AssigneeLine(ticket: KanbanTicket) {
+private fun AssigneeLine(ticket: KanbanTicket, people: List<KanbanParticipant> = emptyList()) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         if (ticket.assigneeId.isBlank()) Text("Unassigned", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         else {
             val name = ticket.assignee.ifBlank { ticket.assigneeId }
-            Avatar(name, ticket.assigneeId, 22.dp)
+            PersonAvatar(people, name, ticket.assigneeId, 22.dp)
             Text(name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -337,23 +338,22 @@ private fun KanbanMoveSheet(ticket: KanbanTicket, busy: Boolean, onMove: (String
             Kanban.COLUMNS.forEach { column ->
                 val rule = Kanban.move(ticket, column)
                 val label = Kanban.COLUMN_LABELS[column].orEmpty()
-                val enabled = !busy && rule is OrganizationModel.Move.Allowed
+                val enabled = !busy && rule is Kanban.Move.Allowed
                 Surface(onClick = { onMove(column); onDone() }, enabled = enabled,
                     color = Color.Transparent, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("kanbanMove-$column")) {
                     Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(Modifier.size(10.dp).clip(CircleShape).background(orgColors(columnTone(column)).first))
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(toneColors(columnTone(column)).first))
                         Column(Modifier.weight(1f)) {
                             Text(label + if (rule == null) " (here now)" else "", style = MaterialTheme.typography.bodyLarge,
                                 color = if (enabled || rule == null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
                             val detail = when (rule) {
-                                is OrganizationModel.Move.Refused -> rule.reason
-                                is OrganizationModel.Move.Review -> "Accept it in this organization's Issues."
-                                is OrganizationModel.Move.Allowed -> when {
+                                is Kanban.Move.Refused -> rule.reason
+                                is Kanban.Move.Allowed -> when {
                                     rule.reopen -> "Reopens it straight into $label."
                                     column == "backlog" -> "It won't run from Backlog."
-                                    column == "running" -> if (ticket.isRem) "Rem starts it now, within its thread limit." else "Next for ${ticket.assignee.ifBlank { "its worker" }}."
+                                    column == "running" -> "${ticket.assignee.ifBlank { "Rem" }} starts it now, within its thread limit."
                                     column == "done" -> "Marks it done without a run."
-                                    else -> "Ready for ${ticket.assignee.ifBlank { "its worker" }}."
+                                    else -> "Ready for ${ticket.assignee.ifBlank { "Rem" }}."
                                 }
                                 null -> ""
                             }
@@ -362,6 +362,41 @@ private fun KanbanMoveSheet(ticket: KanbanTicket, busy: Boolean, onMove: (String
                     }
                 }
             }
+        }
+    }
+}
+
+/** The ticket's priority, chosen from its page; it shows on the tap and saves in the background, like the desktop's menu. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun KanbanPrioritySheet(ticket: KanbanTicket, onChoose: (String) -> Unit, onDone: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDone) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Priority of ${ticket.key.ifBlank { "this ticket" }}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+            Spacer(Modifier.height(8.dp))
+            Kanban.PRIORITIES.forEach { (value, label) ->
+                val current = value == ticket.priority.ifBlank { "medium" }
+                Surface(onClick = { if (!current) onChoose(value); onDone() }, color = Color.Transparent,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("kanbanPriority-$value").semantics { selected = current }) {
+                    Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Icon(ThreadIcons.Flag, null, Modifier.size(18.dp), tint = when (value) { "critical" -> toneColors(PillTone.BAD).first; "high" -> toneColors(PillTone.WAIT).first
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant })
+                        Text(label + if (current) " (now)" else "", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                        if (current) Icon(ThreadIcons.Check, null, Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A refused board change: what didn't save and why, kept until dismissed. */
+@Composable
+private fun KanbanRefusal(text: String, onDismiss: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth().testTag("kanbanRefused").semantics { liveRegion = LiveRegionMode.Polite }) {
+        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp).testTag("kanbanRefusedDismiss")) { Text("Dismiss") }
         }
     }
 }
@@ -376,9 +411,9 @@ private fun ProposedTab(client: LiveClient, board: KanbanBoard, busy: Boolean, o
     LazyColumn(Modifier.fillMaxSize().testTag("kanbanProposed"), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Note("Rem writes these while it works on its own. Nothing here runs until you approve it.") }
         if (proposals.isEmpty()) item { Note("Nothing to review right now.") }
-        items(proposals, key = { it.uid }) { t -> ProposalCard(t, busy, onOpen = { onOpen(t.uid) }, onApprove = { client.desktopAction(Kanban.TICKET, Kanban.decideParams(t, true)) }) { declining = t } }
+        items(proposals, key = { it.uid }) { t -> ProposalCard(t, busy, onOpen = { onOpen(t.uid) }, onApprove = { client.kanbanChange(Kanban.decideParams(t, true)) }) { declining = t } }
     }
-    declining?.let { t -> DeclineDialog(client.connected, t, { p -> client.desktopAction(Kanban.TICKET, p) }) { declining = null } }
+    declining?.let { t -> DeclineDialog(client.connected, t, { p -> client.kanbanChange(p) }) { declining = null } }
 }
 
 @Composable
@@ -387,13 +422,12 @@ private fun ProposalCard(ticket: KanbanTicket, busy: Boolean, onOpen: (() -> Uni
     Surface(shape = shape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape).testTag("kanbanProposal")) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Pill(ticket.owner, if (ticket.isRem) OrgTone.ACCENT else OrgTone.IDLE, Modifier.weight(1f, fill = false))
                 if (ticket.createdAt.isNotBlank()) Text(whenText(ticket.createdAt, past = true), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             val title: @Composable () -> Unit = { Text(ticket.title, style = MaterialTheme.typography.titleSmall) }
             if (onOpen != null) Surface(onClick = onOpen, color = Color.Transparent, modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp)) { title() } else title()
             if (ticket.proposalReason.isNotBlank()) Text(ticket.proposalReason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 4, overflow = TextOverflow.Ellipsis)
-            if (ticket.duplicateOf.isNotBlank()) Pill("Might duplicate ${ticket.duplicateOf}", OrgTone.WAIT)
+            if (ticket.duplicateOf.isNotBlank()) Pill("Might duplicate ${ticket.duplicateOf}", PillTone.WAIT)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onDecline, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanDecline")) { Text("Decline") }
                 Button(onClick = onApprove, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanApprove")) { Text("Approve") }
@@ -416,12 +450,14 @@ private fun DeclineDialog(connected: Boolean, ticket: KanbanTicket, onAction: (o
 
 @RequiresApi(29)
 @Composable
-private fun ColumnScope.KanbanTicketPage(client: LiveClient, board: KanbanBoard?, uid: String, busy: Boolean, moves: KanbanMoves, onOrganization: (String) -> Unit,
+private fun ColumnScope.KanbanTicketPage(client: LiveClient, board: KanbanBoard?, uid: String, busy: Boolean, moves: KanbanMoves,
                                          onPerson: (String) -> Unit, onOpenTicket: (String) -> Unit, onBack: () -> Unit) {
     val timelineKey = Kanban.timelineKey(Kanban.timelineParams(uid))
     val timeline = client.desktopViews[timelineKey] as? TicketTimeline
-    // The history read has the newest copy of the ticket; the board may be a few seconds older.
-    val ticket = timeline?.ticket?.takeIf { it.uid == uid } ?: board?.tickets?.firstOrNull { it.uid == uid }
+    // The newer of the history read's copy and the board's (a change's answer updates the board first), with any change
+    // still saving shown on it.
+    val ticket = listOfNotNull(timeline?.ticket?.takeIf { it.uid == uid }, board?.tickets?.firstOrNull { it.uid == uid })
+        .maxByOrNull { it.revision }?.let { Kanban.shown(it, client.kanbanChanges, board) }
     // A change made here answers with the board; read the history again so it shows at once.
     LaunchedEffect(board) { if (client.kanbanComments == true) client.refreshDesktop() }
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 12.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically,
@@ -429,7 +465,6 @@ private fun ColumnScope.KanbanTicketPage(client: LiveClient, board: KanbanBoard?
         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         Text(ticket?.key?.ifBlank { null } ?: "Ticket", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-        if (ticket != null) Pill(ticket.owner, if (ticket.isRem) OrgTone.ACCENT else OrgTone.IDLE)
     }
     val gate = if (client.kanbanComments == true) timelineKey else Kanban.BOARD
     KanbanStateStrip(client, gate, client.desktopViews.containsKey(gate))
@@ -437,8 +472,8 @@ private fun ColumnScope.KanbanTicketPage(client: LiveClient, board: KanbanBoard?
         DesktopGate(client, if (board != null) Kanban.BOARD else gate, "Loading this ticket…") {
             if (ticket == null) Note("This ticket is no longer on the board.", Modifier.padding(20.dp))
             else TicketDetailView(ticket, board, timeline, client.kanbanComments, client.connected, busy,
-                onAction = { client.desktopAction(Kanban.TICKET, it) }, onMove = { moves.move(ticket, it) }, onOrganization = onOrganization, onPerson = onPerson,
-                onOpenTicket = onOpenTicket)
+                onAction = { client.kanbanChange(it) }, onMove = { moves.move(ticket, it) }, onPerson = onPerson,
+                onOpenTicket = onOpenTicket, onEdit = { client.desktopAction(Kanban.TICKET, it) })
         }
     }
 }
@@ -453,10 +488,10 @@ private fun ColumnScope.KanbanTicketPage(client: LiveClient, board: KanbanBoard?
 @Composable
 internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timeline: TicketTimeline?, historySupported: Boolean?, connected: Boolean, busy: Boolean,
                               onAction: (org.json.JSONObject) -> Unit, onMove: (String) -> Unit = { onAction(Kanban.moveParams(ticket, it)) },
-                              onOrganization: (String) -> Unit = {}, onPerson: (String) -> Unit = {}, onOpenTicket: (String) -> Unit = {}) {
+                              onPerson: (String) -> Unit = {}, onOpenTicket: (String) -> Unit = {}, onEdit: (org.json.JSONObject) -> Unit = onAction) {
     var moving by remember { mutableStateOf(false) }
+    var prioritizing by remember { mutableStateOf(false) }
     var declining by remember { mutableStateOf(false) }
-    var handOver by remember { mutableStateOf<Pair<String, String>?>(null) }
     var editing by rememberSaveable(ticket.uid) { mutableStateOf(false) }
     val column = Kanban.column(ticket)
     Column(Modifier.fillMaxSize()) {
@@ -471,40 +506,41 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 when {
-                    ticket.proposed -> StatusChip("Proposed", OrgTone.WAIT, Modifier.testTag("kanbanStatusChip"), icon = ThreadIcons.Lightbulb)
+                    ticket.proposed -> StatusChip("Proposed", PillTone.WAIT, Modifier.testTag("kanbanStatusChip"), icon = ThreadIcons.Lightbulb)
                     column != null -> StatusChip(Kanban.COLUMN_LABELS[column].orEmpty(), columnTone(column), Modifier.testTag("kanbanStatusChip"))
-                    else -> StatusChip(Kanban.STATUS_LABELS[ticket.status] ?: ticket.status, OrgTone.IDLE, Modifier.testTag("kanbanStatusChip"))
+                    else -> StatusChip(Kanban.STATUS_LABELS[ticket.status] ?: ticket.status, PillTone.IDLE, Modifier.testTag("kanbanStatusChip"))
                 }
-                if (ticket.running) StatusChip("Running", OrgTone.RUN, icon = ThreadIcons.Running)
-                if (ticket.paused.isNotBlank()) StatusChip(RunPause.label(ticket.paused), OrgTone.WAIT, icon = ThreadIcons.Stopped)
+                if (ticket.running) StatusChip("Running", PillTone.RUN, icon = ThreadIcons.Running)
+                if (ticket.paused.isNotBlank()) StatusChip(RunPause.label(ticket.paused), PillTone.WAIT, icon = ThreadIcons.Stopped)
                 if (ticket.priority in setOf("critical", "high")) StatusChip(Kanban.priorityLabel(ticket.priority),
-                    if (ticket.priority == "critical") OrgTone.BAD else OrgTone.WAIT, icon = ThreadIcons.Flag)
+                    if (ticket.priority == "critical") PillTone.BAD else PillTone.WAIT, icon = ThreadIcons.Flag)
                 if (ticket.autoApproved) InfoChip("Auto-approved", AUTO_APPROVED_NOTE, icon = ThreadIcons.Sparkles, tag = "kanbanAutoApproved")
                 if (ticket.proposedOn.isNotBlank()) InfoChip("From ${ticket.proposedOn}", Kanban.proposedOnNote(ticket), icon = ThreadIcons.Computer, tag = "kanbanProposedOn")
-                if (ticket.violatesDecisions.isNotEmpty()) StatusChip("Violates decisions", OrgTone.BAD, Modifier.testTag("kanbanViolatesChip"), icon = ThreadIcons.Failed)
+                if (ticket.violatesDecisions.isNotEmpty()) StatusChip("Violates decisions", PillTone.BAD, Modifier.testTag("kanbanViolatesChip"), icon = ThreadIcons.Failed)
             }
             if (!ticket.proposed && column != null) StageStrip(column, Kanban.COLUMN_LABELS)
             if (ticket.running) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).semantics { contentDescription = "Running" },
-                color = orgColors(OrgTone.RUN).first)
+                color = toneColors(PillTone.RUN).first)
             // What needs attention, short and tinted.
             Kanban.blockText(ticket).takeIf { it.isNotBlank() }?.let {
                 val paused = ticket.paused.isNotBlank()
-                Callout(it, if (paused) OrgTone.WAIT else OrgTone.BAD, Modifier.testTag("kanbanBlock"), icon = if (paused) ThreadIcons.Stopped else ThreadIcons.Failed,
+                Callout(it, if (paused) PillTone.WAIT else PillTone.BAD, Modifier.testTag("kanbanBlock"), icon = if (paused) ThreadIcons.Stopped else ThreadIcons.Failed,
                     title = if (paused) "Paused" else if (ticket.violatesDecisions.isNotEmpty()) "Violates decisions" else "Blocked")
             }
             Kanban.outsideProject(ticket).takeIf { it.isNotBlank() }?.let {
-                Callout(it, OrgTone.WAIT, Modifier.testTag("kanbanOutsideProject"), icon = ThreadIcons.Folder, title = "Self-work won't pick this up")
+                Callout(it, PillTone.WAIT, Modifier.testTag("kanbanOutsideProject"), icon = ThreadIcons.Folder, title = "Self-work won't pick this up")
             }
             // Who has it.
-            AssigneeCard(ticket, board, busy, onPerson) { choice, label -> if (Kanban.isHandOver(choice)) handOver = choice to label else onAction(Kanban.assignParams(ticket, choice)) }
+            AssigneeCard(ticket, board, busy, onPerson) { choice -> onAction(Kanban.assignParams(ticket, choice)) }
             // The facts, as tiles.
-            FactGrid(ticketFacts(ticket, column, onColumn = if (ticket.proposed) null else ({ moving = true })))
+            FactGrid(ticketFacts(ticket, column, onColumn = if (ticket.proposed) null else ({ moving = true }),
+                onPriority = if (Kanban.canEdit(ticket) && !busy) ({ prioritizing = true }) else null))
             // Its finish line, one review check per line; shown on proposals too, to judge them before approving.
             ticket.doneWhenLines.takeIf { it.isNotEmpty() }?.let { lines ->
-                DetailCard("Done when", Modifier.testTag("kanbanDoneWhen"), icon = ThreadIcons.Succeeded, tone = OrgTone.DONE) {
+                DetailCard("Done when", Modifier.testTag("kanbanDoneWhen"), icon = ThreadIcons.Succeeded, tone = PillTone.DONE) {
                     lines.forEach { line ->
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                            Icon(ThreadIcons.Check, null, Modifier.padding(top = 2.dp).size(14.dp), tint = orgColors(OrgTone.DONE).first)
+                            Icon(ThreadIcons.Check, null, Modifier.padding(top = 2.dp).size(14.dp), tint = toneColors(PillTone.DONE).first)
                             Text(line, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -512,19 +548,19 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
             }
             // The self-work objective it advances, or why self-work leaves it and how to start it anyway.
             Kanban.objectiveLine(ticket)?.let { line ->
-                DetailCard("Objective", Modifier.testTag("kanbanObjective"), icon = ThreadIcons.Target, tone = if (line.off) OrgTone.WAIT else OrgTone.ACCENT) {
+                DetailCard("Objective", Modifier.testTag("kanbanObjective"), icon = ThreadIcons.Target, tone = if (line.off) PillTone.WAIT else PillTone.ACCENT) {
                     Text(Kanban.objectivePageText(line), Modifier.testTag("kanbanObjectiveText"), style = MaterialTheme.typography.bodySmall)
                 }
             }
             // Why Rem wrote it, folded to its first sentence.
             if ((ticket.autoApproved || ticket.proposed) && ticket.proposalReason.isNotBlank()) {
-                DetailCard(if (ticket.proposed) "Why Rem proposes it" else "Why Rem suggests it", Modifier.testTag("kanbanWhy"), icon = ThreadIcons.Lightbulb, tone = OrgTone.ACCENT) {
+                DetailCard(if (ticket.proposed) "Why Rem proposes it" else "Why Rem suggests it", Modifier.testTag("kanbanWhy"), icon = ThreadIcons.Lightbulb, tone = PillTone.ACCENT) {
                     SummaryText(ticket.proposalReason, tag = "kanbanWhyText") { ChatMarkdown(ticket.proposalReason, compact = true) }
                 }
             }
-            if (ticket.proposed && ticket.duplicateOf.isNotBlank()) Callout("Might duplicate ${ticket.duplicateOf}", OrgTone.WAIT, icon = ThreadIcons.Copy)
+            if (ticket.proposed && ticket.duplicateOf.isNotBlank()) Callout("Might duplicate ${ticket.duplicateOf}", PillTone.WAIT, icon = ThreadIcons.Copy)
             // Both can run long; they fold so everything below stays close.
-            if (ticket.summary.isNotBlank()) DetailCard("Last result", Modifier.testTag("kanbanResult"), icon = ThreadIcons.Succeeded, tone = OrgTone.DONE) {
+            if (ticket.summary.isNotBlank()) DetailCard("Last result", Modifier.testTag("kanbanResult"), icon = ThreadIcons.Succeeded, tone = PillTone.DONE) {
                 SummaryText(ticket.summary, tag = "kanbanResultText") { ChatMarkdown(ticket.summary, compact = true) }
             }
             if (ticket.description.isNotBlank()) DetailCard("Details", Modifier.testTag("kanbanDetails"), icon = ThreadIcons.FileText) {
@@ -532,6 +568,8 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
             }
             WaitsSection(board, ticket, busy, onAction, onOpenTicket)
             WaitedOnBySection(board, ticket, onOpenTicket)
+            // The files its workers linked in their replies; an older desktop sends none, so there is no card.
+            timeline?.evidence?.let { files -> TicketEvidenceCard(ticket, files) }
             DetailCard("History and comments", icon = ThreadIcons.History) {
                 TicketHistoryView(ticket.uid, timeline, historySupported, connected, busy, title = false) { onAction(Kanban.commentParams(ticket, it)) }
             }
@@ -541,7 +579,7 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
             if (ticket.proposed) {
                 OutlinedButton(onClick = { declining = true }, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanTicketDecline")) { Text("Decline") }
                 Button(onClick = { onAction(Kanban.decideParams(ticket, true)) }, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanTicketApprove")) { Text("Approve") }
-            } else if (ticket.isRem && ticket.status == "cancelled") {
+            } else if (ticket.status == "cancelled") {
                 // A cancelled ticket has one way back, as on the desktop.
                 Button(onClick = { onMove("backlog") }, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanRestore")) {
                     Text("Restore to Backlog", maxLines = 1)
@@ -556,22 +594,14 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanCancelTicket")) {
                     Text("Cancel ticket", maxLines = 1, color = MaterialTheme.colorScheme.error)
                 }
-                if (!ticket.isRem) OutlinedButton(onClick = { onOrganization(ticket.organizationId) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("kanbanOpenOrg")) {
-                    Icon(ThreadIcons.Organizations, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
-                    Text("Open ${ticket.organizationName.ifBlank { "organization" }}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
             }
         }
     }
     if (moving) KanbanMoveSheet(ticket, busy, onMove) { moving = false }
-    if (editing) EditTicketSheet(ticket, enabled = !busy && connected, onDismiss = { editing = false }) { params -> onAction(params); editing = false }
+    if (prioritizing) KanbanPrioritySheet(ticket, { onAction(Kanban.priorityParams(ticket, it)) }) { prioritizing = false }
+    // The Edit sheet saves at the revision it opened on, as before.
+    if (editing) EditTicketSheet(ticket, enabled = !busy && connected, onDismiss = { editing = false }) { params -> onEdit(params); editing = false }
     if (declining) DeclineDialog(connected, ticket, onAction) { declining = false }
-    handOver?.let { (choice, label) ->
-        AlertDialog(onDismissRequest = { handOver = null }, title = { Text("Hand this to $label?") },
-            text = { Text("The ticket is created there and Rem's copy closes.") },
-            confirmButton = { TextButton(modifier = Modifier.testTag("kanbanHandOverConfirm"), enabled = connected, onClick = { onAction(Kanban.assignParams(ticket, choice)); handOver = null }) { Text("Hand over") } },
-            dismissButton = { TextButton(onClick = { handOver = null }) { Text("Cancel") } })
-    }
 }
 
 /**
@@ -582,37 +612,53 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
 @Composable
 private fun EditTicketSheet(ticket: KanbanTicket, enabled: Boolean, onDismiss: () -> Unit, onSave: (org.json.JSONObject) -> Unit) {
     // What the sheet started from and what's typed now. The page's ticket follows every poll; a newer copy carries the fields
-    // the user hasn't touched along, so Save never undoes a change made elsewhere meanwhile.
+    // the user hasn't touched along, so Save never undoes a change made elsewhere meanwhile. When it changed a field the user
+    // changed too, the sheet stays on its start, so the desktop refuses Save as stale, and says which field and what it is now.
     var start by rememberSaveable(ticket.uid, stateSaver = DRAFT_SAVER) { mutableStateOf(Kanban.draftOf(ticket)) }
     var draft by rememberSaveable(ticket.uid, stateSaver = DRAFT_SAVER) { mutableStateOf(start) }
-    LaunchedEffect(ticket) {
-        if (ticket.revision != start.revision) {
-            val newer = Kanban.draftOf(ticket)
+    val newer = Kanban.draftOf(ticket)
+    val conflicts = if (ticket.revision != start.revision) Kanban.draftConflicts(start, draft, newer) else emptyList()
+    // Typing a conflicting field back to either value clears the conflict, and the draft then follows the newer copy.
+    LaunchedEffect(ticket, conflicts.isEmpty()) {
+        if (ticket.revision != start.revision && conflicts.isEmpty()) {
             draft = Kanban.rebaseDraft(start, draft, newer); start = newer
         }
     }
     val title = draft.title; val description = draft.description; val priority = draft.priority; val kind = draft.kind; val doneWhen = draft.doneWhen
     val cut = Kanban.descriptionCut(start)
     val params = Kanban.editParams(ticket, start, draft)
+    @Composable fun Changed(field: String) {
+        if (field in conflicts) Text(Kanban.conflictLine(field, newer), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+            maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("kanbanEditChanged-$field"))
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("kanbanEditSheet")) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Edit ${ticket.key.ifBlank { "ticket" }}", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-            OutlinedTextField(title, { draft = draft.copy(title = it.take(Kanban.TITLE_MAX)) }, Modifier.fillMaxWidth().testTag("kanbanEditTitle"), label = { Text("Title") })
+            if (conflicts.isNotEmpty()) Text(Kanban.draftConflictNotice(conflicts), color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("kanbanEditConflict").semantics { liveRegion = LiveRegionMode.Polite })
+            OutlinedTextField(title, { draft = draft.copy(title = it.take(Kanban.TITLE_MAX)) }, Modifier.fillMaxWidth().testTag("kanbanEditTitle"), label = { Text("Title") },
+                isError = "title" in conflicts, supportingText = if ("title" in conflicts) ({ Changed("title") }) else null)
             OutlinedTextField(description, { draft = draft.copy(description = it) }, Modifier.fillMaxWidth().testTag("kanbanEditDescription"), label = { Text("Description") },
-                readOnly = cut, minLines = 3, maxLines = 8,
-                supportingText = if (cut) ({ Text("Too long to edit here, so Save leaves it as it is.") }) else null)
+                readOnly = cut, minLines = 3, maxLines = 8, isError = "description" in conflicts,
+                supportingText = when {
+                    "description" in conflicts -> ({ Changed("description") })
+                    cut -> ({ Text("Too long to edit here, so Save leaves it as it is.") })
+                    else -> null
+                })
             Text("Priority", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Kanban.PRIORITIES.forEach { (value, label) -> FilterChip(priority == value, { draft = draft.copy(priority = value) }, label = { Text(label) }, modifier = Modifier.testTag("kanbanEditPriority-$value")) }
             }
+            Changed("priority")
             Text("Kind of work", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Kanban.editKinds(ticket).forEach { (value, label) -> FilterChip(kind == value, { draft = draft.copy(kind = value) }, label = { Text(label) }, modifier = Modifier.testTag("kanbanEditKind-$value")) }
             }
+            Changed("type")
             if (ticket.doneWhenKnown) OutlinedTextField(doneWhen, { draft = draft.copy(doneWhen = it.take(Kanban.DONE_WHEN_MAX)) }, Modifier.fillMaxWidth().testTag("kanbanEditDoneWhen"),
-                label = { Text("Done when") }, placeholder = { Text("One check per line") }, minLines = 2, maxLines = 6,
-                supportingText = { Text("One check per line. Its review checks each one.") })
+                label = { Text("Done when") }, placeholder = { Text("One check per line") }, minLines = 2, maxLines = 6, isError = "done_when" in conflicts,
+                supportingText = { if ("done_when" in conflicts) Changed("done_when") else Text("One check per line. Its review checks each one.") })
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                 TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
                 Button(onClick = { params?.let(onSave) }, enabled = enabled && params != null,
@@ -628,20 +674,19 @@ private val DRAFT_SAVER = listSaver<TicketDraft, String>(
     restore = { TicketDraft(it[0], it[1], it[2], it[3], it[4], it[5].toLong()) })
 
 internal const val AUTO_APPROVED_NOTE = "Approved by self-work, not by you, because auto-approval is on in Settings › Rem self-work. Edit, move or cancel it like any ticket."
-internal const val HAND_OVER_LATER = "Rem's ticket can go to an organization while it isn't running or finished."
+internal const val ASSIGN_LATER = "A ticket can go to someone else while it isn't running or finished."
 
 /** The ticket's facts for [FactGrid]. Tapping the column opens the move sheet through [onColumn]. */
-private fun ticketFacts(ticket: KanbanTicket, column: String?, onColumn: (() -> Unit)?): List<Fact> = buildList {
+private fun ticketFacts(ticket: KanbanTicket, column: String?, onColumn: (() -> Unit)?, onPriority: (() -> Unit)? = null): List<Fact> = buildList {
     val label = if (ticket.proposed) "Proposed" else column?.let { Kanban.COLUMN_LABELS[it] } ?: (Kanban.STATUS_LABELS[ticket.status] ?: ticket.status)
-    add(Fact(ThreadIcons.Columns, "Column", label, if (ticket.proposed) OrgTone.WAIT else column?.let(::columnTone), "kanbanFactColumn", "Move to another column", onColumn))
+    add(Fact(ThreadIcons.Columns, "Column", label, if (ticket.proposed) PillTone.WAIT else column?.let(::columnTone), "kanbanFactColumn", "Move to another column", onColumn))
     add(Fact(ThreadIcons.Flag, "Priority", Kanban.priorityLabel(ticket.priority.ifBlank { "medium" }),
-        when (ticket.priority) { "critical" -> OrgTone.BAD; "high" -> OrgTone.WAIT; else -> null }, "kanbanFactPriority"))
+        when (ticket.priority) { "critical" -> PillTone.BAD; "high" -> PillTone.WAIT; else -> null }, "kanbanFactPriority", "Change the priority", onPriority))
     if (ticket.project.isNotBlank()) add(Fact(ThreadIcons.Folder, "Project", ticket.project, tag = "kanbanFactProject"))
-    if (ticket.isRem && ticket.kind.isNotBlank()) add(Fact(ThreadIcons.Tag, "Kind", Kanban.kindLabel(ticket.kind), tag = "kanbanFactKind"))
-    if (!ticket.isRem) add(Fact(ThreadIcons.Organizations, "Organization", ticket.organizationName.ifBlank { "Organization" }, tag = "kanbanFactOrg"))
+    if (ticket.kind.isNotBlank()) add(Fact(ThreadIcons.Tag, "Kind", Kanban.kindLabel(ticket.kind), tag = "kanbanFactKind"))
     if (ticket.waitsFor.isNotEmpty()) {
         val (done, all) = Kanban.waitsDone(ticket)
-        add(Fact(ThreadIcons.Hourglass, "Waits for", if (done == all) "All $all done" else "$done of $all done", if (done == all) OrgTone.DONE else OrgTone.WAIT, "kanbanFactWaits"))
+        add(Fact(ThreadIcons.Hourglass, "Waits for", if (done == all) "All $all done" else "$done of $all done", if (done == all) PillTone.DONE else PillTone.WAIT, "kanbanFactWaits"))
     }
     val added = listOfNotNull(ticket.createdBy.takeIf { it.isNotBlank() }, ticket.createdAt.takeIf { it.isNotBlank() }?.let { whenText(it, past = true) }).joinToString(" · ")
     if (added.isNotBlank()) add(Fact(ThreadIcons.Recent, "Added", added, tag = "kanbanFactAdded"))
@@ -649,27 +694,27 @@ private fun ticketFacts(ticket: KanbanTicket, column: String?, onColumn: (() -> 
 
 /** Who has the ticket, with a way to their projects and, unless it's a proposal, a menu to give it to someone else. */
 @Composable
-private fun AssigneeCard(ticket: KanbanTicket, board: KanbanBoard?, busy: Boolean, onPerson: (String) -> Unit, onChoose: (String, String) -> Unit) {
+private fun AssigneeCard(ticket: KanbanTicket, board: KanbanBoard?, busy: Boolean, onPerson: (String) -> Unit, onChoose: (String) -> Unit) {
     val person = board?.let { Kanban.assignedPerson(it, ticket) }
     DetailCard("Assigned to", Modifier.testTag("kanbanAssignee"), icon = ThreadIcons.User, trailing = {
         if (person != null) TextButton(onClick = { onPerson(person.id) }, modifier = Modifier.heightIn(min = 48.dp).testTag("kanbanOpenPerson")) { Text("Their projects") }
     }) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             val name = ticket.assignee.ifBlank { ticket.assigneeId }
-            if (ticket.assigneeId.isBlank()) IconBadge(ThreadIcons.User, OrgTone.IDLE, 36.dp) else Avatar(name, ticket.assigneeId, 36.dp)
+            if (ticket.assigneeId.isBlank()) IconBadge(ThreadIcons.User, PillTone.IDLE, 36.dp) else PersonAvatar(board?.participants.orEmpty(), name, ticket.assigneeId, 36.dp)
             Column(Modifier.weight(1f)) {
                 Text(if (ticket.assigneeId.isBlank()) "Unassigned" else name, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 person?.title?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
             if (!ticket.proposed) {
-                val choices = board?.let { Kanban.assignChoices(it, ticket) }.orEmpty()
+                val choices = board?.let { Kanban.assignChoices(it) }.orEmpty()
                 ChoiceMenu("Change", "Assigned to: ${choices.firstOrNull { it.first == ticket.assigneeId }?.second ?: ticket.assignee.ifBlank { "Unassigned" }}", choices, ticket.assigneeId,
-                    MENU.heightIn(min = 48.dp).testTag("kanbanAssign"), enabled = !busy && (!ticket.isRem || Kanban.canHandOver(ticket))) { choice ->
-                    if (choice != ticket.assigneeId) onChoose(choice, choices.firstOrNull { it.first == choice }?.second ?: "that organization")
+                    MENU.heightIn(min = 48.dp).testTag("kanbanAssign"), enabled = !busy && Kanban.canReassign(ticket)) { choice ->
+                    if (choice != ticket.assigneeId) onChoose(choice)
                 }
             }
         }
-        if (!ticket.proposed && ticket.isRem && !Kanban.canHandOver(ticket)) InfoChip("Why can't I change this?", HAND_OVER_LATER, tag = "kanbanHandOverLater")
+        if (!ticket.proposed && !Kanban.canReassign(ticket)) InfoChip("Why can't I change this?", ASSIGN_LATER, tag = "kanbanAssignLater")
     }
 }
 
@@ -682,16 +727,16 @@ private fun WaitsSection(board: KanbanBoard?, ticket: KanbanTicket, busy: Boolea
     if (ticket.waitsFor.isEmpty() && choices.isEmpty()) return
     val ids = ticket.waitsFor.map { it.id }
     val (done, all) = Kanban.waitsDone(ticket)
-    DetailCard("Waits for", Modifier.testTag("kanbanWaits"), icon = ThreadIcons.Hourglass, tone = if (all > 0 && done < all) OrgTone.WAIT else null, trailing = {
-        if (all > 0) Pill("$done/$all done", if (done == all) OrgTone.DONE else OrgTone.WAIT)
+    DetailCard("Waits for", Modifier.testTag("kanbanWaits"), icon = ThreadIcons.Hourglass, tone = if (all > 0 && done < all) PillTone.WAIT else null, trailing = {
+        if (all > 0) Pill("$done/$all done", if (done == all) PillTone.DONE else PillTone.WAIT)
     }) {
-        if (ticket.waitNotice.isNotBlank()) Callout(ticket.waitNotice, OrgTone.WAIT, Modifier.testTag("kanbanWaitNotice"))
+        if (ticket.waitNotice.isNotBlank()) Callout(ticket.waitNotice, PillTone.WAIT, Modifier.testTag("kanbanWaitNotice"))
         if (ticket.waitsFor.isEmpty()) Note("Nothing yet. Choose a ticket that has to be Done first.")
         ticket.waitsFor.forEach { wait ->
-            val open = board?.tickets?.any { it.id == wait.id && it.organizationId == ticket.organizationId } == true
+            val open = board?.tickets?.any { it.id == wait.id } == true
             LinkRow(wait.title, Kanban.STATUS_LABELS[wait.status] ?: if (wait.status == "removed") "Removed" else wait.status, waitTone(wait.status),
                 Modifier.testTag("kanbanWait"), key = wait.key, muted = wait.status == "done",
-                onClick = if (open) ({ onOpenTicket("${ticket.organizationId}/${wait.id}") }) else null) {
+                onClick = if (open) ({ onOpenTicket(wait.id) }) else null) {
                 if (editable) IconButton(onClick = { onAction(Kanban.waitsParams(ticket, ids - wait.id)) }, enabled = !busy,
                     modifier = Modifier.testTag("kanbanWaitRemove")) { Icon(Icons.Filled.Close, "Stop waiting for ${wait.key.ifBlank { wait.title }}", Modifier.size(18.dp)) }
             }
@@ -700,7 +745,7 @@ private fun WaitsSection(board: KanbanBoard?, ticket: KanbanTicket, busy: Boolea
             choices.map { it.id to "${it.key} ${it.title}" }, "", Modifier.heightIn(min = 48.dp).testTag("kanbanWaitAdd"), enabled = !busy) { id ->
             onAction(Kanban.waitsParams(ticket, ids + id))
         }
-        if (ticket.waitsFor.isNotEmpty() && ticket.isRem) InfoChip("How waiting works", "Self-work starts this only after every ticket here is Done. You can still start it yourself.",
+        if (ticket.waitsFor.isNotEmpty()) InfoChip("How waiting works", "Self-work starts this only after every ticket here is Done. You can still start it yourself.",
             tag = "kanbanWaitsInfo")
     }
 }
@@ -710,7 +755,7 @@ private fun WaitsSection(board: KanbanBoard?, ticket: KanbanTicket, busy: Boolea
 private fun WaitedOnBySection(board: KanbanBoard?, ticket: KanbanTicket, onOpenTicket: (String) -> Unit) {
     val waiting = board?.let { Kanban.waitedOnBy(it, ticket) }.orEmpty()
     if (waiting.isEmpty()) return
-    DetailCard("Waited on by", Modifier.testTag("kanbanWaitedOnBy"), icon = ThreadIcons.Link, trailing = { Pill("${waiting.size}", OrgTone.IDLE) }) {
+    DetailCard("Waited on by", Modifier.testTag("kanbanWaitedOnBy"), icon = ThreadIcons.Link, trailing = { Pill("${waiting.size}", PillTone.IDLE) }) {
         waiting.forEach { t ->
             val col = Kanban.column(t)
             LinkRow(t.title, col?.let { Kanban.COLUMN_LABELS[it] } ?: (Kanban.STATUS_LABELS[t.status] ?: t.status), columnTone(col), Modifier.testTag("kanbanWaitedOn"),
@@ -719,8 +764,35 @@ private fun WaitedOnBySection(board: KanbanBoard?, ticket: KanbanTicket, onOpenT
     }
 }
 
-private fun waitTone(status: String) = when (status) { "done" -> OrgTone.DONE; "cancelled", "removed" -> OrgTone.WAIT; "blocked" -> OrgTone.BAD
-    "in_progress" -> OrgTone.RUN; "in_review" -> OrgTone.WAIT; else -> OrgTone.ACCENT }
+private fun waitTone(status: String) = when (status) { "done" -> PillTone.DONE; "cancelled", "removed" -> PillTone.WAIT; "blocked" -> PillTone.BAD
+    "in_progress" -> PillTone.RUN; "in_review" -> PillTone.WAIT; else -> PillTone.ACCENT }
+
+/**
+ * A ticket's Evidence: the files its workers linked in their replies, newest first, as the tiles those replies show, each
+ * with who linked it and when. A tap asks the desktop for the file, which opens only a file this ticket names; a file
+ * deleted on the desktop since stays listed, marked, and doesn't open.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TicketEvidenceCard(ticket: KanbanTicket, files: List<TicketEvidence>) {
+    val links = LocalChatLinks.current
+    DetailCard("Evidence", Modifier.testTag("kanbanEvidence"), icon = ThreadIcons.AttachFile, tone = PillTone.ACCENT) {
+        if (files.isEmpty()) {
+            Text("Files its workers link in their replies show up here.", Modifier.testTag("kanbanEvidenceEmpty"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            files.forEach { file ->
+                val source = Kanban.evidenceSource(ticket, file)
+                val at = file.at.takeIf { it.isNotBlank() }?.let { whenText(it, past = true) }.orEmpty()
+                Column(Modifier.testTag("kanbanEvidenceFile"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    AttachmentTileView(file.name, file.size, null, FileKinds.previewMode(file.name), sending = false, missing = file.missing,
+                        onOpen = { if (!file.missing && source != null) links?.open(file.link, source) })
+                    Text(Kanban.evidenceLine(file, at), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
 
 /**
  * The ticket's history under its details: status changes with their reasons, then comments, oldest first, and a box to add one.
@@ -765,11 +837,11 @@ private fun TicketEntry(entry: TicketComment) {
     val who = entry.authorName.ifBlank { "Raticode" }
     val at = entry.at.takeIf { it.isNotBlank() }?.let { whenText(it, past = true) }.orEmpty()
     Row(Modifier.fillMaxWidth().testTag("kanbanEntry"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.padding(top = 6.dp).size(10.dp).clip(CircleShape).background(if (entry.kind == "status") orgColors(tone).first else MaterialTheme.colorScheme.outlineVariant))
+        Box(Modifier.padding(top = 6.dp).size(10.dp).clip(CircleShape).background(if (entry.kind == "status") toneColors(tone).first else MaterialTheme.colorScheme.outlineVariant))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(listOf(who, at).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (headline.isNotBlank()) Text(headline, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
-                color = if (tone == OrgTone.BAD) orgColors(OrgTone.BAD).first else MaterialTheme.colorScheme.onSurface)
+                color = if (tone == PillTone.BAD) toneColors(PillTone.BAD).first else MaterialTheme.colorScheme.onSurface)
             if (move.isNotBlank()) Text(move, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (entry.body.isNotBlank()) Text(entry.body, style = MaterialTheme.typography.bodyMedium)
             if (entry.checks.isNotEmpty()) {
@@ -778,7 +850,7 @@ private fun TicketEntry(entry: TicketComment) {
                     val mark = when (check.result) { "pass" -> "✓"; "fail" -> "✗"; else -> "·" }
                     val word = when (check.result) { "pass" -> "Passed"; "fail" -> "Failed"; else -> "Not checked" }
                     Text("$mark ${check.name}", Modifier.semantics { contentDescription = "$word: ${check.name}" }, style = MaterialTheme.typography.bodySmall,
-                        color = when (check.result) { "pass" -> orgColors(OrgTone.DONE).first; "fail" -> orgColors(OrgTone.BAD).first; else -> MaterialTheme.colorScheme.onSurfaceVariant })
+                        color = when (check.result) { "pass" -> toneColors(PillTone.DONE).first; "fail" -> toneColors(PillTone.BAD).first; else -> MaterialTheme.colorScheme.onSurfaceVariant })
                 }
             }
             if (entry.details.isNotBlank()) {
@@ -797,7 +869,6 @@ private fun TicketEntry(entry: TicketComment) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?, busy: Boolean, onDone: () -> Unit) {
-    var place by rememberSaveable { mutableStateOf(Kanban.SCOPE_REM) }
     var title by rememberSaveable { mutableStateOf("") }
     var body by rememberSaveable { mutableStateOf("") }
     var priority by rememberSaveable { mutableStateOf("medium") }
@@ -809,21 +880,19 @@ private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?,
         IconButton(onClick = onDone) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         Text("New ticket", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
         Button(enabled = title.isNotBlank() && !busy && board != null, modifier = Modifier.testTag("kanbanCreate"), onClick = {
-            client.desktopAction(Kanban.TICKET, Kanban.createParams(place, title, body, priority, column, assignee, kind, project)); onDone()
+            client.desktopAction(Kanban.TICKET, Kanban.createParams(title, body, priority, column, assignee, kind, project)); onDone()
         }) { Text("Add") }
     }
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (!client.connected) Note("Offline. Connect to your desktop to add this ticket.")
-        val places = board?.let(Kanban::places).orEmpty()
-        OutlinedTextField(title, { title = it.take(200) }, Modifier.fillMaxWidth().testTag("kanbanTitle"), label = { Text("Title") }, singleLine = true)
+        OutlinedTextField(title, { title = it.take(Kanban.TITLE_MAX) }, Modifier.fillMaxWidth().testTag("kanbanTitle"), label = { Text("Title") }, singleLine = true)
         OutlinedTextField(body, { body = it.take(4000) }, Modifier.fillMaxWidth().testTag("kanbanBody"), label = { Text("Description (optional)") }, minLines = 3, maxLines = 8)
-        Text("For", style = MaterialTheme.typography.titleSmall)
-        ChoiceMenu(places.firstOrNull { it.first == place }?.second ?: "Rem", "Whose ticket", places, place, Modifier.heightIn(min = 48.dp).testTag("kanbanPlace")) { chosen ->
-            place = chosen
-            assignee = if (chosen == Kanban.SCOPE_REM) Kanban.REM else Kanban.UNASSIGNED
+        val assignees = board?.let { Kanban.assignChoices(it) }.orEmpty()
+        if (assignees.size > 1) {
+            Text("Assign to", style = MaterialTheme.typography.titleSmall)
+            ChoiceMenu(assignees.firstOrNull { it.first == assignee }?.second ?: "Rem", "Assign to", assignees, assignee, Modifier.heightIn(min = 48.dp).testTag("kanbanAssignee")) { assignee = it }
         }
-        val assignees = board?.let { Kanban.assignees(it, if (place == Kanban.SCOPE_REM) Kanban.SCOPE_REM else Kanban.SCOPE_ORG, place) }.orEmpty()
-        if (place == Kanban.SCOPE_REM) {
+        run {
             Text("Kind of work", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Kanban.KINDS.forEach { (value, label) ->
@@ -834,12 +903,8 @@ private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?,
                 Text("Project", style = MaterialTheme.typography.titleSmall)
                 val projects = listOf("" to "No project") + client.projects.map { it.key to it.value }.sortedBy { it.second.lowercase() }
                 ChoiceMenu(projects.firstOrNull { it.first == project }?.second ?: "No project", "Project", projects, project, Modifier.heightIn(min = 48.dp).testTag("kanbanProject")) { project = it }
-                board?.takeIf { it.participantsKnown }?.let { Kanban.outsideProject(it, project) }?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = orgColors(OrgTone.WAIT).first) }
+                board?.takeIf { it.participantsKnown }?.let { Kanban.outsideProject(it, project) }?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = toneColors(PillTone.WAIT).first) }
             }
-        } else {
-            Text("Assign to", style = MaterialTheme.typography.titleSmall)
-            ChoiceMenu(assignees.firstOrNull { it.first == assignee }?.second ?: "Unassigned", "Assign to", assignees, assignee, Modifier.heightIn(min = 48.dp).testTag("kanbanAssignee")) { assignee = it }
-            if (assignees.size == 1) Note("This organization has no workers yet. Add them on your computer.")
         }
         Text("Starts in", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -863,19 +928,65 @@ private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?,
 @RequiresApi(29)
 @Composable
 internal fun SelfWorkPage(client: LiveClient, onBack: (() -> Unit)?, onProjects: () -> Unit, onTicket: (String) -> Unit) {
-    DisposableEffect(Unit) { client.openDesktop(Kanban.SELF_WORK); onDispose { client.openDesktop(null) } }
-    val busy = Kanban.SELF_WORK in client.desktopBusy || !client.connected
-    val view = client.desktopViews[Kanban.SELF_WORK] as? SelfWorkView
+    // With added Rems, a picker at the top shows one Rem's own objectives; Rem's own page is the rest of this screen.
+    val home = client.desktopViews["rem.home"] as? RemHome
+    val settingsRems = (client.desktopViews[Rems.READ] as? RemsSettings)?.rems?.map { it.person }
+    val choices = Rems.objectiveChoices(home?.rems?.takeIf { it.size > 1 } ?: settingsRems.orEmpty(), client.desktopRems)
+    var remId by rememberSaveable { mutableStateOf(Rems.DEFAULT_ID) }
+    if (choices.none { it.id == remId }) remId = Rems.DEFAULT_ID
+    val key = Kanban.selfWorkKey(remId)
+    DisposableEffect(remId) { client.openDesktop(Kanban.SELF_WORK, Rems.forRem(org.json.JSONObject(), remId)); onDispose { client.openDesktop(null) } }
+    // Rem's chat lists the Rems; read them once when this page opens without it.
+    LaunchedEffect(client.desktopRems) { if (client.desktopRems && home == null && settingsRems == null) client.readRems() }
+    val busy = key in client.desktopBusy || !client.connected
+    val view = client.desktopViews[key] as? SelfWorkView
     Column(Modifier.fillMaxSize().testTag("selfWorkPage")) {
         Header("Rem self-work", when { !client.connected -> "Offline"; view == null -> "On your computer"; else -> Kanban.status(view) }, onBack)
-        KanbanStateStrip(client, Kanban.SELF_WORK, view != null)
+        if (choices.isNotEmpty()) ObjectivesRemPicker(choices, remId) { remId = it }
+        KanbanStateStrip(client, key, view != null)
         Box(Modifier.weight(1f)) {
             if (client.desktopControl && client.kanban == false) KanbanUnsupported(client)
-            else DesktopGate(client, Kanban.SELF_WORK, "Loading Rem's self-work…") {
+            else if (remId != Rems.DEFAULT_ID) {
+                val person = choices.first { it.id == remId }
+                DesktopGate(client, key, "Loading ${person.name}'s objectives…") {
+                    RemObjectivesContent(client, key, person, busy)
+                }
+            } else DesktopGate(client, Kanban.SELF_WORK, "Loading Rem's self-work…") {
                 SelfWorkContent(client, busy, showSettings = true, onSettings = {}, projectsEnabled = client.kanbanParticipants != false,
                     onProjects = onProjects, onTicket = onTicket)
             }
         }
+    }
+}
+
+/** Whose self-work the page shows: Rem's, or one added Rem's own objectives. */
+@Composable
+private fun ObjectivesRemPicker(choices: List<RemPerson>, selected: String, onSelect: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp).testTag("selfWorkRems"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        choices.forEach { person ->
+            FilterChip(selected = person.id == selected, onClick = { onSelect(person.id) }, label = { Text(person.name) },
+                leadingIcon = { RemPicture(person, 20.dp, 14.dp) }, modifier = Modifier.testTag("selfWorkRem-${person.id}")
+                    .semantics { contentDescription = if (person.isDefault) "Rem's self-work" else "${person.name}'s objectives" })
+        }
+    }
+}
+
+/** An added Rem's own objectives, read and changed with its `rem_id`; its other settings are in Desktop settings › Rems. */
+@RequiresApi(29)
+@Composable
+private fun RemObjectivesContent(client: LiveClient, key: String, person: RemPerson, busy: Boolean) {
+    val view = client.desktopViews[key] as? SelfWorkView ?: return
+    val objectives = view.objectives
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).testTag("selfWorkRemObjectives"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (objectives == null) Note("Update Raticode on your computer to see ${person.name}'s objectives here.")
+        // Its projects' levels of effort are its own too: the change carries its rem_id. A desktop from before this
+        // refuses rem_id on selfwork.settings, so the change fails there with its reason and nothing else changes.
+        else ObjectivesCard(objectives, view.projects.orEmpty(), Kanban.canChangeObjectives(view), Kanban.canChangeEffort(view), client.connected && !busy,
+            view.settings.revision, client.desktopErrors[key], onObjectives = { client.desktopAction(Kanban.OBJECTIVES, Rems.forRem(it, person.id)) },
+            onEffort = { id, percent -> client.desktopAction(Kanban.SETTINGS, Rems.forRem(Kanban.effortParams(view.settings, id, percent), person.id)) }, owner = person)
+        Note("${person.name}'s projects, max threads and self-work switches are in Desktop settings › Rems.")
     }
 }
 
@@ -976,7 +1087,7 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
         item {
             val state = view.state
             val working = state.mode == "working"
-            val (ink, fill) = orgColors(if (working) OrgTone.RUN else if (state.mode == "paused") OrgTone.WAIT else OrgTone.ACCENT)
+            val (ink, fill) = toneColors(if (working) PillTone.RUN else if (state.mode == "paused") PillTone.WAIT else PillTone.ACCENT)
             Surface(color = fill, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().testTag("selfWorkState")) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1040,7 +1151,7 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                     modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("selfWorkBoundary")) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Where Rem can work", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(line, style = MaterialTheme.typography.bodyMedium, color = if (warn) orgColors(OrgTone.WAIT).first else MaterialTheme.colorScheme.onSurface)
+                        Text(line, style = MaterialTheme.typography.bodyMedium, color = if (warn) toneColors(PillTone.WAIT).first else MaterialTheme.colorScheme.onSurface)
                     }
                 }
             }
@@ -1111,11 +1222,11 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                         view.state.allowancePace.takeIf { it.isNotBlank() }?.let { line ->
                             Text(line, Modifier.padding(bottom = 4.dp).testTag("selfWorkAllowancePace").semantics { liveRegion = LiveRegionMode.Polite },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (view.state.paceHolding) orgColors(OrgTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant)
+                                color = if (view.state.paceHolding) toneColors(PillTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Kanban.paceRateWarning(settings, settings.rateLimitPercent)?.let {
                             Text(it, Modifier.padding(bottom = 8.dp).testTag("selfWorkPaceRateWarning"), style = MaterialTheme.typography.bodySmall,
-                                color = orgColors(OrgTone.WAIT).first)
+                                color = toneColors(PillTone.WAIT).first)
                         }
                     }
                 }
@@ -1128,7 +1239,7 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                             Text("Weekly allowance per day", style = MaterialTheme.typography.bodyLarge)
                             Text(Kanban.dailyCapDetail(view), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        FilledTonalIconButton(onClick = { pendingCap = (shownCap - 1).coerceAtLeast(0) }, enabled = !busy && shownCap > 0,
+                        FilledTonalIconButton(onClick = { pendingCap = (shownCap - 1).coerceAtLeast(Kanban.dailyCapMin(settings)) }, enabled = !busy && shownCap > Kanban.dailyCapMin(settings),
                             modifier = Modifier.size(48.dp).testTag("selfWorkDailyCapLess").semantics { contentDescription = "Lower the daily cap" }) { Text("−", style = MaterialTheme.typography.titleLarge) }
                         Text(Kanban.dailyCapLabel(shownCap), Modifier.widthIn(min = 48.dp).testTag("selfWorkDailyCapValue").semantics { contentDescription = "Daily cap ${Kanban.dailyCapLabel(shownCap)}" },
                             style = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace), textAlign = TextAlign.Center)
@@ -1138,7 +1249,7 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                     view.state.dailyAllowance.takeIf { it.isNotBlank() }?.let { line ->
                         Text(line, Modifier.padding(bottom = 8.dp).testTag("selfWorkDailyAllowance").semantics { liveRegion = LiveRegionMode.Polite },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (view.state.dailyAllowanceUnknown) orgColors(OrgTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant)
+                            color = if (view.state.dailyAllowanceUnknown) toneColors(PillTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -1168,19 +1279,19 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
             report.updatedAt.takeIf { it.isNotBlank() }?.let { at -> item { Text("Updated ${whenText(at, past = true)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) } }
             // The counts first, as tiles, then the summary folded to its first sentence.
             val counts = listOfNotNull(
-                report.ticketsAdded.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.Plus, "Tickets added", "$it", OrgTone.ACCENT) },
-                report.workDone.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.Succeeded, "Work done", "$it", OrgTone.DONE) },
-                report.duplicatesMerged.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.Copy, "Merged", "$it", OrgTone.IDLE) },
-                report.notes.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.FileText, "Notes", "$it", OrgTone.IDLE) })
+                report.ticketsAdded.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.Plus, "Tickets added", "$it", PillTone.ACCENT) },
+                report.workDone.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.Succeeded, "Work done", "$it", PillTone.DONE) },
+                report.duplicatesMerged.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.Copy, "Merged", "$it", PillTone.IDLE) },
+                report.notes.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.FileText, "Notes", "$it", PillTone.IDLE) })
             if (counts.isNotEmpty()) item { FactGrid(counts, Modifier.testTag("selfWorkReportCounts")) }
             if (report.summary.isNotBlank()) item {
                 DetailCard("Summary", icon = ThreadIcons.Log) { SummaryText(report.summary, tag = "selfWorkSummary") { ChatMarkdown(report.summary, compact = true) } }
             }
             if (report.ticketsAdded.isNotEmpty()) {
                 item { SectionTitle("Tickets added · ${report.ticketsAdded.size}") }
-                items(report.ticketsAdded, key = { "added:${it.organizationId}/${it.id}" }) { t ->
-                    val found = board?.tickets?.firstOrNull { it.id == t.id && (t.organizationId.isBlank() || it.organizationId == t.organizationId) }
-                    ReportRow(t.title, listOfNotNull(t.organizationName.ifBlank { "Rem" }, if (t.proposed) (if (t.computerName.isNotBlank()) "To approve, from ${t.computerName}" else "To approve") else if (t.autoApproved) "Approved by self-work" else null, t.at.takeIf { it.isNotBlank() }?.let { whenText(it, past = true) }).joinToString(" · "),
+                items(report.ticketsAdded, key = { "added:${it.id}" }) { t ->
+                    val found = board?.tickets?.firstOrNull { it.id == t.id }
+                    ReportRow(t.title, listOfNotNull(if (t.proposed) (if (t.computerName.isNotBlank()) "To approve, from ${t.computerName}" else "To approve") else if (t.autoApproved) "Approved by self-work" else null, t.at.takeIf { it.isNotBlank() }?.let { whenText(it, past = true) }).joinToString(" · "),
                         found?.let { { onTicket(it.uid) } })
                 }
             }
@@ -1217,7 +1328,9 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
  */
 @Composable
 private fun ObjectivesCard(objectives: SelfWorkObjectives, projects: List<SelfWorkProject>, canChange: Boolean, canChangeEffort: Boolean, enabled: Boolean,
-                           settingsRevision: Long, error: String?, onObjectives: (org.json.JSONObject) -> Unit, onEffort: (String, Int) -> Unit) {
+                           settingsRevision: Long, error: String?, onObjectives: (org.json.JSONObject) -> Unit, onEffort: (String, Int) -> Unit,
+                           owner: RemPerson? = null) {
+    val who = owner?.takeUnless { it.isDefault }?.name ?: "Rem"
     // One row opens at a time, as in the side pane on the computer.
     var openId by rememberSaveable { mutableStateOf("") }
     // The list an Add form writes to: "" for the global ones, else a project ID; null while no form is open.
@@ -1226,20 +1339,20 @@ private fun ObjectivesCard(objectives: SelfWorkObjectives, projects: List<SelfWo
     var editingId by rememberSaveable { mutableStateOf("") }
     val toggle: (SelfWorkObjective) -> Unit = { item -> openId = if (openId == item.id) "" else item.id }
     val edit: (SelfWorkObjective) -> Unit = { item -> editingId = item.id }
-    DetailCard("Objectives", Modifier.testTag("selfWorkObjectives"), icon = ThreadIcons.Target, tone = OrgTone.ACCENT, trailing = {
+    DetailCard(Rems.objectivesTitle(owner), Modifier.testTag("selfWorkObjectives"), icon = ThreadIcons.Target, tone = PillTone.ACCENT, trailing = {
         Kanban.objectivesCount(objectives).takeIf { it.isNotBlank() }?.let {
             Text(it, Modifier.testTag("selfWorkObjectivesCount"), style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }) {
-        Text(if (canChange) "Goals that guide Rem's self-work for the whole session. The ones here apply to every project; each project's own apply only to it."
-            else "Goals that guide Rem's self-work for the whole session. To change them, tell Rem in chat.",
+        Text(if (canChange) "Goals that guide $who's self-work for the whole session. The ones here apply to every project; each project's own apply only to it."
+            else "Goals that guide $who's self-work for the whole session. To change them, tell $who in chat.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         ObjectiveList(objectives, objectives, openId, canChange, enabled, "", toggle, onObjectives, edit)
         if (canChange) AddObjectiveButton("Add objective", "selfWorkObjectiveAdd", enabled) { adding = "" }
         projects.forEach { project ->
             HorizontalDivider()
-            ProjectObjectives(project, objectives, openId, canChange, canChangeEffort, enabled, settingsRevision, error, toggle, onObjectives, onEffort, edit) { adding = project.projectId }
+            ProjectObjectives(project, objectives, openId, canChange, canChangeEffort, enabled, settingsRevision, error, toggle, onObjectives, onEffort, edit, who) { adding = project.projectId }
         }
     }
     // The objective may have gone meanwhile (removed on the computer); then the sheet closes.
@@ -1299,7 +1412,7 @@ private fun ObjectiveList(list: SelfWorkObjectives, all: SelfWorkObjectives, ope
 @Composable
 private fun ProjectObjectives(project: SelfWorkProject, objectives: SelfWorkObjectives, openId: String, canChange: Boolean, canChangeEffort: Boolean, enabled: Boolean,
                               settingsRevision: Long, error: String?, onToggle: (SelfWorkObjective) -> Unit, onObjectives: (org.json.JSONObject) -> Unit,
-                              onEffort: (String, Int) -> Unit, onEdit: (SelfWorkObjective) -> Unit, onAdd: () -> Unit) {
+                              onEffort: (String, Int) -> Unit, onEdit: (SelfWorkObjective) -> Unit, who: String = "Rem", onAdd: () -> Unit) {
     var open by rememberSaveable(project.projectId) { mutableStateOf(false) }
     var pending by remember(project.projectId) { mutableStateOf<Int?>(null) }
     LaunchedEffect(settingsRevision, error) { pending = null }
@@ -1334,26 +1447,28 @@ private fun ProjectObjectives(project: SelfWorkProject, objectives: SelfWorkObje
             { pending = (shown.effortPercent + Kanban.EFFORT_STEP).coerceAtMost(Kanban.EFFORT_MAX) })
         ObjectiveList(own, objectives, openId, canChange, enabled, project.projectId, onToggle, onObjectives, onEdit)
         if (canChange) AddObjectiveButton("Add objective for ${project.name}", "selfWorkObjectiveAdd:${project.projectId}", enabled, onAdd)
-        if (canChange && objectives.askable) AskRemRow(project, objectives.asking[project.projectId], enabled, error, onObjectives)
+        if (canChange && objectives.askable) AskRemRow(project, objectives.asking[project.projectId], enabled, error, onObjectives, who)
     }
 }
 
 /**
  * Ask Rem for one project: the desktop has Rem read it and add three to five broad, open-ended objectives. How it goes comes
- * back in the objectives view, so an ask started on the computer or the CLI shows here too.
+ * back in the objectives view, so an ask started on the computer or the CLI shows here too. [who] names an added Rem whose
+ * own objectives these are, such as "Ask Hamtaro".
  */
 @Composable
-private fun AskRemRow(project: SelfWorkProject, ask: ObjectiveAsk?, enabled: Boolean, error: String?, onObjectives: (org.json.JSONObject) -> Unit) {
+private fun AskRemRow(project: SelfWorkProject, ask: ObjectiveAsk?, enabled: Boolean, error: String?, onObjectives: (org.json.JSONObject) -> Unit,
+                      who: String = "Rem") {
     var sending by remember(project.projectId) { mutableStateOf(false) }
     // The desktop answered: its view (or the error under the card) now says how it stands.
     LaunchedEffect(ask, error) { sending = false }
     val line = Kanban.askLine(ask, sending)
     TextButton(onClick = { sending = true; onObjectives(Kanban.askObjectivesParams(project.projectId)) }, enabled = enabled && !line.busy,
         modifier = Modifier.heightIn(min = 48.dp).testTag("selfWorkObjectiveAsk:${project.projectId}")
-            .semantics { contentDescription = "Ask Rem for ${project.name} objectives. ${Kanban.ASK_REM_HINT}" }) {
+            .semantics { contentDescription = "Ask $who for ${project.name} objectives. ${Kanban.ASK_REM_HINT}" }) {
         if (line.busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp) else Icon(ThreadIcons.Sparkles, null, Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
-        Text(if (line.busy) "Asking Rem…" else "Ask Rem")
+        Text(if (line.busy) "Asking $who…" else "Ask $who")
     }
     if (line.text.isNotBlank()) {
         Text(line.text, Modifier.testTag("selfWorkObjectiveAskLine:${project.projectId}").semantics { liveRegion = LiveRegionMode.Polite },
@@ -1452,7 +1567,7 @@ private fun ObjectiveActions(item: SelfWorkObjective, enabled: Boolean, onCheck:
 @Composable
 private fun ObjectiveRow(item: SelfWorkObjective, open: Boolean, onToggle: () -> Unit, actions: (@Composable () -> Unit)? = null) {
     val state = if (item.done) "Done" else "Open"
-    val done = orgColors(OrgTone.DONE).first
+    val done = toneColors(PillTone.DONE).first
     Surface(onClick = onToggle, color = Color.Transparent, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("selfWorkObjective")
         .semantics { stateDescription = state }) {
         Column(Modifier.padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1619,7 +1734,7 @@ internal fun SelfWorkBanner(client: LiveClient, onOpen: () -> Unit) {
     val headline = Kanban.reportHeadline(view.report)
     val working = view.state.mode == "working"
     if (headline.isBlank() && !working) return
-    val (ink, fill) = orgColors(if (headline.isNotBlank()) OrgTone.ACCENT else OrgTone.RUN)
+    val (ink, fill) = toneColors(if (headline.isNotBlank()) PillTone.ACCENT else PillTone.RUN)
     Surface(onClick = onOpen, color = fill, modifier = Modifier.fillMaxWidth().testTag("selfWorkBanner")) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp).heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -1657,10 +1772,7 @@ private fun PeopleTab(client: LiveClient, board: KanbanBoard, onPerson: (String)
         }
         if (people.isEmpty()) item { Note("Nobody's on the board yet.") }
         else if (shown.isEmpty()) item { Note("Nobody matches that.") }
-        Kanban.peopleSections(shown).forEach { (section, members) ->
-            item(key = "section:$section") { SectionTitle("$section · ${members.size}") }
-            items(members, key = { "person:" + it.id }) { p -> PersonRow(board, p) { onPerson(p.id) } }
-        }
+        items(shown, key = { "person:" + it.id }) { p -> PersonRow(board, p) { onPerson(p.id) } }
     }
 }
 
@@ -1673,19 +1785,19 @@ private fun PersonRow(board: KanbanBoard, person: KanbanParticipant, onOpen: () 
     Surface(onClick = onOpen, shape = shape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp)
         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape).testTag("kanbanPerson")) {
         Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Avatar(person.name, person.id, 40.dp)
+            PersonAvatar(listOf(person), person.name, person.id, 40.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(person.name.ifBlank { "Unnamed" }, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (person.paused) Pill("Held", OrgTone.WAIT)
+                    if (person.paused) Pill("Held", PillTone.WAIT)
                 }
                 if (person.title.isNotBlank()) Text(person.title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (projects.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    projects.take(3).forEach { Pill(it, OrgTone.ACCENT, Modifier.widthIn(max = 140.dp)) }
-                    if (projects.size > 3) Pill("+${projects.size - 3}", OrgTone.IDLE)
+                    projects.take(3).forEach { Pill(it, PillTone.ACCENT, Modifier.widthIn(max = 140.dp)) }
+                    if (projects.size > 3) Pill("+${projects.size - 3}", PillTone.IDLE)
                 }
                 Kanban.boundaryText(person).takeIf { it.isNotBlank() }?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = if (projects.isEmpty() && person.hiddenProjects == 0) orgColors(OrgTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = if (projects.isEmpty() && person.hiddenProjects == 0) toneColors(PillTone.WAIT).first else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             if (open > 0) Text("$open", Modifier.semantics { contentDescription = "$open open tickets" }, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1717,21 +1829,20 @@ private fun ColumnScope.KanbanPersonPage(client: LiveClient, board: KanbanBoard?
             if (board == null || person == null) Note("This person is no longer on the board.", Modifier.padding(20.dp))
             else Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).testTag("kanbanPersonPage"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Avatar(person.name, person.id, 56.dp)
+                    PersonAvatar(listOf(person), person.name, person.id, 56.dp)
                     Column(Modifier.weight(1f)) {
-                        Text(person.title.ifBlank { if (person.isRem) "Coordinator" else "Agent" }, style = MaterialTheme.typography.bodyMedium)
-                        Text(if (person.isRem) "Rem" else person.organizationName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(person.title.ifBlank { "Coordinator" }, style = MaterialTheme.typography.bodyMedium)
                     }
-                    if (person.paused) Pill("Held", OrgTone.WAIT)
+                    if (person.paused) Pill("Held", PillTone.WAIT)
                 }
                 val openCount = Kanban.openTicketsOf(board, person).size
                 FactGrid(listOf(
-                    Fact(ThreadIcons.Folder, "Projects", "${person.projects.size + person.hiddenProjects}", if (person.projects.isEmpty() && person.hiddenProjects == 0) OrgTone.WAIT else OrgTone.ACCENT),
-                    Fact(ThreadIcons.Kanban, "Open tickets", "$openCount", if (openCount > 0) OrgTone.RUN else null),
+                    Fact(ThreadIcons.Folder, "Projects", "${person.projects.size + person.hiddenProjects}", if (person.projects.isEmpty() && person.hiddenProjects == 0) PillTone.WAIT else PillTone.ACCENT),
+                    Fact(ThreadIcons.Kanban, "Open tickets", "$openCount", if (openCount > 0) PillTone.RUN else null),
                 ), Modifier.testTag("kanbanPersonFacts"))
                 SectionTitle("Projects")
-                InfoChip("How projects limit work", if (person.isRem) "During self-work, Rem takes tickets and researches only in these projects. Tickets you start yourself still run."
-                    else "On its own check-ins, ${person.name} works only in these projects. Tickets you assign still run.", tag = "kanbanPersonProjectsInfo")
+                InfoChip("How projects limit work", "During self-work, ${person.name.ifBlank { "Rem" }} takes tickets and researches only in these projects. Tickets you start yourself still run.",
+                    tag = "kanbanPersonProjectsInfo")
                 if (base != null && base != person.revision) Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().testTag("kanbanPersonStale")) {
                     Column(Modifier.padding(12.dp)) {
                         Text("These projects changed on your computer while you were editing.", style = MaterialTheme.typography.bodySmall)
@@ -1742,7 +1853,7 @@ private fun ColumnScope.KanbanPersonPage(client: LiveClient, board: KanbanBoard?
                     }
                 }
                 val choices = Kanban.projectChoices(board, person)
-                if (choices.isEmpty()) Note(if (person.isRem) "No projects are open in Raticode on your computer." else "This organization has no projects yet. Add them on your computer.")
+                if (choices.isEmpty()) Note("No projects are open in Raticode on your computer.")
                 choices.forEach { project ->
                     val checked = project.id in selected
                     val available = Kanban.canAdd(person, project)
@@ -1754,22 +1865,22 @@ private fun ColumnScope.KanbanPersonPage(client: LiveClient, board: KanbanBoard?
                         Checkbox(checked, null, enabled = !busy && (available || checked))
                         Column(Modifier.weight(1f)) {
                             Text(project.name, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            val detail = when { !available -> if (project.available) "Can only be removed" else "Not open on your computer"; else -> project.organization }
+                            val detail = when { !available -> if (project.available) "Can only be removed" else "Not open on your computer"; else -> "" }
                             if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
-                if (person.hiddenProjects > 0) Callout("Also assigned to ${person.hiddenProjects} ${if (person.hiddenProjects == 1) "project" else "projects"} this phone can't see. Saving here leaves ${if (person.hiddenProjects == 1) "it" else "them"} as they are.", OrgTone.IDLE, icon = ThreadIcons.Eye)
+                if (person.hiddenProjects > 0) Callout("Also assigned to ${person.hiddenProjects} ${if (person.hiddenProjects == 1) "project" else "projects"} this phone can't see. Saving here leaves ${if (person.hiddenProjects == 1) "it" else "them"} as they are.", PillTone.IDLE, icon = ThreadIcons.Eye)
                 if (edit != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { edit = null; base = null }, modifier = Modifier.heightIn(min = 48.dp).testTag("kanbanPersonDiscard")) { Text("Discard changes") }
-                    if (selected.isEmpty() && person.hiddenProjects == 0) Text("With no projects, this person does no self-work.", Modifier.weight(1f).align(Alignment.CenterVertically), style = MaterialTheme.typography.bodySmall, color = orgColors(OrgTone.WAIT).first)
+                    if (selected.isEmpty() && person.hiddenProjects == 0) Text("With no projects, this person does no self-work.", Modifier.weight(1f).align(Alignment.CenterVertically), style = MaterialTheme.typography.bodySmall, color = toneColors(PillTone.WAIT).first)
                 }
                 val tickets = Kanban.openTicketsOf(board, person)
                 SectionTitle("Open tickets · ${tickets.size}") {
                     if (tickets.isNotEmpty()) TextButton(onClick = { onBoard(person) }, modifier = Modifier.heightIn(min = 48.dp).testTag("kanbanPersonBoard")) { Text("On the board") }
                 }
                 if (tickets.isEmpty()) Note("Nothing open right now.")
-                tickets.take(20).forEach { t -> KanbanCard(t, onOpen = { onTicket(t.uid) }) }
+                tickets.take(20).forEach { t -> KanbanCard(t, onOpen = { onTicket(t.uid) }, people = board.participants) }
                 if (tickets.size > 20) Note("And ${tickets.size - 20} more on the board.")
             }
         }
@@ -1792,4 +1903,11 @@ private fun StepRow(title: String, detail: String, value: String, tag: String, l
         FilledTonalIconButton(onClick = onMore, enabled = canMore,
             modifier = Modifier.size(48.dp).testTag("${tag}More").semantics { contentDescription = moreLabel }) { Text("+", style = MaterialTheme.typography.titleLarge) }
     }
+}
+
+/** A participant's face: each of the user's Rems shows its own picture, as on the desktop; anyone else their initials. */
+@Composable
+private fun PersonAvatar(people: List<KanbanParticipant>, name: String, id: String, size: Dp) {
+    val person = people.firstOrNull { it.id == id && it.kind == "rem" }
+    if (person != null) RemPicture(person.person, size, size * 0.62f) else Avatar(name, id, size)
 }

@@ -414,7 +414,7 @@ def test_generic_profile_edits_cant_make_or_move_an_account(data_dir: Path) -> N
 
 
 def test_turns_name_their_account_and_no_tool_reads_any_account_folder(data_dir: Path) -> None:
-    from gofer.ui import claude_sandbox
+    from gofer.core.agent_credentials import data_credential_names
     from gofer.ui.chat import ChatProviderError, _claude_account_env, claude_account_deny_rules
     from gofer.ui.chat_sessions import session_key
 
@@ -433,7 +433,7 @@ def test_turns_name_their_account_and_no_tool_reads_any_account_folder(data_dir:
     rules = claude_account_deny_rules(data_dir)
     root = str((data_dir / "claude-accounts").resolve())
     assert f"Read(/{root}/**)" in rules and f"Edit(/{root}/**)" in rules
-    assert "claude-accounts" in claude_sandbox.data_secrets(data_dir)
+    assert "claude-accounts" in data_credential_names(data_dir)
     assert session_key("claude_code", "work") != session_key("claude_code", "home")
     assert session_key("claude_code", None) == "claude_code"
 

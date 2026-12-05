@@ -154,9 +154,10 @@ export function GlobalToolbar({
       <div className="flex min-w-0 flex-1 items-center gap-2 px-3">
         {projectError ? <div role="alert" className="flex min-w-0 items-center gap-2 text-xs text-red-700 dark:text-red-300"><span className="truncate" title={projectError}>{projectError}</span><button type="button" className="shrink-0 underline" onClick={() => onMenuAction?.("file.openFolder")}>Open project</button></div> : null}
       </div>
-      <div className="flex items-center gap-1">
+      {/* In a narrow window the notices truncate so Settings and the theme button stay on screen. */}
+      <div className="flex min-w-0 items-center gap-1">
         {updatedNotice ? (
-          <div role="status" aria-label="Raticode updated" className="mr-1 flex h-6 min-w-0 shrink-0 items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 pl-2 text-xs text-indigo-800 dark:border-indigo-400/30 dark:bg-indigo-400/10 dark:text-indigo-200">
+          <div role="status" aria-label="Raticode updated" className="mr-1 flex h-6 min-w-0 items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 pl-2 text-xs text-indigo-800 dark:border-indigo-400/30 dark:bg-indigo-400/10 dark:text-indigo-200">
             <Sparkles aria-hidden="true" size={13} className="shrink-0" />
             <span className="truncate">{`Raticode updated to ${updatedNotice.version}`}</span>
             <button type="button" className="shrink-0 rounded px-1.5 font-semibold underline-offset-2 hover:underline" onClick={onOpenWhatsNew}>What&apos;s new</button>
@@ -186,10 +187,10 @@ export function GlobalToolbar({
             </button>
           </div>
         ) : null}
-        <button aria-label="Open settings" aria-expanded={settingsOpen} className={`${buttonClass} ${settingsOpen ? "bg-slate-100 text-ink" : ""}`} title={`Settings (${formatKeybinding(settingBinding(settings, "settings.open"))})`} type="button" onClick={onToggleSettings}>
+        <button aria-label="Open settings" aria-expanded={settingsOpen} className={`${buttonClass} shrink-0 ${settingsOpen ? "bg-slate-100 text-ink" : ""}`} title={`Settings (${formatKeybinding(settingBinding(settings, "settings.open"))})`} type="button" onClick={onToggleSettings}>
           <SettingsIcon size={16} />
         </button>
-        <button className={buttonClass} title={theme === "dark" ? "Light mode" : "Dark mode"} type="button" onClick={onToggleTheme}>
+        <button className={`${buttonClass} shrink-0`} title={theme === "dark" ? "Light mode" : "Dark mode"} type="button" onClick={onToggleTheme}>
           {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
         </button>
       </div>
@@ -248,6 +249,8 @@ const APPLICATION_MENUS = [
     ["view.zoomIn", "Zoom In", "Ctrl++"],
     ["view.zoomOut", "Zoom Out", "Ctrl+-"],
     ["view.resetZoom", "Reset Zoom", "Ctrl+0"],
+    null,
+    ["view.reloadWindow", "Reload Window", "view.reloadWindow"],
   ] },
   { label: "Terminal", items: [["terminal.toggle", "Toggle Terminal", "panel.toggle"]] },
   { label: "Help", items: [
@@ -415,6 +418,7 @@ const APPLICATION_MENU_BINDINGS = {
   "view.graph": "view.graph",
   "view.panel": "panel.toggle",
   "view.projectPane": "view.toggleProjectPane",
+  "view.reloadWindow": "view.reloadWindow",
 };
 
 function ApplicationMenuItem({ context, item, onSelect, settings }) {
@@ -521,6 +525,33 @@ export function RemSidePane({ width, onResizeStart, onResizeKeyDown, children })
   );
 }
 
+// Below Settings > Layout's compact width, the open side pane lies over the main view
+// instead of squeezing it, and leaves a strip of the dimmed view beside it for this
+// close button. Clicking the dimmed view closes the pane too.
+const COMPACT_PANE_GUTTER = 48;
+
+export function CompactPaneCover({ pane, side = "left", width, onClose }) {
+  if (!pane) return null;
+  const label = pane === "project" ? "Close project pane" : "Close Rem pane";
+  const edge = `calc(min(${width}px, 100% - ${COMPACT_PANE_GUTTER}px) + 8px)`;
+  return (
+    <>
+      <div aria-hidden="true" className="studio-compact-scrim" onClick={onClose} />
+      <button
+        aria-label={label}
+        className="studio-compact-close studio-icon-button grid h-8 w-8 place-items-center rounded-md bg-white text-muted shadow-md hover:text-ink"
+        data-compact-pane-close=""
+        style={{ [side === "right" ? "right" : "left"]: edge }}
+        title={label}
+        type="button"
+        onClick={onClose}
+      >
+        <X aria-hidden="true" size={16} />
+      </button>
+    </>
+  );
+}
+
 export function TextZoomBar({ value = 100 }) {
   const progress = ((value - TEXT_ZOOM_MIN) / (TEXT_ZOOM_MAX - TEXT_ZOOM_MIN)) * 100;
   const description = `App zoom ${value}%.`;
@@ -530,7 +561,7 @@ export function TextZoomBar({ value = 100 }) {
       aria-valuemax={TEXT_ZOOM_MAX}
       aria-valuemin={TEXT_ZOOM_MIN}
       aria-valuenow={value}
-      className="pointer-events-none fixed bottom-1 right-3 z-[100] flex items-center gap-1.5 text-[9px] tabular-nums text-muted opacity-60"
+      className="pointer-events-none fixed bottom-1 right-3 z-[100] flex items-center gap-1.5 text-[10px] tabular-nums text-muted opacity-60"
       data-text-zoom
       role="meter"
       title={description}

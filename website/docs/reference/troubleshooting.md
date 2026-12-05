@@ -15,13 +15,14 @@ Find the layer that's failing: installation, provider, workflow validation, a ru
 
 ## One view says it stopped working
 
-From 0.6.2, if something breaks while a view draws itself, only that view is replaced. You'll see a message like **Posts stopped working** with the error in one line, and the activity rail, Rem and your other views keep running. This covers Rem, Organizations, Second Brain, Kanban, Posts, Workflow runs, Swarms, the editor, the browser, a workflow's graph and the threads pane.
+From 0.6.2, if something breaks while a view draws itself, only that view is replaced. You'll see a message like **Posts stopped working** with the error in one line, and the activity rail, Rem and your other views keep running. This covers Rem, Second Brain, Kanban, Posts, Workflow runs, the editor, the browser, a workflow's graph and the threads pane.
 
 - **Reload this view** draws the view again from scratch. Switching to another view and back does the same.
+- **Reload window** takes its place when part of Raticode didn't load, such as `Failed to fetch dynamically imported module` in the error. Redrawing the view can't load it again, so this button reloads the whole window.
 - **Copy details** copies the full error report: the stack, the view's name, the Raticode version and your system.
 - **Report** opens a new GitHub issue with that report filled in.
 
-The error is also written to the app log under **Settings > Developer**. If the view breaks again after a reload, report it. The whole-window **Something snapped.** page appears only for errors outside every view, and its **Reload Raticode** button reloads the whole window.
+The error is also written to the app log under **Settings > Developer**. If the view breaks again after a reload, report it. To reload the whole window at any time, choose **View > Reload Window**, pick **Reload window** in the command palette or press [Mod+R](shortcuts.md#application-and-workspace) (from 0.7.0). The whole-window **Something snapped.** page appears only for errors outside every view, and its **Reload Raticode** button reloads the whole window.
 
 ## A provider is missing or can't sign in
 
@@ -77,16 +78,16 @@ Their schedules and file watches don't run any more either. The converter prints
 ## Knowledge isn't found, or a report didn't save
 
 - Check Second Brain is on and points at the right folder.
-- Supported text files are indexed within size and scan limits. Hidden folders, dependency folders and symlinks are skipped. PDFs need their HTML companion for text search.
+- Supported text files are indexed within size and scan limits. Hidden folders, dependency folders and symlinks are skipped. A scanned PDF needs OCR (Tesseract and Poppler), and a PDF that needs a password to open isn't read; **Library health** lists PDFs that couldn't be read. See [Find and read evidence](../knowledge/second-brain.md#find-and-read-evidence).
 - Read what the save tool returned. A name collision, missing folder, permission error or failed PDF render means nothing was saved.
 - If the archive can't be written, deleting the working thread is blocked until you fix or turn off the archive.
 
 ## A phone or paired computer seems stuck
 
-- **Phone won't pair or connect:** see [Pair and connect: troubleshooting](../mobile/pairing.md#troubleshooting). Check **Phone and desktop pairing**, the computer's firewall, the same (non-guest) Wi-Fi, **Set desktop address**, and the phone's 64 MB history share.
+- **Phone won't pair or connect:** see [Pair and connect: troubleshooting](../mobile/pairing.md#troubleshooting). Check **Phone and desktop pairing**, the computer's firewall, the same (non-guest) Wi-Fi, **Set desktop address**, and which threads the phone keeps within its 64 MB.
 - **Status looks wrong:** use matching versions on both devices, check the Feature Preview switch, compare the paired identities and ask for fresh status. Old status means unknown, not up or down.
 - **A reply was lost:** don't send the job again just because the reply didn't arrive.
-- **After a restart:** swarms and organizations stay paused. Check interrupted changes and receipts before resuming. Stopping managed work on another computer needs confirmation, not just a cancel request.
+- **After a restart:** check interrupted changes and receipts before resuming work on another computer. Stopping managed work on another computer needs confirmation, not just a cancel request.
 
 ## Report an issue
 

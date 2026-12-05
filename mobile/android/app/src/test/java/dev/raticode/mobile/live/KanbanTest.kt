@@ -10,14 +10,13 @@ import org.junit.Test
 /** The global board and Rem's self-work on the phone: reading the desktop's answers and the rules for what is offered. */
 class KanbanTest {
     private val boardJson = JSONObject("""{"digest":"d","earlier":2,
-        "organizations":[{"organization_id":"acme","name":"Acme","state":"running","employees":[{"employee_id":"ana","name":"Ana","title":"Lead"}]},
-                         {"organization_id":"beta","name":"Beta","state":"paused","employees":[]}],
         "tickets":[
           {"ticket_id":"1","scope":"rem","key":"REM-1","title":"Mine","status":"todo","priority":"low","assignee_id":"rem","assignee":"Rem","revision":3,"created_at":"2026-11-08T10:00:00Z"},
-          {"ticket_id":"1","scope":"organization","organization_id":"acme","organization_name":"Acme","key":"ACM-1","title":"Theirs","status":"in_progress","priority":"high","assignee_id":"ana","assignee":"Ana","revision":7,"running":true},
+          {"ticket_id":"5","scope":"rem","key":"REM-5","title":"Theirs","status":"in_progress","priority":"high","assignee_id":"juno","assignee":"Juno","revision":7,"running":true},
           {"ticket_id":"2","scope":"rem","key":"REM-2","title":"Idea","status":"backlog","priority":"medium","proposed":true,"proposal_reason":"People asked","duplicate_of":"REM-1","revision":1,"created_at":"2026-11-08T11:00:00Z"},
-          {"ticket_id":"3","scope":"organization","organization_id":"beta","organization_name":"Beta","title":"Stuck","status":"blocked","revision":1,"block_reason":"Needs a key"},
+          {"ticket_id":"3","scope":"rem","title":"Stuck","status":"blocked","revision":1,"block_reason":"Needs a key"},
           {"ticket_id":"4","scope":"rem","title":"Gone","status":"cancelled","revision":1},
+          {"ticket_id":"8","scope":"organization","organization_id":"acme","organization_name":"Acme","key":"ACM-1","title":"An old organization's","status":"todo","revision":1},
           {"title":"no id","status":"todo"}
         ]}""")
     private val board = DesktopViews.parse(Kanban.BOARD, boardJson) as KanbanBoard
@@ -27,7 +26,7 @@ class KanbanTest {
         "state":{"mode":"working","active_threads":2,"thread_limit":3,"proposals_waiting":1,"todo_remaining":4,"last_prompt_at":"2026-11-08T09:00:00Z","starts_at":"","detail":""},
         "report":{"since":"2026-11-08T09:15:00Z","updated_at":"2026-11-08T12:00:00Z","unseen":true,"summary":"Good progress.",
           "tickets_added":[{"ticket_id":"2","title":"Idea","scope":"rem","proposed":true,"at":"2026-11-08T11:00:00Z"},
-                           {"ticket_id":"8","title":"Done idea","scope":"organization","organization_id":"acme","organization_name":"Acme","proposed":false,"at":""}],
+                           {"ticket_id":"8","title":"Done idea","scope":"rem","proposed":false,"at":""}],
           "work_done":[{"ticket_id":"1","title":"Mine","state":"done","summary":"Finished","thread_id":"t","at":"2026-11-08T11:30:00Z"}],
           "duplicates_merged":[{"ticket_id":"9","title":"Twin","kept_title":"Idea","reason":"Same work","at":"2026-11-08T11:40:00Z"}],
           "notes":[{"text":"Research stopped","at":"2026-11-08T11:50:00Z"}]}}""")
@@ -35,59 +34,55 @@ class KanbanTest {
 
     private fun ticket(id: String) = board.tickets.first { it.uid == id }
 
-    @Test fun readsTheBoardAndSkipsTicketsWithoutAnId() {
+    @Test fun readsTheBoardAndSkipsTicketsWithoutAnIdOrFromOrganizations() {
+        // An organization's ticket from a desktop before Organizations was removed is left out.
         assertEquals(5, board.tickets.size)
+        assertTrue(board.tickets.none { it.id == "8" })
         assertEquals(2, board.earlier)
-        assertEquals("Ana", board.organizations.first().employees.single().name)
         assertEquals("critical", (DesktopViews.parse(Kanban.BOARD, JSONObject("""{"tickets":[{"ticket_id":"1","priority":"urgent"}]}""")) as KanbanBoard).tickets.single().priority)
-        assertEquals("Acme", ticket("acme/1").owner)
-        assertEquals("Rem", ticket("/1").owner)
-        assertTrue(ticket("/2").proposed)
-        assertEquals("People asked", ticket("/2").proposalReason)
-    }
-
-    @Test fun theSameTicketIdInTwoPlacesStaysTwoTickets() {
-        assertEquals(board.tickets.size, board.tickets.map { it.uid }.toSet().size)
+        assertTrue(ticket("2").proposed)
+        assertEquals("People asked", ticket("2").proposalReason)
     }
 
     @Test fun boardLeavesOutProposalsAndCancelledWork() {
-        assertEquals(listOf("/1", "acme/1", "beta/3"), Kanban.shown(board, Kanban.ALL, Kanban.ANY).map { it.uid })
-        assertEquals(listOf("/2"), Kanban.proposed(board).map { it.uid })
+        assertEquals(listOf("1", "5", "3"), Kanban.shown(board, Kanban.ANY).map { it.uid })
+        assertEquals(listOf("2"), Kanban.proposed(board).map { it.uid })
     }
 
-    @Test fun filtersByPlaceAndAssignee() {
-        assertEquals(listOf("/1"), Kanban.shown(board, Kanban.SCOPE_REM, Kanban.ANY).map { it.uid })
-        assertEquals(listOf("acme/1"), Kanban.shown(board, "acme", Kanban.ANY).map { it.uid })
-        assertEquals(listOf("acme/1"), Kanban.shown(board, Kanban.ALL, "ana").map { it.uid })
-        assertEquals(listOf("/1"), Kanban.shown(board, Kanban.ALL, Kanban.REM).map { it.uid })
-        assertEquals(listOf("beta/3"), Kanban.shown(board, Kanban.ALL, Kanban.UNASSIGNED).map { it.uid })
+    @Test fun filtersByAssignee() {
+        assertEquals(listOf("5"), Kanban.shown(board, "juno").map { it.uid })
+        assertEquals(listOf("1"), Kanban.shown(board, Kanban.REM).map { it.uid })
+        assertEquals(listOf("3"), Kanban.shown(board, Kanban.UNASSIGNED).map { it.uid })
     }
 
     @Test fun runningThenBlockedThenPriorityComesFirst() {
-        assertEquals(listOf("acme/1", "beta/3", "/1"), Kanban.ordered(Kanban.shown(board, Kanban.ALL, Kanban.ANY)).map { it.uid })
+        assertEquals(listOf("5", "3", "1"), Kanban.ordered(Kanban.shown(board, Kanban.ANY)).map { it.uid })
     }
 
-    @Test fun assigneesFollowThePlace() {
-        assertEquals(listOf(Kanban.REM to "Rem"), Kanban.assignees(board, Kanban.SCOPE_REM, ""))
-        assertEquals(listOf(Kanban.UNASSIGNED to "Unassigned", "ana" to "Ana"), Kanban.assignees(board, Kanban.SCOPE_ORG, "acme"))
-        assertEquals(listOf(Kanban.SCOPE_REM to "Rem", "acme" to "Acme", "beta" to "Beta"), Kanban.places(board))
-        assertTrue("ana" in Kanban.assigneeFilters(board, Kanban.ALL).map { it.first })
-        assertFalse("ana" in Kanban.assigneeFilters(board, Kanban.SCOPE_REM).map { it.first })
+    @Test fun assigneesAreTheBoardsPeopleOrRemAlone() {
+        // A board without participants offers Rem alone.
+        assertEquals(listOf(Kanban.REM to "Rem"), Kanban.assignChoices(board))
+        assertEquals(listOf(Kanban.ANY, Kanban.UNASSIGNED, Kanban.REM), Kanban.assigneeFilters(board).map { it.first })
+        // Every ticket has a Rem now, so Unassigned would only ever show an empty board.
+        val assigned = board.copy(tickets = board.tickets.filter { it.assigneeId.isNotBlank() })
+        assertEquals(listOf(Kanban.ANY, Kanban.REM), Kanban.assigneeFilters(assigned).map { it.first })
+        // The column reads as the desktop's does.
+        assertEquals("In review", Kanban.COLUMN_LABELS["review"])
+        assertEquals(listOf("rem", "juno", "pax"), Kanban.assignChoices(people).map { it.first })
+        assertTrue("juno" in Kanban.assigneeFilters(people).map { it.first })
     }
 
     @Test fun readsRealAnswersFromTheDesktop() {
         // Written by the desktop's own handlers (test_rem_kanban.py's phone tests build the same state), so a renamed field fails here.
         fun read(name: String) = JSONObject(javaClass.getResource("/desktop/$name")!!.readText())
         val real = DesktopViews.parse(Kanban.BOARD, read("kanban-board.json")) as KanbanBoard
-        assertTrue(real.organizations.single().employees.any { it.id == "lead" })
         val rem = real.tickets.first { it.title == "Rem todo" }
-        assertTrue(rem.isRem); assertEquals(Kanban.REM, rem.assigneeId); assertEquals("high", rem.priority); assertEquals("", rem.organizationId)
+        assertEquals(Kanban.REM, rem.assigneeId); assertEquals("high", rem.priority)
         assertEquals("The board shows it\nnpm test passes", rem.doneWhen)
         assertEquals(listOf("The board shows it", "npm test passes"), rem.doneWhenLines)
         assertEquals(emptyList<String>(), real.tickets.first { it.title == "Proposed idea" }.doneWhenLines)
-        val org = real.tickets.first { it.title == "Org ticket" }
-        assertFalse(org.isRem); assertEquals("critical", org.priority); assertEquals("Eng", org.owner); assertEquals("Eng signs it off", org.doneWhen)
-        assertTrue(org.key.startsWith("ENG") || org.key.isNotBlank())
+        // The organization ticket this answer was recorded with, before Organizations was removed, is left out.
+        assertTrue(real.tickets.none { it.title == "Org ticket" })
         assertEquals(listOf("Proposed idea", "Second idea"), Kanban.proposed(real).map { it.title }.sorted())
         assertEquals("Why it helps", real.tickets.first { it.title == "Proposed idea" }.proposalReason)
         assertEquals("done", real.tickets.first { it.title == "Done work" }.status)
@@ -107,14 +102,14 @@ class KanbanTest {
           {"ticket_id":"1","scope":"rem","title":"Mine","status":"todo","assignee_id":"rem","assignee":"Rem","project":"App","project_id":"p1"},
           {"ticket_id":"2","scope":"rem","title":"Other","status":"backlog","assignee_id":"rem","assignee":"Rem","project":"Site","project_id":"p2"},
           {"ticket_id":"9","scope":"rem","title":"Finished","status":"done","assignee_id":"rem","project":"App","project_id":"p1"},
-          {"ticket_id":"3","scope":"organization","organization_id":"acme","organization_name":"Acme","title":"Ana's","status":"in_progress","assignee_id":"ana","assignee":"Ana","project":"Site","project_id":"p2"},
-          {"ticket_id":"4","scope":"organization","organization_id":"beta","organization_name":"Beta","title":"Same id, other org","status":"todo","assignee_id":"ana"}],
-        "organizations":[],
+          {"ticket_id":"3","scope":"rem","title":"Juno's","status":"in_progress","assignee_id":"juno","assignee":"Juno","project":"Site","project_id":"p2"},
+          {"ticket_id":"6","scope":"rem","title":"Nobody's","status":"todo","assignee_id":""},
+          {"ticket_id":"4","scope":"organization","organization_id":"beta","organization_name":"Beta","title":"An old organization's","status":"todo","assignee_id":"ana"}],
         "projects":[{"project_id":"p1","name":"App"},{"project_id":"p2","name":"Site"},{"project_id":"","name":"dropped"}],
         "participants":[
-          {"participant_id":"agent:acme:ana","kind":"agent","name":"Ana","title":"Lead","organization_id":"acme","organization_name":"Acme","employee_id":"ana","projects":["p2"],"assignable":["p2"],"hidden_projects":0,"revision":4},
-          {"participant_id":"agent:beta:ana","kind":"agent","name":"Bo","organization_id":"beta","organization_name":"Beta","employee_id":"ana","paused":true,"projects":[],"assignable":[],"hidden_projects":2,"revision":1},
-          {"participant_id":"agent:acme:cy","kind":"agent","name":"Cy","organization_id":"acme","organization_name":"Acme","employee_id":"cy","projects":[],"assignable":["p2"],"hidden_projects":0,"revision":1},
+          {"participant_id":"juno","kind":"rem","name":"Juno","title":"Security","projects":["p2"],"assignable":["p2"],"hidden_projects":0,"revision":4},
+          {"participant_id":"pax","kind":"rem","name":"Pax","paused":true,"projects":[],"assignable":[],"hidden_projects":2,"revision":1},
+          {"participant_id":"agent:beta:ana","kind":"agent","name":"Ana","organization_id":"beta","employee_id":"ana","projects":[],"assignable":[],"revision":1},
           {"participant_id":"rem","kind":"rem","name":"Rem","title":"Coordinator","projects":["p1"],"assignable":["p1","p2"],"hidden_projects":1,"revision":7},
           {"name":"no id"}]}""")
     private val people = DesktopViews.parse(Kanban.BOARD, peopleJson) as KanbanBoard
@@ -122,11 +117,12 @@ class KanbanTest {
 
     @Test fun readsPeopleAndTheirProjects() {
         assertTrue(people.participantsKnown)
-        assertEquals(4, people.participants.size)
+        // An organization's worker from a desktop before Organizations was removed is left out.
+        assertEquals(3, people.participants.size)
         assertEquals(listOf("p1", "p2"), people.projects.map { it.id })
-        assertTrue(who("rem").isRem); assertFalse(who("agent:acme:ana").isRem)
+        assertTrue(who("rem").isRem); assertFalse(who("juno").isRem)
         assertEquals(listOf("p1", "p2"), who("rem").assignable)
-        assertTrue(who("agent:beta:ana").paused); assertEquals(2, who("agent:beta:ana").hiddenProjects)
+        assertTrue(who("pax").paused); assertEquals(2, who("pax").hiddenProjects)
         assertEquals("p1", people.tickets.first().projectId)
     }
 
@@ -139,11 +135,8 @@ class KanbanTest {
         assertTrue(rem.isRem); assertEquals("Rem", rem.name); assertEquals("Coordinator", rem.title)
         assertEquals(listOf("project"), Kanban.projectNames(real, rem))
         assertEquals(2, Kanban.projectChoices(real, rem).size)
-        val lead = Kanban.people(real).last()
-        assertFalse(lead.isRem); assertEquals("Lead", lead.name); assertEquals("Eng", lead.organizationName); assertEquals("lead", lead.employeeId)
-        assertTrue(lead.id.startsWith("agent:"))
-        assertEquals("No projects, so no self-work.", Kanban.boundaryText(lead))
-        assertEquals("Eng", real.projects.first { it.name == "project" }.organization)
+        // The organization worker this answer was recorded with is left out.
+        assertTrue(Kanban.people(real).none { it.id.startsWith("agent:") })
         assertEquals("", Kanban.outsideProject(real.tickets.first { it.title == "Inside" }))
         assertTrue(Kanban.outsideProject(real.tickets.first { it.title == "Outside" }).startsWith("Rem isn't assigned to notes"))
         assertTrue(Kanban.outsideProject(real.tickets.first { it.title == "No project" }).startsWith("This ticket has no project"))
@@ -156,16 +149,14 @@ class KanbanTest {
         assertTrue(board.participants.isEmpty())
     }
 
-    @Test fun remComesFirstThenEachOrganizationsPeople() {
-        assertEquals(listOf("rem", "agent:acme:ana", "agent:acme:cy", "agent:beta:ana"), Kanban.people(people).map { it.id })
-        assertEquals(listOf("Rem", "Acme", "Beta"), Kanban.peopleSections(Kanban.people(people)).map { it.first })
+    @Test fun remComesFirstThenTheOthersByName() {
+        assertEquals(listOf("rem", "juno", "pax"), Kanban.people(people).map { it.id })
     }
 
-    @Test fun findsPeopleByNameTitleOrOrganization() {
-        assertEquals(listOf("agent:acme:ana"), people.participants.filter { Kanban.matchesPerson(it, "lead") }.map { it.id })
-        assertEquals(listOf("agent:acme:ana", "agent:acme:cy"), people.participants.filter { Kanban.matchesPerson(it, "acme") }.map { it.id })
-        assertEquals(listOf("agent:acme:ana"), people.participants.filter { Kanban.matchesPerson(it, "ana acme") }.map { it.id })
-        assertEquals(4, people.participants.count { Kanban.matchesPerson(it, "  ") })
+    @Test fun findsPeopleByNameOrTitle() {
+        assertEquals(listOf("juno"), people.participants.filter { Kanban.matchesPerson(it, "security") }.map { it.id })
+        assertEquals(listOf("juno"), people.participants.filter { Kanban.matchesPerson(it, "juno sec") }.map { it.id })
+        assertEquals(3, people.participants.count { Kanban.matchesPerson(it, "  ") })
     }
 
     @Test fun projectNamesFollowTheDesktopsOrderAndNeverShowAnId() {
@@ -175,16 +166,16 @@ class KanbanTest {
     }
 
     @Test fun saysWhereSomeoneCanWork() {
-        assertEquals("No projects, so no self-work.", Kanban.boundaryText(who("agent:acme:cy")))
-        assertEquals("2 projects this phone can't see.", Kanban.boundaryText(who("agent:beta:ana")))
+        assertEquals("No projects, so no self-work.", Kanban.boundaryText(who("pax").copy(hiddenProjects = 0)))
+        assertEquals("2 projects this phone can't see.", Kanban.boundaryText(who("pax")))
         assertEquals("Plus 1 this phone can't see.", Kanban.boundaryText(who("rem")))
-        assertEquals("", Kanban.boundaryText(who("agent:acme:ana")))
+        assertEquals("", Kanban.boundaryText(who("juno")))
     }
 
     @Test fun projectChoicesKeepAnAssignedProjectThatCanNoLongerBeGiven() {
-        val odd = who("agent:acme:ana").copy(projects = listOf("p1", "p2"), assignable = listOf("p2"))
+        val odd = who("juno").copy(projects = listOf("p1", "p2"), assignable = listOf("p2"))
         assertEquals(listOf("p1", "p2"), Kanban.projectChoices(people, odd).map { it.id })
-        assertEquals(listOf("p2"), Kanban.projectChoices(people, who("agent:acme:cy")).map { it.id })
+        assertEquals(listOf("p2"), Kanban.projectChoices(people, who("juno").copy(projects = emptyList())).map { it.id })
     }
 
     @Test fun togglingAndComparingProjects() {
@@ -203,22 +194,22 @@ class KanbanTest {
         assertEquals(0, Kanban.participantParams(who("rem"), emptyList()).getJSONArray("projects").length())
     }
 
-    @Test fun openTicketsBelongToThePersonNotJustTheirId() {
-        assertEquals(listOf("/2", "/1").toSet(), Kanban.openTicketsOf(people, who("rem")).map { it.uid }.toSet())
-        assertEquals(listOf("acme/3"), Kanban.openTicketsOf(people, who("agent:acme:ana")).map { it.uid })
-        assertEquals(listOf("beta/4"), Kanban.openTicketsOf(people, who("agent:beta:ana")).map { it.uid })
-        assertEquals("/1", people.tickets.first { it.uid == "/1" }.uid)
-        assertEquals("agent:beta:ana", Kanban.assignedPerson(people, people.tickets.first { it.uid == "beta/4" })!!.id)
+    @Test fun eachPersonHoldsTheTicketsAssignedToThemAndRemTheRest() {
+        // Rem also holds a ticket nobody on the board has.
+        assertEquals(setOf("1", "2", "6"), Kanban.openTicketsOf(people, who("rem")).map { it.uid }.toSet())
+        assertEquals(listOf("3"), Kanban.openTicketsOf(people, who("juno")).map { it.uid })
+        assertEquals(emptyList<String>(), Kanban.openTicketsOf(people, who("pax")).map { it.uid })
+        assertEquals("juno", Kanban.assignedPerson(people, people.tickets.first { it.uid == "3" })!!.id)
+        assertEquals("rem", Kanban.assignedPerson(people, people.tickets.first { it.uid == "6" })!!.id)
     }
 
     @Test fun warnsWhenSelfWorkWontTakeARemTicket() {
-        val base = people.tickets.first { it.uid == "/1" }
+        val base = people.tickets.first { it.uid == "1" }
         assertEquals("", Kanban.outsideProject(base.copy(selfWorkScope = "assigned")))
         assertTrue(Kanban.outsideProject(base.copy(selfWorkScope = "no_project")).startsWith("This ticket has no project"))
         assertTrue(Kanban.outsideProject(base.copy(selfWorkScope = "unassigned")).startsWith("Rem isn't assigned to App"))
         assertTrue(Kanban.outsideProject(base.copy(selfWorkScope = "unavailable")).startsWith("App isn't open"))
         assertEquals("", Kanban.outsideProject(base.copy(selfWorkScope = "unassigned", status = "done")))
-        assertEquals("", Kanban.outsideProject(people.tickets.first { it.uid == "acme/3" }))
         assertEquals("", Kanban.outsideProject(people, "p1"))
         assertEquals("Rem isn't assigned to Site, so it won't pick this up during self-work.", Kanban.outsideProject(people, "p2"))
         assertEquals("With no project, Rem won't pick this up during self-work.", Kanban.outsideProject(people, ""))
@@ -236,10 +227,10 @@ class KanbanTest {
     }
 
     @Test fun onePersonsBoardFilterAndTheProjectFilter() {
-        assertEquals(Kanban.SCOPE_REM to Kanban.REM, Kanban.boardFilterFor(who("rem")))
-        assertEquals("acme" to "ana", Kanban.boardFilterFor(who("agent:acme:ana")))
+        assertEquals(Kanban.REM, Kanban.boardFilterFor(who("rem")))
+        assertEquals("juno", Kanban.boardFilterFor(who("juno")))
         assertEquals(listOf(Kanban.ALL, "App", "Site"), Kanban.projectFilters(people).map { it.first })
-        assertEquals(listOf("/2", "acme/3"), Kanban.shown(people, Kanban.ALL, Kanban.ANY, "Site").map { it.uid })
+        assertEquals(listOf("2", "3"), Kanban.shown(people, Kanban.ANY, "Site").map { it.uid })
         assertTrue(Kanban.projectFilters(board).isEmpty())
     }
 
@@ -282,63 +273,67 @@ class KanbanTest {
     }
 
     @Test fun aProposalMustBeAnsweredBeforeItMoves() {
-        assertTrue(Kanban.move(ticket("/2"), "todo") is OrganizationModel.Move.Refused)
+        assertTrue(Kanban.move(ticket("2"), "todo") is Kanban.Move.Refused)
     }
 
     @Test fun remTicketsFollowRemsRules() {
-        val todo = ticket("/1")
-        assertTrue(Kanban.move(todo, "backlog") is OrganizationModel.Move.Allowed)
+        val todo = ticket("1")
+        assertTrue(Kanban.move(todo, "backlog") is Kanban.Move.Allowed)
         assertNull(Kanban.move(todo, "todo"))
-        assertTrue((Kanban.move(todo, "running") as OrganizationModel.Move.Allowed).pull)
-        assertTrue(Kanban.move(todo, "review") is OrganizationModel.Move.Refused)
-        assertTrue(Kanban.move(todo, "done") is OrganizationModel.Move.Allowed)
-        assertTrue(Kanban.move(todo.copy(running = true), "backlog") is OrganizationModel.Move.Refused)
+        assertTrue((Kanban.move(todo, "running") as Kanban.Move.Allowed).pull)
+        assertTrue(Kanban.move(todo, "review") is Kanban.Move.Refused)
+        assertTrue(Kanban.move(todo, "done") is Kanban.Move.Allowed)
+        assertTrue(Kanban.move(todo.copy(running = true), "backlog") is Kanban.Move.Refused)
         val blocked = todo.copy(status = "blocked", blockReason = "No key")
-        assertTrue((Kanban.move(blocked, "todo") as OrganizationModel.Move.Allowed).reopen)
-        assertTrue(Kanban.move(blocked, "running") is OrganizationModel.Move.Refused)
+        assertTrue((Kanban.move(blocked, "todo") as Kanban.Move.Allowed).reopen)
+        assertTrue(Kanban.move(blocked, "running") is Kanban.Move.Refused)
         // Blocked is where work lands on its own, never a place to drag it.
         assertNull(Kanban.move(blocked, "blocked"))
-        assertTrue(Kanban.move(todo, "blocked") is OrganizationModel.Move.Refused)
-        assertTrue((Kanban.move(todo.copy(status = "done"), "todo") as OrganizationModel.Move.Allowed).reopen)
+        assertTrue(Kanban.move(todo, "blocked") is Kanban.Move.Refused)
+        assertTrue((Kanban.move(todo.copy(status = "done"), "todo") as Kanban.Move.Allowed).reopen)
     }
 
     @Test fun undoFollowsTheCasesTheDesktopIsTestedAgainst() {
-        // undo-move.json is shared with frontend/src/lib/remKanban.test.mjs, so both apps offer Undo for the same moves.
+        // undo-move.json is shared with frontend/src/lib/remKanban.test.mjs, so both apps offer Undo for the same moves. The phone
+        // only ever holds Rem's tickets, so cases of any other scope, which the desktop refuses, don't reach it.
         val cases = JSONObject(javaClass.getResource("/undo-move.json")!!.readText()).getJSONArray("cases")
         assertTrue(cases.length() > 0)
-        val base = ticket("/1")
+        val base = ticket("1")
+        var checked = 0
         for (i in 0 until cases.length()) {
             val case = cases.getJSONObject(i)
-            val scope = case.getString("scope")
+            if (case.getString("scope") != "rem") { assertFalse(case.getBoolean("undo")); continue }
             val paused = case.getString("paused")
             val column = case.getString("column")
-            val before = base.copy(scope = scope, status = case.getString("status"), paused = paused)
+            val before = base.copy(status = case.getString("status"), paused = paused)
             val why = case.optString("why").let { if (it.isBlank()) "" else ": $it" }
-            val name = "${scope.ifBlank { "no scope" }} ${before.status}${if (paused.isNotBlank()) " paused" else ""} to $column$why"
+            val name = "${before.status}${if (paused.isNotBlank()) " paused" else ""} to $column$why"
             assertEquals(name, case.getBoolean("undo"), Kanban.canUndoMove(before, column))
+            checked++
         }
+        assertTrue(checked > 0)
     }
 
     @Test fun aMoveSaysWhatItDidInTheDesktopsWords() {
-        val rem = ticket("/1").copy(key = "REM-12")
+        val rem = ticket("1").copy(key = "REM-12")
         assertEquals("REM-12 moved to Backlog.", Kanban.moveNotice(rem, "backlog"))
         assertEquals("REM-12 moved to To do.", Kanban.moveNotice(rem, "todo"))
         assertEquals("REM-12 moved to Done.", Kanban.moveNotice(rem, "done"))
         assertEquals("REM-12 cancelled.", Kanban.moveNotice(rem, "cancelled"))
         assertEquals("REM-12 started.", Kanban.moveNotice(rem, "running"))
         assertEquals("REM-12 resumed.", Kanban.moveNotice(rem.copy(paused = "user"), "running"))
-        assertEquals("ACM-1 moved to In progress.", Kanban.moveNotice(ticket("acme/1").copy(status = "todo"), "running"))
+        assertEquals("REM-5 started.", Kanban.moveNotice(ticket("5").copy(status = "todo"), "running"))
         assertEquals("The ticket moved to Backlog.", Kanban.moveNotice(rem.copy(key = ""), "backlog"))
     }
 
     @Test fun undoSendsTheTicketBackAtItsNewRevision() {
-        val before = ticket("/1").copy(key = "REM-12")
+        val before = ticket("1").copy(key = "REM-12")
         val move = KanbanMove(before, "backlog")
         assertEquals("backlog", move.params().getString("column"))
         // Waits for the board to show the ticket at a newer revision.
         assertNull(Kanban.landed(move, board.tickets))
         val moved = before.copy(status = "backlog", revision = before.revision + 1)
-        assertEquals(moved, Kanban.landed(move, listOf(ticket("acme/1"), moved)))
+        assertEquals(moved, Kanban.landed(move, listOf(ticket("5"), moved)))
         val back = Kanban.undo(move, moved)!!
         assertTrue(back.back)
         val params = back.params()
@@ -351,62 +346,49 @@ class KanbanTest {
     }
 
     @Test fun onlyRemsOpenTicketsCanBeCancelledFromTheirPage() {
-        val rem = ticket("/1")
+        val rem = ticket("1")
         assertTrue(Kanban.canCancel(rem))
         assertTrue(Kanban.canCancel(rem.copy(status = "blocked")))
         assertFalse(Kanban.canCancel(rem.copy(status = "done")))
         assertFalse(Kanban.canCancel(rem.copy(status = "cancelled")))
         assertFalse(Kanban.canCancel(rem.copy(running = true)))
         assertFalse(Kanban.canCancel(rem.copy(paused = "user")))
-        assertFalse(Kanban.canCancel(ticket("/2")))
-        assertFalse(Kanban.canCancel(ticket("beta/3")))
+        assertFalse(Kanban.canCancel(ticket("2")))
     }
 
     @Test fun blockedWorkHasItsOwnColumn() {
         assertEquals(listOf("backlog", "todo", "running", "review", "blocked", "done"), Kanban.COLUMNS)
         assertEquals("Blocked", Kanban.COLUMN_LABELS["blocked"])
-        assertEquals("blocked", Kanban.column(ticket("beta/3")))
-        assertEquals("review", Kanban.column(ticket("/1").copy(status = "in_review")))
-        // An organization's blocked ticket reopens straight into To do or Backlog, as on the desktop.
-        assertTrue((Kanban.move(ticket("beta/3"), "todo") as OrganizationModel.Move.Allowed).reopen)
-        assertTrue(Kanban.move(ticket("beta/3"), "review") is OrganizationModel.Move.Refused)
+        assertEquals("blocked", Kanban.column(ticket("3")))
+        assertEquals("review", Kanban.column(ticket("1").copy(status = "in_review")))
+        // A blocked ticket reopens straight into To do or Backlog, as on the desktop.
+        assertTrue((Kanban.move(ticket("3"), "todo") as Kanban.Move.Allowed).reopen)
+        assertTrue(Kanban.move(ticket("3"), "review") is Kanban.Move.Refused)
     }
 
-    @Test fun organizationTicketsFollowTheirBoardsRules() {
-        assertTrue(Kanban.move(ticket("acme/1"), "todo") is OrganizationModel.Move.Refused)
-        assertTrue(Kanban.move(ticket("acme/1").copy(status = "in_review", running = false), "done") is OrganizationModel.Move.Review)
-    }
-
-    @Test fun remTicketsHandOverToAnOrganization() {
-        val choices = Kanban.assignChoices(board, ticket("/1")).map { it.first }
-        assertEquals(Kanban.REM, choices.first())
-        val whole = choices.first { it == "${Kanban.HANDOVER}acme" }
-        val worker = choices.first { it.endsWith("ana") }
-        assertEquals("acme", Kanban.assignParams(ticket("/1"), whole).getString("to_organization_id"))
-        assertEquals("", Kanban.assignParams(ticket("/1"), whole).getString("assignee_id"))
-        assertEquals("ana", Kanban.assignParams(ticket("/1"), worker).getString("assignee_id"))
-        assertEquals("acme", Kanban.assignParams(ticket("/1"), worker).getString("to_organization_id"))
-        assertTrue(Kanban.canHandOver(ticket("/1")))
-        assertFalse(Kanban.canHandOver(ticket("/2")))
-        assertFalse(Kanban.canHandOver(ticket("/1").copy(running = true)))
-        assertFalse(Kanban.canHandOver(ticket("/1").copy(status = "done")))
-        assertEquals(Kanban.UNASSIGNED, Kanban.assignChoices(board, ticket("acme/1")).first().first)
-        assertFalse(Kanban.assignChoices(board, ticket("acme/1")).any { it.first == Kanban.REM })
+    @Test fun aTicketGoesToAnotherOfTheBoardsPeopleWhileItWaits() {
+        assertEquals("juno", Kanban.assignParams(ticket("1"), "juno").getString("assignee_id"))
+        assertTrue(Kanban.canReassign(ticket("1")))
+        assertTrue(Kanban.canReassign(ticket("3")))
+        assertFalse(Kanban.canReassign(ticket("2")))
+        assertFalse(Kanban.canReassign(ticket("5")))
+        assertFalse(Kanban.canReassign(ticket("1").copy(status = "done")))
     }
 
     @Test fun actionsNameTheTicketAndItsRevision() {
-        val assign = Kanban.assignParams(ticket("acme/1"), "ana")
-        assertEquals("assign", assign.getString("action")); assertEquals("acme", assign.getString("organization_id"))
-        assertEquals(7L, assign.getLong("expected_revision")); assertEquals("organization", assign.getString("scope"))
-        val rem = Kanban.moveParams(ticket("/1"), "backlog")
+        val assign = Kanban.assignParams(ticket("5"), "rem")
+        assertEquals("assign", assign.getString("action")); assertFalse(assign.has("organization_id"))
+        // Every action names Rem's board, as a desktop from before Organizations was removed needs.
+        assertEquals(7L, assign.getLong("expected_revision")); assertEquals("rem", assign.getString("scope"))
+        val rem = Kanban.moveParams(ticket("1"), "backlog")
         assertFalse(rem.has("organization_id")); assertEquals("backlog", rem.getString("column"))
-        val decline = Kanban.decideParams(ticket("/2"), false, " not now ")
+        val decline = Kanban.decideParams(ticket("2"), false, " not now ")
         assertEquals("decline", decline.getString("action")); assertEquals("not now", decline.getString("reason"))
-        assertFalse(Kanban.decideParams(ticket("/2"), true, "x").has("reason"))
+        assertFalse(Kanban.decideParams(ticket("2"), true, "x").has("reason"))
     }
 
     @Test fun editingARemTicketSendsOnlyWhatChangedAtItsRevision() {
-        val mine = ticket("/1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
+        val mine = ticket("1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
         val start = Kanban.draftOf(mine)
         assertEquals(TicketDraft("Mine", "Old details", "low", "develop", "It builds", 3), start)
         fun edit(title: String = "Mine", description: String = "Old details", priority: String = "low", kind: String = "develop", doneWhen: String = "It builds") =
@@ -426,20 +408,20 @@ class KanbanTest {
         val long = mine.copy(description = "x".repeat(Kanban.DESCRIPTION_SHOWN), doneWhenKnown = false)
         val longStart = Kanban.draftOf(long)
         assertNull(Kanban.editParams(long, longStart, longStart.copy(description = "shorter", doneWhen = "A new check")))
-        // Rem's tickets that aren't running or paused can be edited, proposals included; an organization's can't from here.
-        assertTrue(Kanban.canEdit(mine)); assertTrue(Kanban.canEdit(ticket("/2")))
+        // Tickets that aren't running or paused can be edited, proposals included.
+        assertTrue(Kanban.canEdit(mine)); assertTrue(Kanban.canEdit(ticket("2")))
         assertFalse(Kanban.canEdit(mine.copy(running = true))); assertFalse(Kanban.canEdit(mine.copy(paused = "user")))
-        assertFalse(Kanban.canEdit(mine.copy(status = "done"))); assertFalse(Kanban.canEdit(ticket("acme/1")))
+        assertFalse(Kanban.canEdit(mine.copy(status = "done"))); assertFalse(Kanban.canEdit(ticket("5")))
         assertEquals(listOf("develop", "research", "maintain"), Kanban.editKinds(mine).map { it.first })
         assertEquals("errand", Kanban.editKinds(mine.copy(kind = "errand")).last().first)
         // The board says whether the desktop sends Done when.
-        assertFalse(ticket("/1").doneWhenKnown)
+        assertFalse(ticket("1").doneWhenKnown)
         val sent = DesktopViews.parse(Kanban.BOARD, JSONObject("""{"tickets":[{"ticket_id":"5","scope":"rem","title":"T","status":"todo","done_when":""}]}""")) as KanbanBoard
         assertTrue(sent.tickets.single().doneWhenKnown)
     }
 
     @Test fun aTicketThatChangesWhileItsEditSheetIsOpenKeepsTheOtherChange() {
-        val mine = ticket("/1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
+        val mine = ticket("1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
         val start = Kanban.draftOf(mine)
         // The user renames it while the desktop raises its priority and adds a check, at a newer revision.
         val typed = start.copy(title = "Mine, renamed")
@@ -460,15 +442,62 @@ class KanbanTest {
         assertEquals("medium", Kanban.rebaseDraft(start, typed.copy(priority = "medium"), Kanban.draftOf(newer)).priority)
     }
 
-    @Test fun newTicketGoesToRemOrAnOrganization() {
-        val rem = Kanban.createParams(Kanban.SCOPE_REM, " Title ", "", "high", "todo", Kanban.REM, project = "p1")
+    @Test fun aFieldBothSidesChangedDifferentlyIsAConflict() {
+        val mine = ticket("1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
+        val start = Kanban.draftOf(mine)
+        val newer = Kanban.draftOf(mine.copy(title = "Theirs", revision = 4))
+        // The user and the computer both renamed it, to different titles: that's the title.
+        val conflicts = Kanban.draftConflicts(start, start.copy(title = "Mine, renamed"), newer)
+        assertEquals(listOf("title"), conflicts)
+        assertEquals("The title changed somewhere else while you were editing, so Save would undo that. Copy what you typed, then Cancel to see the new version.",
+            Kanban.draftConflictNotice(conflicts))
+        assertEquals("Now: Theirs", Kanban.conflictLine("title", newer))
+        // Several fields read as the desktop's sentence does, with the kind and Done when in the sheet's words.
+        val both = Kanban.draftConflicts(start, start.copy(kind = "research", doneWhen = "It ships"),
+            Kanban.draftOf(mine.copy(kind = "maintain", doneWhen = "It deploys", revision = 4)))
+        assertEquals(listOf("type", "done_when"), both)
+        assertTrue(Kanban.draftConflictNotice(both).startsWith("The kind and Done when changed somewhere else"))
+        assertEquals("Now: Maintain", Kanban.conflictLine("type", Kanban.draftOf(mine.copy(kind = "maintain"))))
+        assertEquals("Now empty", Kanban.conflictLine("description", Kanban.draftOf(mine.copy(description = ""))))
+    }
+
+    @Test fun onlyTheComputersChangeOrTheSameChangeIsNoConflict() {
+        val mine = ticket("1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
+        val start = Kanban.draftOf(mine)
+        val newer = Kanban.draftOf(mine.copy(title = "Theirs", priority = "high", revision = 4))
+        // Only the computer changed the title; the user changed something else.
+        assertEquals(emptyList<String>(), Kanban.draftConflicts(start, start.copy(description = "New details"), newer))
+        // Both made the same change, whitespace around the title aside.
+        assertEquals(emptyList<String>(), Kanban.draftConflicts(start, start.copy(title = "Theirs ", priority = "high"), newer))
+        // Only the user changed it.
+        assertEquals(emptyList<String>(), Kanban.draftConflicts(start, start.copy(priority = "critical"), Kanban.draftOf(mine.copy(revision = 4))))
+    }
+
+    @Test fun doneWhenAndDescriptionsAreComparedTrimmed() {
+        val mine = ticket("1").copy(description = "Old details", kind = "develop", doneWhen = "It builds", doneWhenKnown = true)
+        val start = Kanban.draftOf(mine)
+        // The computer kept Done when as one check per line; the user typed the same checks with spaces and blank lines.
+        val newer = Kanban.draftOf(mine.copy(doneWhen = "It builds\nThe tests pass", description = "New details", revision = 4))
+        val typed = start.copy(doneWhen = "  It builds \n\n The tests pass  ", description = "  New details\n")
+        assertEquals(emptyList<String>(), Kanban.draftConflicts(start, typed, newer))
+        // A Done when that differs after trimming still conflicts.
+        assertEquals(listOf("done_when"), Kanban.draftConflicts(start, start.copy(doneWhen = " It builds \n The docs say so "), newer))
+        // Spaces alone aren't a change on either side.
+        assertEquals(emptyList<String>(), Kanban.draftConflicts(start, start.copy(description = " Old details "), newer))
+    }
+
+    @Test fun aNewTicketNamesItsAssigneeKindAndProject() {
+        // A new ticket's title is kept to the desktop's 500 characters, as Edit keeps it.
+        assertEquals(Kanban.TITLE_MAX, Kanban.createParams("x".repeat(600), "", "low", "todo", Kanban.REM).getString("title").length)
+        assertEquals(500, Kanban.TITLE_MAX)
+        val rem = Kanban.createParams(" Title ", "", "high", "todo", Kanban.REM, project = "p1")
         assertEquals("p1", rem.getString("project_id"))
-        assertFalse(Kanban.createParams("acme", "T", "", "low", "backlog", "", project = "p1").has("project_id"))
         assertEquals("rem", rem.getString("scope")); assertEquals("Title", rem.getString("title")); assertEquals("todo", rem.getString("status"))
         assertFalse(rem.has("organization_id")); assertEquals("rem", rem.getString("assignee_id")); assertEquals("develop", rem.getString("type"))
-        val org = Kanban.createParams("acme", "T", "", "low", "backlog", Kanban.UNASSIGNED)
-        assertEquals("organization", org.getString("scope")); assertEquals("acme", org.getString("organization_id"))
-        assertEquals("backlog", org.getString("status")); assertFalse(org.has("assignee_id")); assertFalse(org.has("type"))
+        val juno = Kanban.createParams("T", "", "low", "backlog", "juno", kind = "research")
+        assertEquals("juno", juno.getString("assignee_id")); assertEquals("backlog", juno.getString("status")); assertFalse(juno.has("project_id"))
+        assertEquals("research", juno.getString("type"))
+        assertFalse(Kanban.createParams("T", "", "low", "backlog", Kanban.UNASSIGNED).has("assignee_id"))
     }
 
     @Test fun readsSelfWork() {
@@ -476,7 +505,6 @@ class KanbanTest {
         assertEquals(SelfWorkLimits(1, 6), selfWork.limits)
         assertEquals(2, selfWork.state.activeThreads)
         assertEquals(2, selfWork.report!!.ticketsAdded.size)
-        assertEquals("acme", selfWork.report!!.ticketsAdded[1].organizationId)
         assertEquals("done", selfWork.report!!.workDone.single().state)
         assertEquals("Idea", selfWork.report!!.duplicatesMerged.single().keptTitle)
         assertEquals("Research stopped", selfWork.report!!.notes.single().text)
@@ -492,7 +520,7 @@ class KanbanTest {
     @Test fun autoApprovalIsHiddenFromOlderDesktopsAndAsksBeforeTurningOn() {
         // This test's desktop answer predates the setting: no switch, and the ticket isn't marked.
         assertNull(selfWork.settings.autoApprove)
-        assertFalse(ticket("/2").autoApproved)
+        assertFalse(ticket("2").autoApproved)
         // A real desktop answer with it on, after research approved one idea on its own.
         val view = DesktopViews.parse(Kanban.SELF_WORK, JSONObject(javaClass.getResource("/desktop/selfwork-read-auto-approve.json")!!.readText())) as SelfWorkView
         assertEquals(true, view.settings.autoApprove)
@@ -584,6 +612,9 @@ class KanbanTest {
         assertFalse(params.has("max_threads"))
         assertFalse(Kanban.settingsParams(view.settings, maxThreads = 3).has("daily_allowance_percent"))
         assertEquals(100, Kanban.settingsParams(view.settings, dailyCap = 250).getInt("daily_allowance_percent"))
+        // A desktop without Allowance use turns the cap off at 0; with Daily cap chosen the row stops at 1%, as on the desktop.
+        assertEquals(0, Kanban.dailyCapMin(view.settings))
+        assertEquals(1, Kanban.dailyCapMin(view.settings.copy(allowanceMode = "daily")))
     }
 
     @Test fun allowanceUseIsOneChoiceAndPaceToResetShowsTheDesktopsLine() {
@@ -681,26 +712,25 @@ class KanbanTest {
     }
 
     @Test fun aTicketsHistoryIsReadByItsBoardId() {
-        val rem = Kanban.timelineParams("/1")
-        assertEquals("rem", rem.getString("scope")); assertEquals("1", rem.getString("ticket_id")); assertEquals("", rem.getString("organization_id"))
-        val org = Kanban.timelineParams("acme/1")
-        assertEquals("organization", org.getString("scope")); assertEquals("acme", org.getString("organization_id"))
+        val rem = Kanban.timelineParams("1")
+        // A desktop from before Organizations was removed also needs scope rem.
+        assertEquals("rem", rem.getString("scope")); assertEquals("1", rem.getString("ticket_id")); assertFalse(rem.has("organization_id"))
         assertTrue(Kanban.TIMELINE in DesktopViews.READS)
         // Each ticket's history is its own screen, so two tickets never share a cached answer.
-        assertEquals("kanban.timeline:acme/1", DesktopViews.key(Kanban.TIMELINE, org))
-        assertEquals("kanban.timeline:/1", DesktopViews.key(Kanban.TIMELINE, rem))
-        val comment = Kanban.commentParams(ticket("acme/1"), "  Check the CSV path  ")
+        assertEquals("kanban.timeline:1", DesktopViews.key(Kanban.TIMELINE, rem))
+        assertEquals("kanban.timeline:2", DesktopViews.key(Kanban.TIMELINE, Kanban.timelineParams("2")))
+        val comment = Kanban.commentParams(ticket("5"), "  Check the CSV path  ")
         assertEquals("comment", comment.getString("action")); assertEquals("Check the CSV path", comment.getString("body"))
         assertTrue(Kanban.isComment(Kanban.TICKET, comment))
-        assertFalse(Kanban.isComment(Kanban.TICKET, Kanban.moveParams(ticket("/1"), "todo")))
+        assertFalse(Kanban.isComment(Kanban.TICKET, Kanban.moveParams(ticket("1"), "todo")))
         assertEquals(Kanban.BOARD, DesktopViews.key(Kanban.TICKET, comment))
     }
 
     @Test fun readsARealTicketHistoryFromTheDesktop() {
         // Written by the desktop's own kanban.timeline handler for a ticket that reached review, then blocked on its checks.
         val json = JSONObject(javaClass.getResource("/desktop/kanban-timeline.json")!!.readText())
-        val history = DesktopViews.parse(Kanban.timelineKey(Kanban.timelineParams("/x")), json) as TicketTimeline
-        assertEquals("blocked", history.ticket!!.status); assertTrue(history.ticket!!.isRem); assertTrue(history.canComment)
+        val history = DesktopViews.parse(Kanban.timelineKey(Kanban.timelineParams("x")), json) as TicketTimeline
+        assertEquals("blocked", history.ticket!!.status); assertTrue(history.canComment)
         assertEquals(listOf("Work complete, moved to In review", "Blocked: review checks failed", ""), history.comments.map { it.title })
         val blocked = history.comments[1]
         assertEquals("bad", Kanban.tone(blocked)); assertEquals("In review → Blocked", Kanban.move(blocked))
@@ -709,6 +739,31 @@ class KanbanTest {
         assertEquals("review", Kanban.tone(history.comments[0])); assertTrue(history.comments[0].threadId.isNotBlank())
         val mine = history.comments.last()
         assertEquals("user", mine.author); assertEquals("You", mine.authorName); assertEquals("note", Kanban.tone(mine)); assertEquals("", Kanban.headline(mine))
+    }
+
+    @Test fun aTicketsEvidenceListsFileTilesThatOpenThroughTheTicket() {
+        val json = JSONObject("""{"ticket":{"ticket_id":"1","scope":"rem","title":"Mine","status":"in_review","revision":3},"comments":[],
+            "earlier":0,"can_comment":true,"evidence_files":[
+              {"id":"aa","name":"after fix.png","size":2048,"href":"/p/shots/after fix.png","at":"2026-11-28T10:05:00Z","author":"Worker","missing":false},
+              {"id":"bb","name":"check.log","size":9,"href":"/p/check.log","at":"2026-11-28T10:00:00Z","author":"Reviewer","missing":true},
+              {"id":"cc","name":"site","size":0,"href":"https://raticode.dev","at":"","author":"Worker"},
+              {"name":"no id","size":1,"href":"/p/x.txt"}]}""")
+        val history = DesktopViews.parse(Kanban.timelineKey(Kanban.timelineParams("/1")), json) as TicketTimeline
+        // File links with an ID only, in the desktop's order (newest first); web pages get no tile.
+        val files = history.evidence!!
+        assertEquals(listOf("after fix.png", "check.log"), files.map { it.name })
+        assertEquals(ChatLink.File("/p/shots/after fix.png", "after fix.png"), files[0].link)
+        assertFalse(files[0].missing); assertTrue(files[1].missing)
+        assertEquals("Reviewer · 5 min ago", Kanban.evidenceLine(files[1], "5 min ago"))
+        // A tap names the ticket and the file's ID; the desktop checks the link against that ticket's evidence.
+        val source = Kanban.evidenceSource(ticket("1"), files[0])!!
+        assertEquals("ticket", source.kind); assertNull(source.threadId); assertEquals("aa", source.messageId)
+        assertEquals(mapOf("ticket_id" to "1", "scope" to "rem"), source.ticket)
+        assertNull(LinkSource.evidence("", "aa")); assertNull(LinkSource.evidence("x".repeat(129), "aa"))
+        // A desktop with no files yet sends an empty list; an older one sends none, so the phone shows no Evidence.
+        assertEquals(emptyList<TicketEvidence>(), Kanban.parseTimeline(JSONObject().put("evidence_files", org.json.JSONArray())).evidence)
+        assertNull(Kanban.parseTimeline(JSONObject()).evidence)
+        assertNull(Kanban.parseTimeline(JSONObject(javaClass.getResource("/desktop/kanban-timeline.json")!!.readText())).evidence)
     }
 
     @Test fun historyEntriesHaveHeadlinesAndChecksLines() {
@@ -733,10 +788,10 @@ class KanbanTest {
         val paused = (DesktopViews.parse(Kanban.BOARD, json) as KanbanBoard).tickets.single()
         assertEquals("priority", paused.paused)
         assertFalse(paused.running)
-        assertTrue((Kanban.move(paused, "running") as OrganizationModel.Move.Allowed).pull)
-        for (column in listOf("todo", "backlog", "done")) assertTrue(Kanban.move(paused, column) is OrganizationModel.Move.Refused)
+        assertTrue((Kanban.move(paused, "running") as Kanban.Move.Allowed).pull)
+        for (column in listOf("todo", "backlog", "done")) assertTrue(Kanban.move(paused, column) is Kanban.Move.Refused)
         // An older desktop sends no paused field.
-        assertEquals("", ticket("/1").paused)
+        assertEquals("", ticket("1").paused)
         assertEquals("Paused for your work", RunPause.label(paused.paused))
     }
 
@@ -856,7 +911,6 @@ class KanbanTest {
         assertEquals(listOf(starters.waitsFor[1].id), (0 until params.getJSONArray("waits_for").length()).map { params.getJSONArray("waits_for").getString(it) })
         assertTrue(Kanban.canEditWaits(starters))
         assertFalse(Kanban.canEditWaits(starters.copy(status = "done")))
-        assertFalse(Kanban.canEditWaits(starters.copy(scope = Kanban.SCOPE_ORG, organizationId = "eng", running = true)))
         assertTrue(Kanban.canEditWaits(starters.copy(running = true)))
     }
 

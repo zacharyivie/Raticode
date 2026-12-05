@@ -256,6 +256,45 @@ def test_every_shipped_python_package_has_a_review_for_its_locked_version():
     assert unreviewed == []
 
 
+def test_the_shipped_electron_carries_chromiums_december_security_fixes_and_has_a_review():
+    """Electron 45.6.1 brings Chromium 156.0.8078.129, whose 1 December 2026 update fixed 151
+    security bugs (15 critical). The app must not ship an older Electron, and the release's
+    license check must name the locked version."""
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
+    locked = lock["packages"]["node_modules/electron"]["version"]
+    wanted = lock["packages"][""]["devDependencies"]["electron"]
+    manifest = json.loads((ROOT / "frontend/package.json").read_text())
+
+    def parts(version: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in version.lstrip("^~").split("."))
+
+    assert parts(locked) >= (45, 6, 1)
+    # A fresh install can't resolve the range to an Electron without those fixes.
+    assert parts(wanted) >= (45, 6, 1)
+    assert manifest["devDependencies"]["electron"] == wanted
+    reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["npm"]
+    assert reviews.get(f"electron@{locked}", {}).get("version") == locked
+
+
+def test_the_shipped_dompurify_has_the_safe_for_templates_fix_and_a_review():
+    """GHSA-hrxw-jjj6-2g2j (CVE-2026-144292): DOMPurify before 3.5.0 can return template-safe
+    output that turns back into a template expression when reparsed. It ships with the app
+    (Monaco's hovers use it), and the override covers Monaco's own pinned copy too."""
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
+    manifest = json.loads((ROOT / "frontend/package.json").read_text())
+    copies = {
+        path: entry["version"]
+        for path, entry in lock["packages"].items()
+        if path.endswith("node_modules/dompurify")
+    }
+    assert copies == {"node_modules/dompurify": copies["node_modules/dompurify"]}
+    locked = copies["node_modules/dompurify"]
+    assert tuple(int(part) for part in locked.split(".")) >= (3, 5, 0)
+    assert manifest["overrides"]["dompurify"] == f"^{locked}"
+    reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["npm"]
+    assert reviews.get(f"dompurify@{locked}", {}).get("version") == locked
+
+
 def test_bundle_includes_packages_only_the_pairing_extra_needs(license_build):
     # The backend binary is built with the devices extra, so its packages ship and need notices.
     root, distributions, output = license_build

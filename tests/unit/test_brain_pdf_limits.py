@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from gofer.ui import brain_pdf
 from gofer.ui.brain_documents import extract
 from gofer.ui.brain_library import BrainLibrary, disk_fingerprint
 from tests.helpers.brain_library import library as library  # noqa: F401 - fixture
 from tests.helpers.brain_library import wait_task
+from tests.helpers.no_core_dump import NO_CORE_DUMP
 
 # Reading PDFs in a separate, limited process takes longer than other library tasks.
 PDF_TIMEOUT = 30
@@ -25,7 +30,7 @@ POSIX = pytest.mark.skipif(os.name == "nt", reason="checks POSIX process groups 
 # A stand-in PDF reader. Each launch is logged; each PDF it reads is logged with its own
 # and its helper's process IDs. The "startup" file next to the log sets how it starts:
 # "slow" waits 2.5 s before saying ready, "never" never says ready. A PDF whose bytes say
-# "slow" starts a helper and sleeps; one that says "crash" dies.
+# "slow" starts a helper and sleeps; one that says "crash" dies, without a core dump.
 STUB = """
 import json, os, subprocess, sys, time
 log = {log!r}
@@ -59,7 +64,7 @@ sys.stdout.write(json.dumps({{"ok": pages}}))
 def stub_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     log = tmp_path / "reader-starts.log"
     script = tmp_path / "stub_reader.py"
-    script.write_text(STUB.format(log=str(log)), encoding="utf-8")
+    script.write_text(NO_CORE_DUMP + STUB.format(log=str(log)), encoding="utf-8")
     monkeypatch.setattr(brain_pdf, "_command", lambda: [sys.executable, str(script)])
     monkeypatch.setattr(brain_pdf, "TIME_LIMIT", 1.5)
     return log
@@ -240,3 +245,89 @@ def test_reader_that_never_starts_leaves_pdfs_for_the_next_scan(
     docs = {doc["path"]: doc for doc in library.entities("documents", brain["id"])}
     assert docs["a.pdf"]["extraction"] == "ready"
     assert docs["b.pdf"]["extraction"] == "ready"
+
+
+# Real PDFs, built here with pypdf and read by the real child reader.
+
+HELVETICA = DictionaryObject(
+    {
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    }
+)
+
+
+def build_pdf(
+    texts: Sequence[str] = (),
+    *,
+    blank: int = 0,
+    title: str = "",
+    author: str = "",
+    user_password: str | None = None,
+    owner_password: str | None = None,
+) -> bytes:
+    """A PDF with one page per text, then ``blank`` empty pages, optionally encrypted."""
+    writer = PdfWriter()
+    for text in texts:
+        page = writer.add_blank_page(612, 792)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): HELVETICA})}
+        )
+        content = DecodedStreamObject()
+        content.set_data(f"BT /F1 12 Tf 72 700 Td ({text}) Tj ET".encode("latin-1"))
+        page.replace_contents(content)
+    for _ in range(blank):
+        writer.add_blank_page(612, 792)
+    if title or author:
+        writer.add_metadata({"/Title": title, "/Author": author})
+    if user_password is not None:
+        writer.encrypt(
+            user_password=user_password, owner_password=owner_password, algorithm="AES-256"
+        )
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def read(data: bytes, max_text: int = 2 * 1024 * 1024) -> dict[str, Any]:
+    return brain_pdf.read_pdf(data, max_text=max_text)
+
+
+def test_normal_pdf_returns_page_text_title_and_author():
+    data = build_pdf(
+        ["First page evidence", "Second page evidence"], title="Field notes", author="Ada"
+    )
+    result = read(data)
+    assert result["pages"] == ["First page evidence", "Second page evidence"]
+    assert result["title"] == "Field notes"
+    assert result["author"] == "Ada"
+
+
+def test_pdf_that_needs_a_password_is_refused():
+    data = build_pdf(["Hidden text"], user_password="secret", owner_password="owner")
+    with pytest.raises(ValueError, match="^Unlock the encrypted PDF before indexing it$"):
+        read(data)
+
+
+def test_pdf_locked_only_against_editing_is_read():
+    # An empty user password opens it; the owner password only guards editing.
+    data = build_pdf(["Open to read"], title="Locked", user_password="", owner_password="owner")
+    result = read(data)
+    assert result["pages"] == ["Open to read"]
+    assert result["title"] == "Locked"
+
+
+def test_more_than_500_pages_is_refused_and_500_is_read():
+    with pytest.raises(ValueError, match="^PDF exceeds the 500 page extraction limit$"):
+        read(build_pdf(blank=brain_pdf.MAX_PAGES + 1))
+    result = read(build_pdf(blank=brain_pdf.MAX_PAGES))
+    assert len(result["pages"]) == brain_pdf.MAX_PAGES
+
+
+def test_text_over_max_text_is_refused():
+    data = build_pdf(["Twenty bytes of text", "and some more of it"])
+    with pytest.raises(ValueError, match="^Extracted PDF text exceeds 2 MB$"):
+        read(data, max_text=30)
+    # The same PDF under a limit it fits in is read.
+    assert read(data, max_text=1024)["pages"][0] == "Twenty bytes of text"

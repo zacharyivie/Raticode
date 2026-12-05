@@ -110,24 +110,7 @@ def _schema_issue(
 
 def _embedded_schemas(contract: Mapping[str, Any]) -> Iterable[tuple[tuple[str | int, ...], Any]]:
     yield ("configuration_schema",), contract.get("configuration_schema")
-
-    success_output = contract.get("success_output")
-    if isinstance(success_output, Mapping):
-        if success_output.get("kind") == "fixed":
-            yield ("success_output", "schema"), success_output.get("schema")
-        elif success_output.get("kind") == "configuration_selected":
-            yield ("success_output", "default_schema"), success_output.get("default_schema")
-
-    input_ports = contract.get("input_ports")
-    if not isinstance(input_ports, Mapping):
-        return
-    ports = input_ports.get("ports")
-    if isinstance(ports, Mapping):
-        for name, port in ports.items():
-            if isinstance(port, Mapping):
-                yield ("input_ports", "ports", str(name), "schema"), port.get("schema")
-    if "additional_port_schema" in input_ports:
-        yield ("input_ports", "additional_port_schema"), input_ports.get("additional_port_schema")
+    yield from _data_schemas(contract)
 
 
 def _data_schemas(contract: Mapping[str, Any]) -> Iterable[tuple[tuple[str | int, ...], Any]]:

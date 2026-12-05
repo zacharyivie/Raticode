@@ -2,10 +2,10 @@
 
 Two places, both deterministic Python (gofer.utils.commit_trailers):
 
-- Commits Raticode's own code makes (landing, worktree runs, swarms, the Source
-  Control panel) pass their message through ``clean_commit_message`` first.
-- Every child process Raticode starts (Rem threads, workers, organization
-  employees, workflow agent steps and commands) gets a git commit-msg hook through
+- Commits Raticode's own code makes (landing, worktree runs, the Source Control
+  panel) pass their message through ``clean_commit_message`` first.
+- Every child process Raticode starts (Rem threads, workers, workflow agent steps
+  and commands) gets a git commit-msg hook through
   ``GIT_CONFIG_PARAMETERS`` (see ``hook_environment``). Claude Code processes also
   get it as ``GIT_CONFIG_COUNT`` entries (``count_hook_environment``): Claude Code's
   sandbox replaces ``GIT_CONFIG_PARAMETERS`` in its shell with its proxy settings,

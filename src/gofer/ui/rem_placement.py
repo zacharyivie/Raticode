@@ -5,7 +5,7 @@ Every Rem run (a task, self-work, a run started from chat) is admitted in
 The computers come from the registry through the shared reader
 (gofer.core.placement_reader) with every consumer's workers on this computer counted
 live from the worker claims (gofer.core.worker_claims), so Rem never takes a computer
-past its worker limit when organization workers or phone turns share it, and starts
+past its worker limit when phone turns or work other desktops send share it, and starts
 nothing while the computer is short of memory with a worker running there (the
 claims' memory hold, which every start shares). The tick
 takes its worker with ``Snapshot.claim`` right before it starts one, so a start on
@@ -126,7 +126,7 @@ def run_there_suggestion(snapshot: Snapshot | None, run: dict[str, Any]) -> dict
     if snapshot is None or pinned_computer(run) or run.get("remote"):
         return None
     found = suggest(snapshot, start_for(run))
-    return found.public() if found is not None and found.pick else None
+    return found.public() if found is not None else None
 
 
 def pinned_computer(run: dict[str, Any]) -> str | None:

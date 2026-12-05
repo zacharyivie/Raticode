@@ -82,9 +82,9 @@ object LocalSession {
         val lower = m.text.lowercase()
         return when {
             m.file != null -> "Sample attachment reply: ${m.file.name} is stored encrypted on this phone. No file bytes were uploaded."
-            "status" in lower || "update" in lower -> "Sample update: Mobile pairing has 2 agents working on a protocol sketch. Attachment previews is ready for review. These are fixtures; no agents are running through this app."
+            "status" in lower || "update" in lower -> "Sample update: these are fixtures; no desktop work is running through this app."
             "file" in lower || "profile_pic" in lower -> "Sample file request recorded. A real desktop must authorize access and return an encrypted file. No desktop file has been fetched. You can export files you attach locally."
-            "swarm" in lower || "feature" in lower || "merge" in lower || "pr" in lower -> "Sample plan: Rem would route this request to a desktop thread, preserve its project and resources, and apply desktop approvals before execution or publication. Nothing has been started or merged."
+            "feature" in lower || "merge" in lower || "pr" in lower -> "Sample plan: Rem would route this request to a desktop thread, preserve its project and resources, and apply desktop approvals before execution or publication. Nothing has been started or merged."
             else -> "Sample reply: your message is saved in this conversation. A paired desktop will eventually answer here using the thread's own context."
         }
     }

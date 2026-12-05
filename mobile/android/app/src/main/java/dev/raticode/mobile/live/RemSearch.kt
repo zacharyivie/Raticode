@@ -17,7 +17,9 @@ data class RemSearchPage(val query: String, val total: Int, val results: List<Re
                          val local: Boolean = false)
 
 /** Rem chat messages from before what rem.home sends, oldest first; [earlier] are still before them. */
-data class RemHistoryPage(val messages: List<RemMessage>, val earlier: Int, val tickets: Map<String, RemTicket>)
+/** A page of earlier chat; [extras] are the roots and replies of the groups it touches that aren't in it. */
+data class RemHistoryPage(val messages: List<RemMessage>, val earlier: Int, val tickets: Map<String, RemTicket>,
+                          val extras: List<RemMessage> = emptyList())
 
 /** What the Rem chat's search shows: the words, where the search is, its results and any problem. */
 data class RemSearchState(val query: String = "", val status: Status = Status.IDLE, val page: RemSearchPage? = null,
