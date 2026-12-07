@@ -181,13 +181,25 @@ async def stream_codex_turn(
     max_output_bytes: int | None,
     env: dict[str, str] | None = None,
     hidden: Iterable[Path] = (),
+    host_sockets_closed: bool = False,
+    data_dir: Path | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    child_env = build_subprocess_env(env_with_executable_on_path(command[0], env))
-    # Without Raticode's permission profile (full access), the app-server starts inside
-    # credential_mask, keeping only its own account folder and covering ``hidden`` too.
-    app_server = credential_mask.mask_unsandboxed(
-        "codex", _app_server_command(command), env=env, check=command, hidden=hidden
-    )
+    codex = credential_mask.inner_command(command)
+    child_env = build_subprocess_env(env_with_executable_on_path(codex[0], env))
+    app_server = _app_server_command(codex)
+    if credential_mask.is_masked(command):
+        # The same bubblewrap start as the exec command, covering the same files.
+        app_server = [*command[: command.index("--") + 1], *app_server]
+    else:
+        # Without Raticode's permission profile (full access), the app-server starts
+        # inside credential_mask, keeping only its own account folder and covering
+        # ``hidden`` too.
+        app_server = credential_mask.mask_unsandboxed(
+            "codex", app_server, env=env, check=command, hidden=hidden
+        )
+    if host_sockets_closed:
+        # An unattended run: away from the computer's Unix sockets, as its exec command.
+        app_server = credential_mask.host_sockets_closed(app_server, data_dir=data_dir)
     # The placeholder files its mask leaves go after the app-server ends.
     placeholders = ExitStack()
     placeholders.enter_context(credential_mask.placeholders_cleared(app_server))

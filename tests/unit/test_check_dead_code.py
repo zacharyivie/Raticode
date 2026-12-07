@@ -1159,6 +1159,81 @@ def test_a_browser_test_a_runner_lists_by_short_name_passes(
     )
 
 
+def test_a_benchmark_or_script_importing_missing_gofer_code_fails_the_check(
+    check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probe = (
+        "import json\n"
+        "from gofer.server import Handler, serve\n"
+        "from gofer.ui.organizations import OrganizationManager\n"
+        "import gofer.gone\n"
+        "\n"
+        "\n"
+        "def main():\n"
+        "    from gofer.server import Handler, Router, registered\n"
+        "    return Handler, Router, registered, serve, json\n"
+    )
+    root = _tree(
+        tmp_path,
+        {
+            "benchmarks/README.md": "Run `python benchmarks/probe.py`.\n",
+            "benchmarks/probe.py": probe,
+            "scripts/tool.py": "from gofer import server, missing\n",
+            "README.md": "Run `python3 scripts/tool.py`.\n",
+        },
+    )
+    code, out = _run(check_dead_code, root, capsys)
+    assert code == 1
+    assert out.splitlines()[:4] == [
+        "benchmarks/probe.py:3 gofer.ui.organizations (imports a gofer module that doesn't exist)",
+        "benchmarks/probe.py:4 gofer.gone (imports a gofer module that doesn't exist)",
+        "benchmarks/probe.py:8 gofer.server.Router (imports a gofer name that doesn't exist)",
+        "scripts/tool.py:1 gofer.missing (imports a gofer name that doesn't exist)",
+    ]
+    assert out.splitlines()[4] == ""
+    # A name the module binds, a submodule, and one a module __getattr__ may supply pass.
+    (root / "src/gofer/ui").mkdir()
+    (root / "src/gofer/ui/__init__.py").write_text("", "utf-8")
+    (root / "src/gofer/ui/organizations.py").write_text(
+        "def __getattr__(name):\n    return name\n", "utf-8"
+    )
+    (root / "src/gofer/gone.py").write_text("", "utf-8")
+    (root / "src/gofer/missing.py").write_text("", "utf-8")
+    _append(
+        root, "src/gofer/server.py", "\ntry:\n    Router = None\nexcept ImportError:\n    pass\n"
+    )
+    assert _run(check_dead_code, root, capsys) == (0, "check-dead-code: nothing unused\n")
+
+
+def test_a_benchmark_the_readme_does_not_name_fails_the_check(
+    check_dead_code: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _tree(
+        tmp_path,
+        {
+            # A longer name that contains it doesn't count.
+            "benchmarks/README.md": "Run `python benchmarks/old_probe.py`.\n",
+            "benchmarks/probe.py": "print('hi')\n",
+            "benchmarks/old_probe.py": "print('old')\n",
+        },
+    )
+    code, out = _run(check_dead_code, root, capsys)
+    assert code == 1
+    assert out.splitlines()[:2] == [
+        "benchmarks/probe.py:1 probe.py (benchmark benchmarks/README.md doesn't name)",
+        "",
+    ]
+    _append(root, "benchmarks/README.md", "Then probe.py.\n")
+    assert _run(check_dead_code, root, capsys) == (0, "check-dead-code: nothing unused\n")
+
+
+def test_raticode_benchmarks_and_scripts_import_only_gofer_code_that_exists(
+    check_dead_code: Any,
+) -> None:
+    found = check_dead_code.missing_gofer_imports(ROOT) + check_dead_code.unlisted_benchmarks(ROOT)
+    assert [str(finding) for finding in found] == []
+
+
 def test_raticode_has_no_script_nothing_runs(check_dead_code: Any) -> None:
     found = [
         str(finding)

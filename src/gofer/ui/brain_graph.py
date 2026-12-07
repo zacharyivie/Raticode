@@ -19,12 +19,15 @@ import functools
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import Any
+
+from gofer.utils.git_pointer import gitfile_folder
 
 WINDOW_MIN_WORDS = 180
 WINDOW_MAX_WORDS = 380
@@ -74,15 +77,12 @@ def project_root(path: str) -> str:
     match = re.match(r"(.+?)/\.worktrees/[^/]+", text)
     if match:
         return match.group(1) + ("/" + PHONE_APP_FOLDER if text.endswith(PHONE_APP_FOLDER) else "")
-    try:
-        # A linked worktree's .git is a file: "gitdir: <repo>/.git/worktrees/<name>".
-        pointer = Path(text) / ".git"
-        if pointer.is_file() and pointer.stat().st_size < 4096:
-            found = re.match(r"gitdir:\s*(.+?)/\.git/worktrees/[^/]+\s*$", pointer.read_text())
-            if found:
-                return found.group(1).rstrip("/")
-    except OSError:
-        pass
+    # A linked worktree's .git file names its own git folder, <repo>/.git/worktrees/<name>.
+    folder = gitfile_folder(Path(text) / ".git")
+    if folder is not None:
+        admin = Path(os.path.normpath(folder))
+        if admin.parent.name == "worktrees" and admin.parent.parent.name == ".git":
+            return str(admin.parent.parent.parent)
     return text
 
 

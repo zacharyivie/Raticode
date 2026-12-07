@@ -1,7 +1,7 @@
 import SecondBrainProvider, { useResearchSelection } from "./SecondBrainProvider.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpRight, CircleCheck, ExternalLink, FolderOpen, Plus, RefreshCw, ScrollText, ShieldCheck, TriangleAlert, Library, ChevronDown, ChevronRight, Layers } from "lucide-react";
-import { CITATION_STATES, SUPPORT_LABELS, estimateTokens, reportSeriesRows, reportSummary } from "../lib/secondBrain.js";
+import { ArrowLeft, ArrowUpRight, CircleCheck, ExternalLink, FolderOpen, Plus, RefreshCw, ScrollText, Search, ShieldCheck, TriangleAlert, Library, ChevronDown, ChevronRight, Layers } from "lucide-react";
+import { CITATION_STATES, SUPPORT_LABELS, estimateTokens, filterReportRows, reportListRows, reportSummary } from "../lib/secondBrain.js";
 import { dateTime } from "../lib/timeText.js";
 import { useSecondBrain, viewFor, navigate, openDialog, openDocument, documentById, blockById, updateClaim, updateReport, updateReportCitation, startTask } from "../lib/secondBrainStore.js";
 import { CitationState, Empty, Modal, Pill, ProgressBar, Segmented, TypeIcon } from "./SecondBrainParts.jsx";
@@ -44,27 +44,48 @@ function ReportProvenance({ report }) {
   return <dl className="sb-facts">{facts.map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}</dl>;
 }
 
-function ReportRowButton({ report, store, series }) {
+// The fill-in values Raticode puts on a Rem-saved report's record when nothing was given.
+const SAVED_DEFAULT_QUESTIONS = new Set(["Saved by a Rem task", "Saved from a Rem thread"]);
+const recorded = value => value && value !== "Not reported" ? value : "";
+const savedQuestion = report => SAVED_DEFAULT_QUESTIONS.has(report.question) ? "" : report.question;
+const citationCount = report => report.external && !report.citations.length ? "" : `${report.citations.length} citations`;
+
+// Only the facts Raticode recorded when Rem saved the file, never the generator's placeholders.
+function savedReportFacts(report, collection) {
+  const hash = String(report.outputHash || "").replace(/^sha256:/, "");
+  return [["Question", savedQuestion(report)], ["Collection", collection?.name], ["Source scope", report.scope === "Thread resources" ? "Thread resources" : "Task resources"], ["Filters", recorded(report.filters)],
+    ["Saved by", report.provider], ["Provider", report.provenance?.provider], ["Model requested", recorded(report.model)], ["Model reported", recorded(report.modelReported)], ["Saved", dateTime(report.generatedAt)],
+    ["Format", report.format?.toUpperCase()], ["Output hash", hash ? <code key="h" className="sb-mono">sha256:{hash}</code> : ""], ["Artifact", <code key="a" className="sb-mono">{report.artifactPath}</code>]].filter(([, value]) => value);
+}
+
+function ReportRowButton({ report, store, series, replacedBy }) {
   const health = reportHealth(report);
   const collection = store.collections.find(item => item.id === report.collectionId);
   const summary = reportSummary(report, store.documents);
   return <button type="button" onClick={() => navigate("reports", { reportId: report.id })}>
     {series ? <Layers size={18} aria-hidden="true" /> : <ScrollText size={18} aria-hidden="true" />}
-    <span><strong>{report.title}</strong><small>{dateTime(report.generatedAt)} · {report.provider}{report.provenance?.taskTitle || report.provenance?.threadTitle ? ` · ${report.provenance.taskTitle || report.provenance.threadTitle}` : ""} · {report.citations.length} citations{collection ? ` · from “${collection.name}”` : ""}</small>{summary ? <span className="sb-report-summary">{summary}</span> : null}</span>
-    <span className="sb-report-status">{series ? <Pill tone="brand">Newest of {series.editions} editions</Pill> : null}{health.changed.length ? <Pill tone="warning">{health.changed.length} citation{health.changed.length === 1 ? "" : "s"} to review</Pill> : null}{report.draft ? <Pill tone="brand">Draft</Pill> : null}{health.unreviewed.length ? <Pill>{health.unreviewed.length} claims unreviewed</Pill> : null}</span>
+    <span><strong>{report.title}</strong><small>{dateTime(report.generatedAt)} · {report.provider}{report.provenance?.taskTitle || report.provenance?.threadTitle ? ` · ${report.provenance.taskTitle || report.provenance.threadTitle}` : ""} {citationCount(report) ? ` · ${citationCount(report)}` : ""}{collection ? ` · from “${collection.name}”` : ""}</small>{summary ? <span className="sb-report-summary">{summary}</span> : null}</span>
+    <span className="sb-report-status">{replacedBy ? <Pill tone="warning">Replaced by {documentById(store, replacedBy)?.title || "a newer report"}</Pill> : null}{series ? <Pill tone="brand">Newest of {series.editions} editions</Pill> : null}{health.changed.length ? <Pill tone="warning">{health.changed.length} citation{health.changed.length === 1 ? "" : "s"} to review</Pill> : null}{report.draft ? <Pill tone="brand">Draft</Pill> : null}{health.unreviewed.length ? <Pill>{health.unreviewed.length} claims unreviewed</Pill> : null}</span>
   </button>;
 }
 
 function ReportList({ brain, store }) {
-  const reports = store.reports.filter(report => report.brainId === brain.id);
-  const rows = reportSeriesRows(reports, store.documents, store.series || []);
+  const [filter, setFilter] = useState("");
+  const allRows = useMemo(() => reportListRows(store.reports.filter(report => report.brainId === brain.id), store.documents, store.series || []), [store.reports, brain.id, store.documents, store.series]);
+  const rows = filterReportRows(allRows, filter, store.documents);
   return <div className="sb-page">
-    <div className="sb-page-head"><div><h3>Reports</h3><p>Cited reports generated from this brain, and reports Rem saved here from a task or thread. Generated reports keep the source versions they used, so every citation can be checked later. Dated editions of one report show as one row, newest first.</p></div><button type="button" className="sb-button sb-primary" onClick={() => openDialog("report-builder", {})}><Plus size={14} />Create cited report</button></div>
-    {rows.length ? <ul className="sb-report-list">{rows.map(row => <li key={row.report.id} data-series={row.series ? true : undefined}>
-      <ReportRowButton report={row.report} store={store} series={row.series ? { editions: row.editions.length + 1 } : null} />
-      {row.series ? <ul className="sb-series-editions" aria-label={`Earlier editions of ${row.report.title}`}>{row.editions.map(edition => <li key={edition.report.id}><button type="button" className="sb-link" onClick={() => navigate("reports", { reportId: edition.report.id })}><span className="sb-mono">{edition.date}</span>{edition.report.title}</button><small>{edition.report.citations.length} citations{edition.report.draft ? " · draft" : ""}</small></li>)}</ul> : null}
-    </li>)}</ul> : <Empty icon={ScrollText} title="No reports yet" actions={<button type="button" className="sb-button sb-primary" onClick={() => openDialog("report-builder", {})}>Create cited report</button>}>Gather evidence in a collection, then ask Rem for a report. Rem cites passages; Raticode checks every citation before showing the report.</Empty>}
+    <div className="sb-page-head"><div><h3>Reports</h3><p>Cited reports generated from this brain, and reports Rem saved here from a task or thread, newest first. Generated reports keep the source versions they used, so every citation can be checked later. Dated editions of one report show as one row, and replaced reports come last.</p></div><button type="button" className="sb-button sb-primary" onClick={() => openDialog("report-builder", {})}><Plus size={14} />Create cited report</button></div>
+    {allRows.length ? <label className="sb-report-filter"><Search size={13} aria-hidden="true" /><input type="search" aria-label="Filter reports" placeholder="Filter by title, task or summary" value={filter} onChange={event => setFilter(event.target.value)} /></label> : null}
+    {allRows.length && !rows.length ? <p className="sb-hint" role="status">No reports match “{filter.trim()}”. <button type="button" className="sb-link" onClick={() => setFilter("")}>Clear filter</button></p> : null}
+    {rows.length ? <ul className="sb-report-list">{rows.map(row => <li key={row.report.id} data-series={row.series ? true : undefined} data-replaced={row.replacedBy ? true : undefined}>
+      <ReportRowButton report={row.report} store={store} replacedBy={row.replacedBy} series={row.series ? { editions: row.editions.length + 1 } : null} />
+      {row.series ? <ul className="sb-series-editions" aria-label={`Earlier editions of ${row.report.title}`}>{row.editions.map(edition => <li key={edition.report.id}><button type="button" className="sb-link" onClick={() => navigate("reports", { reportId: edition.report.id })}><span className="sb-mono">{edition.date}</span>{edition.report.title}</button><small>{[citationCount(edition.report), edition.report.draft ? "draft" : ""].filter(Boolean).join(" · ")}</small></li>)}</ul> : null}
+    </li>)}</ul> : allRows.length ? null : <Empty icon={ScrollText} title="No reports yet" actions={<button type="button" className="sb-button sb-primary" onClick={() => openDialog("report-builder", {})}>Create cited report</button>}>Gather evidence in a collection, then ask Rem for a report. Rem cites passages; Raticode checks every citation before showing the report.</Empty>}
   </div>;
+}
+
+function SourceVersions({ report, store }) {
+  return <ul className="sb-version-list">{report.sourceVersions.map(source => { const doc = documentById(store, source.docId); return <li key={source.docId}><span>{doc?.title || source.docId}</span><code className="sb-mono">{source.version}</code>{doc?.version !== source.version ? <Pill tone="warning">Changed</Pill> : <Pill tone="success">Current</Pill>}</li>; })}</ul>;
 }
 
 function ReportDetail({ report, store, brain }) {
@@ -81,10 +102,14 @@ function ReportDetail({ report, store, brain }) {
     openDocument(citation.docId, { blockId: citation.blockId, quote: citation.quote });
   };
   const affected = report.claims.filter(claim => claim.citations.some(id => health.changed.some(citation => citation.id === id)));
+  const question = report.external ? savedQuestion(report) : report.question;
+  const showClaims = !report.external || report.claims.length > 0;
+  const shownPanel = panel === "claims" && !showClaims ? "sources" : panel;
+  const savedModel = recorded(report.model);
   return <div className="sb-page sb-report-page">
     <button type="button" className="sb-back" onClick={() => navigate("reports", { reportId: "" })}><ArrowLeft size={14} />All reports</button>
     <div className="sb-page-head">
-      <div><h3>{report.title}</h3><p>Generated {dateTime(report.generatedAt)} · {report.provider} · {report.modelReported} · {report.format.toUpperCase()}{collection ? <> · <span className="sb-nowrap">from <button type="button" className="sb-link" onClick={() => navigate("collections", { collectionId: collection.id, collectionTab: "evidence" })}>{collection.name}</button></span></> : null}</p></div>
+      <div><h3>{report.title}</h3><p>{report.external ? <>Saved {dateTime(report.generatedAt)} by a {report.provider === "Rem thread" ? "Rem thread" : "Rem task"}{savedModel ? ` · ${savedModel}` : ""}</> : <>Generated {dateTime(report.generatedAt)} · {report.provider} · {report.modelReported}</>} · {report.format.toUpperCase()}{collection ? <> · <span className="sb-nowrap">from <button type="button" className="sb-link" onClick={() => navigate("collections", { collectionId: collection.id, collectionTab: "evidence" })}>{collection.name}</button></span></> : null}</p></div>
       <div className="sb-actions">
         {report.draft ? <button type="button" className="sb-button sb-primary" disabled={health.unreviewed.length > 0 || health.changed.length > 0 || report.citations.some(citation => citation.state !== "found")} onClick={() => updateReport(report.id, { draft: false })}><CircleCheck size={14} />Publish reviewed report</button> : null}
         <button type="button" className="sb-button" onClick={() => artifact ? openDocument(artifact.id, { preview: false }) : window.goferDesktop?.workspace?.openPath?.(`${brain.root}/${report.artifactPath}`)}><ExternalLink size={14} />Open artifact</button>
@@ -96,15 +121,15 @@ function ReportDetail({ report, store, brain }) {
       <div className="sb-actions"><button type="button" className="sb-button" onClick={() => { setPanel("claims"); setExpanded(Object.fromEntries(affected.map(claim => [claim.id, true]))); }}>Review affected claims</button><button type="button" className="sb-button" onClick={() => openDialog("report-builder", { collectionId: report.collectionId, question: report.question, revisionOf: report.id })}>Generate revised report</button></div></div></div> : null}
     <div className="sb-report-layout">
       <article className="sb-report-body" aria-label="Report">
+        {question ? <p className="sb-report-question"><small>Question</small>{question}</p> : null}
         {report.external ? <><p className="sb-hint">Saved by Rem. Citation coverage includes only evidence explicitly supplied when saving. This artifact has no structured claim review.</p><ReportProvenance report={report} />{artifact ? <OriginalDocument doc={artifact} /> : <p role="status">The original artifact is unavailable.</p>}</> : null}
-        <p className="sb-report-question"><small>Question</small>{report.question}</p>
         {sections.map(section => <section key={section}><h4>{section}</h4><p>{report.claims.filter(claim => claim.section === section).map(claim => <span key={claim.id} className="sb-claim" data-support={claim.support} data-affected={affected.includes(claim) || undefined}>
           {claim.text}{claim.citations.length ? <span className="sb-cites">{claim.citations.map(id => byId[id]).filter(Boolean).map(citation => <CitationChip key={citation.id} citation={citation} store={store} onOpen={openCitation} />)}</span> : <span className="sb-unsupported">Unsupported</span>}{" "}
         </span>)}</p></section>)}
       </article>
       <aside className="sb-report-side">
-        <Segmented size="sm" label="Report panel" value={panel} options={[["sources", "Sources"], ["claims", "Claims"], ["provenance", "Provenance"]]} onChange={setPanel} />
-        {panel === "sources" ? <ol className="sb-bibliography">{report.citations.map(citation => { const doc = documentById(store, citation.docId); const block = blockById(doc, citation.blockId); return <li key={citation.id}>
+        <Segmented size="sm" label="Report panel" value={shownPanel} options={[["sources", "Sources"], ...(showClaims ? [["claims", "Claims"]] : []), ["provenance", "Provenance"]]} onChange={setPanel} />
+        {shownPanel === "sources" ? report.external && !report.citations.length ? <p className="sb-hint">Rem gave no citations when saving this report.</p> : <ol className="sb-bibliography">{report.citations.map(citation => { const doc = documentById(store, citation.docId); const block = blockById(doc, citation.blockId); return <li key={citation.id}>
           <span className="sb-cite-number" data-state={citation.state}>{citation.n}</span>
           <div><button type="button" className="sb-link" onClick={() => openCitation(citation)}>{doc?.title || "Source unavailable"}</button><q>{citation.quote}</q><small>{block?.heading} · version <code className="sb-mono">{citation.version}</code>{doc && doc.version !== citation.version ? <> · now <code className="sb-mono">{doc.version}</code></> : null}</small>
             <div className="sb-bib-actions"><CitationState state={citation.state} />
@@ -114,7 +139,7 @@ function ReportDetail({ report, store, brain }) {
               {citation.state === "found" ? <button type="button" className="sb-mini-button" onClick={() => openCitation(citation)}>Open passage<ArrowUpRight size={12} /></button> : null}
             </div></div>
         </li>; })}</ol>
-          : panel === "claims" ? <div className="sb-claims-review">
+          : shownPanel === "claims" ? <div className="sb-claims-review">
             <div className="sb-coverage"><div><strong>{health.linked} of {report.claims.length}</strong> claims link to evidence</div><ProgressBar value={(health.linked / Math.max(1, report.claims.length)) * 100} label="Claims with evidence links" /><p className="sb-hint">Coverage counts evidence links. It does not measure whether a claim is true.</p></div>
             <ul>{report.claims.map(claim => <li key={claim.id} data-affected={affected.includes(claim) || undefined}>
               <div className="sb-claim-row"><input type="checkbox" aria-label={`Reviewed: ${claim.text}`} checked={claim.reviewed} onChange={() => updateClaim(report.id, claim.id, { reviewed: !claim.reviewed })} /><p>{claim.text}</p></div>
@@ -126,12 +151,16 @@ function ReportDetail({ report, store, brain }) {
               {expanded[claim.id] ? <ul className="sb-claim-evidence">{claim.citations.map(id => byId[id]).filter(Boolean).map(citation => <li key={citation.id}><q>{citation.quote}</q><button type="button" className="sb-link" onClick={() => openCitation(citation)}>[{citation.n}] {documentById(store, citation.docId)?.title}</button></li>)}</ul> : null}
             </li>)}</ul>
           </div>
+          : report.external ? <dl className="sb-provenance">
+            {savedReportFacts(report, collection).map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}
+            {report.sourceVersions.length ? <div><dt>Source versions</dt><dd><SourceVersions report={report} store={store} /></dd></div> : null}
+          </dl>
           : <dl className="sb-provenance">
             {[["Question", report.question], ["Collection", collection?.name || "None"], ["Source selection", report.sourceSelection?.mode === "auto" ? `Local search selected ${report.sourceSelection.selectedCount} of ${report.sourceSelection.candidateCount} eligible documents` : "Manual"], ["Source scope", report.scope === "selected" ? "Chosen sources only" : "Chosen sources and web research"], ["Filters", <code key="f" className="sb-mono">{report.filters || "None"}</code>],
               ...(report.sourceSelection?.mode === "auto" && report.sourceSelection.minimumRelevance !== undefined ? [["Minimum topic match", `${report.sourceSelection.minimumRelevance}%`], ["Top matches limit", report.sourceSelection.limit ?? "None"]] : []),
               ["Provider", report.provider], ["Model requested", report.model], ["Model reported", report.modelReported], ["Generated", dateTime(report.generatedAt) || "Unknown"], ["Template", report.template], ["Format and theme", `${report.format.toUpperCase()} · ${report.theme}`],
               ["Retrieval generation", `#${report.retrievalGeneration}`], ["Output hash", <code key="h" className="sb-mono">{report.outputHash}</code>], ["Artifact", <code key="a" className="sb-mono">{report.artifactPath}</code>]].map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}
-            <div><dt>Source versions</dt><dd><ul className="sb-version-list">{report.sourceVersions.map(source => { const doc = documentById(store, source.docId); return <li key={source.docId}><span>{doc?.title || source.docId}</span><code className="sb-mono">{source.version}</code>{doc?.version !== source.version ? <Pill tone="warning">Changed</Pill> : <Pill tone="success">Current</Pill>}</li>; })}</ul></dd></div>
+            <div><dt>Source versions</dt><dd><SourceVersions report={report} store={store} /></dd></div>
             <p className="sb-hint">Rerunning with the same inputs can word the report differently. Provenance makes the inputs traceable, not the prose identical.</p>
           </dl>}
       </aside>

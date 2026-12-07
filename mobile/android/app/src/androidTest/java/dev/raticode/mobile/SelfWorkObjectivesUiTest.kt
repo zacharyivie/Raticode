@@ -161,7 +161,8 @@ class SelfWorkObjectivesUiTest {
         val own = objectives.projects.getValue(trading).items.single { it.id == "t1" }
         node("selfWorkProject:$trading").performClick()
         open(own.text)
-        compose.onNodeWithTag("selfWorkObjectiveEditOpen").performClick()
+        // The project's row sits below the first screen, so bring its Edit into view before tapping it.
+        node("selfWorkObjectiveEditOpen").performClick()
         compose.onNodeWithTag("selfWorkObjectiveAppliesTo:$trading").performScrollTo().assertIsSelected()
         compose.onNodeWithTag("selfWorkObjectiveAppliesTo:${Kanban.EVERY_PROJECT}").performScrollTo().performClick()
         compose.onNodeWithTag("selfWorkObjectiveEditSave").performScrollTo().performClick()

@@ -374,16 +374,24 @@ def _clean_instructions(value: Any) -> str:
 
 
 def _clean_config(value: Any) -> dict[str, Any]:
+    """A Rem's own models and accounts, checked by Settings › Rem's rules, or RemRefused.
+
+    An empty provider is "Same as Rem", as both apps send it.
+    """
+    from gofer.ui.rem_provider_accounts import check_rem_selection
+
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise RemRefused("config must be an object")
     unknown = set(value) - CONFIG_KEYS
     if unknown:
-        raise RemRefused(f"A Rem can't set {', '.join(sorted(unknown))} for itself.")
+        raise RemRefused(f"A Rem can't set {', '.join(sorted(map(str, unknown)))} for itself.")
+    try:
+        check_rem_selection(value, blank_provider="")
+    except ValueError as exc:
+        raise RemRefused(str(exc)) from None
     accounts = value.get("provider_accounts")
-    if accounts is not None and not isinstance(accounts, Mapping):
-        raise RemRefused("provider_accounts must map each provider to an account")
     cleaned = {key: value[key] for key in CONFIG_KEYS if key in value}
     if accounts is not None:
         # "Same as Rem" is no entry, as the phone saves it.
@@ -395,7 +403,15 @@ def _clean_config(value: Any) -> dict[str, Any]:
 
 def _check_revision(saved: dict[str, Any], payload: Mapping[str, Any]) -> None:
     expected = payload.get("revision")
-    if expected is not None and int(expected) != saved["revision"]:
+    if expected is None:
+        return
+    try:
+        number = int(expected) if not isinstance(expected, bool) else None
+    except (TypeError, ValueError, OverflowError):
+        number = None
+    if number is None:
+        raise RemRefused("The Rems list's revision is a whole number. Reload and try again.")
+    if number != saved["revision"]:
         raise RemRefused("The Rems changed since you opened them. Reload and try again.")
 
 
@@ -475,6 +491,26 @@ def _apply_scoped(
         store.set_setting(db, scoped("config", rem_id), own)
 
 
+def _unused_id(db: sqlite3.Connection, store: Any, items: list[dict[str, Any]], name: str) -> str:
+    """A new Rem's id: the name's slug and a random suffix no Rem has ever had.
+
+    A removed Rem keeps its config and conversation keys and its ``rems_former`` entry,
+    so an id that landed on one would inherit its accounts, models and chat.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+    taken = {str(item.get("id")) for item in items} | set(store.setting(db, "rems_former"))
+    while True:
+        identity = f"{slug}-{secrets.token_hex(4)}"
+        if identity in taken:
+            continue
+        suffix = f"@{identity}"
+        if db.execute(
+            "SELECT 1 FROM settings WHERE substr(key, -?)=? LIMIT 1", (len(suffix), suffix)
+        ).fetchone():
+            continue
+        return identity
+
+
 def add(
     db: sqlite3.Connection, store: Any, payload: Mapping[str, Any], *, clock: datetime | None = None
 ) -> dict[str, Any]:
@@ -482,6 +518,8 @@ def add(
     saved = stored(db, store)
     _check_revision(saved, payload)
     _check_auto_approve(db, store, None, payload)
+    # Checked before anything is written, so a refused Rem is never half added.
+    _clean_config(payload.get("config"))
     if len(saved["items"]) >= MAX_REMS:
         raise RemRefused(f"You can add at most {MAX_REMS} Rems.")
     if str(payload.get("name") or "").strip().lstrip("@"):
@@ -494,7 +532,7 @@ def add(
         name = _unused_suggestion(saved["items"], payload.get("suggested_name"))
     used = {item.get("picture") for item in saved["items"]}
     fallback = next((p for p in PICTURES if p not in used), PICTURES[0])
-    identity = f"{re.sub(r'[^a-z0-9]+', '-', name.casefold()).strip('-')}-{secrets.token_hex(2)}"
+    identity = _unused_id(db, store, saved["items"], name)
     item = {
         "id": identity,
         "name": name,
@@ -529,6 +567,7 @@ def edit(
     item = next((entry for entry in saved["items"] if entry["id"] == rem_id), None)
     if item is None:
         raise RemRefused("That Rem was removed.")
+    _clean_config(payload.get("config"))
     if "name" in payload:
         name = _clean_name(payload["name"])
         _check_unique(saved["items"], name, skip=rem_id)
@@ -581,12 +620,25 @@ def former(db: sqlite3.Connection, store: Any) -> dict[str, Any]:
 
 # Chat routing -------------------------------------------------------------------
 
+_LONG_SPACE = re.compile(r"\s{2,}")
+
+
+def _short_space(match: re.Match[str]) -> str:
+    run = match.group()
+    return "\n " if "\n" in run[:-1] else run[-1]
+
 
 def mentioned(text: str, rems: list[dict[str, Any]]) -> list[str]:
     """Rems the message addresses: ``@Juno`` anywhere, or opening with "Juno," or "Juno:".
 
     In the order they appear; several names address several Rems.
     """
+    # Every waiting message is checked on each send, typing ping and tick, inside the
+    # store's lock, so this must stay linear: "[.!?\n]\s+" over a long run of blank lines
+    # backtracked quadratically (40,000 newlines took 13 s). A run of two or more spaces
+    # becomes "\n " when a newline in it is followed by more space, else its last character:
+    # the same matches in the same order, and no run is longer than two characters.
+    text = _LONG_SPACE.sub(_short_space, text)
     found: list[tuple[int, str]] = []
     for item in rems:
         name = re.escape(str(item["name"]))

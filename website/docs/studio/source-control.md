@@ -33,6 +33,8 @@ Staged and deleted-file views are read-only. To correct something, edit the work
 - The commit box commits staged changes only.
 - Ctrl+Enter (Cmd+Enter on macOS) in the message box commits.
 
+To stage part of a file, open its **Unstaged** diff. Each changed block has a **+** button beside its first line in the margin of the changed side; click it, or right-click inside the block and choose **Stage this change**. The **Stage this change** button beside **Diff** stages the block your cursor is in. Only that block goes into the index, and the rest of the file stays unstaged. In a **Staged** diff the same places offer **Unstage this change**. Raticode takes the change from Git's own diff of the file, so Windows line endings and a missing newline at the end of the file are kept exactly. Save the file before you stage part of it. A file with a conflict, a binary file, and a new, deleted or renamed file are staged and unstaged whole; the button is greyed out and says why. *New in Raticode 0.7.1.*
+
 A letter before each file says what changed. Hover over it to see the word. A screen reader reads the word when the file has focus.
 
 | Letter | Meaning |
@@ -96,10 +98,12 @@ Resolve conflicts before you continue.
 
 **Remotes:**
 
-- **Pull** is fast-forward only. If the branches have diverged, merge or rebase on purpose in the terminal.
-- **Push** uses the branch's upstream. **Publish** picks an existing remote for a branch that has none.
+- **Fetch** downloads new commits from the branch's upstream remote, or from every remote when the branch has no upstream, and drops remote branches that were deleted there. It doesn't change your branch or your files, and it never fetches inside nested repositories. *New in Raticode 0.7.1.*
+- **Pull** is fast-forward only. If your branch and its upstream have both moved, the error says so and offers **Rebase onto origin/main** (named for your upstream). It opens the rebase in Branches with that upstream as the target and checks for conflicts first. Nothing changes until you click **Rebase** there. *New in Raticode 0.7.1; before, the error only said to merge or rebase in the terminal.*
+- **Push** uses the branch's upstream. **Publish** picks an existing remote for a branch that has none. If the remote has commits you don't have, the push is refused and the error offers the same **Rebase onto** button, which fetches first. Raticode never force-pushes. Push again after the rebase.
 - Git's credential helper handles remote sign-in.
-- Ahead and behind counts come from local tracking refs. Raticode doesn't fetch to read status, so counts can be stale until you fetch or pull.
+- Ahead and behind counts come from local tracking refs, so they are as of your last fetch. The line under the branch says when that was, such as `1 ahead · 2 behind · fetched 3 h ago`, or `never fetched`. *New in Raticode 0.7.1.*
+- Raticode only fetches when you click **Fetch** or **Pull**. It never fetches in the background, which would keep asking remotes that need a password to sign in.
 
 ## Revert deliberately
 
@@ -132,7 +136,7 @@ Right-click a branch or worktree, or use its merge icon, then choose **Merge**, 
 
 Rebase and merge targets differ:
 
-- **Rebase** can target a remote branch, so you can rebase onto `origin/main` without updating local `main`. The remote branch is as of your last fetch; Raticode doesn't fetch for you.
+- **Rebase** can target a remote branch, so you can rebase onto `origin/main` without updating local `main`. The remote branch is as of your last fetch, so click **Fetch** first to rebase onto its newest commits.
 - **Merges** change their target, so they only go into local branches. Remote branches show as **Rebase only**.
 
 Every operation first checks for conflicts in a separate copy. It refuses to run over uncommitted changes and stops if either branch moved since that check.

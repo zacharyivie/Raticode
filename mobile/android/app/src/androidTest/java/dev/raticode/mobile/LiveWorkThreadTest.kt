@@ -57,6 +57,7 @@ class LiveWorkThreadTest {
             compose.waitUntil(5000) { compose.onAllNodesWithContentDescription("Rem").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithContentDescription("Rem").performClick()
             waitFor("Rem home", client) { client.desktopViews["rem.home"] is RemHome }
+            compose.onNodeWithTag("remMenu").performClick()
             compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("Tidy the phone thread view").performClick()
             waitFor("task detail", client) { client.desktopViews["rem.task:tidy-task"] is RemTask }

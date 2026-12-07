@@ -80,6 +80,26 @@ data class DesktopFeatures(
     /** The desktop keeps each ticket's history and takes comments; needs [kanban]. */
     val kanbanComments: Boolean = false,
 ) {
+    /**
+     * Why the desktop can't take [op] as a desktop action, as the line the phone shows, or null when it can.
+     * Board actions and file explorer opens have their own checks. Only meaningful once this session's overview
+     * arrived: before that every field is off, so a gate goes through [FeatureGate.of].
+     */
+    fun actionUpdate(op: String): String? = when {
+        Workflows.isWorkflowOp(op) && !workflows -> Workflows.UPDATE_DESKTOP
+        op == DesktopBrowser.OPEN && !browser -> DesktopBrowser.UPDATE_DESKTOP
+        op in Posts.ACTIONS && !posts -> Posts.UPDATE_DESKTOP
+        Computers.blocked(op, computers) -> Computers.UPDATE_DESKTOP
+        Computers.placementBlocked(op, computerPlacement) -> Computers.UPDATE_PLACEMENT
+        RunThere.blocked(op, runThere) -> RunThere.UPDATE_DESKTOP
+        (op == RunPause.PAUSE || op == RunPause.RESUME) && !runPause -> RunPause.UPDATE_DESKTOP
+        op == RemDecisions.CHANGE && !remDecisions -> RemDecisions.UPDATE_DESKTOP
+        (op == Workflows.TRIGGER || op == Workflows.PAUSE) && !workflowTriggers -> Workflows.UPDATE_TRIGGERS
+        op == Workflows.APPROVE && !workflowTriggerApproval -> Workflows.UPDATE_APPROVAL
+        op in Workflows.TEST_ACTIONS && !workflowTests -> Workflows.UPDATE_TESTS
+        else -> null
+    }
+
     companion object {
         /** Nothing reported yet this session. */
         val NONE = DesktopFeatures()
@@ -123,5 +143,28 @@ data class DesktopFeatures(
             kanbanParticipants = overview.kanban && overview.kanbanParticipants,
             kanbanComments = overview.kanban && overview.kanbanComments,
         )
+    }
+}
+
+/**
+ * What the phone does with a tap that needs one of the desktop's features. Every reconnect clears what the
+ * desktop said until its overview answers again, while the screen still shows what the last session read,
+ * so "not reported" alone must never mean "update your computer".
+ */
+enum class FeatureGate {
+    /** The desktop said it takes it: send it now. */
+    SEND,
+    /** This session's overview hasn't answered yet, as just after reconnecting: hold the tap until it does. */
+    WAIT,
+    /** This session's overview says the desktop doesn't take it: say to update Raticode on the computer. */
+    UPDATE;
+
+    companion object {
+        /** [supported] is the feature's field now; [known] is whether this session's overview has answered. */
+        fun of(supported: Boolean, known: Boolean) = when {
+            supported -> SEND
+            known -> UPDATE
+            else -> WAIT
+        }
     }
 }

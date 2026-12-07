@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { changesActiveWork, needsYouCount, needsYouText, checkGroups, dismissibleUpdates, criteriaSummary, finishedRunNotifications, latestWorkMessageIds, taskResultMessageIds, describeSchedule, draftTitle, draftToRequest, formatClock, relativeWhen, groupTasks, messageStamp, newTaskDraft, repliesLabel, replyGroups, replyRows, replySummary, rowsByDay, taskMessageId, plainMarkdown, taskActivity, taskMessages, taskRecap, taskToDraft, validateDraft, workStatus, prerequisites, afterChoices, afterEditable, startsWhen, runSleep, sleepBudget, canRetryPrerequisite, selfWorkReportItems, selfWorkReportStats, usdText, workflowDraftSummary, reviewNotes, workingCounts } from "./remHome.js";
+import { remReplyNotices } from "./backgroundNotices.js";
 
 const NOW = new Date(2026, 9, 7, 10, 0); // Wednesday, 7 October 2026, 10:00 local
 const at = (days, hour, minute = 0) => new Date(2026, 9, 7 + days, hour, minute).toISOString();
@@ -405,13 +406,57 @@ test("only runs seen working before notify when they finish", () => {
   assert.deepEqual(finishedRunNotifications(null, [done]), []);
   assert.deepEqual(finishedRunNotifications([done], [done]), []);
   assert.deepEqual(finishedRunNotifications([running, stuckBefore], [done, stuck]), [
-    { tag: "rem-run-r1", taskId: "t1", title: "Done: Digest", body: "Saved today's digest." },
-    { tag: "rem-run-r2", taskId: "t2", title: "Couldn't finish: Assess Rem", body: "The save tool was refused." },
+    { tag: "rem-run-r1", kind: "run", taskId: "t1", title: "Done: Digest", body: "Saved today's digest." },
+    { tag: "rem-run-r2", kind: "run", taskId: "t2", title: "Couldn't finish: Assess Rem", body: "The save tool was refused." },
   ]);
   const cancelled = { ...done, last_run: { id: "r1", state: "cancelled" } };
   assert.deepEqual(finishedRunNotifications([running], [cancelled]), []);
   const waiting = { ...running, active_run: { id: "r1", state: "queued", waiting_reason: "Waiting for the 03:00 run before checking again" }, last_run: { id: "r1", state: "queued" } };
   assert.deepEqual(finishedRunNotifications([running], [waiting]), []);
+});
+
+test("runs one self-work round started share one notice, while the user's own runs keep theirs", () => {
+  const task = (id, run) => ({ id: `t-${id}`, title: `Ticket ${id}`, active_run: null, last_run: { id, ...run } });
+  const working = (id, self_work) => ({ ...task(id, { state: "executing", self_work }), active_run: { id, state: "executing", self_work } });
+  const round = Array.from({ length: 20 }, (_, index) => `sw-${index}`);
+  const mine = { kind: "ticket", origin: "user", batch: "round-a" };
+  const before = [...round.map(id => working(id, { kind: "ticket", origin: "self_work", batch: "round-a" })), working("user-run", mine), working("plain", undefined)];
+  const after = [
+    ...round.map((id, index) => task(id, { state: index < 18 ? "succeeded" : "failed", summary_short: "Secret words", self_work: { kind: "ticket", origin: "self_work", batch: "round-a" } })),
+    task("user-run", { state: "succeeded", summary_short: "Mine", self_work: mine }),
+    task("plain", { state: "succeeded", summary_short: "Asked for" }),
+  ];
+  assert.deepEqual(finishedRunNotifications(before, after), [
+    { tag: "self-work-round-round-a-ended", kind: "self-work round", taskId: "t-sw-0", title: "20 self-work tasks ended", body: "Done: 18 · Didn't finish: 2" },
+    { tag: "rem-run-user-run", kind: "run", taskId: "t-user-run", title: "Done: Ticket user-run", body: "Mine" },
+    { tag: "rem-run-plain", kind: "run", taskId: "t-plain", title: "Done: Ticket plain", body: "Asked for" },
+  ]);
+
+  // A run from before runs kept their round reads it from its chat card; one alone
+  // keeps its own wording under the round's tag. Rounds the poll can't tell share one.
+  const research = { kind: "research", target: "/p" };
+  const cards = [{ id: "queued-old", work: { run_id: "old" }, self_work: { kind: "research", batch: "round-b" } }];
+  assert.deepEqual(finishedRunNotifications([working("old", research)], [task("old", { state: "succeeded", summary_short: "Saved.", self_work: research })], cards), [
+    { tag: "self-work-round-round-b-ended", kind: "self-work round", taskId: "t-old", title: "Done: Ticket old", body: "Saved." },
+  ]);
+  const unknown = finishedRunNotifications([working("u1", research), working("u2", research)], [task("u1", { state: "succeeded", self_work: research }), task("u2", { state: "succeeded", self_work: research })]);
+  assert.equal(unknown.length, 1);
+  assert.equal(unknown[0].tag, "self-work-round-run-u1-ended");
+});
+
+test("Rem's new chat cards notify once per self-work round, and its newest own reply once", () => {
+  const card = (id, batch) => ({ id, role: "rem", body: "Started REM-1 from my To do while you were away.", self_work: { kind: "ticket", batch } });
+  const previous = [{ id: "old", role: "rem", body: "Earlier" }];
+  const messages = [...previous, card("c1", "round-a"), card("c2", "round-a"), card("c3", "round-b"), { id: "r1", role: "rem", body: "Yes" }, { id: "r2", role: "rem", body: "Also" }, { id: "u", role: "rem", kind: "task_update", body: "Done" }];
+  assert.deepEqual(remReplyNotices(previous, messages), [
+    { kind: "self-work round", title: "Rem started work", tag: "self-work-round-round-a-started", messageId: "c1" },
+    { kind: "self-work round", title: "Rem started work", tag: "self-work-round-round-b-started", messageId: "c3" },
+    { kind: "reply", title: "Rem replied", tag: "rem-reply-r2", messageId: "r2" },
+  ]);
+  assert.deepEqual(remReplyNotices(null, messages), []);
+  // A card for a ticket the user moved to In progress is an ordinary reply, even in a round.
+  const moved = { ...card("m1", "round-a"), self_work: { kind: "ticket", batch: "round-a", origin: "user" } };
+  assert.deepEqual(remReplyNotices(previous, [...previous, moved]), [{ kind: "reply", title: "Rem replied", tag: "rem-reply-m1", messageId: "m1" }]);
 });
 
 test("a card whose run left the task list shows the state chat last served, not its first snapshot", () => {

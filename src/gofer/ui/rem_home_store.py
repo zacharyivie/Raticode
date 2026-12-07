@@ -1207,6 +1207,23 @@ class RemHomeStore:
             return None
         return {**item, "role": "user", "request_id": item["id"], "waiting": True}
 
+    def group_replies(self, root: str, *, roles: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+        """The stored replies in the group [root] starts, oldest first, optionally only
+        from ``roles``. An indexed read; the rest of the chat is never read."""
+        with self.read() as db:
+            rows = db.execute(
+                "SELECT body FROM messages WHERE json_extract(body, '$.reply_root')=? ORDER BY seq",
+                (root,),
+            ).fetchall()
+        replies = []
+        for (body,) in rows:
+            message = cast(dict[str, Any], json.loads(body))
+            if roles and message.get("role") not in roles:
+                continue
+            message.pop("diagnostic", None)
+            replies.append(message)
+        return replies
+
     def tail(self, limit: int, *, roles: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         """The newest ``limit`` stored messages, oldest first, optionally only from ``roles``.
 

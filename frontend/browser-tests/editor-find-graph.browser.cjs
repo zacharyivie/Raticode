@@ -280,18 +280,26 @@ app.whenReady().then(async () => {
   await new Promise(resolve => setTimeout(resolve, 100));
   await verifyContrast();
   require("node:fs").writeFileSync("/tmp/rem-find-graph-dark.png", (await win.webContents.capturePage()).toPNG());
-  win.focus();
-  win.webContents.focus();
-  await evaluate(() => document.querySelector(".monaco-editor textarea").focus());
-  await new Promise(resolve => setTimeout(resolve, 50));
-  win.webContents.sendInputEvent({ type: "keyDown", keyCode: "X" });
-  win.webContents.sendInputEvent({ type: "char", keyCode: "x" });
-  win.webContents.sendInputEvent({ type: "keyUp", keyCode: "X" });
-  for (let i = 0; i < 10; i++) {
-    if (await evaluate(() => document.querySelector('[aria-label="Unsaved changes"]'))) break;
-    await new Promise(resolve => setTimeout(resolve, 50));
+  // Make the editor dirty so the deletion below must clear it. On a busy display server the
+  // first keystroke can arrive before the editor has focus or take longer than half a second
+  // to mark the tab, so focus, type and wait up to three times.
+  const isDirty = () => evaluate(() => Boolean(document.querySelector('[aria-label="Unsaved changes"]')));
+  for (let attempt = 0; attempt < 3 && !(await isDirty()); attempt++) {
+    win.focus();
+    win.webContents.focus();
+    await evaluate(() => document.querySelector(".monaco-editor textarea").focus());
+    for (let i = 0; i < 20; i++) {
+      if (await evaluate(() => document.activeElement === document.querySelector(".monaco-editor textarea"))) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "X" });
+    win.webContents.sendInputEvent({ type: "char", keyCode: "x" });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "X" });
+    for (let i = 0; i < 40 && !(await isDirty()); i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
   }
-  assert.ok(await evaluate(() => document.querySelector('[aria-label="Unsaved changes"]')), "Deletion must also clear a dirty editor");
+  assert.ok(await isDirty(), "Typing in the editor must mark it unsaved before the deletion check");
   await evaluate(() => window.deleteFixtureFile());
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.ok(await evaluate(() => document.body.textContent.includes("This file doesn't exist anymore")));

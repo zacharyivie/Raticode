@@ -56,3 +56,12 @@ export function commandWarning(status) {
     || "Setup commands run as you with full access on this computer, outside the agent’s sandbox.";
   return `${access} They run in every new worktree of this project. Approve it only if you trust them.`;
 }
+
+// Why the approved setup's commands stopped running: the user approved them to run
+// write-limited, and this computer can't limit them now (backend:
+// worktree_setup.lost_write_limit). Approving the same file again runs them with full access.
+export function accessChangedNote(status) {
+  if (status?.state !== "access_changed") return null;
+  const reason = status.writeLimitLost ? `: ${status.writeLimitLost}` : "";
+  return `You approved these commands to run write-limited, and that isn’t possible on this computer now${reason}. New worktrees skip them until you approve this setup again to run them with full access.`;
+}

@@ -383,10 +383,12 @@ def default_title(message: dict[str, Any]) -> str:
 def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[dict[str, Any]]:
     """The groups of replies, newest activity first, as the side pane lists them.
 
-    Each is ``{id, title, renamed, pinned, unread, running, replies, updated_at, seq,
-    started_by, rems}``: ``id`` is its root message, ``seq`` and ``updated_at`` its newest
-    message's, ``started_by`` ``"user"`` or the ID of the Rem that wrote the root, and
-    ``rems`` the ID of every Rem that wrote in it, in the order each first did.
+    Each is ``{id, title, renamed, pinned, unread, involved, for_you, running, replies,
+    updated_at, seq, started_by, rems}``: ``id`` is its root message, ``seq`` and
+    ``updated_at`` its newest message's, ``involved`` whether the user wrote its root or any
+    reply, ``for_you`` whether it is unread and involved (the pane's For you group),
+    ``started_by`` ``"user"`` or the ID of the Rem that wrote the root, and ``rems`` the ID
+    of every Rem that wrote in it, in the order each first did.
     [saved] is the ``THREADS_SETTING`` value.
     """
     found = saved.get("threads")
@@ -446,6 +448,8 @@ def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[
         )
     }
     running: set[str] = set()
+    # The groups the user started or wrote in: unread, they go in For you.
+    involved: set[str] = set()
     # Every Rem that wrote in each group, in the order each first wrote there.
     speakers: dict[str, dict[str, None]] = {}
     for root, identity, role, rem_id, task in db.execute(
@@ -458,7 +462,9 @@ def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[
         key = str(root or identity)
         if task is not None and str(task) in busy:
             running.add(key)
-        if role != "user":
+        if role == "user":
+            involved.add(key)
+        else:
             speakers.setdefault(key, {})[str(rem_id or rems.DEFAULT_ID)] = None
     listed: list[dict[str, Any]] = []
     for key, (count, seq) in groups.items():
@@ -470,13 +476,18 @@ def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[
         role, created = newest.get(seq, ("rem", ""))
         read = max(baseline, int(mark.get("read_seq") or 0))
         title = str(mark.get("title") or "")
+        unread = bool(mark.get("unread")) or (seq > read and role != "user")
         listed.append(
             {
                 "id": key,
                 "title": title or default_title(root),
                 "renamed": bool(title),
                 "pinned": bool(mark.get("pinned")),
-                "unread": bool(mark.get("unread")) or (seq > read and role != "user"),
+                "unread": unread,
+                # The user started it or replied in it. Unread, it is listed in For you, above
+                # Unread; read, in Read like any other; new activity brings it back to For you.
+                "involved": key in involved,
+                "for_you": unread and key in involved,
                 "running": key in running,
                 "replies": count,
                 "updated_at": created or str(root.get("created_at") or ""),

@@ -27,6 +27,8 @@ uploads attachments on it, and the desktop offers it files Rem's replies name,
 read from an open project or the Second Brain folder. It is not a shared thread.
 Tapping a file link in a reply asks for that file directly (``files.link``);
 no model is involved, and the link must be in a message Rem or an agent wrote.
+The files under a group of replies are asked for by the group's first message; Rem's
+replies in that group count as that message.
 Files attached to the user's messages, from the desktop window or any phone, are
 offered on the same channel when the phone asks for one by message and
 attachment ID (``rem.attachment``), so each device can show every attachment.
@@ -77,9 +79,16 @@ from gofer.devices.files import MAX_FILE
 from gofer.devices.registry import PairingError
 from gofer.devices.tailnet import is_tailnet_address
 from gofer.devices.wake import clean_address, hardware_address, private_ipv4
-from gofer.ui.file_mentions import file_mentions, link_paths, message_linked_files, path_names
+from gofer.ui.file_mentions import (
+    file_mentions,
+    link_paths,
+    message_linked_files,
+    path_names,
+    shown_paths,
+)
 from gofer.ui.rem_self_work_stats import VALUE_MAX as REPORT_VALUE_MAX
 from gofer.utils.paths import get_data_dir
+from gofer.utils.sql_ids import rows_for_ids
 
 # Result bodies are JSON text split into parts. Escaping can at most double a
 # part inside the record, which stays below the 65,536-byte record limit.
@@ -960,6 +969,9 @@ def _conversation_threads(value: Any) -> list[dict[str, Any]]:
                 "renamed": item.get("renamed") is True,
                 "pinned": item.get("pinned") is True,
                 "unread": item.get("unread") is True,
+                # The user started it or replied in it; unread, it goes in For you.
+                "involved": item.get("involved") is True,
+                "for_you": item.get("for_you") is True,
                 "running": item.get("running") is True,
                 "replies": item["replies"] if isinstance(item.get("replies"), int) else 0,
                 "updated_at": _text(item.get("updated_at"), 64),
@@ -3004,20 +3016,16 @@ class DesktopControl:
 
     def _phone_requests(self, peer: str, candidates: set[str]) -> set[str]:
         """The Rem chat messages among ``candidates`` that this phone sent."""
-        found: set[str] = set()
-        listed = sorted(candidates)
-        for start in range(0, len(listed), 400):
-            chunk = listed[start : start + 400]
-            marks = ",".join("?" * len(chunk))
-            found.update(
-                row[0]
-                for row in self.db.execute(
-                    "SELECT request FROM device_rem_requests WHERE peer=? "
-                    f"AND request IN ({marks})",
-                    (peer, *chunk),
-                )
+        return {
+            row[0]
+            for row in rows_for_ids(
+                self.db,
+                "SELECT request FROM device_rem_requests WHERE peer=? AND request IN ({ids})",
+                sorted(candidates),
+                before=(peer,),
+                batch=400,
             )
-        return found
+        }
 
     def _reply_files(
         self, peer: str, message: dict[str, Any], roots: list[str]
@@ -3171,6 +3179,29 @@ class DesktopControl:
         if sensitive_path(resolved, Path(data_dir) if data_dir else None, opened=opened):
             raise Refused("unauthorized", SENSITIVE)
 
+    def _rem_link_text(self, message_id: str, href: str) -> tuple[str | None, bool]:
+        """The text of the Rem chat message that holds [href], and whether [href] is the
+        full path of a file Rem sent with it or saved as a report.
+
+        [message_id] names one message, by ID, so a link in a message paged back from
+        history opens too. The files under a group of replies are the ones its messages
+        show, and a phone opens them by the group's first message (often the user's own),
+        so Rem's replies in that group count as well. The text is None only when the
+        message is gone; a message that holds no such link answers with empty text.
+        """
+        store = self._need(self.rem, "Rem").store
+        found = store.find_message(message_id)
+        if found is None:
+            return None, False
+        own = [found] if found.get("role") == "rem" else []
+        for message in own + store.group_replies(message_id, roles=("rem",)):
+            text = _authored([message], str(message.get("id")), {"rem"}) or ""
+            if _whole_link(text, href):
+                return text, False
+            if href in shown_paths(message):
+                return text, True
+        return "", False
+
     def _file_link(self, peer: str, params: dict[str, Any]) -> dict[str, Any]:
         """Offer the file a tapped link names, without asking Rem or any model.
 
@@ -3195,6 +3226,8 @@ class DesktopControl:
         context: dict[str, Any] | None = None
         roots: list[str] | None = None
         body: str | None
+        # A file Rem sent with a reply or saved as a report is named by its full path.
+        attached = False
         if source == "ticket":
             body, roots = self._evidence_link(peer, params, message_id, href)
         elif source == "thread":
@@ -3207,16 +3240,16 @@ class DesktopControl:
             # A worker's evidence files outlive its turn in its scratch folder.
             roots = self._rem_roots(peer) + self._evidence_roots(thread)
         else:
-            # The one message, by ID: a link in a message paged back from history opens too.
-            found = self._need(self.rem, "Rem").store.find_message(message_id)
-            body = _authored([found] if found else [], message_id, {"rem"})
+            body, attached = self._rem_link_text(message_id, href)
         if body is None:
             raise Refused("not_found", "This message is no longer on the desktop.")
-        if not _whole_link(body, href):
+        if not attached and not _whole_link(body, href):
             raise Refused("not_found", "That link isn't in this message on the desktop.")
         # A full path Rem wrote as plain text is exactly the text the phone linked; it is
         # read as written, so spaces, "#", "?" and "~/" name the file the desktop found.
-        mentioned = source == "rem" and href in {m["text"] for m in file_mentions(body)}
+        mentioned = attached or (
+            source == "rem" and href in {m["text"] for m in file_mentions(body)}
+        )
         path = _linked_file([os.path.expanduser(href)] if mentioned else link_paths(href), base)
         self._refuse_sensitive_link(
             peer,

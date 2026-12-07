@@ -33,3 +33,4 @@ frontend/src/styles/index.css:.text-*-[0-9]*  # dark-mode shades for Tailwind te
 frontend/src/styles/index.css:.border-*-[0-9]*  # dark-mode shades for Tailwind border colours, kept for every shade so a new utility gets its dark colour
 frontend/src/styles/index.css:.enabled:*  # dark-mode shades for Tailwind enabled: variants, kept for every shade so a new utility gets its dark colour
 frontend/src/styles/index.css:.animate-bounce  # the reduced-motion rule stops Tailwind's animate-bounce whenever a view uses it; App.test.mjs pins the rule
+src/gofer/utils/http_read.py:readinto  # io.BufferedReader calls it on the raw file under a link-preview response

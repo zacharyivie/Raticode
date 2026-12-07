@@ -135,6 +135,14 @@ npm run test:serial   # everything in one process
   are skipped, since `npm test` runs them all. Give a kept browser test an npm
   script in `frontend/package.json`, list a kept probe in `benchmarks/README.md`
   with its run command, or delete the file.
+- It also reads the imports in `benchmarks/` and `scripts/`: a Python file there
+  whose `import gofer.X` or `from gofer.X import Y` names a module `src/gofer`
+  no longer has prints the module with `(imports a gofer module that doesn't
+  exist)`, and a `Y` the module neither binds nor has as a submodule prints as
+  `gofer.X.Y` with `(imports a gofer name that doesn't exist)`. A `benchmarks/*.py`
+  that `benchmarks/README.md` doesn't name by file name prints with
+  `(benchmark benchmarks/README.md doesn't name)`. Point the import at the code
+  that replaced it or delete the file; describe a kept benchmark in the README.
 - Commit messages carry no `Co-Authored-By` line for an AI tool and no
   "Generated with ..." line, even when your tool adds one by default.
   `scripts/check-commit-messages.py` fails on them; amend or reword those
@@ -165,7 +173,15 @@ npm run test:serial   # everything in one process
 - `npm test` (`frontend/electron/tests/run-tests.cjs`) runs the files in its
   `SEPARATE` list in their own processes, 2 at a time beside the unit tests.
   Add a new slow real-browser or git file there. `RATICODE_TEST_JOBS` changes
-  the count.
+  the count. It refuses a Node older than `engines.node` before starting
+  anything, stops a file that prints nothing for `RATICODE_TEST_SILENCE_MINUTES`
+  (default 10) along with what it started, and names under the totals the files
+  stopped that way or ended without a test summary.
+- A test that starts a real Chrome or Edge wraps its function in
+  `skipWithoutChromeSandbox` (`electron/tests/chrome-sandbox.cjs`). It skips,
+  with the reason, only when `unshare -Ur true` fails and Chrome's start error is
+  "No usable sandbox"; on a computer that can make user namespaces that error
+  still fails the test.
 - Memory: the backend suite on 8 workers peaked at about 2.3 GB (process RSS),
   under a 6 GB cap. The frontend run without browsers peaked at about 1.7 GB;
   nobody has measured it with real browsers yet. Inside a capped scope

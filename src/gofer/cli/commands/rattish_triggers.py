@@ -112,7 +112,7 @@ def _store(data_dir: Path | None) -> TriggerStore:
     return TriggerStore(data_dir or get_data_dir())
 
 
-def _fail(error: Exception, output_format: str) -> typer.Exit:
+def _fail(error: Exception, output_format: str, *, code: int = 1) -> typer.Exit:
     from gofer.rattish.triggers import UserOnlyError
 
     # A decision only the user may make exits 5, like every other user-only refusal.
@@ -124,7 +124,7 @@ def _fail(error: Exception, output_format: str) -> typer.Exit:
         typer.echo(json.dumps(payload, sort_keys=True))
     else:
         typer.echo(str(error), err=True)
-    return typer.Exit(int(ExitCode.AUTH) if user_only else 1)
+    return typer.Exit(int(ExitCode.AUTH) if user_only else code)
 
 
 def _refuse_in_agent_turn(action: str, output_format: str) -> None:
@@ -1095,8 +1095,7 @@ def login(
 
     require_format(output_format)
     if state not in {"on", "off", "status"}:
-        typer.echo("Choose on, off, or status.", err=True)
-        raise typer.Exit(2)
+        raise _fail(ValueError("Choose on, off, or status."), output_format, code=2)
     base = data_dir or get_data_dir()
     try:
         result = login_status(base) if state == "status" else set_login_enabled(base, state == "on")

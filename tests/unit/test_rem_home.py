@@ -279,7 +279,7 @@ def test_rem_chat_selection_follows_workers_until_chosen():
 
 
 def test_rem_rejects_an_unknown_chat_provider(home: RemHome):
-    with pytest.raises(ValueError, match="chat provider"):
+    with pytest.raises(ValueError, match="providers shown for its chat"):
         home.configure({"provider": "codex", "chat_provider": "nope"})
 
 

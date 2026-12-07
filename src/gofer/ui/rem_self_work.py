@@ -2618,6 +2618,9 @@ class SelfWork:
         extra: dict[str, Any] = {"self_work": {"kind": run["self_work"]["kind"]}}
         if self.batch:
             extra["self_work"]["batch"] = self.batch
+        if run["self_work"].get("origin") == "user":
+            # A ticket the user moved to In progress: clients keep it apart from the round.
+            extra["self_work"]["origin"] = "user"
         self.store.message(
             db, body, identity=f"queued-{run['id']}", work=self.store.work(run), **extra
         )
@@ -2646,10 +2649,18 @@ class SelfWork:
         state: dict[str, Any],
         runs: list[dict[str, Any]] | None = None,
     ) -> None:
-        """End self-started work in a project Rem no longer has; requested work carries on."""
+        """End self-started work in a project Rem no longer has; requested work carries on.
+
+        ``tickets`` is the whole shared board, so another Rem's tickets are left alone: a
+        project this Rem lacks may still be one that Rem has.
+        """
         for ticket in tickets:
             claim = ticket.get("claim") or {}
-            if claim.get("origin") == "self_work" and ticket.get("project_dir") not in usable:
+            if (
+                claim.get("origin") == "self_work"
+                and self._mine(ticket)
+                and ticket.get("project_dir") not in usable
+            ):
                 self._stop_run(claim["run_id"])
         for record in state.get("passes") or []:
             if record.get("target") not in usable:
@@ -2668,6 +2679,9 @@ class SelfWork:
 
         with self.store.connect() as db:
             run = self._run(db, identity)
+            if run and not self._mine(run):
+                # Only the Rem that owns a run judges whether its project is still its own.
+                return
             if run and run["state"] == "paused":
                 # A paused run has no turn to stop; it ends as soon as the loop sees it.
                 run.pop("pausing", None)
@@ -2992,6 +3006,14 @@ class SelfWork:
                 provider, daily.read_weekly(self.home.data_dir, provider, who), clock
             )
         return chosen
+
+    def _round(self) -> dict[str, str]:
+        """The self-work round a run starts in, as its chat card's ``batch``.
+
+        Kept on the run so a client can tell which round a finished run belonged to after
+        its card left the chat window; the desktop notifies once per round.
+        """
+        return {"batch": self.batch} if self.batch else {}
 
     def _pin_account(self, run: dict[str, Any]) -> None:
         """Start a self-started run on the account the limit check chose for it.
@@ -4521,6 +4543,7 @@ class SelfWork:
                 "ticket_id": ticket_id,
                 "origin": origin,
                 "objectives_revision": objectives["revision"],
+                **self._round(),
             }
             if origin == "self_work":
                 self._pin_account(run)
@@ -4763,6 +4786,7 @@ class SelfWork:
                 "kind": "triage",
                 "target": target,
                 "objectives_revision": objectives["revision"],
+                **self._round(),
             }
             self._pin_account(run)
             self.store.put(db, "runs", run)
@@ -4874,6 +4898,7 @@ class SelfWork:
                 "kind": "retro",
                 "target": target,
                 "objectives_revision": objectives["revision"],
+                **self._round(),
             }
             self._pin_account(run)
             self.store.put(db, "runs", run)
@@ -5386,6 +5411,7 @@ class SelfWork:
                 "commit": commit,
                 "branch": branch,
                 "objectives_revision": objectives["revision"],
+                **self._round(),
             }
             if goal:
                 # The task card names the objective this research looks for work on.
@@ -5659,14 +5685,54 @@ class SelfWork:
             )
         return entries
 
-    def _proposal_owner(self, db: sqlite3.Connection, named: str, project_dir: str | None) -> str:
-        """The Rem a research proposal's ticket goes to: the Rem it names, else the one this
-        Rem's instructions hand tickets to or whose project it is in, else this Rem."""
+    def _proposal_owner(
+        self,
+        db: sqlite3.Connection,
+        run: dict[str, Any],
+        proposal: Proposal,
+        project_dir: str | None,
+    ) -> str:
+        """The Rem a research proposal's ticket goes to: the Rem it names when that Rem works
+        in the proposal's project, else the one this Rem's instructions hand tickets to or
+        whose project it is in, else this Rem.
+
+        Research reads web pages, so the named Rem is only a suggestion: one that doesn't
+        work in the project is dropped and recorded on the run as a repaired proposal.
+        """
         try:
-            found = resolve_assignee(db, self.store, named)
+            found = resolve_assignee(db, self.store, proposal.assignee_id)
         except KanbanRefused:  # Names no Rem there is: filed as if it named none.
             found = None
-        return found or rems.ticket_owner(db, self.store, self.rem_id, project_dir)
+        fallback = rems.ticket_owner(db, self.store, self.rem_id, project_dir)
+        if found is None:
+            return fallback
+        if project_dir:
+            if project_dir in rems.enabled_projects(db, self.store, found):
+                return found
+        elif found == self.rem_id:
+            return found
+        where = f"in {Path(project_dir).name}" if project_dir else "here"
+
+        def name(rem_id: str) -> str:
+            return str((rems.find(db, self.store, rem_id) or {}).get("name") or rem_id)
+
+        self._record_repaired(
+            db,
+            run,
+            "repaired_proposals",
+            [
+                {
+                    "title": proposal.title,
+                    "reason": (
+                        f"assignee_id: {name(found)} doesn't work {where}; "
+                        f"given to {name(fallback)}"
+                    ),
+                    "dropped_assignee": found,
+                }
+            ],
+            "proposal",
+        )
+        return fallback
 
     def _ingest(
         self,
@@ -5789,7 +5855,7 @@ class SelfWork:
                 finish = design_depth.finish_line(finish)
             ticket = new_ticket(
                 db,
-                assignee_rem=self._proposal_owner(db, proposal.assignee_id, project_dir),
+                assignee_rem=self._proposal_owner(db, run, proposal, project_dir),
                 title=proposal.title,
                 description=proposal.description,
                 status="backlog",

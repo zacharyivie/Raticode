@@ -98,6 +98,7 @@ from gofer.rattish.result_cache import (
     current_run_paths,
     is_cacheable_workflow_id,
 )
+from gofer.rattish.run_values import _schema_is_password, password_input_names
 from gofer.rattish.storage import migrate_legacy_directory, workflow_owned_directory
 from gofer.subscriptions.base import Subscription
 from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links, open_binary_input
@@ -197,6 +198,7 @@ class ResolvedBindings:
     environment: dict[str, str]
     stdin: bytes | None
     workflow_inputs: dict[str, Any] = field(default_factory=dict)
+    # Text from the secrets and password inputs the step's bindings read.
     sensitive_values: tuple[str, ...] = ()
 
 
@@ -227,6 +229,8 @@ class RuntimeContext:
     jev_client: JevClient | None = None
     # Saved answers for nodes with cache: DURATION. None (as in test sets) never caches.
     result_cache: ResultCache | None = None
+    # Workflow inputs whose schema marks them, or a part of them, as a password.
+    password_inputs: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +482,7 @@ async def execute_node(
         workflow_name=str(ir["workflow"].get("name") or ""),
         jev_client=jev_client,
         result_cache=result_cache,
+        password_inputs=frozenset(password_input_names(ir)),
     )
     bindings = ResolvedBindings(local={}, environment={}, stdin=None)
     cache_entry: tuple[str, int] | None = None
@@ -769,7 +774,6 @@ async def _agent_handler(
             )
         except agent_sandbox.SandboxError as exc:
             return HandlerResult(False, "", _sandbox_error(resolution, exc))
-    settings = sandbox.settings
     agent_config = AgentConfig(
         agent_id=node["id"],
         subscription=subscription_id,
@@ -798,19 +802,50 @@ async def _agent_handler(
             )
         )
         prompt_override = render_prompt_template(prompt_template, bindings.local)
+    return await _run_provider_step(
+        node,
+        context,
+        bindings,
+        resolution,
+        subscription,
+        agent_config,
+        sandbox,
+        inputs={},
+        prompt=prompt_override,
+    )
+
+
+async def _run_provider_step(
+    node: Mapping[str, Any],
+    context: RuntimeContext,
+    bindings: ResolvedBindings,
+    resolution: Mapping[str, Any],
+    subscription: Subscription,
+    agent_config: AgentConfig,
+    sandbox: agent_sandbox.PreparedStep,
+    *,
+    inputs: dict[str, Any],
+    prompt: str,
+) -> HandlerResult:
+    """One provider call for an agent or common LLM task step, with its repairs and memory.
+
+    The step's memory isn't saved when it read a secret or password input, so neither
+    the value nor an answer made from it is written to the memory file.
+    """
+    configuration = node["configuration"]
+    settings = sandbox.settings
     output_schema = node["output"]["schema"]
     structured = (
         configuration["output_schema"] is not None
         or configuration["output_schema_path"] is not None
     )
-    prompt_suffix = structured_output_instruction(output_schema) if structured else None
     memory = _load_agent_memory(node["id"], configuration["memory"], context)
     # The sandbox may leave empty mount points in the folder Claude Code starts in.
     async with agent_sandbox.mount_stub_cleanup(sandbox):
         result = await Agent(agent_config, subscription).run(
-            {},
-            prompt_override=prompt_override,
-            prompt_suffix=prompt_suffix,
+            inputs,
+            prompt_override=prompt,
+            prompt_suffix=structured_output_instruction(output_schema) if structured else None,
             memory=memory,
             max_output_bytes=context.max_subprocess_output_bytes,
             timeout=settings.timeout,
@@ -1942,41 +1977,18 @@ async def _common_llm_task_handler(
     target = str(_binding_or_configuration(bindings, configuration, "target"))
     instructions = str(_binding_or_configuration(bindings, configuration, "instructions"))
     prompt = common_llm_task_prompt(configuration["task"], target, instructions)
-    structured = (
-        configuration["output_schema"] is not None
-        or configuration["output_schema_path"] is not None
+    return await _run_provider_step(
+        node,
+        context,
+        bindings,
+        resolution,
+        subscription,
+        agent_config,
+        # Common tasks don't run in the step sandbox yet; their settings pass unchanged.
+        agent_sandbox.PreparedStep(settings),
+        inputs=dict(bindings.local),
+        prompt=prompt,
     )
-    output_schema = node["output"]["schema"]
-    result = await Agent(agent_config, subscription).run(
-        dict(bindings.local),
-        prompt_override=prompt,
-        prompt_suffix=structured_output_instruction(output_schema) if structured else None,
-        memory=_load_agent_memory(node["id"], configuration["memory"], context),
-        max_output_bytes=context.max_subprocess_output_bytes,
-        timeout=settings.timeout,
-        provider_settings=settings,
-    )
-    if not result.success:
-        reached = _usage_limit_error()
-        if reached is not None:
-            return HandlerResult(False, result.output, reached)
-        return HandlerResult(False, result.output, _provider_call_error(resolution, result))
-    output: Any = result.output
-    final_result = result
-    if structured:
-        output, final_result, error = await _structured_agent_output(
-            result,
-            output_schema,
-            configuration["repair_attempts"],
-            agent_config,
-            subscription,
-            settings,
-            context,
-        )
-        if error is not None:
-            return HandlerResult(False, result.output, error)
-    _remember_agent_result(node["id"], configuration["memory"], final_result, context)
-    return HandlerResult(True, output)
 
 
 def _token_vector(text: str) -> dict[str, float]:
@@ -2217,13 +2229,42 @@ def _tabular_text(path: Path, context: RuntimeContext) -> str:
         ) from None
 
 
+_CSV_SEPARATORS = (",", ";", "\t")
+_CSV_HEADER_MARK = re.compile(r'["\r\n,;\t]')
+
+
 def _csv_delimiter(path: Path, text: str) -> str:
-    """Tab for .tsv; otherwise the one delimiter the header line uses, or a comma."""
+    """Tab for .tsv; otherwise the one separator the header record uses outside quotes.
+
+    The header record may span lines inside a quoted name. Separators inside quotes
+    are data, so they don't count; a header with no separator or with more than one
+    kind outside quotes falls back to a comma.
+    """
     if path.suffix.lower() == ".tsv":
         return "\t"
-    header = text.split("\n", 1)[0]
-    found = [mark for mark in (",", ";", "\t") if mark in header]
-    return found[0] if len(found) == 1 else ","
+    found: set[str] = set()
+    index, field_start = 0, True
+    while (mark := _CSV_HEADER_MARK.search(text, index)) is not None:
+        char = mark.group()
+        # Plain text before the mark means it is mid-value, where a quote is literal.
+        field_start = field_start and mark.start() == index
+        index = mark.start()
+        if char == '"' and field_start:
+            # Find the closing quote, stepping over each "" that stands for one quote.
+            closing = text.find('"', index + 1)
+            while closing != -1 and text.startswith('"', closing + 1):
+                closing = text.find('"', closing + 2)
+            if closing == -1:
+                break  # Unclosed: the reader names the line where the quote starts.
+            index, field_start = closing + 1, False
+            continue
+        if char in "\r\n":
+            break
+        field_start = char in _CSV_SEPARATORS
+        if field_start:
+            found.add(char)
+        index += 1
+    return found.pop() if len(found) == 1 else ","
 
 
 def _blank_cell(value: Any) -> bool:
@@ -2278,9 +2319,29 @@ def _table_items(
         )
 
 
+def _csv_quote_error(name: str, first_line: int, last_line: int, exc: csv.Error) -> ValueError:
+    """Explain a strict-mode quoting failure from the record's first physical line."""
+    message = str(exc)
+    if message.startswith("unexpected end of data"):
+        return ValueError(
+            f"{name} line {first_line}: a quoted value starts here and the file ends before "
+            'its closing quote. Add the closing quote, or write each quote inside a value as "".'
+        )
+    if "expected after" in message:
+        found = "" if last_line == first_line else f" (found on line {last_line})"
+        return ValueError(
+            f"{name} line {first_line}: text follows a closing quote{found}. A quoted value "
+            'must end at the separator or the line end; write each quote inside it as "".'
+        )
+    return ValueError(f"{name} line {first_line}: {message}.")
+
+
 def _csv_rows(name: str, text: str, delimiter: str) -> Iterator[tuple[str, list[str]]]:
+    """Yield each record with its first physical line; malformed quotes raise ValueError."""
     with io.StringIO(text, newline="") as stream:
-        reader = csv.reader(stream, delimiter=delimiter)
+        # strict: the default reader keeps an unclosed quote's text up to end of file
+        # and glues text after a closing quote onto the value instead of failing.
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
         previous_line = 0
         while True:
             try:
@@ -2288,7 +2349,7 @@ def _csv_rows(name: str, text: str, delimiter: str) -> Iterator[tuple[str, list[
             except StopIteration:
                 return
             except csv.Error as exc:
-                raise ValueError(f"{name} line {reader.line_num}: {exc}.") from None
+                raise _csv_quote_error(name, previous_line + 1, reader.line_num, exc) from None
             first_line, previous_line = previous_line + 1, reader.line_num
             if values:
                 yield f"line {first_line}", values
@@ -3091,6 +3152,9 @@ def _resolve_bindings_in(node: Mapping[str, Any], context: RuntimeContext) -> Re
         local[binding["name"]] = value
         if _source_uses_secret(source) and isinstance(value, str) and value:
             sensitive_values.append(value)
+        for name in _password_inputs_read(source, context.password_inputs):
+            # Raticode never saves a password input, so it is treated like a secret.
+            sensitive_values.extend(_text_leaves(context.workflow_inputs.get(name)))
         if delivery["kind"] == "environment":
             environment[delivery["name"]] = _environment_value(value)
         elif delivery["kind"] == "stdin":
@@ -3204,28 +3268,56 @@ def _binding_value(
         raise
 
 
-def _source_uses_secret(source: Mapping[str, Any]) -> bool:
+def _source_references(source: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Each reference a binding source reads, inside an expression too."""
     if source["kind"] == "reference":
-        return bool(source["reference"]["root"] == "secret")
+        yield source["reference"]
+        return
     if source["kind"] != "expression":
-        return False
+        return
 
-    def visit(expression: Mapping[str, Any]) -> bool:
+    def visit(expression: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
         kind = expression["kind"]
         if kind == "logical":
-            return visit(expression["left"]) or visit(expression["right"])
-        if kind == "not":
-            return visit(expression["operand"])
-        if kind in {"exists", "null_test", "reference"}:
-            return bool(expression["reference"]["root"] == "secret")
-        if kind == "comparison":
-            return any(
-                operand["kind"] == "reference" and operand["reference"]["root"] == "secret"
-                for operand in (expression["left"], expression["right"])
-            )
-        return False
+            yield from visit(expression["left"])
+            yield from visit(expression["right"])
+        elif kind == "not":
+            yield from visit(expression["operand"])
+        elif kind in {"exists", "null_test", "reference"}:
+            yield expression["reference"]
+        elif kind == "comparison":
+            for operand in (expression["left"], expression["right"]):
+                if operand["kind"] == "reference":
+                    yield operand["reference"]
 
-    return visit(source["expression"])
+    yield from visit(source["expression"])
+
+
+def _source_uses_secret(source: Mapping[str, Any]) -> bool:
+    return any(reference["root"] == "secret" for reference in _source_references(source))
+
+
+def _password_inputs_read(source: Mapping[str, Any], password_inputs: frozenset[str]) -> set[str]:
+    if not password_inputs:
+        return set()
+    return {
+        str(reference["symbol"])
+        for reference in _source_references(source)
+        if reference["root"] == "input" and reference["symbol"] in password_inputs
+    }
+
+
+def _text_leaves(value: Any, depth: int = 0) -> list[str]:
+    """The non-empty strings in a JSON value, such as an object input with a password part."""
+    if isinstance(value, str):
+        return [value] if value else []
+    if depth > 32:
+        return []
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _text_leaves(item, depth + 1)]
+    if isinstance(value, list):
+        return [text for item in value for text in _text_leaves(item, depth + 1)]
+    return []
 
 
 def _render_configuration(
@@ -3294,8 +3386,6 @@ def _prepare_workflow_inputs(ir: Mapping[str, Any], supplied: Mapping[str, Any])
                 f"Workflow input {name!r} schema cannot be resolved locally or is recursive."
             ) from None
         if error is not None:
-            from gofer.rattish.run_values import _schema_is_password
-
             if _schema_is_password(declaration["schema"]):
                 # The message quotes the value, which mustn't appear for a password.
                 raise InvalidRattishWorkflowInputError(

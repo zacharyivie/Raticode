@@ -16,6 +16,7 @@ import CommitDiff from "./CommitDiff.jsx";
 import { installRemActions } from "../lib/editorRem.js";
 import { askRemAboutFiles, copyFilesForPaste } from "../lib/fileAttachments.js";
 import { installConflictControls } from "../lib/mergeConflicts.js";
+import { gitChangeLabel, installGitChangeActions } from "../lib/gitChangeActions.js";
 import {
   Fragment,
   forwardRef,
@@ -48,7 +49,9 @@ import {
   Globe,
   GitCompareArrows,
   Loader2,
+  Minus,
   PencilLine,
+  Plus,
   Save,
   X,
 } from "lucide-react";
@@ -1026,7 +1029,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
     for (const item of newRemApprovals(announcedApprovalsRef.current, remApprovals)) {
       announcedApprovalsRef.current.add(item.requestId);
       const tab = codeTabLabel(item.path, browserViewTabMetadata(browserTabs[item.path], browserViewStates[item.path]));
-      showBackgroundNotice({ title: `${item.agentLabel} needs your approval in ${tab}`, tag: `rem-approval-${item.requestId}`, open: () => onShowApprovalRef.current?.(item.path) });
+      showBackgroundNotice({ title: `${item.agentLabel} needs your approval in ${tab}`, tag: `rem-approval-${item.requestId}`, kind: "approval", open: () => onShowApprovalRef.current?.(item.path) });
     }
   });
   // Rem's approval requests in tabs the user is not looking at.
@@ -1473,6 +1476,15 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
   const [gitGroup, setGitGroup] = useState(navigationRequest?.gitGroup || "");
   const [diskRevision, setDiskRevision] = useState(0);
   const gitOperationRef = useRef(false);
+  // "Stage this change" in an Unstaged diff, "Unstage this change" in a Staged one.
+  const changeAction = gitGroup === "unstaged" ? "stage" : gitGroup === "staged" ? "unstage" : "";
+  const gitChangeControlsRef = useRef(null);
+  const runGitChangeRef = useRef(() => {});
+  const changeErrorRef = useRef("");
+  const changeBusyRef = useRef(false);
+  const [changeBusy, setChangeBusy] = useState(false);
+  // First line of the changed block under the cursor, 0 outside every block.
+  const [cursorChangeLine, setCursorChangeLine] = useState(0);
   useEffect(() => {
     if (navigationRequest) { setGitGroup(navigationRequest.diff ? navigationRequest.gitGroup || "" : ""); setDiffMode(navigationRequest.diff === true); }
   }, [navigationRequest]);
@@ -1510,14 +1522,15 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
     };
   }, [path]);
 
-  const refreshGitBaseline = useCallback(async () => {
+  // fresh skips a read already in flight, which may have started before this window's own Git change.
+  const refreshGitBaseline = useCallback(async (fresh = false) => {
     const readBaseline = window.goferDesktop?.workspace?.gitFileBaseline;
     if (!readBaseline) {
       setGitBaseline(null);
       return null;
     }
     try {
-      const baseline = await shareInFlight(`git-baseline:${path}:${gitGroup}`, () => readBaseline(path, gitGroup));
+      const baseline = fresh === true ? await readBaseline(path, gitGroup) : await shareInFlight(`git-baseline:${path}:${gitGroup}`, () => readBaseline(path, gitGroup));
       setGitBaseline(baseline?.tracked ? baseline : null);
       if (!baseline?.changed) setDiffMode(false);
       return baseline;
@@ -1536,6 +1549,35 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
   useEffect(() => {
     gitBaselineRef.current = gitBaseline;
   }, [gitBaseline]);
+
+  // Moves one changed block between the working file and the index. Git cuts the patch
+  // from its own diff of the file on disk, so unsaved edits have to be saved first.
+  const runGitChange = useCallback(async (line) => {
+    const changeFile = window.goferDesktop?.workspace?.gitChangeAction;
+    if (!changeAction || changeBusyRef.current || gitOperationRef.current) return;
+    const showError = (message) => { changeErrorRef.current = message; setState(current => ({ ...current, error: message })); };
+    if (!changeFile) { showError("Restart the desktop app to stage one change at a time."); return; }
+    const model = modelRef.current;
+    if (changeAction === "stage" && model && editableRef.current && model.getValue() !== savedContentRef.current) {
+      showError("Save the file before staging one change.");
+      return;
+    }
+    changeBusyRef.current = true;
+    setChangeBusy(true);
+    if (changeErrorRef.current) setState(current => current.error === changeErrorRef.current ? { ...current, error: "" } : current);
+    changeErrorRef.current = "";
+    try {
+      const result = await changeFile(path, changeAction, line);
+      if (!result || result.error) throw new Error(result?.error || "Restart the desktop app to stage one change at a time.");
+    } catch (cause) {
+      showError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      changeBusyRef.current = false;
+      setChangeBusy(false);
+      await refreshGitBaseline(true);
+    }
+  }, [changeAction, path, refreshGitBaseline]);
+  runGitChangeRef.current = runGitChange;
 
   useEffect(() => {
     if (!editing && modelRef.current) {
@@ -1730,6 +1772,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
     let remActions;
     let originalRemActions;
     let conflictControls;
+    let gitChangeControls;
     let resizeObserver;
     import("../lib/monaco.js").then(async ({ loadRattishMonaco, prepareLanguageServices }) => {
       if (disposed || !containerRef.current) return;
@@ -1832,6 +1875,16 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       remActions = installRemActions(editor, () => ({ path }));
       if (diffEditorRef.current) originalRemActions = installRemActions(diffEditorRef.current.getOriginalEditor(), () => ({ path, version: "Original Git version" }));
       conflictControls = installConflictControls(monaco, editor, model);
+      if (diffEditorRef.current && changeAction) {
+        setCursorChangeLine(0);
+        gitChangeControls = installGitChangeActions(monaco, editor, {
+          action: changeAction,
+          run: line => runGitChangeRef.current(line),
+          onCursorChange: hunk => setCursorChangeLine(hunk?.startLine ?? 0),
+        });
+        gitChangeControlsRef.current = gitChangeControls;
+        gitChangeControls.update(initialGitBaseline?.changeBlocker === "" ? initialGitBaseline.hunks : []);
+      }
       decorationIdsRef.current = editor.deltaDecorations(
         [],
         trackedChangeDecorations(initialGitBaseline, diffMode),
@@ -1921,6 +1974,8 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       remActions?.dispose();
       originalRemActions?.dispose();
       conflictControls?.dispose();
+      gitChangeControls?.dispose();
+      if (gitChangeControlsRef.current === gitChangeControls) gitChangeControlsRef.current = null;
       commandContextListener?.dispose();
       contentListener?.dispose();
       resizeObserver?.disconnect();
@@ -1935,13 +1990,14 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       monacoRef.current = null;
       originalModelRef.current = null;
     };
-  }, [diffMode, gitGroup, diskRevision, path, refreshGitBaseline, save, theme]);
+  }, [changeAction, diffMode, gitGroup, diskRevision, path, refreshGitBaseline, save, theme]);
 
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
     if (originalModelRef.current && gitBaseline) originalModelRef.current.setValue(gitBaseline.content || "");
     if (gitGroup === "staged" && modelRef.current && gitBaseline) modelRef.current.setValue(gitBaseline.modifiedContent || "");
+    gitChangeControlsRef.current?.update(gitBaseline?.changeBlocker === "" ? gitBaseline.hunks : []);
     decorationIdsRef.current = editor.deltaDecorations(
       decorationIdsRef.current,
       trackedChangeDecorations(gitBaseline, diffMode),
@@ -1990,9 +2046,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
     <button
       aria-label={diffMode ? "Hide file diff" : "Show file diff"}
       aria-pressed={diffMode}
-      className={`z-20 inline-flex h-8 items-center gap-1.5 rounded-md border border-line px-2.5 text-[11px] font-semibold shadow-sm transition ${
-        html ? "" : `absolute top-3 ${markdown || svg ? "right-20" : "right-4"}`
-      } ${
+      className={`inline-flex h-8 items-center gap-1.5 rounded-md border border-line px-2.5 text-[11px] font-semibold shadow-sm transition ${
         diffMode
           ? "bg-brand-solid text-on-brand"
           : "bg-white text-ink hover:bg-slate-50 dark:bg-[#252526] dark:hover:bg-[#333337]"
@@ -2008,6 +2062,26 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       Diff
     </button>
   ) : null;
+  // The glyph margin and context menu act on any changed block; this button acts on the
+  // one under the cursor, and says why when the file's changes only move whole.
+  const changeLabel = gitChangeLabel(changeAction);
+  const changeBlocker = gitBaseline?.changeBlocker;
+  const changeTitle = changeBlocker || (changeBusy ? `${changeAction === "unstage" ? "Unstaging" : "Staging"} this change…`
+    : cursorChangeLine ? `${changeAction === "unstage" ? "Unstage" : "Stage"} the changed block at line ${cursorChangeLine}` : `Click in a changed block, then ${changeAction} it`);
+  const changeButton = diffMode && changeAction && gitBaseline?.changed && typeof changeBlocker === "string" ? (
+    <button
+      aria-label={changeLabel}
+      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-white px-2.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-white dark:bg-[#252526] dark:hover:bg-[#333337] dark:disabled:hover:bg-[#252526]"
+      disabled={Boolean(changeBlocker) || changeBusy || !cursorChangeLine}
+      title={changeTitle}
+      type="button"
+      onClick={() => { if (cursorChangeLine) void runGitChange(cursorChangeLine); }}
+    >
+      {changeBusy ? <Loader2 aria-hidden="true" className="animate-spin" size={13} /> : changeAction === "unstage" ? <Minus aria-hidden="true" size={13} /> : <Plus aria-hidden="true" size={13} />}
+      {changeLabel}
+    </button>
+  ) : null;
+  const diffControls = diffButton ? <>{changeButton}{diffButton}</> : null;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col bg-white" aria-label={`${fileName(path)} editor`}>
@@ -2038,7 +2112,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
         {html ? (
           // The labelled HTML toggle is wider than the icon toggles, so Diff flows beside it.
           <div className="absolute right-4 top-3 z-20 flex items-center gap-2">
-            {diffButton}
+            {diffControls}
             <HtmlModeToggle editing={editing} onModeChange={onModeChange} />
           </div>
         ) : null}
@@ -2050,7 +2124,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
             onModeChange={onModeChange}
           />
         ) : null}
-        {html ? null : diffButton}
+        {html || !diffControls ? null : <div className={`absolute top-3 z-20 flex items-center gap-2 ${markdown || svg ? "right-20" : "right-4"}`}>{diffControls}</div>}
         {state.loading ? (
           <div className="absolute inset-0 z-10 grid place-items-center bg-white/90 text-sm text-muted dark:bg-[#19191b]/90">
             <span className="flex items-center gap-2"><Loader2 className="animate-spin" size={16} />Opening {fileName(path)}</span>

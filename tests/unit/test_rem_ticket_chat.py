@@ -82,6 +82,29 @@ def test_self_work_tasks_show_in_chat_with_one_batch_per_pass(board):
     assert not duplicate_notices(messages(home))
 
 
+def test_each_run_a_pass_starts_keeps_its_cards_batch(board):
+    # The desktop notifies once per self-work round, and reads a finished run's round
+    # from the run itself after its card has scrolled out of the chat window.
+    home, fake, _ = board
+    fake.hold.clear()
+    set_options(home, max_threads=3)
+    for title in ("First", "Second"):
+        add(home, title)
+    at(home, 15)
+    tick(home)
+    cards = {m["work"]["run_id"]: m["self_work"]["batch"] for m in messages(home)}
+    # Two to-dos, and research filling the spare thread.
+    assert len(cards) == 3 and len(set(cards.values())) == 1
+    runs = {
+        run["id"]: run
+        for task in home.store.tasks(summary=True)
+        for run in [task.get("active_run"), task.get("last_run")]
+        if run and run["id"] in cards
+    }
+    assert {run_id: run["self_work"]["batch"] for run_id, run in runs.items()} == cards
+    fake.hold.set()
+
+
 def test_a_later_pass_is_its_own_batch(board):
     home, fake, _ = board
     fake.hold.clear()
@@ -116,6 +139,8 @@ def test_a_ticket_moved_to_in_progress_says_who_started_it(board):
     )
     # Not part of a self-work pass, so it isn't grouped with one.
     assert "batch" not in first["self_work"]
+    # And it says the user started it, so a notice never counts it as self-work's.
+    assert first["self_work"]["origin"] == "user"
     settle(home, "Run me now")
 
 

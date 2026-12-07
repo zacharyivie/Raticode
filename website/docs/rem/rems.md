@@ -92,6 +92,8 @@ The pictures of every Rem lead the top of Rem's chat. With at least one added Re
 
 Messages are grouped by who wrote them. A run of messages from one Rem shares one name and picture, at the top of the run; whenever the writer changes, the next message starts a new run with its own. So Rem, Rem, Rem, Hamtaro, Rem shows Rem's name over the first three, Hamtaro's over its message and Rem's again over the last. A message a Rem's self-work posts, such as the objectives it set itself, is that Rem's, never Rem's. After you remove a Rem, its old messages keep its name and picture, even when Rem is the only Rem left.
 
+Rem's own messages show Rem's picture the same way, the indigo rat from the top of the chat, never a generic icon. So do the line while Rem replies, a conversation thread's replies, the [Conversations](./home.md#conversation-threads) pane, and the heading of the side pane and the settings pane with Rem picked. This holds with no added Rems too. The phone shows Rem's picture beside its messages and the replying line as well. *Changed in Raticode 0.7.1 and Raticode Mobile 0.40.0; earlier versions showed a rat icon there for Rem.*
+
 ## Several Rems in one project
 
 Rems in the same project keep out of each other's way:

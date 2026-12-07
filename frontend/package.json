@@ -1,6 +1,6 @@
 {
   "name": "gofer-flow-ui",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Local workflow automation studio for Raticode.",
   "author": {
     "name": "Raticode",
@@ -66,9 +66,9 @@
     "test:browser-window-browser": "npm run build && electron --no-sandbox electron/tests/browser-window.browser.cjs",
     "test:app-log-browser": "npm run build && electron --no-sandbox electron/tests/app-log.browser.cjs",
     "test:provider-settings-layout-browser": "electron --no-sandbox browser-tests/provider-settings-layout.browser.cjs",
-    "test:firefox-browser": "node browser-tests/run-firefox-browser.cjs",
-    "test:chrome-browser": "node browser-tests/run-chrome-browser.cjs",
-    "test:edge-browser": "node browser-tests/run-edge-browser.cjs",
+    "test:firefox-browser": "node browser-tests/run-engine-browser.cjs firefox",
+    "test:chrome-browser": "node browser-tests/run-engine-browser.cjs chrome",
+    "test:edge-browser": "node browser-tests/run-engine-browser.cjs edge",
     "test:usage-browser": "node browser-tests/run-usage.cjs",
     "test:dictation-browser": "node browser-tests/run-dictation-modes.cjs",
     "test:kanban-layout-browser": "node browser-tests/run-kanban-board-layout.cjs",

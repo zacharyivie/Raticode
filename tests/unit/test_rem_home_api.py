@@ -218,6 +218,25 @@ def test_rem_project_writes_require_current_desktop_grants(api, tmp_path: Path):
     assert request("GET", "/api/rem/tasks").json()["tasks"] == []
 
 
+@pytest.mark.parametrize(
+    ("body", "refusal"),
+    [
+        ({"provider": ["codex"]}, "providers shown for its work"),
+        ({"chat_provider": {"x": 1}}, "providers shown for its chat"),
+        ({"provider": "codex", "browser_target": ["chrome"]}, "Unknown browser"),
+        ({"provider": "codex", "model": ["m"]}, "work model"),
+        ({"provider": "codex", "provider_accounts": {"codex": {}}}, "account for Codex"),
+    ],
+)
+def test_rem_context_refuses_a_list_or_object_selection_in_plain_words(api, body, refusal):
+    """A list or object where a name belongs is a 400 with a message, not a server error."""
+    request, service = api
+    response = request("POST", "/api/rem/context", body=body)
+    assert response.status == 400, response.json()
+    assert refusal in json.dumps(response.json())
+    assert not service.has_context
+
+
 def test_rem_messages_are_idempotent_and_followups_stay_managed(api):
     request, service = api
     message = {"request_id": "hello", "body": "Hello"}

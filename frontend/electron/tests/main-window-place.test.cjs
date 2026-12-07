@@ -4,8 +4,9 @@ require("./test-tmp.cjs");
 // hidden Xvfb display, as background-lifecycle.browser.cjs does, and this test starts
 // it again with the same profile and data folder. (Chromium's headless platform can't
 // run main.js: its tray icon crashes there.) main.js takes the single-instance lock, a
-// Unix socket, so this can't run where sockets are blocked, such as an agent's sandbox;
-// run-tests.cjs runs it on its own. window-place.test.cjs covers unplugged screens.
+// Unix socket, as are Xvfb's display and the private session bus, so it is skipped by
+// name where sockets are refused, such as an agent's sandbox; run-tests.cjs runs it on
+// its own. window-place.test.cjs covers unplugged screens.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -13,6 +14,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { backgroundLaunch } = require("./background-display.cjs");
 const { tempFolder } = require("./temp-folder.cjs");
+const { skipWithoutUnixSockets } = require("./fake-desktop-bus.cjs");
 
 const FRONTEND = path.join(__dirname, "..", "..");
 const SCRIPT = path.join(__dirname, "main-window-place-app.cjs");
@@ -48,7 +50,8 @@ function maximized(opened) {
   return opened.maximized || opened.maximizeRequested;
 }
 
-test("the real main window reopens at its last size, maximized only when it was", { skip: electron ? false : "Electron isn't installed (run npm ci in frontend/)", timeout: 200000 }, () => {
+test("the real main window reopens at its last size, maximized only when it was", { skip: electron ? false : "Electron isn't installed (run npm ci in frontend/)", timeout: 200000 }, async (t) => {
+  if (await skipWithoutUnixSockets(t)) return;
   // Removed when the test ends.
   const profile = tempFolder("raticode-main-window-");
 

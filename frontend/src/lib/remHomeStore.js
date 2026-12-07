@@ -9,7 +9,7 @@ import { mergeTaskThreadMetadata, threadIndexEntry } from "./threadActivity.js";
 import { NO_OBJECTIVES, OBJECTIVES_PAGE, applyObjectiveChange, previewObjectiveChange, sameObjectives, withProjectPage } from "./remObjectives.js";
 import { CONFLICT_MESSAGE, GONE_MESSAGE, NO_DECISIONS, applyDecisionChange, sameDecisions, scanSummary, settleEditLocally } from "./remDecisions.js";
 import { DEFAULT_REMS, sameRems } from "./rems.js";
-import { backgroundNoticesAllowed, newRemReplies, showBackgroundNotice } from "./backgroundNotices.js";
+import { backgroundNoticesAllowed, remReplyNotices, showBackgroundNotice } from "./backgroundNotices.js";
 
 // Shared state for the Rem sidebar and conversation. The backend control service
 // (GET/POST /api/rem/...) is authoritative: the renderer submits commands and
@@ -366,7 +366,7 @@ export async function refreshRemHome() {
       // The poll sends the first page; a changed list reloads as many as the user had loaded.
       if (!tasks.unchanged && loadedObjectives > OBJECTIVES_PAGE && state.objectives.items.length < Math.min(loadedObjectives, state.objectives.total ?? Infinity)) void loadRemObjectives(loadedObjectives);
       if (!tasks.unchanged) reloadProjectObjectives();
-      if (!tasks.unchanged) notifyFinishedRuns(previousTasks, tasks.tasks ?? []);
+      if (!tasks.unchanged) notifyFinishedRuns(previousTasks, tasks.tasks ?? [], state.messages);
       if (!conversation.unchanged) notifyRemReply(previousMessages, conversation.messages ?? []);
     }
     // Include finished runs so the final reply and unread state reach the
@@ -421,10 +421,10 @@ export async function refreshRemHome() {
 // Finished work reaches the user even while Raticode is in the background
 // (backgroundNotices.js). The presentation helpers load on demand so they stay
 // out of the app's first chunk.
-function notifyFinishedRuns(previous, tasks) {
+function notifyFinishedRuns(previous, tasks, messages) {
   if (!previous || !backgroundNoticesAllowed()) return;
   void import("./remHome.js").then(({ finishedRunNotifications }) => {
-    for (const notice of finishedRunNotifications(previous, tasks)) {
+    for (const notice of finishedRunNotifications(previous, tasks, messages)) {
       showBackgroundNotice({ ...notice, open: () => {
         window.dispatchEvent(new CustomEvent("gofer:rem-show-task", { detail: { taskId: notice.taskId } }));
         openTaskSheet(notice.taskId);
@@ -432,10 +432,10 @@ function notifyFinishedRuns(previous, tasks) {
     }
   }, () => {});
 }
-// Rem's reply in its own chat: one notice for the newest, which opens Rem's chat there.
+// Rem's replies in its own chat: one notice for the newest, and one per self-work round
+// whose cards arrived, each opening Rem's chat at its message.
 function notifyRemReply(previous, messages) {
-  const reply = newRemReplies(previous, messages).at(-1);
-  if (reply) showBackgroundNotice({ title: "Rem replied", tag: `rem-reply-${reply.id}`, open: () => showRemMessage(reply.id) });
+  for (const notice of remReplyNotices(previous, messages)) showBackgroundNotice({ ...notice, open: () => showRemMessage(notice.messageId) });
 }
 // Tasks the server didn't change keep their objects, so only the chat rows
 // showing a changed task re-render while Rem works.

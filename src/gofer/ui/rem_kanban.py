@@ -24,6 +24,7 @@ from gofer.ui import rem_ticket_review as review
 from gofer.ui import rems
 from gofer.ui.rem_home_models import RemConflict, TicketRequest, now
 from gofer.ui.rem_home_store import RUN_TICKET_ID, RemHomeStore, encode
+from gofer.utils.sql_ids import rows_for_ids
 
 # In review: a Rem ticket's run finished its work and its independent review is checking it.
 REM_STATUSES = {"backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"}
@@ -317,16 +318,10 @@ def wait_ids(ticket: dict[str, Any]) -> list[str]:
 
 def tickets_by_id(db: sqlite3.Connection, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
     """Rem's tickets with these IDs; IDs of tickets that no longer exist are left out."""
-    wanted = list(dict.fromkeys(ids))
     found: dict[str, dict[str, Any]] = {}
-    for start in range(0, len(wanted), 500):
-        chunk = wanted[start : start + 500]
-        rows = db.execute(
-            f"SELECT body FROM kanban_tickets WHERE id IN ({','.join('?' * len(chunk))})", chunk
-        )
-        for row in rows:
-            ticket = json.loads(row[0])
-            found[ticket["id"]] = ticket
+    for row in rows_for_ids(db, "SELECT body FROM kanban_tickets WHERE id IN ({ids})", ids):
+        ticket = json.loads(row[0])
+        found[ticket["id"]] = ticket
     return found
 
 

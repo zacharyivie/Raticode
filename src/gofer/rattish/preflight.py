@@ -42,6 +42,7 @@ from gofer.rattish.workflow_secrets import (
     workflow_secret_value,
 )
 from gofer.subscriptions.base import Subscription
+from gofer.utils.open_target import URL_SCHEME_REFUSED, URL_SCHEMES
 from gofer.utils.paths import get_data_dir
 
 
@@ -1088,11 +1089,11 @@ def _open_target_ready(
     resource_type = configuration["resource_type"]
     if resource_type == "url" or (resource_type == "auto" and "://" in target):
         scheme = target.split(":", 1)[0].lower()
-        if scheme in {"http", "https", "file", "mailto"}:
+        if scheme in URL_SCHEMES:
             return None
         return PreflightFailure(
             "RATTISH_PREFLIGHT_CONFIGURATION_INVALID",
-            f"Resource URL {target!r} has an unsupported scheme.",
+            URL_SCHEME_REFUSED,
             {"target": target},
         )
     if resource_type == "app":

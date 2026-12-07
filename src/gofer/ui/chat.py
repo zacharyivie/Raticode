@@ -24,22 +24,16 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from watchdog.events import (
-    DirCreatedEvent,
-    DirDeletedEvent,
-    DirModifiedEvent,
-    DirMovedEvent,
-    FileCreatedEvent,
-    FileDeletedEvent,
-    FileModifiedEvent,
-    FileMovedEvent,
-    FileSystemEvent,
-    FileSystemEventHandler,
-)
-from watchdog.observers import Observer
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers.api import BaseObserver
 
-from gofer.core import codex_sandbox, credential_mask, keychain_sign_ins, trusted_code
+from gofer.core import (
+    codex_sandbox,
+    credential_mask,
+    keychain_sign_ins,
+    socket_filter,
+    trusted_code,
+)
 from gofer.core.command_slots import ACTIVITY_ENV as COMMAND_ACTIVITY_ENV
 from gofer.core.command_slots import ROOT_ENV as COMMAND_SLOTS_ROOT_ENV
 from gofer.core.command_slots import claude_hook_settings, slice_environment
@@ -96,7 +90,7 @@ from gofer.subscriptions.cli_providers import (
     stream_cli,
 )
 from gofer.subscriptions.codex import codex_exec_input
-from gofer.ui import claude_sandbox, temp_cleanup
+from gofer.ui import claude_sandbox, summary_launch, temp_cleanup
 from gofer.ui.browser_tools import releases_browser_access, with_agent_browser
 from gofer.ui.chat_media import ChatMediaError, resolve_chat_attachment
 from gofer.ui.chat_sessions import ChatSession, with_chat_session
@@ -124,7 +118,9 @@ from gofer.ui.turn_failures import (
 )
 from gofer.utils import git_quarantine
 from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links, open_binary_input
+from gofer.utils.bounded_watch import start_recursive_observer, watch_scope_is_bounded
 from gofer.utils.brand_compat import LEGACY_CLI_NAMES
+from gofer.utils.git_pointer import NestedGitPointerUnreadable
 from gofer.utils.logging import get_logger
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import (
@@ -436,63 +432,17 @@ class _ChatProjectTracker:
         self.changed: set[str] = set()
 
     def _watch_scope_is_bounded(self) -> bool:
-        if self.root is None:
-            return False
-        started = monotonic()
-        entries = 0
-        directories = [self.root]
-        count = 0
-        try:
-            while directories:
-                count += 1
-                if (
-                    count > CHAT_CHANGE_MAX_WATCH_DIRECTORIES
-                    or monotonic() - started > CHAT_CHANGE_MAX_WATCH_SECONDS
-                ):
-                    return False
-                with os.scandir(directories.pop()) as children:
-                    for entry in children:
-                        entries += 1
-                        if (
-                            entries > CHAT_CHANGE_MAX_WATCH_ENTRIES
-                            or monotonic() - started > CHAT_CHANGE_MAX_WATCH_SECONDS
-                        ):
-                            return False
-                        # Native recursive registration includes ignored trees,
-                        # so count them too before allocating OS watch handles.
-                        if entry.is_dir(follow_symlinks=False):
-                            directories.append(Path(entry.path))
-                if monotonic() - started > CHAT_CHANGE_MAX_WATCH_SECONDS:
-                    return False
-            return True
-        except OSError:
-            return False
+        return self.root is not None and watch_scope_is_bounded(
+            self.root,
+            max_directories=CHAT_CHANGE_MAX_WATCH_DIRECTORIES,
+            max_entries=CHAT_CHANGE_MAX_WATCH_ENTRIES,
+            deadline=monotonic() + CHAT_CHANGE_MAX_WATCH_SECONDS,
+        )
 
     def start(self) -> dict[str, _ChatFileState]:
         if self.root is not None and self._watch_scope_is_bounded():
-            observer = Observer()
-            try:
-                observer.schedule(
-                    _ChatProjectEvents(self),
-                    str(self.root),
-                    recursive=True,
-                    event_filter=[
-                        FileCreatedEvent,
-                        FileDeletedEvent,
-                        FileModifiedEvent,
-                        FileMovedEvent,
-                        DirCreatedEvent,
-                        DirDeletedEvent,
-                        DirModifiedEvent,
-                        DirMovedEvent,
-                    ],
-                )
-                observer.start()
-                self.observer = observer
-            except (OSError, RuntimeError):
-                observer.stop()
-                if observer.is_alive():
-                    observer.join(timeout=2)
+            self.observer = start_recursive_observer(self.root, _ChatProjectEvents(self))
+            if self.observer is None:
                 log.warning("Rem filesystem watcher unavailable; using recovery scans")
         # Starting the watcher first preserves events arriving during baseline
         # capture. The first preview reconciles delayed native event delivery.
@@ -1152,9 +1102,20 @@ CLAUDE_SANDBOX_BLOCKED = (
 # need bubblewrap to keep their writes to their own folders (credential_mask.WriteLimit),
 # and their program files not to be symbolic links.
 WRITE_LIMIT_BLOCKED = "Blocked: this unattended run can't be kept to its own folders."
+# A sandboxed or write-limited turn whose folder holds a nested repository's commondir
+# that git follows but Raticode can't read (NestedGitPointerUnreadable).
+NESTED_GIT_BLOCKED = (
+    "Blocked: this unattended run can't keep a nested repository's git settings read-only."
+)
 # An unattended turn on one of them that can't reach its provider's sign-in, which the
 # provider keeps in the keychain the turn can't reach (keychain_sign_ins).
 SIGN_IN_BLOCKED = "Blocked: this unattended run can't reach its provider's sign-in."
+# An unattended Codex turn, which starts with the socket filter on Linux
+# (credential_mask.host_sockets_closed), where bubblewrap or the filter can't run, or
+# whose Codex reads its sign-in from the keyring the filter keeps it from.
+HOST_SOCKETS_BLOCKED = (
+    "Blocked: this unattended run can't be kept away from this computer's Unix sockets."
+)
 
 
 def unattended_turn_limits(provider: str) -> dict[str, bool]:
@@ -1495,6 +1456,14 @@ async def stream_workflow_chat(
         )
         if reason:
             raise ChatProviderError(f"{WRITE_LIMIT_BLOCKED} {reason}")
+    # An unattended Codex turn starts with the socket filter, checked before anything runs.
+    codex_home = Path(account_env["CODEX_HOME"]) if "CODEX_HOME" in account_env else None
+    if provider == "codex" and _codex_unwatched(workflow):
+        reason = codex_sandbox.unattended_unavailable_reason(
+            codex_home=codex_home, environ={**os.environ, **account_env}
+        )
+        if reason:
+            raise ChatProviderError(f"{HOST_SOCKETS_BLOCKED} {reason}")
     # Such a turn can't reach the keychain: Copilot gets its sign-in from Raticode.
     sign_in_env: dict[str, str] = {}
     if write_limited and provider == "copilot":
@@ -1748,6 +1717,13 @@ async def stream_workflow_chat(
         checkout_gits = [
             claude_sandbox.checkout_git_limits(dot_git, own_folders) for dot_git in dot_gits
         ]
+        # Nested repositories' git settings, as in the sandbox (sandbox_settings), with
+        # each nested .git folder bound onto itself so it can't be renamed away.
+        try:
+            checkout_gits += [claude_sandbox.nested_git_limits(folder) for folder in own_folders]
+        except NestedGitPointerUnreadable as exc:
+            await _finish_quarantine(quarantine)
+            raise ChatProviderError(f"{NESTED_GIT_BLOCKED} {exc}") from None
         limit_writes = [
             *own_folders,
             scratch,
@@ -1811,6 +1787,9 @@ async def stream_workflow_chat(
                 hidden=private_brains,
                 other_data_dirs=other_data_dirs,
             )
+        except NestedGitPointerUnreadable as exc:
+            await _finish_quarantine(quarantine)
+            raise ChatProviderError(f"{NESTED_GIT_BLOCKED} {exc}") from None
         except ValueError as exc:
             await _finish_quarantine(quarantine)
             raise ChatProviderError(str(exc)) from exc
@@ -1924,7 +1903,7 @@ async def stream_workflow_chat(
         command = codex_sandbox.credential_guard(
             command,
             data_dir=resolved_data_dir,
-            codex_home=Path(account_env["CODEX_HOME"]) if "CODEX_HOME" in account_env else None,
+            codex_home=codex_home,
             extra_denied=_codex_denied(workflow, private_brains),
             data_writable=_with_quarantine(
                 _codex_data_writes(
@@ -1945,12 +1924,8 @@ async def stream_workflow_chat(
         )
         if _codex_unwatched(workflow):
             # Its commands can't reach the session sockets, so the variables naming them
-            # go too; Codex keeps the bus when its sign-in is in the keyring.
-            process_env = codex_sandbox.session_environment(
-                command,
-                process_env,
-                codex_home=Path(account_env["CODEX_HOME"]) if "CODEX_HOME" in account_env else None,
-            )
+            # go too.
+            process_env = codex_sandbox.session_environment(command, process_env)
     if provider == "claude_code":
         # Remove Co-authored-by lines: Claude Code's sandbox replaces GIT_CONFIG_PARAMETERS
         # in its shell, so its commits also get the hook through GIT_CONFIG_COUNT.
@@ -2131,6 +2106,8 @@ async def stream_workflow_chat(
         # turn has its scratch folder. Every other turn gets a folder of its own on disk,
         # removed when the turn ends; Codex's profile lets its commands write TMPDIR.
         process_env = {**process_env, **temp_cleanup.turn_temp_environment(temp_turn)}
+    provider_stream: AsyncIterator[Any] | None = None
+    unwatched_codex = provider == "codex" and _codex_unwatched(workflow)
     try:
         exec_command, stdin = _prompt_via_stdin(
             provider,
@@ -2139,7 +2116,16 @@ async def stream_workflow_chat(
             data_dir=resolved_data_dir,
             hidden=private_brains,
         )
-        provider_stream: AsyncIterator[Any] = stream_subprocess(
+        if unwatched_codex:
+            # Kept away from the computer's Unix sockets, as checked before the turn
+            # (codex_sandbox.unattended_unavailable_reason); its app-server too.
+            try:
+                exec_command = credential_mask.host_sockets_closed(
+                    exec_command, data_dir=resolved_data_dir
+                )
+            except socket_filter.Unavailable as exc:
+                raise ChatProviderError(f"{HOST_SOCKETS_BLOCKED} {exc}") from None
+        stream: AsyncIterator[Any] = stream_subprocess(
             exec_command,
             stdin=stdin,
             cancel_event=cancel_event,
@@ -2150,7 +2136,7 @@ async def stream_workflow_chat(
             protocol_stdout=True,
         )
         if steering is not None and provider == "codex":
-            provider_stream = stream_codex_turn(
+            stream = stream_codex_turn(
                 command,
                 control=steering,
                 cwd=process_cwd,
@@ -2158,7 +2144,10 @@ async def stream_workflow_chat(
                 cancel_event=cancel_event,
                 max_output_bytes=turn.max_output_bytes,
                 hidden=private_brains,
+                host_sockets_closed=unwatched_codex,
+                data_dir=resolved_data_dir,
             )
+        provider_stream = stream
         async for event in provider_stream:
             if event["type"] == "chunk":
                 text = event["text"]
@@ -4013,11 +4002,63 @@ async def _summarize_chat_messages(
         "errors, unresolved tasks, and important assistant outputs. Omit chatter.\n\n"
         f"{transcript}"
     )
+    with contextlib.ExitStack() as launches:
+        # Cursor, Copilot and OpenCode would load the project's hooks, plugins and MCP
+        # servers at startup, so they start in an empty folder of their own with an
+        # unattended turn's write limit (summary_launch), or Raticode summarizes itself.
+        launch: summary_launch.SummaryLaunch | None = None
+        if provider in ADDITIONAL_PROVIDERS:
+            try:
+                launch = launches.enter_context(
+                    summary_launch.protected_launch(provider, data_dir=data_dir)
+                )
+            except summary_launch.SummaryLaunchUnavailable as exc:
+                log.info("Summarizing %s's older messages locally: %s", provider, exc)
+                return _fallback_chat_summary(messages)
+        if provider == "codex":
+            # Codex starts kept away from the computer's Unix sockets (_run_summary).
+            reason = codex_sandbox.unattended_unavailable_reason()
+            if reason:
+                log.info("Summarizing %s's older messages locally: %s", provider, reason)
+                return _fallback_chat_summary(messages)
+        return await _run_summary(
+            provider=provider,
+            model=model,
+            effort=effort,
+            prompt=prompt,
+            messages=messages,
+            binary_path=binary_path,
+            data_dir=data_dir,
+            working_dir=working_dir,
+            launch=launch,
+            limits=limits,
+            cancel_event=cancel_event,
+            scope=scope,
+        )
+
+
+async def _run_summary(
+    *,
+    provider: str,
+    model: str,
+    effort: str | None,
+    prompt: str,
+    messages: list[dict[str, Any]],
+    binary_path: str,
+    data_dir: Path,
+    working_dir: Path,
+    launch: summary_launch.SummaryLaunch | None,
+    limits: ResourceLimits,
+    cancel_event: threading.Event | None,
+    scope: dict[str, str | None] | None,
+) -> str:
+    """Run one summary call; ``launch`` is a Cursor, Copilot or OpenCode call's start."""
     # Summarizing needs no tools: the transcript is in the prompt, and a transcript can
     # carry text that tries to steer the summarizer. Claude Code gets no tools at all.
     # Codex always has a shell, so its read-only sandbox loses what an unattended Codex
     # turn's does: the home credential stores, the headless owner token and the session
-    # sockets (codex_sandbox.step_denied_paths), beside Raticode's credential folders.
+    # sockets (codex_sandbox.step_denied_paths), beside Raticode's credential folders,
+    # and the computer's other Unix sockets (credential_mask.host_sockets_closed).
     command = _build_chat_command(
         provider=provider,
         model=model,
@@ -4043,24 +4084,32 @@ async def _summarize_chat_messages(
     usage_status = "failed"
     try:
         command, stdin = _prompt_via_stdin(provider, command, data_dir=data_dir)
+        if provider == "codex":
+            command = credential_mask.host_sockets_closed(command, data_dir=data_dir)
         # Compaction runs in Raticode's memory-limited slice, as the turn does.
         child_env = env_with_executable_on_path(binary_path, slice_environment())
+        if launch is not None:
+            command += launch.arguments(provider)
+            child_env = {**child_env, **launch.env}
         with (
             # Cursor, Copilot and OpenCode get their per-run settings with every tool
-            # off, and start outside the credential folders, as their turns do.
+            # off, kept in the summary's own temp folder.
             cli_invocation(
                 provider,
                 command,
                 AgentResources.none(),
                 env=child_env,
+                session_dir=launch.config_dir,
                 read_only=True,
                 tool_free=True,
             )
-            if provider in ADDITIONAL_PROVIDERS
+            if launch is not None
             else contextlib.nullcontext((command, child_env))
         ) as (command, child_env):
-            if provider in ADDITIONAL_PROVIDERS:
-                command = credential_mask.masked_command(command, data_dir=data_dir)
+            if launch is not None:
+                command = credential_mask.masked_command(
+                    command, data_dir=data_dir, write_limit=launch.write_limit
+                )
             if provider == "codex":
                 # Its commands can't reach the session sockets, so the variables naming
                 # them go too; Codex keeps the bus when its sign-in is in the keyring.
@@ -4068,7 +4117,8 @@ async def _summarize_chat_messages(
             returncode, stdout, stderr = await run_subprocess(
                 command,
                 stdin=stdin,
-                cwd=working_dir,
+                # Never the project for a launch: its configuration stays unread.
+                cwd=launch.folder if launch is not None else working_dir,
                 env=child_env,
                 timeout=None,
                 cancel_event=cancel_event,

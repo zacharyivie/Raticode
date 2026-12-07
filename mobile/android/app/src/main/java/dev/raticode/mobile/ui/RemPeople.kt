@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,9 +20,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -32,7 +40,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import dev.raticode.mobile.R
 import dev.raticode.mobile.live.*
 import org.json.JSONObject
 
@@ -41,26 +51,23 @@ import org.json.JSONObject
  * rat face in its own colour, the row of pictures filters the chat, and each added Rem's own reply shows with its name.
  */
 
-/** [color] turned by [degrees] around the colour wheel, as the desktop's hue-rotate filter turns Rem's picture. */
-internal fun hueTurned(color: Color, degrees: Float): Color {
-    if (degrees == 0f) return color
-    val hsv = FloatArray(3)
-    android.graphics.Color.colorToHSV(color.toArgb(), hsv)
-    hsv[0] = ((hsv[0] + degrees) % 360f + 360f) % 360f
-    return Color(android.graphics.Color.HSVToColor((color.alpha * 255).toInt(), hsv))
+/**
+ * One Rem's picture, as the desktop's RemPicture.jsx: Rem's rat face from the same artwork (res/drawable-nodpi/rem_picture.png,
+ * made by scripts/build-avatar-assets.sh with the desktop's black key already applied), in that Rem's colour, cut to a
+ * circle on the sage the desktop puts behind it (grey for slate). The artwork is cropped so the face sits in the middle.
+ */
+@Composable
+internal fun RemPicture(person: RemPerson, size: Dp = 28.dp) {
+    val back = if (person.picture == "slate") MaterialTheme.colorScheme.surfaceVariant else LocalRemColors.current.sage
+    val filter = remember(person.picture) { Rems.pictureColorMatrix(person.picture)?.let { ColorFilter.colorMatrix(ColorMatrix(it)) } }
+    Image(painterResource(R.drawable.rem_picture), null, Modifier.size(size).clip(CircleShape).background(back)
+        .testTag("remPicture-${person.picture}"), contentScale = ContentScale.Crop, colorFilter = filter)
 }
 
-/** One Rem's picture: Rem's face on its colour. The default Rem's is Rem's own; slate is grey. */
+/** A Rem beside its messages, as the desktop chat's Face: that Rem's picture, the default Rem's as well as an added Rem's. */
 @Composable
-internal fun RemPicture(person: RemPerson, size: Dp = 28.dp, icon: Dp = 18.dp) {
-    val colors = LocalRemColors.current
-    if (person.picture == "rem" || person.isDefault) return RemFace(size, icon)
-    val turn = Rems.HUES[person.picture] ?: 0f
-    val (back, ink) = if (person.picture == "slate") MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
-        else hueTurned(colors.sage, turn) to hueTurned(colors.sageInk, turn)
-    Box(Modifier.size(size).background(back, CircleShape).testTag("remPicture-${person.picture}"), contentAlignment = Alignment.Center) {
-        Icon(ThreadIcons.Rem, null, Modifier.size(icon), tint = ink)
-    }
+internal fun RemMessageFace(person: RemPerson) {
+    Box(Modifier.testTag("remFace-${person.id}")) { RemPicture(person) }
 }
 
 /** A Rem's picture and name above the first of a run of its messages. */
@@ -83,7 +90,15 @@ internal fun RemPictures(home: RemHome, selected: String?, onSelect: (String?) -
         if (home.turnState == "replying") add(Rems.DEFAULT_ID)
         home.lanes.forEach { (id, lane) -> if (lane.replying) add(id) }
     }
-    Row(modifier.horizontalScroll(rememberScrollState()).testTag("remStrip"), horizontalArrangement = Arrangement.spacedBy(2.dp),
+    // The pictures swipe sideways when they don't fit, and a soft fade at an edge shows more Rems wait past it.
+    val scroll = rememberScrollState()
+    val fade = with(LocalDensity.current) { 24.dp.toPx() }
+    Row(modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithContent {
+            drawContent()
+            if (scroll.canScrollBackward) drawRect(Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), endX = fade), blendMode = BlendMode.DstIn)
+            if (scroll.canScrollForward) drawRect(Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), startX = size.width - fade,
+                endX = size.width), blendMode = BlendMode.DstIn)
+        }.horizontalScroll(scroll).testTag("remStrip"), horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically) {
         home.rems.forEach { person ->
             val active = selected == person.id
@@ -115,7 +130,7 @@ private fun RemWorkingPicture(person: RemPerson, count: Int, busy: Boolean) {
     Box(Modifier.size(40.dp).testTag("remWorking-${person.id}"), contentAlignment = Alignment.Center) {
         if (busy) Box(Modifier.size(38.dp).graphicsLayer { scaleX = 1f + .14f * pulse; scaleY = 1f + .14f * pulse; alpha = 1f - .65f * pulse }
             .border(2.dp, skin, CircleShape).testTag("remPulse-${person.id}"))
-        RemPicture(person, 32.dp, 20.dp)
+        RemPicture(person, 32.dp)
         // TalkBack already hears the count in the picture's label, so the number itself is hidden from it.
         if (count > 0) Box(Modifier.size(32.dp).background(Color.Black.copy(alpha = .6f), CircleShape).semantics { hideFromAccessibility() }
             .testTag("remCount-${person.id}"), contentAlignment = Alignment.Center) {
@@ -174,7 +189,7 @@ internal fun RemMentionList(matches: List<RemPerson>, onPick: (RemPerson) -> Uni
                     .padding(horizontal = 12.dp).testTag("remMention-${person.id}")
                     .semantics { contentDescription = "Send to ${person.name}" },
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    RemPicture(person, 24.dp, 16.dp)
+                    RemPicture(person, 24.dp)
                     Text(person.name, style = if (index == 0) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
                 }
             }

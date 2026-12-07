@@ -46,6 +46,7 @@ const desktopIpcHandlers = [
   ["gofer:git-status", "gitStatus"],
   ["gofer:git-branches", "gitBranches"],
   ["gofer:git-file-action", "gitFileAction"],
+  ["gofer:git-change-action", "gitChangeAction"],
   ["gofer:git-switch-branch", "gitSwitchBranch"],
   ["gofer:git-file-baseline", "gitFileBaseline"],
   ["gofer:git-history", "gitHistory"],

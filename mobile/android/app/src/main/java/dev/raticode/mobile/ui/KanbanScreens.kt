@@ -966,7 +966,7 @@ private fun ObjectivesRemPicker(choices: List<RemPerson>, selected: String, onSe
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         choices.forEach { person ->
             FilterChip(selected = person.id == selected, onClick = { onSelect(person.id) }, label = { Text(person.name) },
-                leadingIcon = { RemPicture(person, 20.dp, 14.dp) }, modifier = Modifier.testTag("selfWorkRem-${person.id}")
+                leadingIcon = { RemPicture(person, 20.dp) }, modifier = Modifier.testTag("selfWorkRem-${person.id}")
                     .semantics { contentDescription = if (person.isDefault) "Rem's self-work" else "${person.name}'s objectives" })
         }
     }
@@ -1909,5 +1909,5 @@ private fun StepRow(title: String, detail: String, value: String, tag: String, l
 @Composable
 private fun PersonAvatar(people: List<KanbanParticipant>, name: String, id: String, size: Dp) {
     val person = people.firstOrNull { it.id == id && it.kind == "rem" }
-    if (person != null) RemPicture(person.person, size, size * 0.62f) else Avatar(name, id, size)
+    if (person != null) RemPicture(person.person, size) else Avatar(name, id, size)
 }

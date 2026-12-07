@@ -14,7 +14,7 @@ import sys
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -30,6 +30,7 @@ from gofer.cli.client import (
     Output,
     parse_duration,
 )
+from gofer.cli.commands._backend import refusals as backend_refusals
 
 
 class Backend:
@@ -114,18 +115,13 @@ def invalid(current: Session, message: str) -> NoReturn:
     raise typer.Exit(int(ExitCode.USAGE))
 
 
-@contextmanager
-def refusals(current: Session) -> Iterator[None]:
+def refusals(current: Session) -> AbstractContextManager[None]:
     """Print a CliError raised before :func:`finish` as the usual envelope and exit.
 
     For checks that must run before anything else, such as ``require_user`` ahead of a
     prompt or an input check; outside ``finish`` the error would escape as a traceback.
     """
-    try:
-        yield
-    except CliError as exc:
-        Output(current.command, current.output).error(exc)
-        raise typer.Exit(int(exc.exit_code)) from None
+    return backend_refusals(current.command, current.output)
 
 
 def finish(

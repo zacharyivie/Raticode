@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -12,20 +13,27 @@ from typing import Any
 
 import pytest
 
+from gofer.rattish import file_inputs
 from gofer.rattish.artifacts import compile_rattish_file
 from gofer.rattish.diagnostics import RattishError
 from gofer.rattish.file_inputs import (
     DEFAULT_MAX_SIZE,
     FileInputError,
     FileInputSpec,
+    _copy_into,
+    _link_or_copy,
+    _private_dir,
     accepts,
     check_file,
     file_input_specs,
+    missing_copies,
     new_upload_path,
     parse_size,
     remove_orphaned_files,
+    remove_tree,
     run_files_dir,
     safe_file_name,
+    stage_file_inputs,
     sweep_uploads,
     uploads_dir,
 )
@@ -177,6 +185,183 @@ def test_sizes_and_accept_patterns() -> None:
     assert safe_file_name("../../etc/passwd") == "passwd"
     assert safe_file_name("..hidden\x00.txt") == "hidden.txt"
     assert safe_file_name("") == "file"
+
+
+def test_safe_file_name_cuts_long_names_and_drops_folders() -> None:
+    long_pdf = safe_file_name("a" * 296 + ".pdf")
+    assert len(long_pdf.encode("utf-8")) == 160 and long_pdf.endswith(".pdf")
+    # Multibyte text is cut by bytes, a whole character at a time.
+    wide = safe_file_name("日" * 100 + ".pdf")
+    assert wide == "日" * 52 + ".pdf" and len(wide.encode("utf-8")) == 160
+    assert safe_file_name("x" * 300) == "x" * 160
+    # A suffix longer than 16 characters isn't kept as one.
+    assert safe_file_name("a" * 200 + "." + "b" * 20) == "a" * 160
+    assert safe_file_name("...") == "file"
+    assert safe_file_name("...", "input") == "input"
+    assert safe_file_name("..\\..\\evil.sh") == "evil.sh"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_private_dir_refuses_a_symlink_in_place_of_the_folder(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = tmp_path / "run.files"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(FileInputError, match="couldn't make a private folder"):
+        _private_dir(link)
+    assert link.is_symlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_remove_tree_removes_a_symlink_without_touching_its_target(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep", encoding="utf-8")
+    link = tmp_path / "run.files"
+    link.symlink_to(target, target_is_directory=True)
+    remove_tree(link)
+    assert not link.is_symlink() and not link.exists()
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"
+    remove_tree(link)  # Already gone: nothing to do.
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_copy_refuses_a_fifo_and_leaves_no_copy(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    destination = tmp_path / "copy.txt"
+    with pytest.raises(FileInputError, match="is not a file"):
+        _copy_into(fifo, destination, FileInputSpec("doc"))
+    assert not destination.exists()
+
+
+def test_copy_refuses_a_source_that_grows_past_max_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "growing.txt"
+    source.write_bytes(b"x" * 10)
+    destination = tmp_path / "copy.txt"
+    check_size = file_inputs._check_size
+
+    def grow_after_check(spec: FileInputSpec, name: str, size: int) -> None:
+        # The size checked when the file was opened passes; then the file grows.
+        check_size(spec, name, size)
+        with source.open("ab") as handle:
+            handle.write(b"y" * 30)
+
+    monkeypatch.setattr(file_inputs, "_check_size", grow_after_check)
+    with pytest.raises(FileInputError, match="grew past 20 bytes while it was copied"):
+        _copy_into(source, destination, FileInputSpec("doc", max_size=20))
+    assert not destination.exists()
+
+
+def test_link_or_copy_falls_back_to_a_copy_when_linking_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "earlier.txt"
+    source.write_text("first", encoding="utf-8")
+    destination = tmp_path / "copy.txt"
+
+    def no_links(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", no_links)
+    digest = _link_or_copy(source, destination, FileInputSpec("doc"))
+    assert destination.read_text(encoding="utf-8") == "first"
+    assert not os.path.samefile(source, destination)
+    assert digest == hashlib.sha256(b"first").hexdigest()
+    # A source that can't be looked at is copied, which says it can't be read.
+    with pytest.raises(FileInputError, match="can't be read"):
+        _link_or_copy(tmp_path / "gone.txt", tmp_path / "other.txt", FileInputSpec("doc"))
+
+
+def file_ir(accept: list[str]) -> dict[str, Any]:
+    return {
+        "workflow": {
+            "inputs": [
+                {
+                    "name": "doc",
+                    "schema": {"type": "string", "format": "file"},
+                    "file": {"accept": accept, "max_size": 1024},
+                }
+            ]
+        }
+    }
+
+
+def earlier_run(tmp_path: Path) -> tuple[Path, Path]:
+    """An earlier run's record and its copy of a file for input ``doc``."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    earlier = runs / "earlier.json"
+    earlier.write_text("{}", encoding="utf-8")
+    copy = run_files_dir(earlier) / "doc" / "notes.txt"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("first", encoding="utf-8")
+    return earlier, copy
+
+
+def test_a_dot_dot_path_is_not_an_earlier_runs_copy(tmp_path: Path) -> None:
+    earlier, copy = earlier_run(tmp_path)
+    record = earlier.parent / "later.json"
+    data = tmp_path / "data"
+    # String-wise this is inside the earlier run's files folder; really it's tmp_path/evil.sh.
+    escape = f"{run_files_dir(earlier)}/../../evil.sh"
+    (tmp_path / "evil.sh").write_text("echo hi", encoding="utf-8")
+    with pytest.raises(FileInputError, match="isn't a kind of file this input takes"):
+        stage_file_inputs(
+            file_ir([".txt"]), {"doc": escape}, record, data_dir=data, reuse_from=earlier
+        )
+    assert not run_files_dir(record).exists()
+
+    # A file that fits is checked and copied like any other path, never linked.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    staged = stage_file_inputs(
+        file_ir([".txt"]),
+        {"doc": f"{run_files_dir(earlier)}/../../outside.txt"},
+        record,
+        data_dir=data,
+        reuse_from=earlier,
+    )
+    staged_copy = Path(staged.inputs["doc"])
+    assert staged_copy == run_files_dir(record) / "doc" / "outside.txt"
+    assert staged_copy.read_text(encoding="utf-8") == "outside"
+    assert not os.path.samefile(outside, staged_copy)
+    # The earlier run's real copy still counts as its copy.
+    assert missing_copies(None, {"doc": str(copy)}, earlier) == []
+    assert missing_copies(None, {"doc": f"{run_files_dir(earlier)}/../../gone.txt"}, earlier) == []
+    assert missing_copies(None, {"doc": str(copy.with_name("gone.txt"))}, earlier) == ["doc"]
+
+
+def test_an_earlier_runs_copy_is_reused(tmp_path: Path) -> None:
+    earlier, copy = earlier_run(tmp_path)
+    record = earlier.parent / "later.json"
+    staged = stage_file_inputs(
+        file_ir([".txt"]), {"doc": str(copy)}, record, data_dir=tmp_path, reuse_from=earlier
+    )
+    reused = run_files_dir(record) / "doc" / "notes.txt"
+    assert staged.inputs == {"doc": str(reused)}
+    assert reused.read_text(encoding="utf-8") == "first"
+    digest = hashlib.sha256(b"first").hexdigest()
+    assert staged.contents == {str(reused): f"file:doc/notes.txt#sha256:{digest}"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_staging_refuses_a_symlinked_files_folder(tmp_path: Path) -> None:
+    source = tmp_path / "notes.txt"
+    source.write_text("first", encoding="utf-8")
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    record = runs / "run.json"
+    run_files_dir(record).symlink_to(target, target_is_directory=True)
+    with pytest.raises(FileInputError, match="couldn't make a private folder"):
+        stage_file_inputs(file_ir([".txt"]), {"doc": str(source)}, record, data_dir=tmp_path)
+    # The link is removed and the folder it pointed to is left alone.
+    assert not run_files_dir(record).is_symlink()
+    assert target.is_dir() and list(target.iterdir()) == []
 
 
 def test_check_file_explains_each_refusal(tmp_path: Path) -> None:

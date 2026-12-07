@@ -12,15 +12,16 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from typer.testing import CliRunner
 
 from gofer.cli import client as client_module
-from gofer.cli.client import AGENT_SESSION_ENVS, CliError, ExitCode, write_api_files
+from gofer.cli.client import AGENT_SESSION_ENVS, ExitCode, write_api_files
 from gofer.cli.main import app
 from gofer.ui import rems
 from gofer.ui.rem_home import RemHome
@@ -945,6 +946,163 @@ def test_selfwork_status_set_export_apply_and_report(backend, tmp_path):
     )
 
 
+IRKUTSK = ZoneInfo("Asia/Irkutsk")
+
+
+def sent_bodies(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The bodies the CLI sends to the window and stop routes, in order."""
+    bodies: list[Any] = []
+    original = client_module.ApiClient.request
+
+    def capture(self: Any, method: str, path: str, **kwargs: Any) -> Any:
+        if path in {"/rem/kanban/window", "/rem/kanban/stop"}:
+            bodies.append(kwargs.get("body"))
+        return original(self, method, path, **kwargs)
+
+    monkeypatch.setattr(client_module.ApiClient, "request", capture)
+    return bodies
+
+
+def refused(*args: str, error: str = "invalid_input") -> str:
+    """Run a command that must be refused as bad input (exit 2); returns its message.
+
+    The CLI's own checks say ``invalid_input``; the backend's refusals say ``invalid``.
+    """
+    envelope = cli(*args, code=2)
+    assert envelope["error"]["code"] == error, envelope
+    return str(envelope["error"]["message"])
+
+
+def test_selfwork_window_refuses_bad_flags_before_sending_anything(backend, monkeypatch):
+    bodies = sent_bodies(monkeypatch)
+    either = "Give --until or --until-running-done."
+    assert refused("selfwork", "window", "--until", "19:00", "--until-running-done") == either
+    assert refused("selfwork", "window") == either
+    assert refused("selfwork", "window", "--until", "19:00", "--then", "maybe") == (
+        "--then is restore, on or off."
+    )
+    only = "--stop takes --until only."
+    assert refused("selfwork", "window", "--stop", "--until", "19:00", "--from", "18:00") == only
+    assert refused("selfwork", "window", "--stop", "--until-running-done") == only
+    assert refused("selfwork", "window", "--stop") == only
+    # Times and days are checked here, naming the bad value, not left to the backend's
+    # "That isn't a self-work window."
+    assert refused("selfwork", "window", "--until", "25:99") == (
+        "--until takes HH:MM, such as 18:30, not '25:99'."
+    )
+    assert refused("selfwork", "window", "--from", "7pm", "--until", "19:00") == (
+        "--from takes HH:MM, such as 18:30, not '7pm'."
+    )
+    assert refused("selfwork", "window", "--until", "19:00", "--until-day", "nextweek") == (
+        "--until-day takes today, tonight, tomorrow or YYYY-MM-DD, such as 2026-12-24, "
+        "not 'nextweek'."
+    )
+    assert "not '2026-02-30'" in refused(
+        "selfwork", "window", "--until", "19:00", "--until-day", "2026-02-30"
+    )
+    assert refused(
+        "selfwork", "window", "--from", "18:00", "--from-day", "Friday", "--until", "19:00"
+    ).startswith("--from-day takes today, tonight, tomorrow or YYYY-MM-DD")
+    assert refused("selfwork", "window", "--stop", "--until", "24:00").startswith("--until takes")
+    assert bodies == []
+
+
+def test_selfwork_window_sends_times_days_dates_and_zone_and_cancels(backend, monkeypatch):
+    bodies = sent_bodies(monkeypatch)
+    today = datetime.now(IRKUTSK).date()
+    later = (today + timedelta(days=2)).isoformat()
+    added = cli(
+        "selfwork", "window",
+        "--from", "10:00", "--from-day", "tomorrow",
+        "--until", "11:30", "--until-day", later,
+        "--timezone", "Asia/Irkutsk", "--then", "off", "--wait-for-idle",
+    )["data"]  # fmt: skip
+    assert bodies == [
+        {
+            "action": "schedule",
+            "after_end": "off",
+            "wait_for_idle": True,
+            "end": {"time": "11:30", "date": later, "timezone": "Asia/Irkutsk"},
+            "start": {"time": "10:00", "day": "tomorrow", "timezone": "Asia/Irkutsk"},
+        }
+    ]
+    [window] = added["schedule"]["upcoming"]
+    tomorrow = today + timedelta(days=1)
+    starts = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 10, tzinfo=IRKUTSK)
+    ends = datetime.combine(date.fromisoformat(later), datetime.min.time(), IRKUTSK).replace(
+        hour=11, minute=30
+    )
+    assert window["start_at"] == starts.astimezone(UTC).isoformat()
+    assert window["end_at"] == ends.astimezone(UTC).isoformat()
+    assert (window["timezone"], window["after_end"], window["wait_for_idle"]) == (
+        "Asia/Irkutsk",
+        "off",
+        True,
+    )
+    # Cancelling it drops it; a window that is gone or never was can't be cancelled.
+    assert cli("selfwork", "window", "--cancel", window["id"])["data"]["schedule"]["upcoming"] == []
+    assert bodies[-1] == {"action": "cancel", "window_id": window["id"]}
+    gone = cli("selfwork", "window", "--cancel", window["id"], code=4)
+    assert gone["error"]["code"] == "conflict"
+    assert cli("selfwork", "window", "--cancel", "no-such-window", code=4)["error"]["message"] == (
+        "That self-work window already ended."
+    )
+
+
+def test_selfwork_window_that_ends_before_it_starts_says_so(backend):
+    message = refused(
+        "selfwork", "window",
+        "--from", "10:00", "--from-day", "tomorrow",
+        "--until", "09:00", "--until-day", "tomorrow",
+        "--timezone", "Asia/Irkutsk",
+        error="invalid",
+    )  # fmt: skip
+    assert message == (
+        "The window would end at 9:00 AM tomorrow, before it starts at 10:00 AM tomorrow "
+        "(Asia/Irkutsk)."
+    )
+    assert "already passed" not in message
+    assert cli("selfwork", "status")["data"]["schedule"]["upcoming"] == []
+
+
+def test_selfwork_window_stop_ends_self_work_at_a_time_then_leaves_it_off(backend, monkeypatch):
+    bodies = sent_bodies(monkeypatch)
+    # With self-work off there is nothing to stop.
+    cli("selfwork", "off")
+    off = cli("selfwork", "window", "--stop", "--until", "23:59", code=4)
+    assert off["error"]["message"] == "Self-work is off, so there's nothing to stop."
+    cli("selfwork", "on")
+    stopping = cli(
+        "selfwork", "window", "--stop", "--until", "23:59", "--timezone", "Asia/Irkutsk"
+    )["data"]
+    assert bodies[-1] == {
+        "action": "stop_at",
+        "end": {"time": "23:59", "timezone": "Asia/Irkutsk"},
+    }
+    window = stopping["schedule"]["active"]
+    assert (window["after_end"], window["timezone"]) == ("off", "Asia/Irkutsk")
+    end = datetime.fromisoformat(window["end_at"]).astimezone(IRKUTSK)
+    assert (end.hour, end.minute) == (23, 59)
+
+
+def test_selfwork_stop_when_refuses_bad_flags_before_sending_anything(backend, monkeypatch):
+    bodies = sent_bodies(monkeypatch)
+    alone = "--day and --timezone go with --no-later-than."
+    assert refused("selfwork", "stop-when", "Tests pass", "--day", "today") == alone
+    assert refused("selfwork", "stop-when", "--timezone", "Asia/Irkutsk") == alone
+    assert refused("selfwork", "stop-when", "--clear", "everything") == (
+        "--clear is condition, no-later-than or both."
+    )
+    assert refused("selfwork", "stop-when") == "Give a condition, --no-later-than, or --clear."
+    assert refused("selfwork", "stop-when", "--no-later-than", "7 PM") == (
+        "--no-later-than takes HH:MM, such as 18:30, not '7 PM'."
+    )
+    assert refused(
+        "selfwork", "stop-when", "--no-later-than", "19:00", "--day", "next week"
+    ).endswith("not 'next week'.")
+    assert bodies == []
+
+
 def test_selfwork_auto_approval_needs_the_users_confirmation(backend, tmp_path, monkeypatch):
     revision = cli("selfwork", "status")["data"]["settings"]["revision"]
     # Turning it on says what it allows and needs the explicit flag; nothing is sent first.
@@ -1104,8 +1262,13 @@ def test_decisions_show_and_paths_print_each_record_paths_file_count(backend):
     assert "Never: docs/** (matches 1 file that exists now)" in counted
     data = cli("rem", "decisions", "paths", "--project", str(project), "--applies-to", "docs/**")
     assert data["data"]["path_counts"]["applies_to"] == {"docs/**": 1}
-    refused = runner.invoke(app, ["rem", "decisions", "paths", "--applies-to", "docs/**"])
-    assert "Give --project or --id." in str(refused.exception)
+    for args, message in (
+        (["--applies-to", "docs/**"], "Give --project or --id."),
+        (["--project", str(project), "--id", record_id, "--applies-to", "x"], "--project or --id"),
+        (["--project", str(project)], "Give --applies-to or --forbids."),
+    ):
+        refused = cli("rem", "decisions", "paths", *args, code=2)["error"]
+        assert refused["code"] == "invalid_input" and message in refused["message"], args
 
 
 def test_decisions_show_names_the_commit_that_added_a_record_read_from_the_repository(backend):
@@ -1188,6 +1351,184 @@ def test_decisions_retire_keeps_a_written_record_and_says_what_happened_to_its_f
         text=True,
     ).stdout
     assert "status: rejected" in text
+
+
+def _scanned_project(project: Path) -> None:
+    """A repository whose CI and package.json name the same check command."""
+    (project / ".github" / "workflows").mkdir(parents=True)
+    (project / "package.json").write_text(json.dumps({"scripts": {"test": "vitest run"}}))
+    (project / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n")
+    (project / ".github" / "workflows" / "ci.yml").write_text(
+        "on:\n  pull_request:\n    branches: [main]\njobs:\n  test:\n    steps:\n"
+        "      - run: pnpm run test\n"
+    )
+    git(project, "init", "-q", "-b", "main")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "init")
+
+
+def _decision(topic: str) -> dict[str, Any]:
+    items = cli("rem", "decisions", "list")["data"]["items"]
+    return next(i for i in items if i["topic"] == topic)
+
+
+def test_decisions_scan_preview_records_nothing_and_use_and_change_decide_its_questions(backend):
+    service, project, _ = backend
+    _scanned_project(project)
+    preview = cli("rem", "decisions", "scan", str(project), "--preview")["data"]
+    found = preview["scan"]["topics"]["checks.fast"]
+    assert found[0]["answer"] == "pnpm run test"
+    assert preview["outcomes"] == [] and preview["items"] == []
+    shown = cli("rem", "decisions", "scan", str(project), "--preview", "--output", "text").stdout
+    assert f"Scanned {project.resolve()} (read: .github/workflows/ci.yml)." in shown
+    assert "checks.fast: pnpm run test\n" in shown
+    assert "branch.integration: nothing found" in shown
+    assert cli("rem", "decisions", "list")["data"]["items"] == []
+
+    scanned = cli("rem", "decisions", "scan", str(project), "--output", "text").stdout
+    check = _decision("checks.fast")
+    assert check["status"] == "pending"
+    assert f"checks.fast: pnpm run test [waiting for you {check['id']}]" in scanned
+
+    used = cli("rem", "decisions", "use", check["id"])["data"]
+    item = next(i for i in used["items"] if i["id"] == check["id"])
+    assert (item["status"], item["decided_by"]) == ("confirmed", "user")
+    assert item["answer"] == "pnpm run test"
+    assert item["history"][-1]["action"] == "confirmed"
+
+    # Asked again, the question waits as a new card; Change answers it with the user's own.
+    cli("rem", "decisions", "reopen", check["id"])
+    again = next(
+        i
+        for i in cli("rem", "decisions", "list")["data"]["items"]
+        if i["topic"] == "checks.fast" and i["status"] == "pending"
+    )
+    changed = cli("rem", "decisions", "change", again["id"], "pnpm run lint")["data"]["items"]
+    item = next(i for i in changed if i["id"] == again["id"])
+    assert (item["status"], item["answer"]) == ("confirmed", "pnpm run lint")
+    assert item["history"][-1]["action"] == "changed"
+    before = next(i for i in changed if i["id"] == check["id"])
+    assert (before["status"], before["superseded_by"]) == ("superseded", again["id"])
+    # A decision that isn't recorded is the backend's to refuse, as not found.
+    refused = cli("rem", "decisions", "change", "D-999", "x", code=ExitCode.NOT_FOUND)
+    assert refused["error"]["code"] == "not_found"
+
+
+def test_decisions_edit_corrects_wording_and_record_parts_and_refuses_a_stale_revision(backend):
+    service, project, _ = backend
+    _scanned_project(project)
+    cli(
+        "rem",
+        "decisions",
+        "add",
+        "adr:db",
+        "SQLite",
+        "--project",
+        str(project),
+        "--record",
+        "--question",
+        "Which database?",
+        "--context",
+        "One computer",
+    )
+    record = _decision("adr:db")
+    edited = cli("rem", "decisions", "edit", record["id"], "--why", "No server to run")["data"]
+    item = next(i for i in edited["items"] if i["id"] == record["id"])
+    assert (item["status"], item["answer"], item["why"]) == (
+        "confirmed",
+        "SQLite",
+        "No server to run",
+    )
+    assert item["history"][-1]["action"] == "edited"
+
+    cli(
+        "rem",
+        "decisions",
+        "edit",
+        record["id"],
+        "--context",
+        "One computer, many readers",
+        "--applies-to",
+        "src/store/**",
+        "--note",
+        "Readers grew",
+    )
+    item = _decision("adr:db")
+    assert item["record"]["context"] == "One computer, many readers"
+    assert item["record"]["applies_to"] == ["src/store/**"]
+    assert item["history"][-1] == {
+        **item["history"][-1],
+        "action": "edited",
+        "note": "Readers grew",
+    }
+
+    revision = cli("rem", "decisions", "list")["data"]["revision"]
+    stale = cli(
+        "rem",
+        "decisions",
+        "edit",
+        record["id"],
+        "--why",
+        "Changed elsewhere",
+        "--expected-revision",
+        str(revision - 1),
+        code=ExitCode.CONFLICT,
+    )
+    assert stale["error"]["code"] == "conflict"
+    assert _decision("adr:db")["why"] == "No server to run"
+    nothing = cli("rem", "decisions", "edit", record["id"], code=ExitCode.USAGE)["error"]
+    assert nothing["message"] == "Give --answer, --question, --why or a record part."
+
+
+def test_decisions_replace_keeps_the_old_decision_as_replaced_and_links_both(backend):
+    service, project, _ = backend
+    _scanned_project(project)
+    cli(
+        "rem",
+        "decisions",
+        "add",
+        "adr:db",
+        "SQLite",
+        "--project",
+        str(project),
+        "--record",
+        "--question",
+        "Which database?",
+        "--context",
+        "One computer",
+    )
+    old = _decision("adr:db")
+    shown = cli("rem", "decisions", "replace", old["id"], "Postgres", "--why", "Many computers")[
+        "data"
+    ]["items"]
+    before = next(i for i in shown if i["id"] == old["id"])
+    new = next(i for i in shown if i["topic"] == "adr:db" and i["id"] != old["id"])
+    assert (before["status"], before["superseded_by"]) == ("superseded", new["id"])
+    assert (new["status"], new["answer"], new["why"]) == ("confirmed", "Postgres", "Many computers")
+    assert new["supersedes"] == old["id"] and new["question"] == "Which database?"
+    # A record keeps the parts it isn't given anew.
+    assert new["remember_as"] == "record" and new["record"]["context"] == "One computer"
+    again = cli("rem", "decisions", "replace", old["id"], "MySQL", code=ExitCode.USAGE)["error"]
+    assert "Only a decision in force can be replaced." in again["message"]
+
+
+def test_decision_usage_refusals_print_an_envelope_without_a_backend(tmp_path, monkeypatch):
+    """A usage refusal exits 2 with a JSON reply before any backend is looked for."""
+    for name in CLIENT_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RATICODE_DATA_DIR", str(tmp_path))
+    for args, command in (
+        (["rem", "decisions", "edit", "D-1"], "rem decisions edit"),
+        (["rem", "landing", "set"], "rem landing set"),
+        (["rem", "decisions", "add", "t", "a", "--record"], "rem decisions add"),
+        (["rem", "decisions", "paths", "--applies-to", "x"], "rem decisions paths"),
+    ):
+        result = runner.invoke(app, [*args, "--output", "json"])
+        assert result.exit_code == ExitCode.USAGE, (args, result.exception)
+        envelope = json.loads(result.stdout)
+        assert envelope["ok"] is False and envelope["command"] == command
+        assert "Traceback" not in result.stderr
+        assert result.stderr.startswith(f"Raticode {command}: ")
 
 
 def test_a_decision_notice_line_names_the_question_its_id_project_and_recommendation() -> None:
@@ -1401,9 +1742,8 @@ def test_landing_set_refuses_bad_usage_before_sending_anything(backend, monkeypa
         ([], "Give --automatic or --branch"),
         (["--project", str(project)], "Give --automatic or --branch"),
     ):
-        refused = runner.invoke(app, ["rem", "landing", "set", *args]).exception
-        assert isinstance(refused, CliError), args
-        assert refused.exit_code == ExitCode.USAGE and message in str(refused), args
+        refused = cli("rem", "landing", "set", *args, code=ExitCode.USAGE)["error"]
+        assert refused["code"] == "usage" and message in refused["message"], args
     assert seen == []
     # A folder that isn't there is the backend's to refuse, and nothing changes.
     gone = tmp_path / "gone"

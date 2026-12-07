@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+import typer
 
 from gofer.cli import client_options as opts
 from gofer.cli.client import (
@@ -46,6 +49,21 @@ def run(
             raise
 
     opts.run_command(command, output, wrapped, request_id=request_id)
+
+
+@contextmanager
+def refusals(command: str, output: opts.OutputFormat | str) -> Iterator[None]:
+    """Print a CliError raised before :func:`run` as the usual envelope and exit.
+
+    For usage checks that refuse before the backend is looked for, so a bad flag exits 2
+    with a JSON reply even when no backend is running. Raised anywhere else in a command
+    body, the error escapes Typer as a traceback with exit 1.
+    """
+    try:
+        yield
+    except CliError as exc:
+        Output(command, output).error(exc)
+        raise typer.Exit(int(exc.exit_code)) from None
 
 
 def request_id(value: str | None) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import smtplib
 import ssl
 from unittest.mock import MagicMock
 
@@ -17,13 +18,188 @@ from gofer.core.http_retry import HttpRetryPolicy
 
 
 class FakeHttpClient:
-    def __init__(self, responses: list[HttpResponse]) -> None:
+    def __init__(self, responses: list[HttpResponse | Exception]) -> None:
         self.responses = responses
         self.requests: list[HttpRequest] = []
 
     async def send(self, request: HttpRequest) -> HttpResponse:
         self.requests.append(request)
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def _webhook(channel: str = "webhook", **changes) -> Notification:
+    settings = {"webhook_url": "https://hooks.example.test/notify", **changes}
+    return Notification(title="Done", body="Complete", channel=channel, **settings)
+
+
+def _email(**changes) -> Notification:
+    settings = {
+        "title": "Done",
+        "body": "Complete",
+        "channel": "email",
+        "smtp_host": "smtp.example.com",
+        "email_from": "sender@example.com",
+        "email_to": ["recipient@example.com"],
+        "smtp_username": "sender",
+        "smtp_password": "credential",
+        **changes,
+    }
+    return Notification(**settings)
+
+
+def _stub_email_sends(monkeypatch, outcomes: list[Exception | None]) -> list[Notification]:
+    """Replace the SMTP conversation: each send takes the next outcome (None means sent)."""
+    sends: list[Notification] = []
+
+    def fake_send(notification: Notification) -> None:
+        sends.append(notification)
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+    monkeypatch.setattr("gofer.core.approvals._send_email_sync", fake_send)
+    return sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ({"smtp_host": None}, "email notifications require smtp_host"),
+        ({"email_from": None}, "email notifications require email_from"),
+        ({"email_to": []}, "email notifications require email_to"),
+    ],
+)
+async def test_email_notification_names_a_missing_setting_before_sending(
+    monkeypatch, missing, message
+) -> None:
+    sends = _stub_email_sends(monkeypatch, [None])
+
+    with pytest.raises(ValueError, match=message):
+        await MultiChannelNotificationAdapter().send(_email(**missing))
+
+    assert sends == []
+
+
+@pytest.mark.asyncio
+async def test_email_notification_retries_a_connection_error(monkeypatch) -> None:
+    sends = _stub_email_sends(monkeypatch, [ConnectionRefusedError("refused"), None])
+
+    await MultiChannelNotificationAdapter().send(_email(retry=HttpRetryPolicy(attempts=3)))
+
+    assert len(sends) == 2
+
+
+@pytest.mark.asyncio
+async def test_email_notification_reports_the_last_error_after_every_attempt(
+    monkeypatch,
+) -> None:
+    sends = _stub_email_sends(monkeypatch, [OSError("first"), OSError("second")])
+
+    with pytest.raises(RuntimeError, match="email notification failed: second"):
+        await MultiChannelNotificationAdapter().send(_email(retry=HttpRetryPolicy(attempts=2)))
+
+    assert len(sends) == 2
+
+
+@pytest.mark.asyncio
+async def test_email_notification_stops_at_a_refused_sign_in(monkeypatch) -> None:
+    # Retrying can't fix a wrong username or password, and every retry resends the password.
+    refused = smtplib.SMTPAuthenticationError(535, b"Authentication credentials invalid")
+    sends = _stub_email_sends(monkeypatch, [refused, None, None])
+
+    with pytest.raises(RuntimeError, match="email notification failed") as caught:
+        await MultiChannelNotificationAdapter().send(_email(retry=HttpRetryPolicy(attempts=3)))
+
+    assert len(sends) == 1
+    assert caught.value.__cause__ is refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["slack", "teams", "webhook"])
+async def test_webhook_notification_requires_a_webhook_url(channel) -> None:
+    http_client = FakeHttpClient([])
+
+    with pytest.raises(ValueError, match=f"{channel} notifications require webhook_url"):
+        await MultiChannelNotificationAdapter(http_client=http_client).send(
+            _webhook(channel, webhook_url=None)
+        )
+
+    assert http_client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_webhook_notification_reports_a_network_error_on_every_attempt() -> None:
+    http_client = FakeHttpClient([OSError("connection reset"), OSError("connection reset")])
+
+    with pytest.raises(
+        RuntimeError, match="webhook webhook failed after 2 attempts: connection reset"
+    ):
+        await MultiChannelNotificationAdapter(http_client=http_client).send(
+            _webhook(retry=HttpRetryPolicy(attempts=2))
+        )
+
+    assert len(http_client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_webhook_notification_retries_a_network_error_then_sends() -> None:
+    http_client = FakeHttpClient(
+        [OSError("connection reset"), HttpResponse(status=204, headers={}, body=b"")]
+    )
+
+    await MultiChannelNotificationAdapter(http_client=http_client).send(
+        _webhook(retry=HttpRetryPolicy(attempts=3))
+    )
+
+    assert len(http_client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_webhook_notification_does_not_retry_a_status_outside_the_retry_list() -> None:
+    http_client = FakeHttpClient(
+        [
+            HttpResponse(status=400, headers={}, body=b"bad payload"),
+            HttpResponse(status=200, headers={}, body=b"ok"),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="webhook webhook returned HTTP 400: bad payload"):
+        await MultiChannelNotificationAdapter(http_client=http_client).send(
+            _webhook(retry=HttpRetryPolicy(attempts=3, retry_on_statuses=[503]))
+        )
+
+    assert len(http_client.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel", "payload", "expected"),
+    [
+        ("teams", None, {"text": "**Done**\n\nComplete"}),
+        (
+            "webhook",
+            None,
+            {"title": "Done", "body": "Complete", "urgency": "normal", "channel": "webhook"},
+        ),
+        ("webhook", {"state": "ready"}, {"state": "ready"}),
+        ("slack", ["custom", 1], ["custom", 1]),
+    ],
+    ids=["teams", "webhook", "custom", "custom-slack"],
+)
+async def test_webhook_notification_body(channel, payload, expected) -> None:
+    http_client = FakeHttpClient([HttpResponse(status=200, headers={}, body=b"ok")])
+
+    await MultiChannelNotificationAdapter(http_client=http_client).send(
+        _webhook(channel, payload=payload, headers={"X-Token": "abc"})
+    )
+
+    (request,) = http_client.requests
+    assert json.loads(request.body or b"") == expected
+    assert request.headers == {"Content-Type": "application/json", "X-Token": "abc"}
 
 
 @pytest.mark.asyncio

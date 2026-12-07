@@ -1,7 +1,16 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runGit, readGitStatus, parseGitWorktrees } = require('./git-status.cjs');
+const { runGit, readGitStatus, parseGitWorktrees, applyStash, nestedRepositorySettings, NO_RECURSE } = require('./git-status.cjs');
+
+// Merges and rebases never look inside a nested repository (see git-status.cjs): the
+// ignore settings cover the stash `git merge` saves first, and with no autostash and no
+// status in a commit message template, `--continue` doesn't run `git status` in one.
+async function integrationGit(folder, run) {
+  const nested = await nestedRepositorySettings(folder, run);
+  const settings = [...nested.args, '-c', 'core.editor=true', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'commit.status=false'];
+  return (...args) => run(['-C', folder, ...settings, ...args], { env: nested.env });
+}
 
 // Preview in a disposable repository. Never touch the user's index or worktree.
 async function integrationAction(root, action, value = {}, options = {}) {
@@ -32,7 +41,7 @@ async function integrationAction(root, action, value = {}, options = {}) {
     }
     if (action === 'stash-apply-selected') {
       if (snapshot.entries.length || snapshot.operation) throw new Error('Commit or stash current changes and finish the active operation before applying a stash.');
-      await git('stash', 'apply', '--index', stash.hash);
+      await applyStash(root, run, stash.hash);
       return readGitStatus(root, options);
     }
   }
@@ -40,7 +49,7 @@ async function integrationAction(root, action, value = {}, options = {}) {
     const [kind, command] = action.split('-');
     if (snapshot.operation !== kind) throw new Error(`There is no ${kind} to ${command}.`);
     if (command === 'continue' && snapshot.entries.some(e => e.status === '!')) throw new Error('Resolve and stage every conflict before continuing.');
-    await git('-c', 'core.editor=true', kind, `--${command}`);
+    await (await integrationGit(root, run))(kind, `--${command}`);
     return readGitStatus(root, options);
   }
   if (action === 'integration-targets') return integrationTargets(git, snapshot, value);
@@ -75,10 +84,10 @@ async function integrationAction(root, action, value = {}, options = {}) {
   if (action.endsWith('-preview')) return { ...await preview(root, rebase ? sourceHash : targetHash,
     rebase ? ['rebase', targetHash] : ['merge', '--no-commit', ...flags, sourceHash], diff, run), sourceHash, targetHash, destinationRoot };
   if (value.sourceHash !== sourceHash || value.targetHash !== targetHash) throw new Error('A branch changed since the preview. Preview again before proceeding.');
-  const destGit = (...args) => run(['-C', destinationRoot, ...args]);
-  if (!destination) await destGit('switch', '--no-guess', rebase ? source : target);
+  if (!destination) await run(['-C', destinationRoot, 'switch', '--quiet', NO_RECURSE, '--no-guess', rebase ? source : target]);
+  const destGit = await integrationGit(destinationRoot, run);
   try {
-    await destGit('-c', 'core.editor=true', rebase ? 'rebase' : 'merge', ...(rebase ? [targetHash] : ['--no-edit', ...flags, sourceHash]));
+    await destGit(rebase ? 'rebase' : 'merge', ...(rebase ? [targetHash] : ['--no-edit', ...flags, sourceHash]));
   } catch (error) {
     const destinationStatus = await readGitStatus(destinationRoot, options);
     const conflicts = destinationStatus.entries.filter(entry => entry.status === '!').map(entry => entry.path);
@@ -144,7 +153,7 @@ async function preview(root, head, command, diff, run) {
   try {
     await run(['clone', '--shared', '--no-checkout', '--', root, temp]);
     const git = (...args) => run(['-C', temp, '-c', 'core.fsmonitor=false', '-c', 'user.name=Raticode preview', '-c', 'user.email=preview@localhost', '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', ...args]);
-    await git('checkout', '--detach', String(head).trim());
+    await git('checkout', NO_RECURSE, '--detach', String(head).trim());
     let failure = '';
     try { await git(...command); } catch (error) { failure = String(error.stderr || error.message); }
     const conflicts = String(await git('diff', '--name-only', '--diff-filter=U', '-z')).split('\0').filter(Boolean);

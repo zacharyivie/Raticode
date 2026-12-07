@@ -11,6 +11,7 @@ import pytest
 
 from gofer.ui import second_brain_index as indexing
 from gofer.ui.second_brain import SecondBrain
+from gofer.utils import bounded_watch
 
 
 @pytest.fixture(autouse=True)
@@ -334,6 +335,47 @@ def test_save_note_does_not_follow_existing_dangling_link(tmp_path):
     assert not target.exists()
 
 
+def test_watcher_that_cannot_start_leaves_reconcile_polling(tmp_path, monkeypatch):
+    class Refusing:
+        def __init__(self) -> None:
+            self.alive = False
+            self.stopped = False
+
+        def schedule(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("inotify watch limit reached")
+
+        def is_alive(self):
+            return self.alive
+
+        def stop(self):
+            self.stopped = True
+
+        def join(self, **kwargs):
+            pass
+
+    refused: list[Refusing] = []
+
+    def refusing():
+        refused.append(Refusing())
+        return refused[-1]
+
+    (tmp_path / "note.md").write_text("Knowledge")
+    monkeypatch.setattr(bounded_watch, "Observer", refusing)
+    brain = SecondBrain(tmp_path)
+    assert len(brain.search("Knowledge")) == 1
+    index = indexing.note_index(tmp_path)
+    assert index.observer is None
+    assert len(refused) == 1 and refused[0].stopped
+    # Without a watcher, the next search after the polling interval rescans the folder.
+    (tmp_path / "later.md").write_text("Afterthought")
+    index.last_scan -= indexing.FALLBACK_SECONDS
+    assert len(brain.search("Afterthought")) == 1
+    assert len(refused) == 1
+
+
 def test_large_ignored_subtree_skips_recursive_native_watch_registration(tmp_path, monkeypatch):
     ignored = tmp_path / "node_modules"
     ignored.mkdir()
@@ -341,7 +383,9 @@ def test_large_ignored_subtree_skips_recursive_native_watch_registration(tmp_pat
         (ignored / str(number)).write_text("ignored")
     (tmp_path / "note.md").write_text("Knowledge")
     monkeypatch.setattr(indexing, "MAX_WATCH_ENTRIES", 10)
-    monkeypatch.setattr(indexing, "Observer", lambda: pytest.fail("Oversized native watch tree"))
+    monkeypatch.setattr(
+        bounded_watch, "Observer", lambda: pytest.fail("Oversized native watch tree")
+    )
     brain = SecondBrain(tmp_path)
     assert len(brain.search("Knowledge")) == 1
     index = indexing.note_index(tmp_path)

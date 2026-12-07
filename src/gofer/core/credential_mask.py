@@ -29,12 +29,14 @@ sandbox: the whole disk is read-only, and only the turn's own folders are bound 
 writable, namely its working folder, scratch and temp folders, the command-slot folders,
 its git object quarantine, the git paths its branch needs, and the provider's own state
 folders (``PROVIDER_STATE_FOLDERS``), whose program files stay read-only and whose
-folders holding them can't be renamed. The home
+folders holding them can't be renamed, nor can the folders between a writable folder of
+the turn's and a state folder linked into it (``_writable_ancestry``). The home
 credential stores (``agent_credentials.HOME_SECRET_PATHS``, such as ``~/.ssh`` and
 ``~/.config/gh``) are covered too, apart from any inside the provider's own state
 folders (Grok's default sign-in). Such a turn never runs without bubblewrap, nor when
 a program file is a symbolic link the turn could swap (``linked_program_files``):
-``write_limit_unavailable_reason`` says why it's refused.
+``write_limit_unavailable_reason`` says why it's refused. Nor does one whose state folder
+is reached through a link in a folder the turn can write (``write_limit``).
 
 A read-only folder still lets a program connect to the sockets in it, so a write-limited
 command also loses the user's session sockets (``SESSION_SOCKET_FOLDERS``): through the
@@ -46,6 +48,12 @@ covered on its own (``session_socket_files``). MCP servers' sandbox
 profile of unattended Codex turns and workflow steps (``codex_sandbox.step_denied_paths``).
 Without the keyring Copilot can't read its own sign-in, so Raticode gives it one
 (``keychain_sign_ins``).
+
+Covering folders hides only the sockets Raticode knows about, so a write-limited
+command, and an unattended Codex run (``host_sockets_closed``), also starts with
+``socket_filter``'s system call filter: it can't make a Unix socket of its own, so it
+reaches no socket file or abstract name on the computer, including one made after it
+started. Pipes, connected socket pairs and the network stay as they were.
 """
 
 from __future__ import annotations
@@ -62,6 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from gofer.core import socket_filter
 from gofer.core.agent_credentials import credential_folders, data_secret_files
 from gofer.core.provider_groups import UNSANDBOXED_CLI_PROVIDERS
 
@@ -92,7 +101,9 @@ def unavailable_reason(
 
 
 def is_masked(command: list[str]) -> bool:
-    return tuple(command[1 : 1 + len(_MARKER)]) in {_MARKER, _WRITE_LIMIT_MARKER}
+    """Whether ``command`` starts bubblewrap here, after the socket filter's loader or not."""
+    bwrap = socket_filter.bubblewrap_part(command)
+    return tuple(bwrap[1 : 1 + len(_MARKER)]) in {_MARKER, _WRITE_LIMIT_MARKER}
 
 
 def inner_command(command: list[str]) -> list[str]:
@@ -436,19 +447,20 @@ def masked_command(
     """``command`` started so it can't see Raticode's credential folders, where possible.
 
     ``hidden`` folders are covered the same way (``mask_arguments``). With
-    ``write_limit`` the disk is read-only too, apart from the limit's folders; such a
-    command never runs without bubblewrap (``WriteLimitUnavailable``).
+    ``write_limit`` the disk is read-only too, apart from the limit's folders, and the
+    command can't reach the computer's Unix sockets (``socket_filter``); such a command
+    never runs without both (``WriteLimitUnavailable``).
     """
     if not ENABLED or not command or is_masked(command):
         return command
     which = which or shutil.which
     reason = unavailable_reason(platform, which)
     bwrap = which("bwrap")
+    if write_limit is not None:
+        reason = write_limit_unavailable_reason(platform, which) or reason
     if reason or bwrap is None:
         if write_limit is not None:
-            raise WriteLimitUnavailable(
-                write_limit_unavailable_reason(platform, which) or str(reason)
-            )
+            raise WriteLimitUnavailable(str(reason))
         logger.warning("Credential folders stay visible to %s: %s", command[0], reason)
         return command
     if write_limit is not None:
@@ -456,15 +468,71 @@ def masked_command(
     mounts = mask_arguments(credential_folders(data_dir), keep, hidden)
     if write_limit is None:
         return [bwrap, *_MARKER, *mounts, "--", *command]
-    # The credential folders are covered last, so no writable folder shows one again.
-    return [
+    # The credential folders are covered last, so no writable folder shows one again;
+    # then the emptied folders turn read-only, with every mount inside them in place.
+    read_only_again = [
+        arg for path in _emptied_folders(write_limit) for arg in ("--remount-ro", str(path))
+    ]
+    limited = [
         bwrap,
         *_WRITE_LIMIT_MARKER,
         *write_limit_arguments(write_limit),
         *mounts,
+        *read_only_again,
         "--",
         *command,
     ]
+    try:
+        return socket_filter.loaded(limited, data_dir=data_dir)
+    except socket_filter.Unavailable as exc:
+        raise WriteLimitUnavailable(str(exc)) from None
+
+
+def host_sockets_unavailable_reason(
+    platform: str | None = None, which: Callable[[str], str | None] | None = None
+) -> str | None:
+    """Why an unattended Codex run can't be kept from the computer's Unix sockets, or None."""
+    platform = platform or sys.platform
+    which = which or shutil.which
+    if not platform.startswith("linux"):
+        return None
+    if which("bwrap") is None:
+        return (
+            "Raticode keeps unattended Codex runs away from your computer's Unix sockets "
+            "with bubblewrap (bwrap), which isn't installed. Install it with your package "
+            "manager, for example `sudo apt install bubblewrap`."
+        )
+    return socket_filter.unavailable_reason()
+
+
+def host_sockets_closed(
+    command: list[str],
+    *,
+    data_dir: Path | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """``command``, an unattended Codex run, kept from the computer's Unix sockets.
+
+    It starts inside bubblewrap with the socket filter loaded (``socket_filter``): the
+    bubblewrap that already covers files for it (``files_masked``), else one that
+    changes nothing else. Codex's own sandbox runs inside, as with ``files_masked``.
+    Only on Linux, where Codex's profile can't stop a connection to a socket it can
+    read. Raises ``socket_filter.Unavailable`` when the filter can't be loaded.
+    """
+    if not ENABLED or not command or socket_filter.is_loaded(command):
+        return command
+    platform = platform or sys.platform
+    if not platform.startswith("linux"):
+        return command
+    which = which or shutil.which
+    reason = host_sockets_unavailable_reason(platform, which)
+    bwrap = which("bwrap")
+    if reason or bwrap is None:
+        raise socket_filter.Unavailable(reason or "bubblewrap (bwrap) isn't installed")
+    if not is_masked(command):
+        command = [bwrap, *_MARKER, "--proc", "/proc", "--", *command]
+    return socket_filter.loaded(command, data_dir=data_dir)
 
 
 # Write limits ------------------------------------------------------------------------
@@ -472,7 +540,8 @@ def masked_command(
 
 class WriteLimitUnavailable(OSError):
     """A write-limited turn can't start: bubblewrap can't run here, or a program file of
-    the provider's is a symbolic link (``linked_program_files``)."""
+    the provider's is a symbolic link (``linked_program_files``), or the way to its
+    state folder passes through a link the turn could swap (``_writable_ancestry``)."""
 
 
 def write_limit_unavailable_reason(
@@ -503,6 +572,9 @@ def write_limit_unavailable_reason(
             "to their own folders with bubblewrap (bwrap), which isn't installed. Install it "
             "with your package manager, for example `sudo apt install bubblewrap`."
         )
+    filter_reason = socket_filter.unavailable_reason()
+    if filter_reason:
+        return filter_reason
     if provider is not None:
         links: list[Path] = []
         for folder, program_files in _own_state_folders(provider, data_dir, env, home):
@@ -660,13 +732,16 @@ class WriteLimit:
     bubblewrap leaves an empty file at each ``path`` while the command runs
     (``claude_sandbox.track_mount_stubs`` removes it afterwards). ``hidden`` are the
     home credential stores the command can't read (``home_secrets``), covered like
-    Raticode's credential folders.
+    Raticode's credential folders. ``emptied`` folders, such as a shared ``/var/tmp``
+    above a summary's folder (``summary_launch``), are seen empty and read-only, apart
+    from the writable and read-only paths bound inside them.
     """
 
     writable: tuple[Path, ...]
     read_only: tuple[Path, ...] = ()
     stubs: tuple[tuple[Path, Path], ...] = ()
     hidden: tuple[Path, ...] = ()
+    emptied: tuple[Path, ...] = ()
 
     def stub_folders(self) -> list[Path]:
         """The folders bubblewrap may leave a stub in."""
@@ -751,7 +826,8 @@ def linked_program_files(folder: Path, program_files: Iterable[str]) -> list[Pat
     itself sits in the writable state folder: the turn could delete it and write its own
     file in its place, which the provider's next run loads. A link can't be a mount
     point, so it can't be bound onto itself either. ``write_limit`` refuses such a turn.
-    The state folder itself may be a link, since it sits in the read-only home folder.
+    The state folder itself may be a link, since it sits in the read-only home folder;
+    ``_writable_ancestry`` covers where that link leads.
     """
     found: list[Path] = []
     for name in program_files:
@@ -781,6 +857,92 @@ def _linked_reason(links: list[Path]) -> str:
         "replace them with files of its own that the provider's next run would load. "
         "Replace each link with a copy of the file or folder it points to, or do this "
         "work in a thread you watch."
+    )
+
+
+# More symbolic links than this on the way to a folder is a loop (Linux's MAXSYMLINKS).
+_MAX_LINKS = 40
+
+
+def _lookup_steps(path: Path) -> list[tuple[Path, bool]]:
+    """Each entry the system passes on its way to ``path``, as (where it is, is a link).
+
+    Where it is has its parent folder resolved, as the lookup sees it: a link's target
+    goes on from the link's folder, and ``..`` after a link from the folder it reached.
+    Raises ``WriteLimitUnavailable`` for a loop of links.
+    """
+    # Not os.path.abspath, which drops ``..`` before the links it follows are known.
+    pending = str(path if path.is_absolute() else Path.cwd() / path).split(os.sep)
+    current = Path(os.sep)
+    steps: list[tuple[Path, bool]] = []
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        entry = current / part
+        if not entry.is_symlink():
+            steps.append((entry, False))
+            current = entry
+            continue
+        steps.append((entry, True))
+        links += 1
+        if links > _MAX_LINKS:
+            raise WriteLimitUnavailable(f"{path} leads to a loop of symbolic links")
+        target = os.readlink(entry)
+        if os.path.isabs(target):
+            current = Path(os.sep)
+        pending = [*target.split(os.sep), *pending]
+    return steps
+
+
+def _writable_ancestry(folder: Path, writable: Iterable[Path]) -> tuple[list[Path], list[Path]]:
+    """The folders on the way to ``folder`` that sit in a ``writable`` folder, and the links.
+
+    A provider's folder may be a link (``~/.cursor`` into a dotfiles checkout). When it
+    leads into a folder the turn can write, the turn could rename a folder between the
+    two (``dotfiles``), taking the provider's folder and its read-only program files'
+    mounts along, then make its own ``mcp.json`` at the old path, which the provider
+    reaches through the link. Each such folder is returned first, to be bound onto
+    itself: rename(2) refuses a mount point. A link in a writable folder on the way is
+    returned second: the turn could point it elsewhere, and a link can't be a mount
+    point, so ``write_limit`` refuses the turn.
+    """
+    folders: list[Path] = []
+    links: list[Path] = []
+    trees = list(writable)
+    for entry, linked in _lookup_steps(folder):
+        if not any(entry.parent.is_relative_to(tree) for tree in trees):
+            continue
+        if linked:
+            links.append(entry)
+        else:
+            folders.append(entry)
+    return list(dict.fromkeys(folders)), list(dict.fromkeys(links))
+
+
+def _writable_trees(writes: Iterable[Path]) -> list[Path]:
+    """Every folder a write-limited turn can write: ``writes`` as they resolve, and the
+    session sockets' folders, which it sees as empty writable ones
+    (``write_limit_arguments``)."""
+    return [Path(os.path.realpath(path)) for path in writes] + session_socket_folders()
+
+
+def _linked_parent_reason(links: list[Path]) -> str:
+    """Why a turn whose provider's folder is reached through the writable ``links`` can't start."""
+    named = ", ".join(str(path) for path in links)
+    many = len(links) > 1
+    return (
+        "Raticode keeps the provider's own folder from being swapped in an unattended run, "
+        f"but the way to it passes through {named}, "
+        f"{'symbolic links' if many else 'a symbolic link'} in a folder the run can write: "
+        f"the run could point {'them' if many else 'it'} at a folder of its own, whose "
+        "settings the provider's next run would load. Link the provider's folder straight "
+        "to where it is, keep it outside the folders the run works in, or do this work in "
+        "a thread you watch."
     )
 
 
@@ -826,7 +988,10 @@ def write_limit(
     one of Raticode's credential folders (a Raticode Grok account) is left to the mask's
     ``keep``. The home credential stores outside the provider's state folders are
     hidden (``home_secrets``). A program file, or a folder above one, that is a symbolic
-    link raises ``WriteLimitUnavailable`` (``linked_program_files``).
+    link raises ``WriteLimitUnavailable`` (``linked_program_files``). A state folder
+    reached in a folder the turn can write, such as ``~/.cursor`` linked into the
+    project, has each folder between the two bound onto itself, and a link on the way
+    there in such a folder raises it too, before anything is made (``_writable_ancestry``).
     """
     writes = [Path(path) for path in writable if path is not None and os.path.lexists(path)]
     protected: list[Path] = []
@@ -855,6 +1020,12 @@ def write_limit(
     links = [path for folder, files in own for path in linked_program_files(folder, files)]
     if links:
         raise WriteLimitUnavailable(_linked_reason(links))
+    # Before anything is made: a link on the way to a provider's folder doesn't change.
+    trees = _writable_trees([*writes, *(folder for folder, _files in own)])
+    swappable = [path for folder, _files in own for path in _writable_ancestry(folder, trees)[1]]
+    if swappable:
+        raise WriteLimitUnavailable(_linked_parent_reason(list(dict.fromkeys(swappable))))
+    made: list[Path] = []
     for folder, program_files in own:
         real = Path(os.path.realpath(folder))
         try:
@@ -862,6 +1033,7 @@ def write_limit(
         except OSError as exc:
             logger.warning("Couldn't make %s for a write-limited turn: %s", real, exc)
             continue
+        made.append(folder)
         writes.append(real)
         for name in program_files:
             path = real / name.rstrip(_FOLDER_SUFFIX)
@@ -884,6 +1056,9 @@ def write_limit(
                     continue
             stubs.append((_stub_source(stub_source, path.suffix), path))
         writes += _folders_above(real, program_files)
+    trees = _writable_trees([*writes, *made])
+    for folder in made:
+        writes += _writable_ancestry(folder, trees)[0]
     return WriteLimit(
         writable=tuple(dict.fromkeys(writes)),
         read_only=tuple(dict.fromkeys(protected)),
@@ -895,10 +1070,10 @@ def write_limit(
 # Folders of the user's session sockets, hidden from a write-limited command: the
 # session bus (systemd starts units outside the sandbox through it, and the keyring
 # answers on it), the SSH and GPG agents and Wayland in the runtime folder, the system
-# bus, and X11's socket folder. bubblewrap shares the network, so X11's abstract socket
-# stays reachable; DISPLAY is unset and the X cookie file covered (``x_cookie``) so
-# programs don't go looking for it. MCP servers' sandbox and unattended Codex turns'
-# profile cover the same folders.
+# bus, and X11's socket folder. X11's abstract socket, which no folder holds, is out of
+# reach through the socket filter (``socket_filter``); DISPLAY is unset and the X cookie
+# file covered (``x_cookie``) so programs don't go looking for it. MCP servers' sandbox
+# and unattended Codex turns' profile cover the same folders.
 SESSION_SOCKET_FOLDERS = ("/run/dbus", "/var/run/dbus", "/tmp/.X11-unix")
 # Variables that point a program at those sockets.
 SESSION_SOCKET_ENV = (
@@ -1026,13 +1201,23 @@ def _stub_source(folder: Path, suffix: str) -> Path:
 def write_limit_arguments(limit: WriteLimit) -> list[str]:
     """bubblewrap arguments after ``--ro-bind / /`` for ``limit``.
 
-    A private ``/dev``, empty folders over the session sockets' folders, an empty file
-    over the X cookie and their variables unset, then each writable path bound back
-    (outer folders first), then the read-only paths and stubs inside them, and last an
-    empty file over each session socket no folder covers (``session_socket_files``), so
-    a writable folder can't show one again.
+    A private ``/dev`` and an empty folder over each emptied folder (with the home
+    folder bound back read-only when one holds it), empty folders over
+    the session sockets' folders, an empty file over the X cookie and their variables
+    unset, then each writable path bound back (outer folders first), then the read-only
+    paths and stubs inside them, and last an empty file over each session socket no
+    folder covers (``session_socket_files``), so a writable folder can't show one again.
+    ``masked_command`` makes the emptied folders read-only after the credential folders
+    are covered, since bubblewrap can't make a mount point in a read-only folder.
     """
     args = ["--dev", "/dev"]
+    emptied = _emptied_folders(limit)
+    for path in emptied:
+        args += ["--tmpfs", str(path)]
+    home = Path(os.path.realpath(Path.home()))
+    if any(home.is_relative_to(path) for path in emptied):
+        # The home folder stays as the read-only disk shows it, programs and all.
+        args += ["--ro-bind", str(home), str(home)]
     for name in SESSION_SOCKET_ENV:
         args += ["--unsetenv", name]
     folders = session_socket_folders()
@@ -1056,3 +1241,11 @@ def write_limit_arguments(limit: WriteLimit) -> list[str]:
     for path in session_socket_files():
         args += ["--ro-bind", os.devnull, str(path)]
     return args
+
+
+def _emptied_folders(limit: WriteLimit) -> list[Path]:
+    """``limit``'s existing emptied folders, outer ones first."""
+    return sorted(
+        {Path(os.path.realpath(path)) for path in limit.emptied if os.path.isdir(path)},
+        key=lambda path: (len(path.parts), str(path)),
+    )

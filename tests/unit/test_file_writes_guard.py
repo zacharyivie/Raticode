@@ -58,6 +58,11 @@ ALLOWED: dict[str, str] = {
         "writes a loose git ref through git's own <ref>.lock file, made with O_EXCL, so "
         "git sees the write as locked; replace_file's temporary name holds no git lock"
     ),
+    "utils/process.py::_stage_all": (
+        "writes a git index through git's own index.lock, made with O_EXCL and held for "
+        "the whole staging, so git sees the write as locked; replace_file's temporary "
+        "name holds no git lock"
+    ),
     "rattish/formatter.py::_replace_text": (
         "rewrites a workflow file in the user's own project, which must keep its mode "
         "instead of becoming 0600"

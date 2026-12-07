@@ -86,9 +86,8 @@ def clock_label(moment: datetime) -> str:
     return f"{hour}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
 
 
-def when_label(moment: datetime, zone_name: str, clock: datetime) -> str:
-    """``7:00 PM today (Asia/Irkutsk)``: a moment as the user reads it, in their zone."""
-    place = zone(zone_name)
+def _day_label(moment: datetime, place: ZoneInfo, clock: datetime) -> str:
+    """``7:00 PM today``: a moment's clock time and day in a zone, without the zone's name."""
     local = moment.astimezone(place)
     today = clock.astimezone(place).date()
     day = (
@@ -98,7 +97,22 @@ def when_label(moment: datetime, zone_name: str, clock: datetime) -> str:
         if local.date() == today + timedelta(days=1)
         else local.strftime("%a %-d %b")
     )
-    return f"{clock_label(local)} {day} ({place.key})"
+    return f"{clock_label(local)} {day}"
+
+
+def when_label(moment: datetime, zone_name: str, clock: datetime) -> str:
+    """``7:00 PM today (Asia/Irkutsk)``: a moment as the user reads it, in their zone."""
+    place = zone(zone_name)
+    return f"{_day_label(moment, place, clock)} ({place.key})"
+
+
+def _ends_before_start(moment: datetime, place: ZoneInfo, clock: datetime, start: datetime) -> None:
+    """Refuse an end that is still to come but not after the window's start, saying so."""
+    if moment > clock:
+        raise WindowRefused(
+            f"The window would end at {_day_label(moment, place, clock)}, before it starts at "
+            f"{_day_label(start, place, clock)} ({place.key})."
+        )
 
 
 def _local(day: date, hour: int, minute: int, place: ZoneInfo) -> datetime:
@@ -140,7 +154,9 @@ def _resolve(
 
     A clock time with no day is the next time it comes round after ``after``; "today" and
     "tonight" are today in the zone (a small-hours time "tonight" is after midnight), and
-    "tomorrow" is the day after. A time that has passed is refused rather than moved.
+    "tomorrow" is the day after. A time that has passed is refused rather than moved, and
+    one still to come that isn't after ``after`` (a window's start) is refused as ending
+    before the window starts.
     """
     if when.at:
         try:
@@ -151,6 +167,7 @@ def _resolve(
             raise WindowRefused("A time needs its time zone.")
         moment = moment.astimezone(UTC)
         if moment <= after:
+            _ends_before_start(moment, zone(zone_name), clock, after)
             raise WindowRefused(
                 f"{when_label(moment, zone_name or default_zone(), clock)} has already passed."
             )
@@ -177,6 +194,7 @@ def _resolve(
         moment = _local(day, hour, minute, place)
         if moment > after:
             return moment
+    _ends_before_start(moment, place, clock, after)
     now_there = clock_label(clock.astimezone(place))
     raise WindowRefused(
         f"{when_label(moment, place.key, clock)} has already passed (it's {now_there} in "

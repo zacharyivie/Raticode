@@ -72,6 +72,7 @@ from gofer.ui import rem_routing as routing
 from gofer.ui import rem_run_prompts as run_prompts
 from gofer.ui import rem_self_work_stop as self_work_stops
 from gofer.ui import rem_task_after as after_tasks
+from gofer.ui import rem_ui_review as ui_review
 from gofer.ui import rem_unread as unread_chat
 from gofer.ui import rem_worker_background as worker_background
 from gofer.ui.chat import CHAT_CHANGE_IGNORED_DIRECTORIES, unattended_turn_limits
@@ -235,7 +236,7 @@ from gofer.ui.rem_self_work import (
     yields_worker,
 )
 from gofer.ui.rem_task_list import TaskList
-from gofer.ui.scratch_cleanup import EVIDENCE_FOLDER, TURN_SCRATCH
+from gofer.ui.scratch_cleanup import EVIDENCE_FOLDER, TURN_SCRATCH, evidence_folder
 from gofer.ui.turn_failures import INCOMPLETE_JSON_RECORD
 from gofer.utils.logging import RepeatingFailure, get_logger
 from gofer.utils.terminal_text import one_line
@@ -2163,6 +2164,8 @@ class Gate:
     returned: list[dict[str, str]] = dataclass_field(default_factory=list)
     notes: list[dict[str, str]] = dataclass_field(default_factory=list)
     should_fix: bool = False
+    # The screenshot an accepted screenshot review keeps as evidence (rem_ui_review).
+    screenshot: str = ""
 
 
 @dataclass
@@ -2379,6 +2382,9 @@ class RemHome:
         # Background text fixed per run attempt, keyed by (run id, epoch).
         self.worker_backgrounds: dict[tuple[str, int], dict[str, Any]] = {}
         self.glossary_pointers: dict[tuple[str, int], str] = {}
+        # Each run's reviewer screenshot folders since its last review step settled, by
+        # run ID: a restated verdict on Codex comes from a turn with a folder of its own.
+        self.review_shots: dict[str, list[Path]] = {}
         # When each project was last scanned for its decisions (monotonic seconds).
         self.scanned: dict[str | None, float] = {}
         # Decision record files per (project, branch, folder), read at a branch tip.
@@ -3192,11 +3198,11 @@ class RemHome:
         }:
             raise ValueError("Unknown Rem configuration fields")
         from gofer.ui.rem_provider_accounts import (
-            validate_provider_accounts,
+            check_rem_selection,
             validate_self_work_accounts,
         )
 
-        validate_provider_accounts(config)
+        check_rem_selection(config, blank_provider="codex")
         # Self-work's accounts live with the other self-work settings, which the phone and
         # Settings > Rem > Self-work change too. `rem settings apply` sends them here; the
         # window never does, so its regular resend leaves them alone.
@@ -3205,16 +3211,9 @@ class RemHome:
             config = dict(config)
             self_work_accounts = validate_self_work_accounts(config.pop("self_work_accounts"))
         from gofer.core.prompt_envelope import BROWSER_TARGETS, AgentResources
-        from gofer.core.provider_capabilities import PROVIDER_BINARIES
 
-        if config.get("provider", "codex") not in PROVIDER_BINARIES:
-            raise ValueError("Unknown Rem provider")
-        if config.get("chat_provider", "") not in {"", *PROVIDER_BINARIES}:
-            raise ValueError("Unknown Rem chat provider")
-        for field in ("model", "effort", "chat_model", "chat_effort"):
-            if not isinstance(config.get(field, ""), str) or len(config.get(field, "")) > 256:
-                raise ValueError("Invalid provider selection")
-        if config.get("browser_target", "") not in {"", *BROWSER_TARGETS}:
+        browser = config.get("browser_target", "")
+        if not isinstance(browser, str) or browser not in {"", *BROWSER_TARGETS}:
             raise ValueError("Unknown browser")
         # Whether the window shows the global Kanban board. Self-work uses tickets only then.
         if not isinstance(config.get("kanban_board", True), bool):
@@ -3531,19 +3530,38 @@ class RemHome:
         draft left in the box stops counting after rem_unread.TYPING_IDLE_SECONDS. Only
         this backend's memory holds it; nothing is stored. While Rem waits to read unread
         messages, the chat says it waits for the user to finish typing at once.
+
+        A ping arrives every few seconds while the user types, and a phone's waits inside
+        the device database's write, so it reads a snapshot, which never waits for a
+        slow write, and takes Rem's write lock only when the waiting line must change.
         """
         with self.lock:
             self.typed_at = time.time()
-        with self.store.connect() as db:
-            conversation = self.store.setting(db, "conversation")
-            if conversation.get("turn_state") == "waiting":
-                before = (conversation.get("turn_label"), conversation.get("read_due_at"))
-                # No countdown while the user types: each keystroke restarts the wait.
-                show_waiting(self.store, db, conversation, typing=True)
-                conversation.pop("read_due_at", None)
-                if before != (conversation.get("turn_label"), None):
+        with self.store.read() as db:
+            changed = self._typing_line(db) is not None
+        if changed:
+            with self.store.connect() as db:
+                # Checked again: the line may have changed since the snapshot.
+                conversation = self._typing_line(db)
+                if conversation is not None:
                     self.store.set_setting(db, "conversation", conversation)
         return {"typing": True, "dictating": dictating}
+
+    def _typing_line(self, db: sqlite3.Connection) -> dict[str, Any] | None:
+        """The conversation saying Rem waits for the user to finish typing, or None.
+
+        None when Rem isn't waiting to read, or the chat says so already.
+        """
+        conversation = self.store.setting(db, "conversation")
+        if conversation.get("turn_state") != "waiting":
+            return None
+        before = (conversation.get("turn_label"), conversation.get("read_due_at"))
+        # No countdown while the user types: each keystroke restarts the wait.
+        show_waiting(self.store, db, conversation, typing=True)
+        conversation.pop("read_due_at", None)
+        if before == (conversation.get("turn_label"), None):
+            return None
+        return conversation
 
     def read_now(self) -> dict[str, Any]:
         """Read every unread message now, at the user's Read now, instead of after the wait.
@@ -5081,6 +5099,12 @@ class RemHome:
         for link in list(dict.fromkeys(links))[:2]:
             if link not in body:
                 body += "\n\n" + link
+        shot = run.get("ui_screenshot") or {}
+        if state == "succeeded" and shot.get("path") and shot.get("epoch") == run.get("epoch"):
+            # The screenshot review's final screenshot, linked so it shows as a tile.
+            link = markdown_file_link(str(shot["path"]))
+            if link not in body and link not in str(extras.get("details") or ""):
+                body += "\n\nFinal screenshot of the reviewed UI: " + link
         return body, extras
 
     def _carry_on(self, identity: str, worktree: dict[str, Any], cancel: threading.Event) -> None:
@@ -5456,9 +5480,13 @@ class RemHome:
                     ):
                         return
                     continue
+                # The changed files that alter what a user sees: their screenshots are
+                # reviewed (rem_ui_review). Read before the review, like the check.
+                ui_changes = self._ui_changes(run, traces)
                 with self.store.connect() as db:
                     current = self.store.get(db, "runs", identity)
                     current["verification_thread_id"] = current["thread_id"]
+                    current["ui_changes"] = ui_changes
                     if current["epoch"] != epoch or current["state"] == "cancelling":
                         raise Superseded("The task was updated or stopped")
                     self.store.provision_thread(db, current, "verify")
@@ -5474,6 +5502,7 @@ class RemHome:
                     traces=traces,
                     artifacts=current.get("artifacts", []),
                     before=before,
+                    ui_changes=ui_changes,
                 )
                 if run.get("recovery_inspection"):
                     review_prompt += "\nSaved worker conversation:\n" + encode(
@@ -5511,6 +5540,11 @@ class RemHome:
                 if step == "return":
                     return
                 gate = self._acceptance(run, latest, verdict, traces, review_traces, cancel=cancel)
+                # Only an accepted screenshot review keeps its final screenshot; the
+                # reviewer's other screenshots go whatever the step.
+                if gate.action == "accept" and gate.screenshot:
+                    self._keep_ui_screenshot(identity, latest, epoch, gate.screenshot)
+                ui_review.clear_folders(self.review_shots.pop(run["id"], []))
                 if gate.action == "recheck":
                     self._update(
                         identity,
@@ -7084,6 +7118,9 @@ class RemHome:
         lines = [
             f"{descriptions[c['id']]}: {c['result']}. {c['evidence']}" for c in verdict["criteria"]
         ]
+        screens = ui_review.summary_line(verdict.get("ui_review"))
+        if screens:
+            lines.append(screens)
         feedback = verdict.get("feedback")
         if isinstance(feedback, str) and feedback.strip():
             lines.append(feedback.strip())
@@ -7144,9 +7181,115 @@ class RemHome:
         review_traces: list[dict[str, Any]],
         cancel: threading.Event | None = None,
     ) -> Gate:
-        """The gate for a reviewed result: the completion rules, then the findings."""
-        gate = self._completion_gate(run, latest, verdict, traces, review_traces, cancel)
+        """The gate for a reviewed result: the screenshot review, the completion rules,
+        then the findings.
+
+        The screenshot review comes first, so work whose screens fail never lands. Its
+        repair carries the reviewer's own feedback too, so one round fixes both.
+        """
+        ui = self._ui_judgment(run, latest, verdict, review_traces)
+        criteria = verdict["criteria"]
+        if ui.action == "recheck":
+            gate = Gate("recheck", self._unaccepted(criteria, ui.why))
+        elif ui.action == "repair":
+            gate = Gate(
+                "repair",
+                self._unaccepted(criteria, ui.why),
+                feedback="\n\n".join(
+                    part
+                    for part in (str(verdict.get("feedback") or "").strip(), ui.feedback)
+                    if part
+                ),
+            )
+        else:
+            gate = self._completion_gate(run, latest, verdict, traces, review_traces, cancel)
+            gate.screenshot = ui.final
         return self._with_findings(run, verdict, gate)
+
+    def _ui_judgment(
+        self,
+        run: dict[str, Any],
+        latest: dict[str, Any],
+        verdict: dict[str, Any],
+        review_traces: list[dict[str, Any]],
+    ) -> ui_review.Judgment:
+        """The screenshot review's step for this verdict (rem_ui_review.judge).
+
+        Only develop and maintain work that changes code has one. The reviewer's own
+        screenshot folders and the run's evidence folder hold the screenshots it may name.
+        """
+        if not proving_test_asked(run["recipe"]):
+            return ui_review.Judgment("skip")
+        folders = [
+            *self.review_shots.get(run["id"], []),
+            evidence_folder(self.data_dir, run["id"]),
+        ]
+        return ui_review.judge(
+            verdict.get("ui_review"),
+            changed=[str(p) for p in latest.get("ui_changes") or []],
+            folders=folders,
+            traces=review_traces,
+            rechecked=bool(run.get("review_receipt_retry")),
+        )
+
+    def _ui_changes(self, run: dict[str, Any], traces: list[dict[str, Any]]) -> list[str]:
+        """The files the work changed that alter what a user sees (rem_ui_review.ui_files).
+
+        Read like the decision check reads the work, from the repository Raticode
+        recorded: since the worktree's base, else since the landing branch's tip when the
+        run started, else the folder's uncommitted and untracked files. Empty for work
+        that doesn't change code, and when git can't read the work.
+        """
+        if not proving_test_asked(run["recipe"]):
+            return []
+        try:
+            work, _ = self._recorded_work(run, traces)
+            if work is None:
+                return []
+            base = str((run.get("worktree") or {}).get("base") or "")
+            since: str | None = base or None
+            if not base:
+                landing = self._landing_branch(run)
+                tip = (run.get("branch_tips") or {}).get(landing) if landing else None
+                base, since = (landing, str(tip)) if landing and tip else (work.commit, None)
+            found = decision_records.changes(work, base, since=since)
+        except (OSError, ValueError):
+            log.warning("Couldn't read the files run %s changed", run["id"], exc_info=True)
+            return []
+        if not found:
+            return []
+        return ui_review.ui_files([path for _, path in found[0]], Path(work.top))
+
+    def _keep_ui_screenshot(
+        self, identity: str, run: dict[str, Any], epoch: int, source: str
+    ) -> None:
+        """Keep an accepted screenshot review's final screenshot as the run's evidence.
+
+        It is copied into the run's evidence folder and linked from a reviewer entry in
+        the work thread, which puts it on the ticket's Evidence (rem_ticket_evidence), and
+        the run records it for Rem's update in chat (_outcome_parts).
+        """
+        kept = ui_review.keep_final(source, evidence_folder(self.data_dir, run["id"]))
+        if kept is None:
+            log.warning("Couldn't keep the final UI screenshot %s of run %s", source, run["id"])
+            return
+        link = markdown_file_link(str(kept))
+        self._update(
+            identity, expected_epoch=epoch, ui_screenshot={"path": str(kept), "epoch": epoch}
+        )
+        thread = str(run.get("thread_id") or "")
+        if thread:
+            self.store.append_thread(
+                thread,
+                {
+                    "id": f"{identity}-{epoch}-ui-screenshot-{uuid4().hex[:8]}",
+                    "role": "assistant",
+                    "worker_role": "verify",
+                    "kind": "final",
+                    "body": f"Final screenshot of the reviewed UI: {link}",
+                    "completedAt": now(),
+                },
+            )
 
     @staticmethod
     def _with_findings(run: dict[str, Any], verdict: dict[str, Any], gate: Gate) -> Gate:
@@ -9064,6 +9207,21 @@ class RemHome:
             if role == "execute":
                 evidence = scratch / EVIDENCE_FOLDER
                 instructions += " " + evidence_folder_rule(evidence)
+        if role == "verify" and proving_test_asked(recipe):
+            # The reviewer's screenshots (rem_ui_review): kept past the turn's end like a
+            # worker's evidence, until the review's step is settled in _run.
+            shots = (scratch or self.data_dir.joinpath(*TURN_SCRATCH, f"{run['id']}-verify")) / (
+                EVIDENCE_FOLDER
+            )
+            if scratch is not None:
+                evidence = shots
+            else:
+                shots.mkdir(parents=True, exist_ok=True)
+            with self.lock:
+                known = self.review_shots.setdefault(run["id"], [])
+                if shots not in known:
+                    known.append(shots)
+            instructions += ui_review.reviewer_folder_rule(shots)
         # Rem acts for the user, so Claude Code runs without prompts. Plan mode
         # would also block the granted report tool; read-only turns lose the
         # file-editing tools instead (see claude_native_tools).

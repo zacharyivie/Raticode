@@ -124,6 +124,7 @@ Open a ticket to see **Evidence** above its history: every file its workers link
 
 - Raticode collects the files itself as each worker reply is saved, while the files still exist, so one deleted before you open the ticket still shows. It checks again when a ticket's run moves it to another column and when you open it. No model reads the replies for this, and workers aren't asked to do anything new: a reply only has to link its files, as workers already do.
 - A ticket collects from the work threads of every run that worked on it, including earlier attempts. Your own comments and Rem's don't count.
+- When a run's [screenshot review](./home.md#ui-changes-are-checked-from-screenshots) accepts changed UI, its final screenshot shows here from **Reviewer**. The reviewer's screenshots from rounds that sent the work back don't. *New in Raticode 0.7.1.*
 - A file shows once per ticket. When a later reply links the same file again, the tile names that newer run and time. The newest come first, and a ticket keeps up to 100.
 - The rules for [files Rem links to](./attachments.md#files-rem-links-to) apply: web addresses, folders, symbolic links, files that don't exist and files the [sensitive-file rule](./attachments.md#what-rem-won-t-attach) protects get no tile.
 - A file deleted after it was linked stays listed and says it's no longer available.
@@ -449,7 +450,7 @@ Tell Rem when self-work should run, and it turns on and off by itself:
 
 - **Time zone.** Times are in the computer's time zone unless you name one, such as "until 7 PM Asia/Irkutsk". Rem's reply and Settings show the zone.
 - **Right away.** Inside a window Rem doesn't wait for 15 quiet minutes, unless you ask it to. [Your work still comes first](#your-work-comes-first).
-- **Refused times.** Rem says why and changes nothing when a time has already passed, doesn't exist or happens twice because the clocks change, when a window is longer than 7 days, or when it starts more than 7 days ahead.
+- **Refused times.** Rem says why and changes nothing when a time has already passed, doesn't exist or happens twice because the clocks change, when a window would end before it starts, when a window is longer than 7 days, or when it starts more than 7 days ahead. *Changed in Raticode 0.7.1: a window that ends before it starts says so; before, Rem said its end had already passed.*
 - **Overlaps.** A window that starts now replaces the end of the one running, making it longer or shorter. A later window that overlaps the running one extends it. A later window that overlaps other planned windows replaces them.
 - **Ending early.** Turning the switch off, in Settings, on the phone or by telling Rem "stop self-work", ends the running window now.
 
@@ -554,6 +555,8 @@ Under the switch: the [self-work window](#timed-self-work) running now and up to
 Below the settings: what's running now, with links to each thread (paused ones are marked). The settings pane doesn't repeat self-work's latest report; it's posted in Rem's chat when self-work stops. The board's sidebar shows the running report as self-work goes: work done, tickets added, duplicates merged and notes, such as blocked tickets Rem picked back up and ones still waiting for you.
 
 The board's sidebar shows the same status and report, when a window ends and the next planned one, with **Self-work settings** to open Rem's settings pane in the Rem plugin. Rem's chat shows **While you were away** when the report has something new.
+
+**Working** (green) and **Paused** (amber), in the **Self-work** group's header and in the board's sidebar, and the sidebar's red error text, take the theme's own green, amber and red, so they read at 4.5:1 or more in the light and dark themes, including on the light theme's navy sidebar. *Changed in Raticode 0.7.1. Before, they used fixed colors that fell as low as 2.5:1 on the light theme's sidebar.*
 
 ### Self-work limits
 

@@ -6,7 +6,8 @@
 // mode), its rows have room between them, each stacks the pictures of the Rems that wrote in
 // it with a slight overlap and names who started it in a pill, its text keeps readable
 // contrast, keyboard focus shows, Back returns the focus to the thread it left, and nothing
-// spills sideways at the narrowest and widest pane.
+// spills sideways at the narrowest and widest pane. For you sits between Pinned and Unread, and
+// each section's header closes and opens it.
 require("../electron/tests/background-display.cjs").runInBackgroundDisplay();
 const { testViteCacheDir } = require("../electron/tests/test-vite-cache.cjs");
 const assert = require("node:assert/strict");
@@ -40,13 +41,15 @@ const rems = [
   { id: "max", name: "Max", picture: "amber" },
 ];
 const titles = [
-  ["Messages in the Rem conversation should act like a Teams channel", "user", ["rem", "cody", "ada", "max"], { unread: true, running: true }],
-  ["These self work reports need to not show summaries of each task", "user", ["rem"], { unread: true }],
+  // Unread threads you started: For you.
+  ["Messages in the Rem conversation should act like a Teams channel", "user", ["rem", "cody", "ada", "max"], { unread: true, running: true, for_you: true }],
+  ["These self work reports need to not show summaries of each task", "user", ["rem"], { unread: true, for_you: true }],
   ["Self-work found a flaky test in the sync engine", "cody", ["cody", "rem"], { pinned: true }],
   ["When a task gets restarted or updated with new instructions", "user", ["rem", "ada"], {}],
   ["Don't use Hamtaro as the default new Rem name", "user", ["rem"], {}],
   // A self-work task's card no one has answered yet: listed with 0 replies while it runs.
-  ["Started “Find work for Audit the current state of Raticode”", "rem", ["rem"], { replies: 0, running: true }],
+  // Unread, but you never wrote in it: Unread.
+  ["Started “Find work for Audit the current state of Raticode”", "rem", ["rem"], { replies: 0, running: true, unread: true }],
   ["The default right side pane on Rem plugin should show conversations", "user", ["rem", "cody"], {}],
   ["Audit the Antigravity integration", "ada", ["ada", "rem", "cody"], {}],
   ["The pace limits for Codex on the $20 pro plan", "user", ["rem"], {}],
@@ -172,7 +175,7 @@ async function main() {
       const tag = `${theme}-${width}`;
       await win.loadURL(`${base}?pane=${width}`);
       await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
-      await evaluate("__rem.refreshRemHome()"); await sleep(700);
+      await evaluate("localStorage.removeItem('raticode.remConversations.collapsed'); __rem.refreshRemHome()"); await sleep(700);
       await evaluate(helpers);
       const found = await evaluate(measure);
       // (1) The pane is the Rem workspace's panel, so it matches the rest of the plugin; in
@@ -186,15 +189,46 @@ async function main() {
       for (const overlaps of found.stacks) assert.ok(overlaps.every(px => px >= 4 && px <= 8), `${tag}: pictures overlap slightly (${overlaps})`);
       assert.equal(found.more, "+2", `${tag}: four Rems show two pictures and +2`);
       // (3) Who started each thread.
-      assert.deepEqual(found.starters.slice(0, 4).map(([, text]) => text), ["Started by Cody", "Started by You", "Started by You", "Started by You"].map(text => text));
+      assert.deepEqual(found.starters.slice(0, 4).map(([, text]) => text), ["Started by Cody", "Started by You", "Started by You", "Started by Rem"]);
       assert.ok(found.starters.some(([, text]) => text === "Started by Rem") && found.starters.some(([, text]) => text === "Started by Ada"));
       assert.deepEqual(await evaluate("(() => { const row = document.querySelector('[data-thread-id=t5]'); return [row.querySelector('.rem-conversation-replies').textContent, row.querySelector('.rem-conversation-state')?.textContent]; })()"),
         ["0 replies", "Tasks running"], `${tag}: a self-work card with no replies yet shows 0 replies and its spinner`);
       // Readable text everywhere (WCAG AA for small text).
       for (const [name, value] of Object.entries(found.lowest)) assert.ok(value >= 4.5, `${tag}: ${name} contrast ${value} is below 4.5`);
       assert.deepEqual(await evaluate(overflow), { scrollers: [], outside: [] }, `${tag}: nothing spills sideways`);
+      // (4) Pinned, For you, Unread, Read, each header a readable button that's open.
+      const sections = `[...document.querySelectorAll(".rem-conversations .rem-thread-group")].map(group => [group.dataset.threadGroup,
+        group.querySelector(".rem-thread-group-toggle").getAttribute("aria-expanded"), [...group.querySelectorAll("[data-thread-id]")].map(row => row.dataset.threadId).join(" ")])`;
+      assert.deepEqual(await evaluate(sections), [["pinned", "true", "t2"], ["for-you", "true", "t0 t1"], ["unread", "true", "t5"], ["read", "true", "t3 t4 t6 t7 t8 t9"]], `${tag}: For you sits above Unread`);
+      const headerContrast = await evaluate("Math.min(...[...document.querySelectorAll('.rem-conversations .rem-thread-group-toggle > span:nth-child(2), .rem-conversations .rem-thread-group-action')].map(el => __h.contrast(el)))");
+      assert.ok(headerContrast >= 4.5, `${tag}: section header contrast ${headerContrast}`);
       if (width !== 380) continue;
       await shot(`conversations-${tag}`);
+      // Clicking each header closes its section, keeping the header, count and Mark all read;
+      // clicking again opens it.
+      const header = name => `document.querySelector('[data-thread-group="${name}"] .rem-thread-group-toggle')`;
+      for (const name of ["pinned", "for-you", "unread", "read"]) {
+        const box = await evaluate(`(() => { const b = ${header(name)}.getBoundingClientRect(); return { x: Math.round(b.left + 30), y: Math.round(b.top + b.height / 2) }; })()`);
+        for (const type of ["mouseDown", "mouseUp"]) win.webContents.sendInputEvent({ type, ...box, button: "left", clickCount: 1 });
+        await sleep(200);
+      }
+      win.webContents.sendInputEvent({ type: "mouseMove", x: 5, y: 5 }); await sleep(150);
+      assert.deepEqual(await evaluate(sections), [["pinned", "false", ""], ["for-you", "false", ""], ["unread", "false", ""], ["read", "false", ""]], `${tag}: every section closes from its header`);
+      assert.equal(await evaluate("Boolean(document.querySelector('[data-thread-group=\"for-you\"] .rem-thread-group-action'))"), true, `${tag}: a closed For you keeps Mark all read`);
+      assert.deepEqual(await evaluate(overflow), { scrollers: [], outside: [] }, `${tag}: closed sections don't spill sideways`);
+      await shot(`conversations-${tag}-collapsed`);
+      // Some closed, some open, as the pane comes back.
+      await win.loadURL(`${base}?pane=${width}`);
+      await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
+      await evaluate("__rem.refreshRemHome()"); await sleep(700);
+      await evaluate(helpers);
+      assert.deepEqual((await evaluate(sections)).map(([name, open]) => [name, open]), [["pinned", "false"], ["for-you", "false"], ["unread", "false"], ["read", "false"]], `${tag}: closed sections stay closed`);
+      await evaluate(`${header("for-you")}.click(); ${header("read")}.click(); true`); await sleep(200);
+      assert.deepEqual((await evaluate(sections)).map(([name, open]) => [name, open]), [["pinned", "false"], ["for-you", "true"], ["unread", "false"], ["read", "true"]], `${tag}: a header opens its section again`);
+      await shot(`conversations-${tag}-partly-collapsed`);
+      await evaluate(`${header("pinned")}.click(); ${header("unread")}.click(); true`); await sleep(200);
+      assert.deepEqual(await evaluate(sections), [["pinned", "true", "t2"], ["for-you", "true", "t0 t1"], ["unread", "true", "t5"], ["read", "true", "t3 t4 t6 t7 t8 t9"]], `${tag}: every section opens again`);
+      await shot(`conversations-${tag}-expanded`);
       // Hover softly lifts a row.
       const hoverBox = await evaluate("(() => { const b = document.querySelector('[data-thread-id=t3]').getBoundingClientRect(); return { x: Math.round(b.left + 40), y: Math.round(b.top + 12) }; })()");
       win.webContents.sendInputEvent({ type: "mouseMove", ...hoverBox }); await sleep(250);
@@ -204,6 +238,10 @@ async function main() {
       // The keyboard reaches the first thread with a visible focus ring, Enter opens it, and
       // Back returns the focus to it, marked as the thread opened last.
       await evaluate("document.querySelector('[aria-label=\"Show Rem threads\"]').focus()");
+      // The Pinned header comes first, a button with its own focus ring.
+      await key("Tab");
+      assert.deepEqual(await evaluate("(() => { const el = document.activeElement; const style = getComputedStyle(el); return [el.closest('[data-thread-group]')?.dataset.threadGroup, el.getAttribute('aria-expanded'), el.matches(':focus-visible') && style.outlineStyle === 'solid']; })()"),
+        ["pinned", "true", true], `${tag}: Tab reaches the Pinned header first`);
       await key("Tab");
       const focused = await evaluate("(() => { const el = document.activeElement; const style = getComputedStyle(el); return { thread: el.closest('[data-thread-id]')?.dataset.threadId, ring: el.matches(':focus-visible') && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2 }; })()");
       assert.deepEqual(focused, { thread: "t2", ring: true }, `${tag}: Tab reaches the first thread with a focus ring`);

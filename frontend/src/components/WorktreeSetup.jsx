@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, ShieldCheck, TriangleAlert, Wrench, X } from "lucide-react";
-import { commandWarning, needsReview, setupCandidate, setupTitle, setupTone, stepLabel, worktreeSetupApi } from "../lib/worktreeSetup.js";
+import { accessChangedNote, commandWarning, needsReview, setupCandidate, setupTitle, setupTone, stepLabel, worktreeSetupApi } from "../lib/worktreeSetup.js";
 import "./WorktreeSetup.css";
 
 // What the project's worktree setup did for one Rem task run, with the review that approves a waiting version.
@@ -59,19 +59,22 @@ function WorktreeSetupReview({ project, api = worktreeSetupApi, onClose }) {
     try { setStatus(await work()); } catch (failure) { setError(failure.message); } finally { setBusy(false); }
   }
   const candidate = setupCandidate(status);
+  const again = accessChangedNote(status);
+  const sameText = Boolean(candidate && status?.approved && candidate.sha256 === status.approved.sha256);
   return <div className="wt-setup-review" role="group" aria-label="Review project setup">
     {!status && !error ? <p className="wt-setup-summary">Loading the project’s setup…</p> : null}
     {status ? <>
       <p className="wt-setup-summary"><code>{status.configPath}</code> in {status.project}</p>
       {status.state === "invalid" && !candidate ? <p className="wt-setup-error" role="alert">{status.file?.error}</p> : null}
       {candidate ? <>
+        {again ? <p className="wt-setup-warning" role="status">{again}</p> : null}
         <p className="wt-setup-warning">{commandWarning(status)}</p>
         <Effective effective={candidate.effective} />
         <details className="wt-setup-steps" open={!status.approved}>
-          <summary>{status.approved ? "The new version" : "The full setup file"}</summary>
+          <summary>{status.approved && !sameText ? "The new version" : "The full setup file"}</summary>
           <pre className="wt-setup-output" tabIndex={0} aria-label="Setup file waiting for approval">{candidate.text}</pre>
         </details>
-        {status.approved ? <details className="wt-setup-steps">
+        {status.approved && !sameText ? <details className="wt-setup-steps">
           <summary>The version you approved {String(status.approved.approvedAt || "").slice(0, 10)}</summary>
           <pre className="wt-setup-output" tabIndex={0} aria-label="Approved setup file">{status.approved.text}</pre>
         </details> : null}

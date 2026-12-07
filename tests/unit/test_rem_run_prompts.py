@@ -22,6 +22,7 @@ from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_review_findings as review_findings
 from gofer.ui import rem_run_prompts as run_prompts
 from gofer.ui import rem_task_after as after_tasks
+from gofer.ui import rem_ui_review as ui_review
 from gofer.ui.rem_home_models import OCCURRENCE_GUIDANCE
 
 GOLDEN = Path(__file__).parents[1] / "fixtures" / "rem_run_prompts" / "golden.json"
@@ -39,6 +40,8 @@ SHARED = {
     "review_findings.REVIEW_FORMAT": review_findings.REVIEW_FORMAT,
     "project_checks.REVIEW_GUIDANCE": project_checks.REVIEW_GUIDANCE,
     "after_tasks.PREREQUISITE_GUIDANCE": after_tasks.PREREQUISITE_GUIDANCE,
+    "ui_review.WORKER_GUIDANCE": ui_review.WORKER_GUIDANCE,
+    "ui_review.REVIEW_GUIDANCE": ui_review.REVIEW_GUIDANCE,
 }
 
 

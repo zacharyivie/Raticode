@@ -106,10 +106,12 @@ test('Git headers preserve upstream counts, detached HEAD and subdirectory paths
     const sub = path.join(root, 'sub'); fs.mkdirSync(sub); fs.writeFileSync(path.join(sub, 'file.txt'), 'new');
     const status = await readGitStatus(sub);
     assert.equal(status.branch, 'main'); assert.equal(status.ahead, 1); assert.equal(status.behind, 0);
+    assert.equal(status.upstream, 'upstream');
     assert.equal(status.entries[0].path, 'file.txt');
     git('checkout', '--detach');
     const detached = await readGitStatus(root);
     assert.equal(detached.branch, ''); assert.equal(detached.ahead, null); assert.equal(detached.behind, null);
+    assert.equal('upstream' in detached, false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

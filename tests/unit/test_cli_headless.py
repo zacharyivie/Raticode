@@ -195,6 +195,47 @@ def test_workflow_commands_that_handle_rattish(tmp_path) -> None:
     assert after == []
 
 
+def test_logs_prune_previews_unless_applied_and_keeps_the_newest(tmp_path) -> None:
+    data_dir, workflow_id, _ = _workflow(tmp_path)
+    flags = ["--data-dir", str(data_dir)]
+    for _ in range(3):
+        ran = _invoke("workflow", "run", workflow_id, *flags)
+        assert ran.exit_code == 0, ran.output
+
+    def run_ids() -> list[str]:
+        listed = _invoke("workflow", "logs", "list", workflow_id, "--format", "json", *flags)
+        assert listed.exit_code == 0, listed.output
+        return [run["id"] for run in json.loads(listed.stdout)["runs"]]
+
+    runs = run_ids()
+    assert len(runs) == 3
+    newest = max(runs)
+    prune = ["workflow", "logs", "prune", workflow_id, "--keep-last", "1", "--keep-days", "0"]
+
+    preview = _invoke(*prune, "--format", "json", *flags)
+    assert preview.exit_code == 0, preview.output
+    previewed = json.loads(preview.stdout)
+    assert previewed["dryRun"] is True
+    assert sorted(run["id"] for run in previewed["runs"]) == sorted(set(runs) - {newest})
+    assert sorted(run_ids()) == sorted(runs)
+
+    text = _invoke(*prune, *flags)
+    assert text.exit_code == 0, text.output
+    assert f"Would remove 2 run(s) for {workflow_id}." in text.stdout
+    assert len(run_ids()) == 3
+
+    applied = _invoke(*prune, "--apply", "--format", "json", *flags)
+    assert applied.exit_code == 0, applied.output
+    removed = json.loads(applied.stdout)
+    assert removed["dryRun"] is False
+    assert sorted(run["id"] for run in removed["runs"]) == sorted(set(runs) - {newest})
+    assert run_ids() == [newest]
+
+    missing = _invoke("workflow", "logs", "prune", "nope", "--keep-last", "1", *flags)
+    assert missing.exit_code == 1
+    assert "nope" in missing.stderr
+
+
 def test_errors_go_to_stderr_and_formats_are_unified(tmp_path) -> None:
     flags = ["--data-dir", str(tmp_path)]
     missing = _invoke("workflow", "run", "nope", *flags)

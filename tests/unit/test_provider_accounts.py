@@ -343,10 +343,12 @@ def test_rem_chooses_per_provider_and_still_reads_the_claude_only_setting(
 
 
 def test_rem_validates_its_per_provider_setting() -> None:
-    from gofer.ui.rem_provider_accounts import validate_provider_accounts
+    from gofer.ui.rem_provider_accounts import check_rem_selection
 
-    validate_provider_accounts({"provider_accounts": {"codex": "auto", "claude_code": ""}})
-    validate_provider_accounts({"claude_account": "work"})
+    check_rem_selection(
+        {"provider_accounts": {"codex": "auto", "claude_code": ""}}, blank_provider="codex"
+    )
+    check_rem_selection({"claude_account": "work"}, blank_provider="codex")
     for bad in (
         {"provider_accounts": {"nope": "x"}},
         {"provider_accounts": {"codex": 3}},
@@ -355,7 +357,7 @@ def test_rem_validates_its_per_provider_setting() -> None:
         {"claude_account": 5},
     ):
         with pytest.raises(ValueError):
-            validate_provider_accounts(bad)
+            check_rem_selection(bad, blank_provider="codex")
 
 
 def test_worker_config_names_the_tasks_own_account() -> None:

@@ -88,7 +88,7 @@ internal fun whenText(value: String, past: Boolean = false): String {
 }
 
 /** Matches the desktop's task status line. */
-internal fun remActivity(task: RemTask): String = RemTaskStatus.activity(task).label
+internal fun remActivity(task: RemTask, use24Hour: Boolean = false): String = RemTaskStatus.activity(task, RemTaskStatus.formatter(use24Hour)).label
 
 /** Why a finished one-time task is missing from the task list, and when the desktop removes it if it says. */
 internal fun cleanupText(cleanupAt: String): String {
@@ -177,8 +177,10 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
     CompositionLocalProvider(LocalRemTickets provides (client.remEarlierTickets + home?.tickets.orEmpty() + taskTickets), LocalTicketOpener provides onTicket) {
     Column(Modifier.fillMaxSize()) {
         when {
-            nav.conversations -> RemConversationsScreen(client, home, nav.conversationId, onOpen = { nav = nav.copy(conversationId = it) },
-                onReply = { message -> paneReply = RemRich.replyTarget(message); nav = RemNav() }) { nav = nav.back() }
+            // A task opened from a conversation thread covers it until Back.
+            nav.conversations && nav.taskId == null && nav.threadId == null ->
+                RemConversationsScreen(client, home, nav.conversationId, onOpen = { nav = nav.copy(conversationId = it) },
+                    onReply = { message -> paneReply = RemRich.replyTarget(message); nav = RemNav() }, onTask = { nav = nav.copy(taskId = it) }) { nav = nav.back() }
             // A task opened from a question's asked line covers the decisions until Back.
             nav.decisions && nav.taskId == null && nav.threadId == null ->
                 RemDecisionScreen(client, focusDecision, onFocused = { focusDecision = null }, onTask = { nav = nav.copy(taskId = it) }) { nav = nav.back() }
@@ -253,18 +255,17 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 // Every Rem's picture; tapping one filters the chat to it, as on the desktop.
                 var remFilter by rememberSaveable { mutableStateOf<String?>(null) }
                 if (searching) RemSearchBar(query, { query = it }, onSearch = { client.searchRem(query) }, onClose = closeSearch)
-                else RemHeader(home, remFilter.takeIf { home?.severalRems == true }, { remFilter = it }, onOpenTasks = { nav = nav.copy(tasks = true) },
-                    tasksLabel = RemNav.tasksCount(listed)) {
-                    if (home != null) IconButton(onClick = { searching = true }, modifier = Modifier.testTag("remSearch")) { Icon(ThreadIcons.Search, "Search chat") }
+                else RemHeader(home, remFilter.takeIf { home?.severalRems == true }, { remFilter = it }, buildList {
+                    add(RemHeaderItem("Tasks", ThreadIcons.Log, "remTasks", detail = RemNav.tasksCount(listed)) { nav = nav.copy(tasks = true) })
+                    if (home != null) add(RemHeaderItem("Search chat", ThreadIcons.Search, "remSearch") { searching = true })
                     // The conversation threads, as the desktop's Conversations pane; an older desktop sends no list.
-                    if (home?.conversationThreads != null) IconButton(onClick = { nav = nav.copy(conversations = true) },
-                        modifier = Modifier.testTag("remConversationsButton")) { Icon(ThreadIcons.Threads, "Conversations") }
-                    // An older desktop doesn't know the memory requests, so the button waits for its flag.
-                    if (home?.memories == true && client.desktopControl) IconButton(onClick = { nav = nav.copy(memories = true) },
-                        modifier = Modifier.testTag("remMemory")) { Icon(ThreadIcons.Memory, "Memory") }
-                    // Rem's decisions, beside its memory; an older desktop doesn't know the requests.
-                    if (home?.decisions == true && client.desktopControl) RemDecisionsButton(home.decisionsWaiting) { nav = nav.copy(decisions = true) }
-                }
+                    conversationsMenuItem(home?.conversationThreads) { nav = nav.copy(conversations = true) }?.let(::add)
+                    // An older desktop doesn't know the memory requests, so the entry waits for its flag.
+                    if (home?.memories == true && client.desktopControl) add(RemHeaderItem("Memory", ThreadIcons.Memory, "remMemory") { nav = nav.copy(memories = true) })
+                    // Rem's decisions, beside its memory, with how many wait for you; an older desktop doesn't know the requests.
+                    if (home?.decisions == true && client.desktopControl) add(RemHeaderItem("Decisions", ThreadIcons.Scale, "remDecisions",
+                        waiting = home.decisionsWaiting) { nav = nav.copy(decisions = true) })
+                })
                 if (client.kanban == true && !searching) SelfWorkBanner(client, onSelfWork)
                 if (home != null && !searching) RemShowing(home, remFilter.takeIf { home.severalRems }) { remFilter = it }
                 Box(Modifier.weight(1f)) {
@@ -286,7 +287,9 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                                 },
                                 onEdit = { taken: RemRich.Edit -> edit = taken }.takeIf { client.desktopControl && home.editCancelled },
                                 onEditUnread = { message: RemMessage -> putBack(message, RemRich.editUnread(message)) }.takeIf { client.desktopControl && home.editUnread },
-                                filter = remFilter.takeIf { home.severalRems })
+                                filter = remFilter.takeIf { home.severalRems },
+                                onThreadRead = { id: String -> client.desktopAction(RemConversations.CHANGE, RemConversations.change(id, read = true)) }
+                                    .takeIf { client.connected && client.desktopControl && home.conversationThreads != null })
                         }
                     }
                     if (searching && home != null) RemSearchResults(client.remSearch, opening, if (opening != null || client.remHistoryBusy) "" else client.remHistoryError,
@@ -315,7 +318,7 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
 @Composable
 private fun RemTasks(home: RemHome, busy: Boolean = false, onDismissAll: ((List<String>) -> Unit)? = null, onTask: (String) -> Unit) {
     val shown = RemTaskList.shown(home.tasks)
-    val groups = RemTaskStatus.groups(shown)
+    val groups = RemTaskStatus.groups(shown, RemTaskStatus.formatter(use24HourClock()))
     // Dismiss all, beside the Needs you / Updates heading: only from a desktop that takes it.
     val updates = RemTaskStatus.dismissible(shown)
     // Done starts folded, as on the desktop.
@@ -496,7 +499,7 @@ private fun RemTaskView(client: LiveClient, id: String, onBack: () -> Unit, onTh
 /** The task's state at the top of its page: the same glyph, words and colors as its row, and its run's progress. */
 @Composable
 private fun RemTaskStatusCard(task: RemTask) {
-    val activity = RemTaskStatus.activity(task)
+    val activity = RemTaskStatus.activity(task, RemTaskStatus.formatter(use24HourClock()))
     val tone = toneColor(activity.tone)
     Surface(shape = MaterialTheme.shapes.medium, color = tone.copy(alpha = .08f), border = androidx.compose.foundation.BorderStroke(1.dp, tone.copy(alpha = .3f)),
         modifier = Modifier.fillMaxWidth().testTag("remTaskStatus")) {

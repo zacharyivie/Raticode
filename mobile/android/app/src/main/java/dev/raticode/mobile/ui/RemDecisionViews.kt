@@ -40,18 +40,6 @@ import org.json.JSONObject
  * with its scope, folded sections, Edit and Replace with…. The desktop applies every change.
  */
 
-/** The button that opens the Decisions screen from Rem's header, with how many wait for you. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun RemDecisionsButton(waiting: Int, onOpen: () -> Unit) {
-    val label = if (waiting > 0) "Decisions, $waiting waiting for you" else "Decisions"
-    IconButton(onClick = onOpen, modifier = Modifier.testTag("remDecisions").semantics { contentDescription = label }) {
-        BadgedBox(badge = { if (waiting > 0) Badge { Text(if (waiting > 9) "9+" else "$waiting") } }) {
-            Icon(ThreadIcons.Scale, null)
-        }
-    }
-}
-
 @RequiresApi(29)
 @Composable
 internal fun RemDecisionScreen(client: LiveClient, focus: String? = null, onFocused: () -> Unit = {}, onTask: (String) -> Unit = {}, onBack: () -> Unit) {

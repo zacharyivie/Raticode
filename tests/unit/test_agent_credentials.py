@@ -23,7 +23,13 @@ from typing import Any
 
 import pytest
 
-from gofer.core import agent_credentials, codex_sandbox, credential_mask, secrets_folder
+from gofer.core import (
+    agent_credentials,
+    codex_sandbox,
+    credential_mask,
+    secrets_folder,
+    socket_filter,
+)
 from gofer.core.provider_profiles import ResolvedProviderSettings
 from gofer.rattish import agent_sandbox
 from gofer.subscriptions.codex import CodexSubscription
@@ -446,6 +452,16 @@ async def test_unattended_codex_turns_and_steps_cant_reach_the_desktop_session(
     """
     folders, cookie = stand_in_session(monkeypatch, tmp_path)
     monkeypatch.setattr(credential_mask.sys, "platform", "linux")
+    # Unattended Codex starts in bubblewrap with the socket filter (socket_filter),
+    # whether this computer has bubblewrap or not.
+    which = shutil.which
+    monkeypatch.setattr(
+        credential_mask.shutil,
+        "which",
+        lambda name, *args, **kwargs: (
+            "/usr/bin/bwrap" if name == "bwrap" else which(name, *args, **kwargs)
+        ),
+    )
     seen: dict[str, Any] = {}
 
     async def fake_stream_subprocess(command: list[str], **kwargs: Any):
@@ -502,7 +518,9 @@ async def test_unattended_codex_turns_and_steps_cant_reach_the_desktop_session(
             assert codex_access(cwd, rules, folder / "bus") != "deny", f"{folder}: {rules}"
         assert not cookie_hidden
         assert env["DBUS_SESSION_BUS_ADDRESS"] and env["SSH_AUTH_SOCK"]
+        assert not socket_filter.is_loaded(command)
         return
+    assert socket_filter.is_loaded(command)
     for folder in folders:
         assert rules.get(str(folder)) == "deny", f"{folder} isn't denied in {rules}"
         assert codex_access(cwd, rules, folder / "bus") == "deny"
@@ -548,10 +566,14 @@ def test_sandboxed_commands_cant_reach_raticodes_single_instance_socket(
         assert Path("/tmp") not in folders and (tmp_path / "gone") not in folders, value
 
 
-def test_codex_keeps_the_session_bus_when_its_sign_in_is_in_the_keyring(
+def test_unattended_codex_loses_the_session_socket_variables_whatever_its_sign_in(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, data_dir: Path
 ) -> None:
-    """Only Codex's commands lose the bus; Codex itself reads its sign-in through it."""
+    """The socket filter keeps Codex itself from the bus too, so no store keeps its address.
+
+    A sign-in Codex can only read from the keyring refuses the run instead
+    (``codex_sandbox.unattended_unavailable_reason``).
+    """
     folders, _cookie = stand_in_session(monkeypatch, tmp_path)
     home = tmp_path / "codex-home"
     home.mkdir()
@@ -565,17 +587,13 @@ def test_codex_keeps_the_session_bus_when_its_sign_in_is_in_the_keyring(
     for folder in folders:
         assert rules.get(str(folder)) == "deny"
     env = {"CODEX_HOME": str(home)}
-    for store, keeps_bus in (("file", False), ("keyring", True), ("auto", True)):
+    for store in ("file", "keyring", "auto"):
         (home / "config.toml").write_text(
             f'cli_auth_credentials_store = "{store}"\n', encoding="utf-8"
         )
         child = build_subprocess_env(codex_sandbox.session_environment(command, env))
-        assert ("DBUS_SESSION_BUS_ADDRESS" in child) is keeps_bus, store
+        assert "DBUS_SESSION_BUS_ADDRESS" not in child, store
         assert "SSH_AUTH_SOCK" not in child
-    # A command-line override wins over the config file.
-    override = [*command[:-1], "-c", "cli_auth_credentials_store=file", command[-1]]
-    child = build_subprocess_env(codex_sandbox.session_environment(override, env))
-    assert "DBUS_SESSION_BUS_ADDRESS" not in child
     # Full access has no profile to hide the sockets; its variables stay.
     full = ["codex", "exec", "--sandbox", "danger-full-access", "x"]
     assert "SSH_AUTH_SOCK" in build_subprocess_env(codex_sandbox.session_environment(full, env))
@@ -588,8 +606,7 @@ def test_unattended_codex_denies_sockets_directly_in_home_or_tmp(
     ``<folder>/dbus-x``, whose folders can't be denied whole, are denied path by path.
 
     Codex's profile holds one denied file (``codex_sandbox.PROFILE_FILE_LIMIT``); the
-    other socket is covered for the whole Codex process. With a keyring sign-in the bus
-    is the one the profile holds, so Codex itself still reaches its sign-in.
+    other socket is covered for the whole Codex process.
     """
     monkeypatch.setattr(credential_mask.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(credential_mask.sys, "platform", "linux")
@@ -621,17 +638,13 @@ def test_unattended_codex_denies_sockets_directly_in_home_or_tmp(
         outer = command[: command.index("--")] if credential_mask.is_masked(command) else []
         return rules, outer
 
-    for store in ("file", "keyring"):
-        rules, outer = guarded(store)
-        for path in (agent, bus):
-            in_profile = rules.get(str(path)) == "deny"
-            covered = any(
-                outer[i : i + 3] == ["--ro-bind", os.devnull, str(path)] for i in range(len(outer))
-            )
-            assert in_profile != covered, (store, path, rules, outer)
-        if store == "keyring":
-            assert rules.get(str(bus)) == "deny", rules
-            assert str(bus) not in outer, outer
+    rules, outer = guarded("file")
+    for path in (agent, bus):
+        in_profile = rules.get(str(path)) == "deny"
+        covered = any(
+            outer[i : i + 3] == ["--ro-bind", os.devnull, str(path)] for i in range(len(outer))
+        )
+        assert in_profile != covered, (path, rules, outer)
 
 
 @pytest.mark.asyncio

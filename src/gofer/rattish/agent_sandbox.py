@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from gofer.core.provider_groups import SANDBOXED_CLI_PROVIDERS
+from gofer.utils.git_pointer import NestedGitPointerUnreadable, NestedRepositoryScanTooLarge
 
 if TYPE_CHECKING:
     from gofer.core.provider_profiles import ResolvedProviderSettings
@@ -798,6 +799,16 @@ def prepare_step(
             hidden=hidden,
             git_wrapper=quarantine.wrapper if quarantine is not None else None,
         )
+    except NestedGitPointerUnreadable as exc:
+        if quarantine is not None:
+            quarantine.copy_back()
+        raise SandboxError(
+            "RATTISH_SANDBOX_NESTED_GIT",
+            str(exc),
+            "Remove folders the step doesn't need, then run the workflow again."
+            if isinstance(exc, NestedRepositoryScanTooLarge)
+            else "Shorten that commondir file or remove it, then run the workflow again.",
+        ) from exc
     except ValueError as exc:
         if quarantine is not None:
             quarantine.copy_back()

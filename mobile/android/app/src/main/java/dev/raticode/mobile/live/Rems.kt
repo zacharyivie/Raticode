@@ -74,28 +74,44 @@ object Rems {
     private val FUR = intArrayOf(104, 110, 163)
 
     /**
+     * The 3x3 colour matrix of a picture's filter: CSS's own grayscale(0.85) for slate and hue-rotate() by [HUES] for the
+     * rest, the same numbers the desktop's pictureFilter hands the browser.
+     */
+    private fun pictureMatrix(picture: String): Array<DoubleArray> = if (picture == "slate") {
+        val s = 1.0 - 0.85
+        arrayOf(doubleArrayOf(0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s),
+            doubleArrayOf(0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s),
+            doubleArrayOf(0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s))
+    } else {
+        val turn = Math.toRadians((HUES[picture] ?: 0f).toDouble())
+        val c = kotlin.math.cos(turn)
+        val s = kotlin.math.sin(turn)
+        arrayOf(doubleArrayOf(0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928),
+            doubleArrayOf(0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.14, 0.072 - c * 0.072 - s * 0.283),
+            doubleArrayOf(0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072))
+    }
+
+    /**
+     * A picture's filter as Android's 4x5 colour matrix (20 numbers, row by row, alpha kept), for the phone's copy of the
+     * desktop's picture of Rem; null for Rem's own indigo, which needs none.
+     */
+    fun pictureColorMatrix(picture: String): FloatArray? {
+        if (picture != "slate" && (HUES[picture] ?: 0f) == 0f) return null
+        val matrix = pictureMatrix(picture)
+        return FloatArray(20).also { out ->
+            for (row in 0..2) for (column in 0..2) out[row * 5 + column] = matrix[row][column].toFloat()
+            out[18] = 1f
+        }
+    }
+
+    /**
      * A Rem's skin colour as 0xRRGGBB: the fur of its picture after the picture's filter, worked out with CSS's own
      * hue-rotate() and grayscale() matrices exactly as the desktop's pictureSkin does, so a working Rem pulses in the same
      * colour on both.
      */
-    fun skin(picture: String): Int {
-        val matrix = if (picture == "slate") {
-            val s = 1.0 - 0.85
-            arrayOf(doubleArrayOf(0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s),
-                doubleArrayOf(0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s),
-                doubleArrayOf(0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s))
-        } else {
-            val turn = Math.toRadians((HUES[picture] ?: 0f).toDouble())
-            val c = kotlin.math.cos(turn)
-            val s = kotlin.math.sin(turn)
-            arrayOf(doubleArrayOf(0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928),
-                doubleArrayOf(0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.14, 0.072 - c * 0.072 - s * 0.283),
-                doubleArrayOf(0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072))
-        }
-        return matrix.fold(0) { colour, row ->
-            val channel = Math.round(row[0] * FUR[0] + row[1] * FUR[1] + row[2] * FUR[2]).toInt().coerceIn(0, 255)
-            (colour shl 8) or channel
-        }
+    fun skin(picture: String): Int = pictureMatrix(picture).fold(0) { colour, row ->
+        val channel = Math.round(row[0] * FUR[0] + row[1] * FUR[1] + row[2] * FUR[2]).toInt().coerceIn(0, 255)
+        (colour shl 8) or channel
     }
 
     /** What a Rem is busy with, for its picture's TalkBack label, as the desktop's workingWords: "working on 2 things". */

@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import socket
 import threading
+import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -451,3 +452,55 @@ def test_a_template_that_starts_and_ends_with_placeholders_renders_both() -> Non
     assert render_template_value("{{link}}: {{reason}}", values) == "https://e.example/: refused"
     # A lone placeholder still keeps the bound value's own type.
     assert render_template_value("{{count}}", values) == 3
+
+
+@pytest.fixture
+def dripping_site() -> Iterator[tuple[int, threading.Event]]:
+    """A loopback site that sends a status line, then a new header line every 0.2 s for 10 s.
+
+    Each line arrives well inside any per-read timeout, so only an overall deadline ends it.
+    The event is set once the reader has dropped the connection.
+    """
+    server = socket.create_server(("127.0.0.1", 0))
+    dropped = threading.Event()
+    stopped = threading.Event()
+
+    def serve() -> None:
+        try:
+            client, _ = server.accept()
+        except OSError:
+            return
+        with client:
+            client.recv(65536)
+            try:
+                client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n")
+                for _ in range(50):
+                    if stopped.wait(0.2):
+                        return
+                    client.sendall(b"X-Slow: a\r\n")
+            except OSError:
+                dropped.set()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield server.getsockname()[1], dropped
+    finally:
+        stopped.set()
+        server.close()
+        thread.join(5)
+
+
+def test_a_site_that_drips_its_headers_is_dropped_at_the_step_deadline(
+    dripping_site: tuple[int, threading.Event],
+) -> None:
+    port, dropped = dripping_site
+    started = time.monotonic()
+
+    with pytest.raises(web_page.WebPageError) as caught:
+        web_page.fetch_page(f"http://127.0.0.1:{port}/", allowlist=["127.0.0.1"], timeout_seconds=1)
+
+    assert time.monotonic() - started < 1 + 1
+    assert caught.value.code == "RATTISH_WEB_PAGE_TIMEOUT"
+    # The step closed the connection: the site's next header line failed.
+    assert dropped.wait(2)

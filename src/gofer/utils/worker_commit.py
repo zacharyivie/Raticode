@@ -73,6 +73,18 @@ def commit_worker_leftovers(
     if head != f"refs/heads/{branch}":
         raise HeadMoved(worktree, head, branch)
     _checked(run_git("add", "-A"), "add")
+    # ``git commit`` with nothing to commit prints a status report, and that status walks
+    # into every repository nested in the worktree and runs the programs their own config
+    # names (filters, fsmonitor), outside any sandbox. A worker can arrange it: stage an
+    # edit, then put the file back, so status shows a change that ``add -A`` undoes. The
+    # index against HEAD reads no working tree and enters no nested repository. With no
+    # HEAD commit yet, ``add -A`` has staged whatever status listed.
+    if run_git("rev-parse", "-q", "--verify", "HEAD^{commit}").returncode == 0:
+        staged = run_git("diff-index", "--cached", "--quiet", "HEAD", "--")
+        if staged.returncode == 0:
+            return False
+        if staged.returncode != 1:
+            _checked(staged, "diff-index")
     settings = [part for item in config for part in ("-c", item)]
     committed = run_git(
         *settings,

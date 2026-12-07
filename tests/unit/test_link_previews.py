@@ -157,6 +157,8 @@ class Site:
     connects: list[tuple[str, int]] = field(default_factory=list)
     requests: list[str] = field(default_factory=list)
     stopped: threading.Event = field(default_factory=threading.Event)
+    # Set when the fetcher closed a connection while a route was still writing to it.
+    dropped: threading.Event = field(default_factory=threading.Event)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -168,7 +170,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             route(self)
         except (BrokenPipeError, ConnectionResetError):
-            pass  # The fetcher stopped reading, as it should past a limit or deadline.
+            # The fetcher stopped reading, as it should past a limit or deadline.
+            self.site.dropped.set()
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -332,6 +335,121 @@ def test_a_site_that_drips_bytes_is_dropped_at_the_deadline(site: Site, monkeypa
 
     assert time.monotonic() - started < 1 + 1
     assert isinstance(refused.value.__cause__, TimeoutError)
+
+
+def drip_answer(site: Site, start: bytes, more: bytes, every: float = 0.05) -> Route:
+    """Writes ``start``, then ``more`` again and again, each well inside the socket timeout.
+
+    Nothing here ends the answer for ten seconds, so only the fetch deadline can.
+    """
+
+    def send(handler: BaseHTTPRequestHandler) -> None:
+        handler.wfile.write(start)
+        until = time.monotonic() + 10
+        while time.monotonic() < until and not site.stopped.is_set():
+            handler.wfile.write(more)
+            time.sleep(every)
+
+    return send
+
+
+SLOW_ANSWERS = {
+    # A status line that never ends: http.client reads up to 64 KiB of it.
+    "status line": (b"HTTP/1.1 200 ", b"O"),
+    # A header line that never ends, after a good status line.
+    "header": (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Slow: ", b"a"),
+    # http.client skips interim answers without limit, however fast they come.
+    "interim answers": (b"", b"HTTP/1.1 100 Continue\r\n\r\n"),
+}
+
+
+def assert_dropped_at_deadline(site: Site, started: float, deadline: float, error) -> None:
+    assert time.monotonic() - started < deadline + 1
+    assert isinstance(error.value.__cause__, TimeoutError)
+    # The fetcher closed the connection: the site's next write failed.
+    assert site.dropped.wait(2)
+
+
+@pytest.mark.parametrize("answer", SLOW_ANSWERS, ids=str)
+def test_a_site_that_drips_its_status_or_headers_is_dropped_at_the_deadline(
+    site: Site, monkeypatch, answer: str
+) -> None:
+    site.routes["/slow"] = drip_answer(site, *SLOW_ANSWERS[answer])
+    monkeypatch.setattr(link_previews, "FETCH_DEADLINE_SECONDS", 1)
+    started = time.monotonic()
+
+    with pytest.raises(PreviewError, match="The site did not answer") as refused:
+        get("/slow")
+
+    assert_dropped_at_deadline(site, started, 1, refused)
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        pytest.param(lambda url: LinkPreviews(resolve_test_host).get(url), id="preview"),
+        pytest.param(
+            lambda url: link_previews.chat_image(url, resolver=resolve_test_host), id="chat image"
+        ),
+    ],
+)
+def test_previews_and_chat_images_stop_waiting_for_slow_headers(
+    site: Site, monkeypatch, load: Callable[[str], object]
+) -> None:
+    site.routes["/slow"] = drip_answer(site, *SLOW_ANSWERS["header"])
+    monkeypatch.setattr(link_previews, "FETCH_DEADLINE_SECONDS", 1)
+    started = time.monotonic()
+
+    with pytest.raises(PreviewError, match="The site did not answer") as refused:
+        load("http://example.com/slow")
+
+    assert_dropped_at_deadline(site, started, 1, refused)
+
+
+def test_a_redirect_gets_only_the_time_left_not_a_fresh_deadline(site: Site, monkeypatch) -> None:
+    def late_redirect(handler: BaseHTTPRequestHandler) -> None:
+        time.sleep(1.5)
+        redirect("/slow")(handler)
+
+    site.routes["/go"] = late_redirect
+    site.routes["/slow"] = drip_answer(site, *SLOW_ANSWERS["header"])
+    monkeypatch.setattr(link_previews, "FETCH_DEADLINE_SECONDS", 2)
+    started = time.monotonic()
+
+    with pytest.raises(PreviewError, match="The site did not answer") as refused:
+        get("/go")
+
+    # A fresh deadline for the second hop would end near 1.5 + 2 seconds.
+    assert site.requests == ["/go", "/slow"]
+    assert_dropped_at_deadline(site, started, 2, refused)
+
+
+def test_a_redirect_that_comes_after_the_deadline_is_not_followed(site: Site, monkeypatch) -> None:
+    def late_redirect(handler: BaseHTTPRequestHandler) -> None:
+        time.sleep(1.2)
+        redirect("/next")(handler)
+
+    site.routes["/go"] = late_redirect
+    site.routes["/next"] = respond(200, b"too late")
+    monkeypatch.setattr(link_previews, "FETCH_DEADLINE_SECONDS", 1)
+
+    with pytest.raises(PreviewError, match="The site did not answer") as refused:
+        get("/go")
+
+    assert isinstance(refused.value.__cause__, TimeoutError)
+    assert site.requests == ["/go"]
+    assert site.connects == [(PUBLIC, 80)]
+
+
+def test_a_page_on_a_kept_alive_connection_is_read_whole(site: Site) -> None:
+    def keep_alive(handler: BaseHTTPRequestHandler) -> None:
+        # HTTP/1.1 without Connection: close leaves the socket to the fetcher to close.
+        handler.protocol_version = "HTTP/1.1"
+        respond(200, b"<html>kept</html>")(handler)
+
+    site.routes["/"] = keep_alive
+
+    assert get("/") == ("http://example.com/", "text/html", b"<html>kept</html>", False)
 
 
 def test_https_needs_a_real_tls_handshake(site: Site) -> None:

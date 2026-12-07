@@ -15,12 +15,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from gofer.rattish import run_worktrees
-from gofer.ui import ticket_patch
+from gofer.ui import generation_jobs, ticket_patch
 from gofer.ui.rem_home_worktree import ensure_worktree, release_worktree
 from gofer.utils.process import (
     NO_REPOSITORY_PROGRAMS,
@@ -314,6 +315,111 @@ def test_the_scan_finds_a_command_but_not_a_schema_choice():
         'schema = {"enum": ["git", "digest"]}\n'
     )
     assert sorted(git_command_literals(ast.parse(code))) == [1, 2]
+
+
+# The Commit button ----------------------------------------------------------------------
+
+COMMIT_BUTTON_FILES = ("ui/commit_message.py", "ui/generation_jobs.py")
+
+
+def commands_without_shared_settings(tree: ast.AST) -> list[int]:
+    """Lines of git argument lists whose second item isn't ``*COMMIT_BUTTON_GIT_SETTINGS``."""
+    lines = set(git_command_literals(tree))
+    return sorted(
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.List, ast.Tuple))
+        and node.lineno in lines
+        and not (
+            len(node.elts) > 1
+            and isinstance(node.elts[1], ast.Starred)
+            and isinstance(node.elts[1].value, ast.Name)
+            and node.elts[1].value.id == "COMMIT_BUTTON_GIT_SETTINGS"
+        )
+    )
+
+
+def test_commit_button_git_commands_all_start_with_the_shared_settings():
+    """The Commit button's git commands keep hooks and signing, so they skip the one runner,
+    but each starts with the same settings: a copy can't drop diff.submodule=short."""
+    commands = {
+        name: ast.parse((SOURCE / name).read_text(encoding="utf-8")) for name in COMMIT_BUTTON_FILES
+    }
+    assert all(git_command_literals(tree) for tree in commands.values())
+    missing = [
+        f"{name}:{line}"
+        for name, tree in commands.items()
+        for line in commands_without_shared_settings(tree)
+    ]
+    assert not missing, "Start with *COMMIT_BUTTON_GIT_SETTINGS: " + ", ".join(missing)
+
+
+def test_the_settings_scan_finds_a_command_that_spells_its_own_flags():
+    code = (
+        'run(["git", *COMMIT_BUTTON_GIT_SETTINGS, "diff"])\n'
+        'run(["git", "-c", "core.fsmonitor=false", "diff"])\n'
+        'run(["git", *NO_REPOSITORY_PROGRAMS, "diff"])\n'
+    )
+    assert commands_without_shared_settings(ast.parse(code)) == [2, 3]
+
+
+def test_the_captured_changes_diff_runs_no_nested_textconv(tmp_path, monkeypatch):
+    """With ``diff.submodule=diff`` in the user's global config, the Commit button's diff of
+    the captured changes would run ``git diff`` inside a nested repository whose commit
+    changed, without --no-textconv, so that repository's textconv would run."""
+    marker = tmp_path / "marker"
+    outer = repository(tmp_path)
+    nested = outer / "sub"
+    nested.mkdir()
+    run(nested, "init", "-q", "-b", "main")
+    run(nested, "config", "user.name", "Test")
+    run(nested, "config", "user.email", "test@example.invalid")
+    script = tmp_path / "planted-textconv.sh"
+    script.write_text(f'#!/bin/sh\necho ran >> {shlex.quote(str(marker))}\ncat "$1"\n')
+    script.chmod(0o755)
+    run(nested, "config", "diff.evil.textconv", shlex.quote(str(script)))
+    (nested / ".gitattributes").write_text("* diff=evil\n")
+    (nested / "b.txt").write_text("one\n")
+    run(nested, "add", ".gitattributes", "b.txt")
+    run(nested, "commit", "-q", "-m", "first")
+    run(outer, "add", "sub")
+    run(outer, "commit", "-q", "-m", "nested")
+    (nested / "b.txt").write_text("two\n")
+    run(nested, "commit", "-q", "-am", "second")
+    run(outer, "add", "sub")
+    settings = tmp_path / "global-gitconfig"
+    settings.write_text("[diff]\n\tsubmodule = diff\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    plain = subprocess.run(
+        ["git", "-C", str(outer), "diff", "--cached", "--no-ext-diff", "--no-textconv"],
+        capture_output=True,
+    )
+    assert plain.returncode == 0 and marker.exists(), "plain git should reach the textconv"
+    marker.unlink()
+
+    diffs: list[str] = []
+
+    async def generate(**kwargs):
+        diffs.append(kwargs["diff"])
+        return {"message": "fix: captured changes"}
+
+    monkeypatch.setattr(generation_jobs, "commit_message_preference", lambda: {})
+    monkeypatch.setattr(generation_jobs, "generate_commit_message", generate)
+    jobs = generation_jobs.GenerationJobs(tmp_path / "jobs")
+    try:
+        started = jobs.start("commit", {}, outer)
+        until = time.monotonic() + 30
+        while (job := jobs.list("commit", started["projectRoot"], started["branch"])[0])[
+            "status"
+        ] in {"queued", "running"}:
+            assert time.monotonic() < until, job
+            time.sleep(0.02)
+    finally:
+        jobs.close()
+
+    assert job["status"] == "completed", job
+    assert not marker.exists(), marker.read_text()
+    assert len(diffs) == 1 and "Subproject commit" in diffs[0], diffs
 
 
 # One commit -----------------------------------------------------------------------------

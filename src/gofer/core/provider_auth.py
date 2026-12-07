@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import threading
 from typing import Any, cast
@@ -13,7 +12,11 @@ from gofer.core.provider_capabilities import (
     ProviderId,
     resolve_provider_executable,
 )
-from gofer.utils.process import build_subprocess_env, env_with_executable_on_path
+from gofer.utils.process import (
+    build_subprocess_env,
+    env_with_executable_on_path,
+    stop_process_tree,
+)
 
 LOGIN_TIMEOUT_SECONDS = 300
 
@@ -70,16 +73,7 @@ class ProviderAuthSessions:
 
     @staticmethod
     def _stop(process: subprocess.Popen[Any]) -> None:
-        if process.poll() is not None:
-            return
-        try:
-            if os.name != "nt":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-        except ProcessLookupError:
-            pass
-        process.wait()
+        stop_process_tree(process)
 
     def cancel(self, provider: str) -> dict[str, str]:
         with self._lock:

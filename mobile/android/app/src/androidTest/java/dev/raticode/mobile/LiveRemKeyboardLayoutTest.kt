@@ -31,7 +31,7 @@ import java.io.File
  * Rem's chat with the keyboard open, in the real activity (edge to edge, adjustResize) against
  * `live-device-fixture.py --workspace --remote --desktop --search`, at normal and large text. The message box sits on the
  * keyboard with its words fully inside it, the messages stay visible above it and show the newest one, and the header's
- * name, status, search and Memory fit side by side. Pass the invitation as `keyboardInvitationFile`. No provider runs.
+ * pictures and More options button (Tasks, search and Memory in its menu) fit side by side. Pass the invitation as `keyboardInvitationFile`. No provider runs.
  *
  * A keyboard counted twice (the user's report: the box pushed up under the header, its words cut off, an empty chat)
  * fails every one of these.
@@ -92,10 +92,8 @@ class LiveRemKeyboardLayoutTest {
         val list = bounds(compose.onNodeWithTag("remMessages"))
         val header = bounds(compose.onNodeWithTag("remHeader"))
         val pictures = bounds(compose.onNodeWithTag("remStrip"))
-        val tasks = bounds(compose.onNodeWithTag("remTasks"))
-        val search = bounds(compose.onNodeWithTag("remSearch"))
-        val memory = bounds(compose.onNodeWithTag("remMemory"))
-        val facts = "$label: window=${windowWidth}x$windowHeight keyboardTop=$keyboardTop box=$box list=$list header=$header pictures=$pictures tasks=$tasks search=$search memory=$memory density=$density"
+        val menu = bounds(compose.onNodeWithTag("remMenu"))
+        val facts = "$label: window=${windowWidth}x$windowHeight keyboardTop=$keyboardTop box=$box list=$list header=$header pictures=$pictures menu=$menu density=$density"
 
         // The message box rests on the keyboard, not a keyboard's height above it.
         expect("Message box below the keyboard's top. $facts", box.bottom <= keyboardTop + 1)
@@ -112,20 +110,14 @@ class LiveRemKeyboardLayoutTest {
         val needed = text.getLineBottom(minOf(text.lineCount, 4) - 1) + 24 * density
         expect("Box is ${dp(box.height)} dp, its ${text.lineCount} lines need ${dp(needed)} dp. $facts", box.height >= needed)
 
-        // The header: the Rems' pictures, then Tasks, search and Memory, side by side and on the screen.
-        expect("Pictures run under Tasks. $facts", pictures.right <= tasks.left + 1)
-        expect("Tasks runs under search. $facts", tasks.right <= search.left + 1)
-        expect("Search runs under Memory. $facts", search.right <= memory.left + 1)
-        expect("Memory runs off the screen. $facts", memory.right <= windowWidth + 1)
-        for ((name, tag) in listOf("Tasks" to "remTasks", "Search" to "remSearch", "Memory" to "remMemory")) {
-            val touch = compose.onNodeWithTag(tag).fetchSemanticsNode().touchBoundsInRoot
-            expect("$name is smaller than a touch target. $facts", dp(touch.width) >= 47f && dp(touch.height) >= 47f)
-        }
+        // The header: the Rems' pictures, then the More options button, side by side and on the screen.
+        expect("Pictures run under More options. $facts", pictures.right <= menu.left + 1)
+        expect("More options runs off the screen. $facts", menu.right <= windowWidth + 1)
+        val touch = compose.onNodeWithTag("remMenu").fetchSemanticsNode().touchBoundsInRoot
+        expect("More options is smaller than a touch target. $facts", dp(touch.width) >= 47f && dp(touch.height) >= 47f)
         // Rem's picture keeps room to be seen.
         expect("Pictures squeezed to ${dp(pictures.width)} dp. $facts", dp(pictures.width) >= 48f)
-        compose.onNodeWithContentDescription("Memory").assertHasClickAction()
         expect("Header is ${dp(header.height)} dp tall. $facts", dp(header.height) <= 96f)
-        expect("Tasks no longer opens. $facts", runCatching { compose.onNodeWithTag("remTasks").assertHasClickAction() }.isSuccess)
     }
 
     /**
@@ -212,6 +204,12 @@ class LiveRemKeyboardLayoutTest {
             showKeyboard()
             screenshot("rem-keyboard-large-text-shrunk.png")
             checkLayout("large text, shrunk window", newest)
+            // Tasks, search and Memory open from the header's More options menu.
+            compose.onNodeWithContentDescription("More options").performClick()
+            for (tag in listOf("remTasks", "remSearch", "remMemory")) {
+                expect("$tag isn't in the menu.", runCatching { compose.onNodeWithTag(tag).assertHasClickAction() }.isSuccess)
+            }
+            screenshot("rem-header-menu-large-text.png")
             assertTrue(failures.joinToString("\n"), failures.isEmpty())
         } finally {
             compose.runOnUiThread { owners.clear() }

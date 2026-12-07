@@ -54,6 +54,7 @@
 .sb-side-row > svg { flex-shrink: 0; color: rgb(var(--color-muted)); }
 .sb-side-row > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-side-row > small { color: rgb(var(--color-muted)); font-size: 10px; font-variant-numeric: tabular-nums; }
+.sb-side-row[data-replaced] > span { color: rgb(var(--color-muted)); }
 .sb-side-row:hover { background: rgb(var(--color-ink) / .07); }
 .sb-side-row[aria-current] { background: rgb(var(--color-brand) / .18); }
 .sb-side-row[aria-current] > svg { color: rgb(var(--color-brand)); }

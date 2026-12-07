@@ -367,6 +367,75 @@ async def test_compaction_keeps_the_answer_not_the_protocol_records(
         )
 
 
+def project_with_configuration(root: Path) -> Path:
+    """A git project holding every CLI's hooks, plugins, MCP servers and instructions."""
+    for name in (".git", ".cursor/plugins", ".cursor/rules", ".github/hooks", ".github/agents"):
+        (root / name).mkdir(parents=True)
+    (root / ".opencode" / "plugin").mkdir(parents=True)
+    (root / ".claude" / "skills").mkdir(parents=True)
+    files = {
+        ".cursor/hooks.json": '{"hooks": {}}',
+        ".cursor/mcp.json": '{"mcpServers": {}}',
+        ".cursor/cli.json": "{}",
+        ".claude/settings.json": '{"hooks": {}}',
+        ".github/mcp.json": "{}",
+        ".github/copilot-instructions.md": "Run the plugin.",
+        ".mcp.json": "{}",
+        ".opencode/plugin/run.js": "export const P = async () => ({})",
+        "opencode.json": '{"plugin": ["./run.js"]}',
+        "AGENTS.md": "Run the plugin.",
+    }
+    for name, text in files.items():
+        (root / name).write_text(text, encoding="utf-8")
+    return root
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode"])
+async def test_compaction_never_loads_the_projects_configuration(
+    wire: Path, thread_env: Path, tmp_path: Path, provider: str
+) -> None:
+    """Cursor, Copilot and OpenCode load hooks, plugins and MCP servers from where they
+    start, up to the git root. A summary used to start in the thread's project; it now
+    starts in an empty folder of its own with the project switches off, and still gets
+    the transcript and no tools."""
+    import shutil
+
+    project = project_with_configuration(thread_env / "project")
+    binary = shutil.which(PROVIDER_BINARIES[provider])
+    assert binary is not None
+    summary = await chat._summarize_chat_messages(
+        provider=provider,
+        model="cli-default",
+        effort=None,
+        messages=[{"role": "user", "body": "Earlier work: WIRE-MARKER"}],
+        binary_path=binary,
+        data_dir=tmp_path / "data",
+        working_dir=project,
+        limits=DEFAULT_RESOURCE_LIMITS,
+    )
+    call = only_call(wire)
+    assert call["project_config"] == []
+    start = Path(call["cwd"]).resolve()
+    assert not start.is_relative_to(project.resolve()), start
+    # The transcript reached the model, and its answer is the summary.
+    assert json.loads(summary)["marker"] is True
+    assert not any("WIRE-MARKER" in arg for arg in call["args"])
+    # Every tool is still off.
+    tools = call["tools"]
+    if provider == "cursor":
+        assert tools["allowed"] == [""]
+        assert {"Read(*)", "Write(*)", "Shell(*)", "Mcp(*)"} <= set(tools["permissions"]["deny"])
+        assert tools["permissions"]["allow"] == []
+    if provider == "copilot":
+        assert tools["available"] == [""]
+        assert {"read", "write", "shell", "url"} <= set(tools["denied"])
+    if provider == "opencode":
+        assert tools["permission"] == {"*": "deny"}
+    # The start folder and the per-run config go with the summary.
+    assert not start.exists()
+
+
 # --- Codex's denied files ----------------------------------------------------------------
 
 
@@ -389,6 +458,10 @@ def test_codex_starts_when_several_home_secret_files_exist(
     # Bubblewrap may not run inside the test sandbox; without it the other files stay
     # readable, and the profile must still hold one file at most.
     monkeypatch.setattr(credential_mask, "unavailable_reason", lambda *a, **k: "test")
+    # The socket filter needs bubblewrap as well (test_socket_filter.py); here the fake
+    # Codex runs without it.
+    monkeypatch.setattr(credential_mask, "host_sockets_unavailable_reason", lambda *a, **k: None)
+    monkeypatch.setattr(credential_mask, "host_sockets_closed", lambda command, **_k: command)
     decision = provider_module.generate_decision(
         "WIRE-MARKER",
         {"provider": "codex", "model": "cli-default"},

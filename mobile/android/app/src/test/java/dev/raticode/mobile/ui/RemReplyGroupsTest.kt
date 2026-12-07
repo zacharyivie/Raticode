@@ -23,6 +23,7 @@ class RemReplyGroupsTest {
             is DayRow -> "day"
             is GroupRow -> "group:${it.root.id}(${it.count}${if (it.open) ",open" else ""})"
             is MessageRow -> if (it.group.isBlank()) it.message.id else "${it.group}>${it.message.id}"
+            is GroupEndRow -> "${it.root}>hide"
         }
     }
 
@@ -31,9 +32,9 @@ class RemReplyGroupsTest {
             message("a", "user", root = "r", refersTo = "r"), message("b"), message("c", root = "r"))
         // A reply moves its group to the end, like a Teams channel; the replies stay folded.
         assertEquals(listOf("day", "u1", "b", "group:r(2)"), shape(remRows(messages, grouped = true)))
-        // Open, its replies follow it in order.
+        // Open, its replies follow it in order, then Hide replies again.
         val open = remRows(messages, grouped = true, open = setOf("r"))
-        assertEquals(listOf("day", "u1", "b", "group:r(2,open)", "r>a", "r>c"), shape(open))
+        assertEquals(listOf("day", "u1", "b", "group:r(2,open)", "r>a", "r>c", "r>hide"), shape(open))
         assertEquals(open.size, open.map { it.key }.toSet().size)
         // Quotes show only inside a group.
         val quoted = open.filterIsInstance<MessageRow>().associate { it.message.id to it.quote }
@@ -61,7 +62,7 @@ class RemReplyGroupsTest {
         assertEquals(listOf("ham"), shown.map { it.id })
         // Filtered to Hamtaro, its reply still sits in the thread, with Rem's reply beside it, as on the desktop.
         val rows = remRows(shown, extras = groupExtras(emptyList(), loaded, "hamtaro"), grouped = true, open = setOf("ask"))
-        assertEquals(listOf("day", "group:ask(2,open)", "ask>ham", "ask>rem"), shape(rows))
+        assertEquals(listOf("day", "group:ask(2,open)", "ask>ham", "ask>rem", "ask>hide"), shape(rows))
         // Unfiltered, nothing more is added.
         assertEquals(emptyList<RemMessage>(), groupExtras(emptyList(), loaded, null))
     }
@@ -96,6 +97,20 @@ class RemReplyGroupsTest {
         val rows = remRows(listOf(card("a"), card("b"), card("c")), grouped = true)
         assertEquals(listOf("day", "a", "b", "c"), shape(rows))
         assertFalse(rows.filterIsInstance<MessageRow>().any { it.quote })
+    }
+
+    @Test fun anOpenGroupEndsWithHideRepliesAfterItsLastReplyAndOnlyWhileOpen() {
+        val messages = listOf(message("r", replies = RemReplies(3, listOf("a", "b", "c"))), message("a", root = "r"),
+            message("b", root = "r"), message("c", root = "r"), message("later"))
+        // Folded, nothing follows the group but the next message.
+        assertEquals(listOf("day", "group:r(3)", "later"), shape(remRows(messages, grouped = true)))
+        // Open, Hide replies comes straight after the last reply and before the next message.
+        val open = remRows(messages, grouped = true, open = setOf("r"))
+        assertEquals(listOf("day", "group:r(3,open)", "r>a", "r>b", "r>c", "r>hide", "later"), shape(open))
+        assertEquals(open.size, open.map { it.key }.toSet().size)
+        // It isn't a message: quotes and searches still find the messages where they were.
+        assertEquals(7, rowIndex(open, "later"))
+        assertEquals(5, rowIndex(open, "c"))
     }
 
     @Test fun theRepliesToggleSaysHowManyOrHidesThem() {

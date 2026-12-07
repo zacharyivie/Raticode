@@ -3,6 +3,11 @@ package dev.raticode.mobile.ui
 import dev.raticode.mobile.live.RemPrerequisite
 import dev.raticode.mobile.live.RemRun
 import dev.raticode.mobile.live.RemTask
+import java.time.Duration
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 /**
  * How a Rem task reads at a glance, worded and grouped as the desktop's lib/remHome.js does
@@ -57,8 +62,37 @@ internal object RemTaskStatus {
 
     fun run(run: RemRun): RunInfo = run(run.state, run.needsUser, run.pausedBy)
 
+    /**
+     * When [value] is, worded as the desktop's relativeWhen (lib/remHome.js) words a task's next and last run: "in 5 min"
+     * or "5 min ago" within the hour, "today 7:00 AM", "tomorrow 7:00 AM", "yesterday 4:30 PM", the weekday within the
+     * coming week ("Tue 7:00 AM"), and otherwise the day alone ("Dec 7"), with the year only in another year. Times
+     * follow the phone's 24-hour setting ([use24Hour]) as Rem's chat stamps do. A value that isn't a date comes back as
+     * written.
+     */
+    fun relativeWhen(value: String, past: Boolean = false, now: ZonedDateTime = ZonedDateTime.now(), use24Hour: Boolean = false,
+                     locale: Locale = Locale.getDefault()): String {
+        val at = messageDate(value, now.zone) ?: return value
+        val minutes = Math.round(Duration.between(now, at).toMillis() / 60000.0)
+        if (!past && minutes in 0..59) return if (minutes <= 1) "in a minute" else "in $minutes min"
+        if (past && minutes in -59..0) {
+            val seconds = Duration.between(at, now).seconds
+            return if (seconds < 60) "just now" else "${seconds / 60} min ago"
+        }
+        val clock = clockText(at, use24Hour)
+        return when (val days = ChronoUnit.DAYS.between(now.toLocalDate(), at.toLocalDate())) {
+            0L -> "today $clock"
+            1L -> "tomorrow $clock"
+            -1L -> "yesterday $clock"
+            in 2L..6L -> "${at.format(DateTimeFormatter.ofPattern("EEE", locale))} $clock"
+            else -> at.format(DateTimeFormatter.ofPattern(if (at.year == now.year) "MMM d" else "MMM d, yyyy", locale))
+        }
+    }
+
+    /** [relativeWhen] as [activity] and [groups] take it, on a phone set to 24-hour time or not. */
+    fun formatter(use24Hour: Boolean): (String, Boolean) -> String = { value, past -> relativeWhen(value, past, use24Hour = use24Hour) }
+
     /** One summary of a task: queued work says why it waits, running work names its step, then attention, paused, next, done. */
-    fun activity(task: RemTask, formatWhen: (String, Boolean) -> String = { value, past -> whenText(value, past) }): Activity {
+    fun activity(task: RemTask, formatWhen: (String, Boolean) -> String = { value, past -> relativeWhen(value, past) }): Activity {
         task.activeRun?.let { run ->
             // A sleeping worker, as the desktop words it: what it waits for and when it checks again.
             run.sleep?.takeIf { run.state == "queued" }?.let { sleep ->
@@ -104,7 +138,7 @@ internal object RemTaskStatus {
      * The desktop's sidebar sections, in its order, keeping the order of [tasks] inside each (the phone's
      * newest-first list). Attention that needs nothing from the user is headed Updates, as on the desktop.
      */
-    fun groups(tasks: List<RemTask>, formatWhen: (String, Boolean) -> String = { value, past -> whenText(value, past) }): List<Group> {
+    fun groups(tasks: List<RemTask>, formatWhen: (String, Boolean) -> String = { value, past -> relativeWhen(value, past) }): List<Group> {
         val items = tasks.map { it to activity(it, formatWhen) }
         return GROUPS.mapNotNull { (id, label, kinds) ->
             val members = items.filter { it.second.kind in kinds }

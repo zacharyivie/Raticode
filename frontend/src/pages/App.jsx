@@ -46,6 +46,7 @@ const CodeWorkspace = lazy(() => import("../components/CodeWorkspace.jsx"));
 const BrowserWindowHost = lazy(() => import("../components/BrowserWindowHost.jsx"));
 import { applyCodeFilesystemChange } from "../lib/codeEditorSessions.js";
 import { resolveMarkdownFileLinkTarget, markdownFileLinkTarget } from "../lib/fileLinks.js";
+import { resolveDisplayPath } from "../lib/displayPaths.js";
 const SettingsPopover = lazy(() => import("../components/SettingsPopover.jsx"));
 const CommandPalette = lazy(() => import("../components/CommandPalette.jsx"));
 const WhatsNewDialog = lazy(() => import("../components/WhatsNewDialog.jsx"));
@@ -3939,7 +3940,7 @@ export default function App() {
           onResizeKeyDown={(event) => handlePaneResizeKeyDown(event, { defaultValue: 380, max: 520, min: 300, onResize: (width) => changeSetting("layout.assistantPaneWidth", width), width: chatPaneWidth })}
         >
           <ViewCrashBoundary name="Conversations"><Suspense fallback={<p role="status" className="p-4 text-sm text-muted">Loading conversations...</p>}>
-            <RemConversations onShowThreads={() => setThreadsRequested(true)} />
+            <RemConversations onShowThreads={() => setThreadsRequested(true)} onOpenLink={remHomeProps.onOpenLink} />
           </Suspense></ViewCrashBoundary>
         </RemSidePane> : null}
       {/* Threads stay mounted while Rem fills the side pane, a Rem's settings or the conversations show there, so their drafts survive. */}
@@ -4400,30 +4401,6 @@ function withoutKey(record, key) {
   const nextRecord = { ...record };
   delete nextRecord[key];
   return nextRecord;
-}
-
-function isUrlPath(pathValue = "") {
-  return /^[a-z][a-z0-9+.-]*:/i.test(String(pathValue));
-}
-
-function isAbsolutePath(pathValue = "") {
-  const value = String(pathValue);
-  return (
-    value.startsWith("/") ||
-    value.startsWith("\\\\") ||
-    /^[A-Za-z]:[\\/]/.test(value)
-  );
-}
-
-function resolveDisplayPath(pathValue = "", basePath = "") {
-  const value = String(pathValue ?? "").trim();
-  if (!value || isUrlPath(value) || isAbsolutePath(value)) {
-    return value;
-  }
-  if (!basePath) return value;
-  if (value === ".") return basePath;
-  const separator = String(basePath).includes("\\") && !String(basePath).includes("/") ? "\\" : "/";
-  return `${String(basePath).replace(/[\\/]+$/, "")}${separator}${value.replace(/^[\\/]+/, "")}`;
 }
 
 // Startup visibility and the compact width come from Settings > Layout.

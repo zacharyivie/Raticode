@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import pytest
 from typer.testing import CliRunner
@@ -23,6 +24,7 @@ from gofer.cli.main import app
 from gofer.rattish.run_service import RattishRunResult
 from gofer.rattish.trigger_login import login_status, scheduler_command, set_login_enabled
 from gofer.rattish.trigger_service import (
+    MAX_ACTIVE_RUNS,
     SELF_TRIGGER_LIMIT,
     TriggerEngine,
     TriggerRun,
@@ -404,6 +406,37 @@ def test_parallel_overlap_starts_another_run(data_dir: Path, source: Path) -> No
     _wait_for(lambda: len(runs.started) == 2)
     runs.release.set()
     _settled(engine, runs, 2)
+
+
+def test_no_more_than_sixteen_triggered_runs_go_at_once(data_dir: Path, source: Path) -> None:
+    runs = FakeRuns(hold=True)
+    engine, _, clock = _engine(data_dir, runs=runs)
+    trigger_id = _cron(engine.store, source, overlap="parallel")
+    engine.become_owner()
+
+    def started(count: int) -> Callable[[], bool]:
+        return lambda: len(runs.started) == count
+
+    clock.advance(-29)
+    for going in range(1, MAX_ACTIVE_RUNS + 1):
+        clock.advance(60)
+        engine.tick()
+        _wait_for(started(going))
+
+    clock.advance(60)
+    engine.tick()
+
+    try:
+        assert len(runs.started) == MAX_ACTIVE_RUNS == 16
+        newest = engine.store.events(trigger_id=trigger_id)[0]
+        assert (newest.status, newest.message, newest.run_id) == (
+            "skipped",
+            "Skipped because 16 triggered runs were already going.",
+            None,
+        )
+    finally:
+        runs.release.set()
+        _settled(engine, runs, MAX_ACTIVE_RUNS)
 
 
 def test_a_failed_run_shows_why_in_trigger_history(data_dir: Path, source: Path) -> None:
@@ -1088,6 +1121,112 @@ def test_a_turned_off_webhook_refuses_calls(
     assert runs.started == []
 
 
+def _raw_post(
+    url: str,
+    headers: list[str],
+    body: bytes = b"",
+    *,
+    path: str | None = None,
+    version: str = "HTTP/1.1",
+) -> tuple[int, dict[str, Any]]:
+    """POST exactly these header lines over a socket, so nothing fixes up the framing."""
+    parts = urlsplit(url)
+    request = f"POST {path or parts.path} {version}\r\n" + "".join(f"{h}\r\n" for h in headers)
+    with socket.create_connection((parts.hostname, parts.port), timeout=5) as connection:
+        try:
+            connection.sendall(request.encode("latin-1") + b"\r\n" + body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The webhook answered and closed without reading the whole body.
+        received = b""
+        try:
+            while chunk := connection.recv(65536):
+                received += chunk
+        except ConnectionResetError:
+            pass  # Closing with the unread body resets the connection after the answer.
+    head, _, payload = received.partition(b"\r\n\r\n")
+    return int(head.split(b" ", 2)[1]), json.loads(payload)
+
+
+def test_webhook_refuses_calls_whose_host_is_not_this_computer(
+    webhook: tuple[TriggerEngine, FakeRuns, str, str],
+) -> None:
+    _, runs, url, token = webhook
+    bearer = f"Authorization: Bearer {token}"
+
+    assert _raw_post(url, ["Host: evil.example", bearer, "Content-Length: 0"])[0] == 403
+    assert _raw_post(url, [bearer, "Content-Length: 0"], version="HTTP/1.0")[0] == 403
+    assert runs.started == []
+
+
+def test_webhook_paths_other_than_one_trigger_id_are_not_found(
+    webhook: tuple[TriggerEngine, FakeRuns, str, str],
+) -> None:
+    _, runs, url, token = webhook
+    headers = ["Host: 127.0.0.1", f"Authorization: Bearer {token}", "Content-Length: 0"]
+    trigger_path = urlsplit(url).path
+
+    assert _raw_post(url, headers, path="/rattish-hooks/")[0] == 404
+    assert _raw_post(url, headers, path=f"{trigger_path}/nested")[0] == 404
+    assert runs.started == []
+
+
+@pytest.mark.parametrize(
+    ("framing", "body", "status", "error"),
+    [
+        (["Transfer-Encoding: chunked"], b"2\r\n{}\r\n0\r\n\r\n", 411, "Send a Content-Length"),
+        (["Content-Length: abc"], b"", 400, "Invalid Content-Length."),
+        (["Content-Length: 1_0"], b"{}" + b" " * 8, 400, "Invalid Content-Length."),
+        (["Content-Length: +2"], b"{}", 400, "Invalid Content-Length."),
+        (["Content-Length: -1"], b"", 400, "Invalid Content-Length."),
+        (["Content-Length: " + "9" * 5000], b"", 400, "Invalid Content-Length."),
+        (["Content-Length: 99999999999999999"], b"", 400, "Invalid Content-Length."),
+        (["Content-Length: 9999999999999999"], b"", 413, "too large"),
+        (["Content-Length: 1048577"], b"{}" + b" " * 1_048_575, 413, "too large"),
+    ],
+    ids=[
+        "chunked",
+        "letters",
+        "underscore",
+        "plus",
+        "negative",
+        "past-int-digit-limit",
+        "seventeen-digits",
+        "sixteen-digits",
+        "one-byte-over",
+    ],
+)
+def test_webhook_refuses_bodies_it_cannot_frame_or_that_are_too_large(
+    webhook: tuple[TriggerEngine, FakeRuns, str, str],
+    framing: list[str],
+    body: bytes,
+    status: int,
+    error: str,
+) -> None:
+    engine, runs, url, token = webhook
+    headers = ["Host: 127.0.0.1", f"Authorization: Bearer {token}", *framing]
+
+    answer = _raw_post(url, headers, body)
+
+    assert answer[0] == status
+    assert error in answer[1]["error"]
+    assert runs.started == []
+    assert engine.store.events() == []
+
+
+def test_webhook_accepts_a_body_of_exactly_one_mebibyte(
+    webhook: tuple[TriggerEngine, FakeRuns, str, str],
+) -> None:
+    _, runs, url, token = webhook
+    body = b'{"ref": "main"}' + b" " * (1_048_576 - 15)
+    headers = ["Host: localhost", f"Authorization: Bearer {token}", f"Content-Length: {len(body)}"]
+
+    status, payload = _raw_post(url, headers, body)
+
+    assert (status, payload["status"]) == (202, "started")
+    _wait_for(lambda: len(runs.started) == 1)
+    assert runs.started[0].events[0]["payload"] == {"ref": "main"}
+
+
 def test_webhook_listener_only_opens_when_a_webhook_exists(data_dir: Path, source: Path) -> None:
     engine, _, _ = _engine(data_dir, enable_webhooks=True)
     engine.store.set_webhook_port(_free_port())
@@ -1502,6 +1641,42 @@ def test_cli_reports_a_bad_schedule(data_dir: Path, source: Path) -> None:
     )
     assert result.exit_code == 1
     assert "five fields" in result.output
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        ("nameonly", "Input 'nameonly' must look like NAME=JSON."),
+        ("=1", "Input '=1' must look like NAME=JSON."),
+        ("day=notjson", "Input 'day' must be valid JSON."),
+    ],
+)
+def test_cli_refuses_inputs_that_are_not_name_equals_json(
+    data_dir: Path, source: Path, value: str, error: str
+) -> None:
+    base = ["--data-dir", str(data_dir), "--format", "json"]
+    triggers = ["rattish", "triggers"]
+
+    added = runner.invoke(app, [*triggers, "add", "webhook", str(source), "--input", value, *base])
+    assert added.exit_code == 1, added.output
+    assert json.loads(added.output) == {"ok": False, "error": error}
+    assert TriggerStore(data_dir).list_triggers() == []
+
+    record, _ = TriggerStore(data_dir).create(kind="webhook", source_path=source)
+    updated = runner.invoke(app, [*triggers, "update", record.id, "--input", value, *base])
+    assert updated.exit_code == 1, updated.output
+    assert json.loads(updated.output) == {"ok": False, "error": error}
+    assert TriggerStore(data_dir).get(record.id).inputs == {}
+
+
+def test_cli_login_refuses_an_unknown_state_as_json(data_dir: Path) -> None:
+    result = runner.invoke(
+        app,
+        ["rattish", "triggers", "login", "maybe", "--format", "json", "--data-dir", str(data_dir)],
+    )
+
+    assert result.exit_code == 2
+    assert json.loads(result.output) == {"ok": False, "error": "Choose on, off, or status."}
 
 
 def test_cli_history_shows_problems(data_dir: Path, source: Path) -> None:

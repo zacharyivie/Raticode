@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, Check, Copy, Eraser, FolderOpen, FolderPlus, GitBranch, GitCommitHorizontal, GitMerge,
+  ArrowDown, ArrowUp, Check, CloudDownload, Copy, Eraser, FolderOpen, FolderPlus, GitBranch, GitCommitHorizontal, GitMerge,
   Minus, MoreHorizontal, Plus, RefreshCw, Trash2, X,
 } from "lucide-react";
 import { filterHistory, layoutHistoryGraph, unavailableHistoryNote } from "../lib/gitHistoryGraph.js";
 import { mainWorktreePath } from "../lib/useSourceControl.js";
+import { remoteUpstream, sourceControlErrorKind, sourceControlErrorSummary } from "../lib/sourceControlErrors.js";
 import { timeAgo } from "../lib/timeText.js";
 import { pathKey as normalizeWorkspacePath, joinWorkspacePath, samePath, workspaceBasename } from "../lib/workspacePaths.js";
 import { Dialog } from "./Dialog.jsx";
@@ -54,6 +55,19 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
   const mirrorHistoryScroll = (from, to) => {
     if (from.current && to.current && Math.abs(to.current.scrollLeft - from.current.scrollLeft) >= 1) to.current.scrollLeft = from.current.scrollLeft;
   };
+  // A diverged Pull or a rejected Push opens the rebase control on the upstream, with its
+  // conflict check. A rejected Push fetches first so the rebase sees the remote's new
+  // commits. Nothing is rebased, merged or pushed until the user picks Rebase there.
+  async function rebaseOntoUpstream() {
+    const upstream = remoteUpstream(sourceControl);
+    const branch = sourceControl.branch;
+    if (!upstream || !branch) return;
+    if (sourceControlErrorKind(gitError) === "rejected" && !await changeSourceControl("fetch")) return;
+    setGitError(""); setGitNotice("");
+    setIntegrationRequest({ kind: "rebase", target: upstream, targetType: "remote" });
+    setIntegrationSource(branch);
+    setSourceTab("branches");
+  }
   return (
     <>
       <section id="sidebar-panel-source-control" role="tabpanel" aria-labelledby="sidebar-tab-source-control" hidden={sidebarView !== "source-control"} className={`scm-panel min-h-0 min-w-0 flex-1 flex-col bg-white text-ink ${sidebarView === "source-control" ? "flex" : "hidden"}`}>
@@ -61,6 +75,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
           <span className="ui-section-title">Source control</span>
           <div className="flex shrink-0 items-center gap-1">
             {sourceControl.active && (sourceControl.ahead != null || sourceControl.remotes?.length) ? <>
+              {sourceControl.remotes?.length ? <button aria-label="Fetch" title="Fetch" className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-slate-100 focus-visible:outline disabled:opacity-40" disabled={gitBusy} type="button" onClick={() => void changeSourceControl("fetch")}><CloudDownload aria-hidden="true" size={13} /></button> : null}
               <button aria-label="Pull" title="Pull" className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-slate-100 focus-visible:outline disabled:opacity-40" disabled={gitBusy || sourceControl.ahead == null} type="button" onClick={() => void changeSourceControl("pull")}><ArrowDown aria-hidden="true" size={13} /></button>
               {sourceControl.ahead != null ? <button aria-label="Push" title="Push" className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-slate-100 focus-visible:outline disabled:opacity-40" disabled={gitBusy} type="button" onClick={() => void changeSourceControl("push")}><ArrowUp aria-hidden="true" size={13} /></button> : null}
             </> : null}
@@ -73,7 +88,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                   <GitBranch aria-hidden="true" size={13} />
                   <span className="truncate">{sourceControl.branch || "Detached HEAD"}</span>
                 </p>
-                <p className="px-1 text-[11px] text-muted">{sourceControl.ahead == null ? "Local branch" : `${sourceControl.ahead} ahead · ${sourceControl.behind} behind`}</p>
+                <p className="px-1 text-[11px] text-muted" title={sourceControl.fetchedAt ? `Last fetched ${new Date(sourceControl.fetchedAt).toLocaleString()}` : undefined}>{branchStatusLine(sourceControl)}</p>
                 {sourceControl.ahead == null && sourceControl.remotes?.length ? <div className="flex flex-wrap gap-1 px-1">
                     <select aria-label="Publish remote" className="min-w-0 flex-1 rounded border border-line bg-white text-[11px]" value={remote || sourceControl.remotes?.[0] || ""} onChange={(event) => setRemote(event.target.value)}>
                       {!sourceControl.remotes?.length ? <option value="">No remote configured</option> : sourceControl.remotes.map((name) => <option key={name}>{name}</option>)}
@@ -91,8 +106,9 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
           </div>
           <div id="scm-content" role="tabpanel" aria-labelledby={`scm-tab-${sourceTab}`} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
             {gitError || blockedBranch ? <div role="alert" className="scm-notice mb-3 rounded p-3 text-xs">
-              <div className="flex items-start gap-2"><strong className="min-w-0 flex-1">{blockedBranch ? "Changes would be overwritten" : sourceControlErrorSummary(gitError)}</strong><button aria-label="Dismiss Git error" type="button" onClick={() => { setGitError(""); setBlockedBranch(""); }}><X size={13} /></button></div>
+              <div className="flex items-start gap-2"><strong className="min-w-0 flex-1">{blockedBranch ? "Changes would be overwritten" : sourceControlErrorSummary(gitError, sourceControl.upstream)}</strong><button aria-label="Dismiss Git error" type="button" onClick={() => { setGitError(""); setBlockedBranch(""); }}><X size={13} /></button></div>
               {blockedBranch ? <><p className="my-2 break-words">Commit your changes or stash them before switching to {blockedBranch}.</p><div className="flex flex-wrap gap-2"><button className="rounded border border-current px-2 py-1" disabled={gitBusy} type="button" onClick={() => void changeSourceControl("stash-switch", blockedBranch)}>Stash &amp; switch</button><button type="button" disabled={gitBusy} onClick={() => { setBlockedBranch(""); setGitError(""); setGitNotice(""); }}>Stay on {sourceControl.branch || "this branch"}</button></div></> : null}
+              {!blockedBranch && sourceControlErrorKind(gitError) && remoteUpstream(sourceControl) && sourceControl.branch ? <div className="mt-2"><button className="rounded border border-current px-2 py-1 disabled:opacity-40" disabled={gitBusy} type="button" onClick={() => void rebaseOntoUpstream()}>Rebase onto {remoteUpstream(sourceControl)}</button></div> : null}
               {gitError ? <details className="mt-2"><summary className="cursor-pointer">Technical details</summary><pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words text-[11px]">{gitError}</pre></details> : null}
             </div> : null}
             {gitNotice && !blockedBranch ? <p role="status" className="mb-3 px-1 text-xs text-muted">{gitNotice}</p> : null}
@@ -413,12 +429,11 @@ function CleanupKeepField({ label, patterns, disabled, onSave }) {
   </div>;
 }
 
-function sourceControlErrorSummary(message) {
-  if (/^(Commit-message generation failed|Could not check commit-message generation):/i.test(message)) return message;
-  if (/unsaved editor/i.test(message)) return "Save your editor changes and try again.";
-  if (/conflict|unmerged/i.test(message)) return "Resolve the Git conflicts before continuing.";
-  if (/authentication|permission denied|could not read Username/i.test(message)) return "Git authentication failed. Check your remote access and try again.";
-  if (/restart the desktop/i.test(message)) return "Restart the desktop app to enable Git actions.";
-  if (/network|could not resolve|unable to access/i.test(message)) return "Could not reach the remote. Check your connection and try again.";
-  return "Git could not complete this action. Review the details and try again.";
+// "1 ahead · 2 behind · fetched 3 h ago", or "Local branch · never fetched". The fetch
+// age shows only when the repository has a remote to fetch from.
+function branchStatusLine(sourceControl, now = Date.now()) {
+  const counts = sourceControl.ahead == null ? "Local branch" : `${sourceControl.ahead} ahead · ${sourceControl.behind} behind`;
+  if (!sourceControl.remotes?.length) return counts;
+  const age = sourceControl.fetchedAt ? timeAgo(sourceControl.fetchedAt, now) : "";
+  return `${counts} · ${age ? `fetched ${age}` : "never fetched"}`;
 }

@@ -389,11 +389,19 @@ class FixtureRem:
         return self._search_store().search(query, before=before, limit=limit)
     def page(self, before, through=None, limit=40):
         return self._search_store().page(before, through=through, limit=limit)
+    def find_message(self, message_id):
+        # files.link looks the tapped message, and its reply group, up in the desktop's store.
+        return self._search_store().find_message(message_id)
+    def group_replies(self, root, *, roles=()):
+        return self._search_store().group_replies(root, roles=roles)
     def conversation(self):
         if "--rich" in sys.argv:
             return {"conversation": {"turn_state": "replying", "provider": "claude_code", "turn_label": "Reading earlier messages",
                                      "draft_reply": "Here is what I found so f"}, "messages": self.messages}
         return {"conversation": {"turn_state": "idle", "provider": "codex"}, "messages": self.messages}
+    def reply_extras(self, messages):
+        # The fixture's chat has no conversation threads, so no reply group reaches outside the window.
+        return []
     def tasks(self, summary=False):
         # Desktop dev 6da259b asks for summaries; this stand-in returns the same tasks either way.
         self.advance_progress()

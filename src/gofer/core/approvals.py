@@ -652,6 +652,9 @@ class MultiChannelNotificationAdapter:
             try:
                 await anyio.to_thread.run_sync(_send_email_sync, notification)
                 return
+            except smtplib.SMTPAuthenticationError as exc:
+                # A refused sign-in is refused again, and each retry resends the password.
+                raise RuntimeError(f"email notification failed: {exc}") from exc
             except (OSError, smtplib.SMTPException) as exc:
                 last_error = exc
                 if attempt >= attempts:

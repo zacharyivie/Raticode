@@ -73,7 +73,7 @@ Right-click the selection, or use the bar above the list, to:
 
 | Included | Not included |
 | --- | --- |
-| Desktop app warnings and errors, window crashes, page errors and built-in browser problems | Electron and Chromium's own native messages, such as GPU or GLib warnings. They only reach a terminal. |
+| Desktop app warnings and errors, window crashes, page errors, built-in browser problems, and one `info` line per background notification shown, naming only its kind | Electron and Chromium's own native messages, such as GPU or GLib warnings. They only reach a terminal. |
 | Backend messages at every level, with the name of the code that wrote them, and anything else the backend prints, such as a crash before logging started | Problems on the phone that never reach the computer, such as the wrong Wi-Fi network or a firewall blocking the device port |
 | Phone and paired-desktop connections: the listener's address, Tailscale changes, sign-ins and disconnects with reason and duration, reconnects, repeated sign-in failures (summarized), and a warning when the computer's address changes while phones still use the old one | Message and conversation content, pairing codes, keys and phone addresses. A phone's address is shown only by kind, such as Tailscale or local network. |
 

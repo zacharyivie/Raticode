@@ -66,7 +66,8 @@ class LiveRemSearchTest {
             assertTrue(home.messages.none { it.id == "orchid" })
 
             compose.onNodeWithTag("remComposer").performTextInput("A half-written thought")
-            compose.onNodeWithContentDescription("Search chat").performClick()
+            compose.onNodeWithContentDescription("More options").performClick()
+            compose.onNodeWithText("Search chat").performClick()
             compose.onNodeWithTag("remSearchField").performTextInput("ORCHID budget")
             waitFor("search results", client) { compose.onAllNodesWithTag("remSearchResult").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("remSearchSummary").assertTextEquals("1 match")
@@ -81,7 +82,8 @@ class LiveRemSearchTest {
             assertEquals("A half-written thought", composerText())
 
             // Searching again and tapping the result pages back to it, opens its folded text and marks it.
-            compose.onNodeWithContentDescription("Search chat").performClick()
+            compose.onNodeWithContentDescription("More options").performClick()
+            compose.onNodeWithText("Search chat").performClick()
             compose.onNodeWithTag("remSearchField").performTextInput("orchid budget")
             waitFor("search results again", client) { compose.onAllNodesWithTag("remSearchResult").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("remSearchResult").performClick()

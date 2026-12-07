@@ -853,18 +853,19 @@ def landing_set(
     if project:
         choices["default"] = None
     body: dict[str, Any] = {"project": _project_folder(project)} if project else {}
-    if automatic is not None:
-        if automatic not in choices:
-            raise CliError(
-                "--automatic is on or off" + (", or default with --project" if project else ""),
-                code="usage",
-                exit_code=ExitCode.USAGE,
-            )
-        body["automatic"] = choices[automatic]
-    if branch is not None:
-        body["branch"] = branch
-    if set(body) <= {"project"}:
-        raise CliError("Give --automatic or --branch", code="usage", exit_code=ExitCode.USAGE)
+    with backend.refusals("rem landing set", output):
+        if automatic is not None:
+            if automatic not in choices:
+                raise CliError(
+                    "--automatic is on or off" + (", or default with --project" if project else ""),
+                    code="usage",
+                    exit_code=ExitCode.USAGE,
+                )
+            body["automatic"] = choices[automatic]
+        if branch is not None:
+            body["branch"] = branch
+        if set(body) <= {"project"}:
+            raise CliError("Give --automatic or --branch", code="usage", exit_code=ExitCode.USAGE)
     backend.run(
         "rem landing set",
         output,
@@ -1314,11 +1315,8 @@ def decisions_edit(
         signals=signals,
     )
     if len(body) == 2:
-        raise CliError(
-            "Give --answer, --question, --why or a record part.",
-            code="invalid_input",
-            exit_code=ExitCode.USAGE,
-        )
+        with backend.refusals("rem decisions edit", output):
+            raise backend.invalid("Give --answer, --question, --why or a record part.")
     if note is not None:
         body["note"] = note
     if expected_revision is not None:
@@ -1480,11 +1478,8 @@ def decisions_add(
         body["project"] = _project_folder(project)
     if record:
         if not project:
-            raise CliError(
-                "A decision record belongs to a project; give --project.",
-                code="invalid_input",
-                exit_code=ExitCode.USAGE,
-            )
+            with backend.refusals("rem decisions add", output):
+                raise backend.invalid("A decision record belongs to a project; give --project.")
         body["remember_as"] = "record"
         _record_body(
             body,
@@ -1520,12 +1515,11 @@ def decisions_paths(
     matches no files, or a Never touch path that matches files, is a warning, not an error:
     a path can be planned. Nothing changes.
     """
-    if bool(project) == bool(decision_id):
-        raise CliError("Give --project or --id.", code="invalid_input", exit_code=ExitCode.USAGE)
-    if not applies_to and not forbids:
-        raise CliError(
-            "Give --applies-to or --forbids.", code="invalid_input", exit_code=ExitCode.USAGE
-        )
+    with backend.refusals("rem decisions paths", output):
+        if bool(project) == bool(decision_id):
+            raise backend.invalid("Give --project or --id.")
+        if not applies_to and not forbids:
+            raise backend.invalid("Give --applies-to or --forbids.")
     body: dict[str, Any] = {"applies_to": applies_to or [], "forbids": forbids or []}
     if project:
         body["project"] = _project_folder(project)

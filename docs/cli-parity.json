@@ -1536,6 +1536,9 @@
     "gofer:git-branches": {
       "excluded": "source-control"
     },
+    "gofer:git-change-action": {
+      "excluded": "source-control"
+    },
     "gofer:git-file-action": {
       "excluded": "source-control"
     },

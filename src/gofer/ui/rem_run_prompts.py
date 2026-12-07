@@ -16,6 +16,7 @@ from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_proving_test as proving_tests
 from gofer.ui import rem_review_findings as review_findings
 from gofer.ui import rem_task_after as after_tasks
+from gofer.ui import rem_ui_review as ui_review
 from gofer.ui.rem_home_models import OCCURRENCE_GUIDANCE, occurrence_context, read_only_recipe
 from gofer.ui.rem_home_store import encode
 
@@ -199,6 +200,8 @@ def worker_instructions(
         + "\n"
         + (auto_mode.WORKER_GUIDANCE if auto else "")
         + (PROVING_TEST_GUIDANCE if proving_test_asked(run["recipe"]) else "")
+        # Work that changes what a user sees is checked from screenshots (rem_ui_review).
+        + (ui_review.WORKER_GUIDANCE if proving_test_asked(run["recipe"]) else "")
         # One line naming the project's glossary, never its text.
         + (("\n" + glossary.rstrip("\n")) if glossary else "")
         + "\nPrivate task requirements:\n"
@@ -225,13 +228,16 @@ def review_prompt(
     before: str,
     auto: bool,
     standards: str,
+    ui_changes: list[str] | None = None,
 ) -> str:
     """An independent review's instructions for one worker result.
 
     ``decided``, ``check`` and ``proving`` are RemHome's decision check, its run of the
     project's check and of the proving test (each None when it didn't run), ``before``
     the subject hash before the review and ``standards`` RemHome._standards_guidance.
-    A restart recovery's saved worker conversation is added by RemHome.
+    ``ui_changes`` are the changed files that alter what a user sees
+    (rem_ui_review.ui_files). A restart recovery's saved worker conversation is added by
+    RemHome.
     """
     prompt = (
         REVIEW_RULES
@@ -241,6 +247,7 @@ def review_prompt(
         + (REVIEW_DECISIONS if decided and decided["records"] else "")
         + (project_checks.REVIEW_GUIDANCE if check is not None else "")
         + (REVIEW_PROVING_TEST if proving_test_asked(run["recipe"]) else "")
+        + (ui_review.REVIEW_GUIDANCE if proving_test_asked(run["recipe"]) else "")
         + encode(
             {
                 "recipe": run["recipe"],
@@ -255,6 +262,7 @@ def review_prompt(
                     if proving is not None
                     else {}
                 ),
+                **({"ui_changes": ui_changes} if ui_changes else {}),
                 "occurrence": occurrence_context(run),
                 "worker_result": answer,
                 "receipts": per_call_receipts(traces),

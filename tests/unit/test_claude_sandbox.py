@@ -205,6 +205,62 @@ def test_git_common_dir_is_reported_only_outside_the_worktree(tmp_path: Path) ->
     assert claude_sandbox.git_common_dir(tmp_path / "missing") is None
 
 
+def _project_with_nested_repository(tmp_path: Path) -> tuple[Path, Path]:
+    """A project holding a nested repository whose ``.git`` has no ``commondir``."""
+    root = tmp_path / "project"
+    nested = root / "vendor" / "lib"
+    for folder in (root, nested):
+        folder.mkdir(parents=True)
+        subprocess.run([*_GIT, "init", "-q", str(folder)], check=True)
+    (nested / "a.txt").write_text("one\n")
+    subprocess.run([*_GIT, "-C", str(nested), "add", "a.txt"], check=True)
+    subprocess.run([*_GIT, "-C", str(nested), "commit", "-qm", "first"], check=True)
+    assert not os.path.lexists(nested / ".git" / "commondir")
+    return root, nested
+
+
+def test_a_nested_repositorys_missing_commondir_is_written_as_itself_and_kept_read_only(
+    tmp_path: Path,
+) -> None:
+    """A turn that could create commondir in a nested .git would point git at a config
+    it wrote. It is written first as ".", which git reads as no file, then kept
+    read-only like the root checkout's own."""
+    root, nested = _project_with_nested_repository(tmp_path)
+    dot_git = (nested / ".git").resolve()
+
+    limits = claude_sandbox.nested_git_limits(root)
+
+    assert dot_git / "commondir" in limits.read_only
+    assert (dot_git / "commondir").read_text(encoding="utf-8").strip() == "."
+    status = subprocess.run(["git", "-C", str(nested), "status"], capture_output=True, check=False)
+    assert status.returncode == 0, status.stderr
+    assert _git_reads(nested, "--git-common-dir") == dot_git
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs POSIX permissions that bind a non-root user",
+)
+def test_a_nested_git_folder_where_commondir_cant_be_written_is_read_only_whole(
+    tmp_path: Path,
+) -> None:
+    root, nested = _project_with_nested_repository(tmp_path)
+    dot_git = nested / ".git"
+    dot_git.chmod(0o555)
+    try:
+        limits = claude_sandbox.nested_git_limits(root)
+        settings = claude_sandbox.sandbox_settings(
+            root=root, data_dir=tmp_path / "data", read_only=False
+        )
+    finally:
+        dot_git.chmod(0o755)
+
+    assert dot_git.resolve() in limits.read_only
+    assert dot_git.resolve() not in limits.writable
+    assert not os.path.lexists(dot_git / "commondir")
+    assert str(dot_git.resolve()) in settings["sandbox"]["filesystem"]["denyWrite"]
+
+
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
 
 
@@ -282,6 +338,43 @@ def test_a_linked_worktree_and_its_subfolder_get_their_repositorys_git(tmp_path:
     linked.mkdir()
     (linked / ".git").symlink_to(repo / ".git")
     assert claude_sandbox.repository_git_dir(linked) is None
+
+
+def test_git_dir_in_the_environment_naming_another_repository_gets_no_shared_git(
+    monkeypatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A backend started from a git hook can inherit GIT_DIR, which git reads before
+    the checkout's own .git folder: the turn would be handed that repository's .git."""
+    other, _ = _repo_with_worktree(tmp_path / "other")
+    own, _ = _repo_with_worktree(tmp_path / "own")
+    other_git = (other / ".git").resolve()
+    monkeypatch.setenv("GIT_DIR", str(other_git))
+    assert _git_reads(own, "--absolute-git-dir") == other_git
+
+    with caplog.at_level("WARNING", logger=claude_sandbox.__name__):
+        assert claude_sandbox.repository_git_dir(own) is None
+    refusals = [r.getMessage() for r in caplog.records if "gets no write access" in r.getMessage()]
+    assert refusals == [
+        f"A sandboxed turn in {own} gets no write access to {other_git}: "
+        f"{own.resolve() / '.git'} is a folder, but git reads {other_git}."
+    ]
+
+
+def test_a_checkout_git_names_that_isnt_the_turns_or_has_no_dot_git_is_refused(
+    tmp_path: Path,
+) -> None:
+    repo, _ = _repo_with_worktree(tmp_path)
+    common = (repo / ".git").resolve()
+    elsewhere = (tmp_path / "elsewhere").resolve()
+    elsewhere.mkdir()
+    # git named a checkout that doesn't hold the turn's folder.
+    reason = claude_sandbox._unlisted_checkout(elsewhere, repo.resolve(), common, common)
+    assert reason == f"git names {repo.resolve()} as the checkout, which doesn't hold the folder"
+    # The checkout git named has no .git at all (removed after git looked).
+    reason = claude_sandbox._unlisted_checkout(elsewhere, elsewhere, common, common)
+    assert reason == f"{elsewhere / '.git'} is missing"
+    # The real checkout still passes, so the refusals above are the guard's.
+    assert claude_sandbox._unlisted_checkout(repo.resolve(), repo.resolve(), common, common) is None
 
 
 @pytest.mark.asyncio
@@ -911,6 +1004,72 @@ async def test_a_sandbox_that_cannot_start_blocks_the_turn_with_its_reason(
     assert started == []
 
 
+def _overlong_commondir(tmp_path: Path) -> tuple[Path, Path]:
+    """A project whose nested repository's ``commondir`` names the project's own ``.git``
+    by a path over 4,096 bytes, which git follows. Returns the project and the file."""
+    root, nested = _project_with_nested_repository(tmp_path)
+    commondir = nested / ".git" / "commondir"
+    commondir.write_text("./" * 2500 + "../../.git\n", encoding="utf-8")
+    assert _git_reads(nested, "--git-common-dir") == (root / ".git").resolve()
+    return root, commondir
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Claude Code has no sandbox on Windows")
+async def test_a_sandboxed_turn_is_refused_for_a_commondir_raticode_cant_read(
+    monkeypatch, tmp_path
+) -> None:
+    """Rather than leave the hooks and config that commondir sends git to writable, the
+    turn stops while its sandbox settings are made, before Claude Code starts."""
+    root, commondir = _overlong_commondir(tmp_path)
+    monkeypatch.setattr(claude_sandbox, "unavailable_reason", lambda: None)
+
+    async def no_compaction(**options):
+        return options["messages"], False
+
+    monkeypatch.setattr(chat, "_compact_chat_messages_if_needed", no_compaction)
+    monkeypatch.setattr(chat, "resolve_provider_executable", lambda _: sys.executable)
+    with pytest.raises(ChatProviderError) as raised:
+        async for _event in stream_workflow_chat(
+            provider="claude_code",
+            model="cli-default",
+            messages=[{"role": "user", "body": "work"}],
+            workflow={"remManagedTask": {"claudeSandbox": True, "readOnly": False}},
+            working_dir=root,
+            data_dir=tmp_path / "data",
+            permission_mode="dontAsk",
+        ):
+            pass
+    message = str(raised.value)
+    assert message.startswith(chat.NESTED_GIT_BLOCKED)
+    assert str(commondir.resolve()) in message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Claude Code has no sandbox on Windows")
+def test_a_sandboxed_agent_step_is_refused_for_a_commondir_raticode_cant_read(
+    monkeypatch, tmp_path
+) -> None:
+    from gofer.core.provider_profiles import ResolvedProviderSettings
+    from gofer.rattish.agent_sandbox import SandboxError, prepare_step
+
+    root, commondir = _overlong_commondir(tmp_path)
+    monkeypatch.setattr(claude_sandbox, "unavailable_reason", lambda platform=None: None)
+    with pytest.raises(SandboxError) as refused:
+        prepare_step(
+            "claude_code",
+            {},
+            ResolvedProviderSettings(subscription="claude_code"),
+            working_dir=root,
+            extra_paths=[],
+            data_dir=tmp_path / "data",
+            run_id="run-1",
+            triggered=False,
+            platform="linux",
+        )
+    assert refused.value.code == "RATTISH_SANDBOX_NESTED_GIT"
+    assert str(commondir.resolve()) in refused.value.message
+
+
 def _repo_with_worktrees(tmp_path: Path, *names: str) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1193,6 +1352,71 @@ def test_a_linked_reflog_is_never_made_writable(tmp_path: Path) -> None:
     assert access is not None
     assert reflog not in access.writable
     assert not [p for p in access.writable if (common / "config").is_relative_to(p)]
+
+
+def test_a_linked_worktrees_folder_is_read_only_and_nothing_it_leads_to_is_writable(
+    tmp_path: Path,
+) -> None:
+    """A .git/worktrees link to a folder outside the repository: bubblewrap would follow
+    it, so binding an admin folder through it would make the outside folder writable."""
+    common = _repo_with_worktrees(tmp_path, "project")
+    worktrees = common / "worktrees"
+    target = tmp_path / "outside-admins"
+    worktrees.rename(target)
+    worktrees.symlink_to(target)
+    assert (worktrees / "project" / "gitdir").is_file()
+
+    limits = claude_sandbox.checkout_git_limits(common, [common.parent])
+
+    assert worktrees in limits.read_only
+    assert limits.writable == (common,)
+    assert not [p for p in limits.writable if p.is_relative_to(target)]
+    assert not [p for p in limits.writable if p.is_relative_to(worktrees)]
+
+
+def test_too_many_worktree_admin_folders_make_the_worktrees_folder_read_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    common = _repo_with_worktrees(tmp_path, "project")
+    worktrees = common / "worktrees"
+    for index in range(claude_sandbox._ADMIN_FOLDER_LIMIT):
+        (worktrees / f"extra-{index:03d}").mkdir()
+    assert len(list(worktrees.iterdir())) == 501
+
+    with caplog.at_level("WARNING", logger=claude_sandbox.__name__):
+        limits = claude_sandbox.checkout_git_limits(common, [common.parent])
+
+    assert worktrees in limits.read_only
+    assert limits.writable == (common,)
+    assert not [p for p in limits.writable if p.is_relative_to(worktrees)]
+    assert [r.getMessage() for r in caplog.records] == [
+        f"{worktrees} holds more than 500 worktrees, so a turn in its checkout can't add one."
+    ]
+
+
+def test_a_branch_folder_with_too_many_refs_gives_a_worktree_turn_no_branch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    common = _repo_with_worktrees(tmp_path, "project")
+    heads = common / "refs" / "heads"
+    commit = _ref(common, "project")
+    # 2,001 loose refs beside the turn's own branch and the main checkout's.
+    for index in range(claude_sandbox._REF_ENTRY_LIMIT + 1):
+        (heads / f"extra-{index:04d}").write_text(f"{commit}\n")
+    project = tmp_path / "project"
+
+    with caplog.at_level("WARNING", logger=claude_sandbox.__name__):
+        access = claude_sandbox.worktree_git_access(project, branch="project")
+
+    assert access is not None and access.branches == ("project",)
+    assert not [p for p in access.writable if p.is_relative_to(common / "refs")]
+    assert not [p for p in access.protected if p.is_relative_to(heads)]
+    # The worktree's own admin folder stays writable, so HEAD and the index still work.
+    assert access.admin_dir in access.writable
+    assert [r.getMessage() for r in caplog.records] == [
+        f"{heads} holds more than 2000 refs, so a sandboxed turn in {project} can't update "
+        "a branch."
+    ]
 
 
 @pytest.mark.skipif(

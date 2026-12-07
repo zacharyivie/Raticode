@@ -168,7 +168,7 @@ contextBridge.exposeInMainWorld("goferDesktop", {
     info: () => invokeDesktop("gofer:developer-info"),
     action: (action) => invokeDesktop("gofer:developer-action", { action }),
     entries: (options = {}) => invokeDesktop("gofer:developer-log", options),
-    log: (message) => invokeDesktop("gofer:renderer-log", { message }),
+    log: (message, level) => invokeDesktop("gofer:renderer-log", { message, level }),
   },
   features: {
     get: () => invokeDesktop("gofer:feature-preview"),
@@ -229,6 +229,7 @@ contextBridge.exposeInMainWorld("goferDesktop", {
       getPathInfo(targetPath),
     gitRepoAction: (projectRoot, action, value) => invokeDesktop("gofer:git-repo-action", { projectRoot, action, value, grantId: grantForPath(projectRoot) }),
     gitFileAction: (projectRoot, relativePath, action) => invokeDesktop("gofer:git-file-action", { projectRoot, relativePath, action, grantId: grantForPath(projectRoot) }),
+    gitChangeAction: (targetPath, action, line) => invokeDesktop("gofer:git-change-action", { targetPath: typeof targetPath === "string" ? targetPath : "", action, line, grantId: grantForPath(targetPath) }),
     gitSwitchBranch: (projectRoot, branch) => invokeDesktop("gofer:git-switch-branch", { projectRoot, branch, grantId: grantForPath(projectRoot) }),
     gitBranches: (projectRoot, force = false) => invokeDesktop("gofer:git-branches", { projectRoot, force, grantId: grantForPath(projectRoot) }),
     gitStatus: (projectRoot) =>

@@ -749,7 +749,11 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-reply-files { width: min(520px, 100%); }
 .rem-reply-toggle { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 8px; color: var(--rem-accent); font-size: 12.5px; font-weight: 600; }
 .rem-reply-toggle:hover { background: var(--rem-accent-soft); }
+/* An unread conversation thread's dot, as the Conversations pane's. */
+.rem-reply-new { display: block; flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--rem-accent); }
 .rem-replies { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 6px 38px; padding-left: 12px; border-left: 2px solid var(--rem-soft-line); }
+/* Hide replies again under the last reply, lined up with the replies' text. */
+.rem-replies > .rem-reply-hide-end { align-self: flex-start; margin: 2px 0 0 28px; }
 .rem-reply-task .rem-work-glyph { width: 22px; height: 22px; border-radius: 7px; background: transparent; }
 
 /* The Conversations pane beside Rem's chat (RemConversations): conversation threads listed
@@ -766,9 +770,18 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-conversations-empty { padding: 16px 10px; font-size: 12px; line-height: 1.55; color: var(--rem-muted); }
 .rem-conversations .rem-thread-group + .rem-thread-group { margin-top: 16px; padding-top: 12px; border-top-color: var(--rem-soft-line); }
 .rem-conversations .rem-thread-group-header { margin-bottom: 6px; }
-.rem-conversations :is(.rem-thread-group-title, .rem-thread-group-action) { color: var(--rem-muted); }
+.rem-conversations .rem-thread-group-action { color: var(--rem-muted); }
 .rem-conversations .rem-thread-count { background: color-mix(in srgb, var(--rem-ink) 8%, transparent); color: var(--rem-muted); }
-.rem-conversations .rem-thread-group[data-thread-group="unread"] .rem-thread-count { background: var(--rem-accent-soft); color: var(--rem-ink); }
+.rem-conversations .rem-thread-group:is([data-thread-group="unread"], [data-thread-group="for-you"]) .rem-thread-count { background: var(--rem-accent-soft); color: var(--rem-ink); }
+.rem-conversations .rem-thread-group[data-thread-group="for-you"] .rem-thread-group-toggle > :first-child { color: var(--rem-accent); }
+/* Each section's header opens and closes it; the caret points down while it's open. */
+.rem-conversations .rem-thread-group-heading { display: flex; flex: 1; min-width: 0; margin: 0; }
+.rem-conversations .rem-thread-group-toggle { color: var(--rem-muted); }
+.rem-conversations .rem-thread-group-toggle:hover { color: var(--rem-ink); background: color-mix(in srgb, var(--rem-ink) 6%, transparent); }
+.rem-thread-group-caret { flex-shrink: 0; margin-left: -2px; opacity: .7; }
+@media (prefers-reduced-motion: no-preference) { .rem-thread-group-caret { transition: transform .14s ease; } }
+.rem-thread-group[data-collapsed] .rem-thread-group-caret { transform: rotate(-90deg); }
+.rem-conversations .rem-thread-group[data-collapsed] .rem-thread-group-header { margin-bottom: 0; }
 .rem-conversations .rem-thread-group-action:hover { background: color-mix(in srgb, var(--rem-ink) 6%, transparent); color: var(--rem-ink); }
 /* One listed thread: its name and time, then who wrote in it, who started it and its replies.
    --row-bg is the row's own colour, so the pictures' rings cut cleanly into it. */
@@ -811,8 +824,11 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-conversation-meta { display: flex; align-items: center; gap: 7px; font-size: 12px; }
 .rem-conversation-meta strong { font-weight: 600; }
 .rem-conversation-meta time { color: var(--rem-muted); font-size: 11px; }
-.rem-conversation-body { margin: 5px 0 0; font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 12; -webkit-box-orient: vertical; overflow: hidden; }
-.rem-conversation-task { margin: 6px 0 0; font-size: 11px; color: var(--rem-muted); }
+/* A long message folds to a preview with Show more, as in Rem's chat (FoldableText). */
+.rem-conversation-body { margin: 5px 0 0; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.rem-conversation-text { margin: 0; white-space: pre-wrap; }
+.rem-conversation-task { display: block; max-width: 100%; margin: 6px 0 0 -6px; padding: 3px 6px; border-radius: 6px; text-align: left; font-size: 11px; color: var(--rem-muted); }
+.rem-conversation-task:enabled:hover, .rem-conversation-task:focus-visible { background: color-mix(in srgb, var(--rem-ink) 7%, transparent); text-decoration: underline; text-underline-offset: 2px; }
 .rem-conversation-task[data-tone=attention] { color: var(--rem-attention); }
 .rem-conversation-task[data-tone=danger] { color: var(--rem-danger); }
 .rem-conversation-reply { display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; height: 24px; padding: 0 7px; margin-left: -7px; border-radius: 6px; font-size: 11px; color: var(--rem-muted); }

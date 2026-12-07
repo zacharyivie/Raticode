@@ -26,7 +26,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from gofer.ui.brain_documents import ReadableHTML
 from gofer.ui.link_previews import PreviewError, PrivateAddressError, public_address
-from gofer.utils.http_read import read_before
+from gofer.utils.http_read import read_before, response_before
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
 MAX_REDIRECTS = 5
@@ -205,6 +205,9 @@ def fetch_page(
             http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         )
         connection = connection_class(host, port=port, timeout=_remaining(deadline))
+        # getresponse() reads the status line and headers a socket read at a time; each of
+        # those reads, like the body's, waits only for the time left before the deadline.
+        connection.response_class = response_before(deadline, timeout_seconds)
         try:
             try:
                 sock = socket.create_connection((address, port), timeout=_remaining(deadline))
@@ -221,7 +224,6 @@ def fetch_page(
                         "Accept-Language": "en;q=0.9, *;q=0.5",
                     },
                 )
-                sock.settimeout(_remaining(deadline))
                 response = connection.getresponse()
                 if response.status in REDIRECT_STATUSES:
                     location = (response.getheader("Location") or "").strip()
@@ -260,8 +262,8 @@ def fetch_page(
                     )
                 encoding = (response.getheader("Content-Encoding") or "").strip().lower()
                 # http.client closes its socket object after a Connection: close response,
-                # and the response keeps reading through its own file under the timeout set
-                # above. The deadline is still checked between chunks.
+                # and the response keeps reading through its own file, each read limited to
+                # the time left. The deadline is also checked between chunks.
                 live_sock = None if response.will_close else sock
                 raw = read_before(response, max_bytes + 1, deadline, live_sock)
             except TimeoutError:

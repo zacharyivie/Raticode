@@ -102,9 +102,12 @@ When the Raticode window isn't focused, the desktop shows a notification for:
 | Rem replies in its own chat | **Rem replied** |
 | Rem waits on your approval in a browser tab | *Rem* **needs your approval in** *tab name* |
 | A Rem task finishes | The result and the task's name |
+| Self-work starts work or its tasks finish | One per self-work round: **Rem started work**, one task's result, or *N* **self-work tasks ended** with how many were done |
 
 - Notifications name the thread or tab, never what Rem or the agent wrote, like the phone's default.
 - Each turn and each approval request notifies once.
+- Self-work notifies at most twice per round: once when a self-work pass starts its work, and once when that work first ends (work that ends together shares one notification; later endings in that round stay quiet). Tasks you start, and tickets you move to In progress, keep their own. The phone works differently: it alerts each finished self-work ticket on its own, and once per round of proposals.
+- Each notification shown adds one line to the [app log](../reference/settings.md#what-the-log-covers) naming its kind (run, reply, thread, approval or self-work round), never its words.
 - Clicking one brings Raticode forward and opens that thread, Rem's chat, the tab or the task.
 - Turns in Rem's worker threads aren't announced on their own; the task's notification covers them.
 - Nothing shows while the window has focus.

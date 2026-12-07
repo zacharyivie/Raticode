@@ -12,6 +12,10 @@ import re
 from urllib.parse import urlsplit
 
 URL_SCHEMES = frozenset({"http", "https", "mailto"})
+URL_SCHEME_REFUSED = (
+    "Only http, https and mailto addresses open as URLs; "
+    "open a local file with resource-type file or folder"
+)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -26,8 +30,5 @@ def checked_open_target(target: str, resource_type: str) -> str:
     if resource_type == "url":
         scheme = urlsplit(target).scheme.lower()
         if scheme not in URL_SCHEMES:
-            raise ValueError(
-                "Only http, https and mailto addresses open as URLs; "
-                "open a local file with resource-type file or folder"
-            )
+            raise ValueError(URL_SCHEME_REFUSED)
     return target

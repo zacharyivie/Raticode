@@ -115,8 +115,9 @@ export function RattishRowsField({ description, field, label, onChange, schema, 
           />
           {!fits ? (
             <p className="text-[11px] leading-4 text-muted">
-              This value has parts the {kind === "map" ? "name and value" : "list"} rows can&apos;t
-              show, so it opens as JSON.
+              {kind === "map"
+                ? "This value has parts the name and value rows can't keep as they are, such as a blank name or one with spaces around it, so it opens as JSON."
+                : "This value has parts the list rows can't keep as they are, such as an empty or space-only item, so it opens as JSON."}
             </p>
           ) : null}
         </>

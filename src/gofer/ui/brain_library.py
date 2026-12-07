@@ -85,8 +85,10 @@ from gofer.ui.brain_summaries import (
 )
 from gofer.ui.report_links import LinkCheck
 from gofer.utils.atomic_output import atomic_binary_output, open_binary_input
+from gofer.utils.git_pointer import gitfile_folder
 from gofer.utils.logging import RepeatingFailure
 from gofer.utils.paths import restrict_to_owner
+from gofer.utils.sql_ids import rows_for_ids
 
 log = logging.getLogger(__name__)
 
@@ -443,21 +445,18 @@ def git_folder(root: Path) -> Path | None:
     try:
         if marker.is_dir():
             return marker
-        if marker.is_file():
-            with marker.open(encoding="utf-8", errors="replace") as handle:
-                for line in handle.read(4096).splitlines():
-                    if line.startswith("gitdir:"):
-                        target = Path(line[len("gitdir:") :].strip()).expanduser()
-                        folder = (target if target.is_absolute() else root / target).resolve()
-                        # Only a real Git folder (or a worktree's): a .git file pointing at
-                        # some other folder must never get its permissions changed.
-                        real = (folder / "HEAD").is_file() and (
-                            (folder / "objects").is_dir() or (folder / "commondir").is_file()
-                        )
-                        return folder if real else None
+        named = gitfile_folder(marker)
+        if named is None:
+            return None
+        folder = named.resolve()
+        # Only a real Git folder (or a worktree's): a .git file pointing at some other
+        # folder must never get its permissions changed.
+        real = (folder / "HEAD").is_file() and (
+            (folder / "objects").is_dir() or (folder / "commondir").is_file()
+        )
     except OSError:
         return None
-    return None
+    return folder if real else None
 
 
 def open_to_others(root: Path) -> list[dict[str, Any]]:
@@ -1099,20 +1098,17 @@ class BrainLibrary:
         found: dict[str, dict[str, Any]] = {}
         if not wanted or not brain_ids:
             return found
-        brains = ",".join("?" for _ in brain_ids)
         with self.connect() as db:
-            for start in range(0, len(wanted), 500):
-                chunk = wanted[start : start + 500]
-                for row in db.execute(
-                    "SELECT body FROM entities WHERE kind='documents' AND brain IN ("
-                    + brains
-                    + ") AND id IN ("
-                    + ",".join("?" for _ in chunk)
-                    + ")",
-                    (*brain_ids, *chunk),
-                ):
-                    doc = json.loads(row[0])
-                    found[doc["id"]] = doc
+            for row in rows_for_ids(
+                db,
+                "SELECT body FROM entities WHERE kind='documents' AND brain IN ("
+                + ",".join("?" for _ in brain_ids)
+                + ") AND id IN ({ids})",
+                wanted,
+                before=brain_ids,
+            ):
+                doc = json.loads(row[0])
+                found[doc["id"]] = doc
         return found
 
     def passages(self, ids: Any, *, history: bool = False) -> dict[str, Any]:
@@ -1203,16 +1199,11 @@ class BrainLibrary:
             if ids is None:
                 rows = db.execute(columns + " ORDER BY rowid", tuple(brain_ids)).fetchall()
             else:
-                wanted = list(dict.fromkeys(ids))
-                for start in range(0, len(wanted), 500):
-                    chunk = wanted[start : start + 500]
-                    rows += db.execute(
-                        columns
-                        + " AND id IN ("
-                        + ",".join("?" for _ in chunk)
-                        + ") ORDER BY rowid",
-                        (*brain_ids, *chunk),
-                    ).fetchall()
+                rows = list(
+                    rows_for_ids(
+                        db, columns + " AND id IN ({ids}) ORDER BY rowid", ids, before=brain_ids
+                    )
+                )
         rows.sort(key=lambda row: order.get(row[1], len(order)))
         headers: dict[str, dict[str, Any]] = {}
         for row in rows:
@@ -1248,19 +1239,17 @@ class BrainLibrary:
         if not wanted or not brain_ids:
             return found
         with self.connect() as db:
-            for start in range(0, len(wanted), 500):
-                chunk = wanted[start : start + 500]
-                found.update(
-                    row[0]
-                    for row in db.execute(
-                        "SELECT id FROM entities WHERE kind='documents' AND brain IN ("
-                        + ",".join("?" for _ in brain_ids)
-                        + ") AND id IN ("
-                        + ",".join("?" for _ in chunk)
-                        + ")",
-                        (*brain_ids, *chunk),
-                    )
+            found.update(
+                row[0]
+                for row in rows_for_ids(
+                    db,
+                    "SELECT id FROM entities WHERE kind='documents' AND brain IN ("
+                    + ",".join("?" for _ in brain_ids)
+                    + ") AND id IN ({ids})",
+                    wanted,
+                    before=brain_ids,
                 )
+            )
         return found
 
     def header_lookup(

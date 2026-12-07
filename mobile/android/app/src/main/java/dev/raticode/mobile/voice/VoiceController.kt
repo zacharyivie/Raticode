@@ -922,8 +922,11 @@ class VoiceController internal constructor(private val app: Application) {
         return listOfNotNull("Couldn't reach your desktop, so this wasn't sent.", detail).joinToString(" ")
     }
 
-    /** Locked with a PIN, pattern or password. A swipe-only lock screen protects nothing, so it doesn't hold a request. */
-    private fun locked() = app.getSystemService(KeyguardManager::class.java).isDeviceLocked
+    /**
+     * Locked with a PIN, pattern or password. A swipe-only lock screen protects nothing, so it doesn't hold a request.
+     * Device tests stand in for it to lock the phone mid-countdown.
+     */
+    internal var locked: () -> Boolean = { app.getSystemService(KeyguardManager::class.java).isDeviceLocked }
 
     private fun stopListening() {
         pausing = false

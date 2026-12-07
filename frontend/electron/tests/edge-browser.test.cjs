@@ -18,6 +18,7 @@ const { ChromiumContents } = require("../chromium-contents.cjs");
 const { createAgentBrowserController } = require("../agent-browser.cjs");
 const { remSiteAllowed, sanitizeBrowserPolicy } = require("../browser-policy.cjs");
 const { chromiumForTesting, waitFor } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
 const WAIT = { timeout: 10_000, interval: 50 };
 
 const EDGE_PATH = process.env.RATICODE_SKIP_EDGE_TESTS === "1" ? "" : (findBrowser(EDGE) || (process.platform === "linux" ? chromiumForTesting() : ""));
@@ -160,7 +161,7 @@ async function startSite() {
 
 const fakeImage = { createFromBuffer: (buffer) => ({ isEmpty: () => !buffer.length, getSize: () => ({ width: 1280, height: 800 }), resize() { return this; }, toPNG: () => buffer }) };
 
-test("Rem drives an Edge tab with real input, keeps its site rules and asks for approval", realEdge, async () => {
+test("Rem drives an Edge tab with real input, keeps its site rules and asks for approval", realEdge, skipWithoutChromeSandbox(async () => {
   const { server, base } = await startSite();
   const dataDir = temp("edge-rem-test-");
   const engine = createChromiumEngine(engineOptions(dataDir, { idleShutdownMs: 1000 }));
@@ -224,9 +225,9 @@ test("Rem drives an Edge tab with real input, keeps its site rules and asks for 
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));
 
-test("a streamed Edge tab sends frames, takes typing, keeps its sign-ins across restarts and shares them with Rem only on request", realEdge, async () => {
+test("a streamed Edge tab sends frames, takes typing, keeps its sign-ins across restarts and shares them with Rem only on request", realEdge, skipWithoutChromeSandbox(async () => {
   const { server, base } = await startSite();
   const dataDir = temp("edge-stream-test-");
   const engine = createChromiumEngine(engineOptions(dataDir));
@@ -275,19 +276,23 @@ test("a streamed Edge tab sends frames, takes typing, keeps its sign-ins across 
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));
 
-test("Edge does not outlive a Raticode process that dies", realEdge, async () => {
+test("Edge does not outlive a Raticode process that dies", realEdge, skipWithoutChromeSandbox(async (t) => {
   const dataDir = temp("edge-life-test-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const script = `
     const { EDGE, createChromiumEngine } = require(${JSON.stringify(path.join(__dirname, "..", "chromium-engine.cjs"))});
     const engine = createChromiumEngine({ browser: EDGE, dataDir: process.argv[1], env: { ...process.env, RATICODE_EDGE_PATH: process.argv[2] } });
     engine.ensure().then(() => { console.log("ready"); setInterval(() => {}, 1000); }, (error) => { console.error(error); process.exit(2); });
   `;
-  const child = spawn(process.execPath, ["-e", script, dataDir, EDGE_PATH], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+  const child = spawn(process.execPath, ["-e", script, dataDir, EDGE_PATH], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+  // The helper's errors go into the test's error, so a browser that can't start shows why.
+  let helperErrors = "";
+  child.stderr.on("data", (data) => { helperErrors += data; });
   await new Promise((resolve, reject) => {
     child.stdout.on("data", (data) => { if (String(data).includes("ready")) resolve(); });
-    child.once("exit", (code) => reject(new Error(`helper exited ${code}`)));
+    child.once("exit", (code) => reject(new Error(`helper exited ${code}: ${helperErrors.trim()}`)));
   });
   const running = () => process.platform !== "linux" ? [] : fs.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).filter((pid) => {
     try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(`--user-data-dir=${path.join(dataDir, "edge-profile")}`); } catch { return false; }
@@ -295,10 +300,9 @@ test("Edge does not outlive a Raticode process that dies", realEdge, async () =>
   if (process.platform === "linux") assert.ok(running().length > 0, "Edge should be running");
   child.kill("SIGKILL");
   await waitFor(() => running().length === 0, "Edge kept running after its Raticode process died", { ...WAIT, timeout: 15000 });
-  fs.rmSync(dataDir, { recursive: true, force: true });
-});
+}));
 
-test("a right-click in an Edge tab describes what was clicked, and the menu's commands edit the page", realEdge, async () => {
+test("a right-click in an Edge tab describes what was clicked, and the menu's commands edit the page", realEdge, skipWithoutChromeSandbox(async () => {
   const server = http.createServer((request, response) => {
     if (request.url === "/pic.png") {
       response.setHeader("Content-Type", "image/png");
@@ -372,4 +376,4 @@ test("a right-click in an Edge tab describes what was clicked, and the menu's co
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));

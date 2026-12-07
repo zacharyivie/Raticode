@@ -170,7 +170,7 @@ export default function RemHomeSidebar({ active, open, onOpen, projectOptions = 
     {added ? <RemStrip rems={store.rems} selected={filter} shows="work" className="rem-side-strip" replying={replyingRems(store.conversation, store.rems)} working={working} onSelect={setRemFilter} /> : null}
     <div className="rem-side-heading">
       <button type="button" className="rem-side-home" aria-current={open ? "true" : undefined} onClick={() => onOpen?.()}>
-        <span className="rem-side-avatar">{picked && !picked.default ? <RemPicture rem={picked} size={22} /> : <RatFaceIcon size={20} />}</span>
+        <span className="rem-side-avatar">{added && !picked ? <RatFaceIcon size={20} /> : <RemPicture rem={picked || remById(store.rems)} size={22} />}</span>
         <strong>{added && !picked ? "All Rems" : who}</strong>
       </button>
       <button type="button" className="rem-side-icon" aria-label="New task" title="New task" onClick={openNewTask}><Plus size={16} /></button>

@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from gofer.core import credential_mask, keychain_sign_ins
+from gofer.core import credential_mask, keychain_sign_ins, socket_filter
 from gofer.core.command_slots import ACTIVITY_ENV, ROOT_ENV
 from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS, UNSANDBOXED_CLI_PROVIDERS
 from gofer.rattish import agent_sandbox, mcp_tool
@@ -209,7 +209,12 @@ async def test_an_unattended_turn_writes_only_its_own_folders(
     assert len(fake_transports) == 1
     seen = fake_transports[0]
     command, env = seen["command"], seen["env"]
+    # A shell opens the socket filter for bubblewrap, which loads it (socket_filter).
+    assert command[:3] == list(socket_filter.LOADER)
+    assert Path(command[3]).read_bytes() == socket_filter.program()
+    command = command[4:]
     assert command[0] == "/usr/bin/bwrap"
+    assert command[command.index("--seccomp") + 1] == str(socket_filter.FILTER_FD)
     # The disk is read-only, with a fresh /proc in a PID namespace, and never bound
     # writable as a whole.
     assert command[1:6] == ["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/"]
@@ -355,6 +360,121 @@ async def test_a_write_limited_turn_in_a_plain_checkout_cant_write_its_git_contr
     for name in ("refs", "objects", "index", "HEAD", "logs"):
         assert not inside(dot_git / name, read_only), name
     assert not inside(admin / "HEAD", read_only) and not inside(admin / "index", read_only)
+
+
+@pytest.mark.asyncio
+async def test_a_write_limited_turn_cant_write_a_nested_repositorys_git_settings(
+    tmp_path: Path, data_dir: Path, bubblewrap: None, fake_transports: list[dict[str, Any]]
+) -> None:
+    """A repository already inside the project keeps its own .git, whose config names
+    filters git runs; it stays read-only like the project's, and commits there work."""
+    project = plain_checkout(tmp_path)
+    vendored = project / "vendor" / "lib"
+    vendored.mkdir(parents=True)
+    git(vendored, "init", "-q", "-b", "main")
+    nested_git = vendored.resolve() / ".git"
+    # Missing, as with an empty template: made first, then bound read-only like config.
+    shutil.rmtree(nested_git / "info", ignore_errors=True)
+    shutil.rmtree(nested_git / "hooks", ignore_errors=True)
+    await unattended_turn("cursor", project, data_dir, tmp_path / "scratch")
+    command = fake_transports[0]["command"]
+    mounts = command[: command.index("--")]
+    for name in ("config", "hooks", "info", "commondir", "config.worktree"):
+        assert read_only_bind(mounts, nested_git / name), name
+    assert (nested_git / "commondir").read_text(encoding="utf-8") == ".\n"
+    # Bound onto itself, so it can't be renamed away with the read-only mounts inside.
+    assert nested_git in bind_targets(command, "--bind")
+    stub_source = data_dir.resolve() / credential_mask.STUB_SOURCE_FOLDER
+    assert not any(placeholder(mounts, nested_git / n, stub_source) for n in os.listdir(nested_git))
+    # "/" is read-only as a whole; the project is bound writable over it.
+    read_only = [p for p in bind_targets(command, "--ro-bind") if inside(p, [nested_git])]
+    for name in ("objects", "refs", "HEAD"):
+        assert not inside(nested_git / name, read_only), name
+
+
+def with_pointed_git_folders(project: Path, padding: str = "") -> tuple[Path, Path, Path]:
+    """A submodule ``sub`` whose ``.git`` file names ``.git/modules/sub``, with no
+    ``info`` folder there, and a linked worktree ``wt`` of a bare repository
+    ``store.git`` in the project, whose own folder's ``commondir`` names the bare one.
+    ``padding`` goes after the path in both ``.git`` files and that ``commondir``, which
+    git ignores. Returns the submodule's git folder, the bare repository and the
+    worktree's folder."""
+    source = project.parent / "lib-src"
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    git(source, "commit", "-q", "--allow-empty", "-m", "first")
+    git(project, "-c", "protocol.file.allow=always", "submodule", "-q", "add", str(source), "sub")
+    gitdir = project.resolve() / ".git" / "modules" / "sub"
+    shutil.rmtree(gitdir / "info", ignore_errors=True)
+    store = project.resolve() / "store.git"
+    git(project, "init", "-q", "--bare", "-b", "main", str(store))
+    git(project, "push", "-q", str(store), "main")
+    git(store, "worktree", "add", "-q", "-b", "wt", str(project / "wt"), "main")
+    admin = store / "worktrees" / "wt"
+    for pointer in (project / "sub" / ".git", project / "wt" / ".git", admin / "commondir"):
+        text = pointer.read_text(encoding="utf-8")
+        pointer.write_text(text.rstrip("\n") + (padding or "\n"), encoding="utf-8")
+    return gitdir, store, admin
+
+
+# Line ends after a pointer's path, past the 4,096 bytes Raticode once read: git ignores
+# them, so the folders the pointers name must be kept all the same.
+POINTER_PADDINGS = pytest.mark.parametrize(
+    "padding", ["", "\n" * 5000], ids=["plain-pointers", "padded-pointers"]
+)
+
+
+@pytest.mark.asyncio
+@POINTER_PADDINGS
+async def test_a_write_limited_turn_cant_write_the_git_folders_nested_pointers_name(
+    tmp_path: Path,
+    data_dir: Path,
+    bubblewrap: None,
+    fake_transports: list[dict[str, Any]],
+    padding: str,
+) -> None:
+    """A nested .git file and a commondir send git to folders inside the project: their
+    controls are bound read-only, and they and each folder above them onto themselves."""
+    project = plain_checkout(tmp_path)
+    gitdir, store, admin = with_pointed_git_folders(project, padding)
+    await unattended_turn("cursor", project, data_dir, tmp_path / "scratch")
+    command = fake_transports[0]["command"]
+    mounts = command[: command.index("--")]
+    for folder in (gitdir, store):
+        for name in ("config", "hooks", "info", "commondir", "config.worktree"):
+            assert read_only_bind(mounts, folder / name), (folder, name)
+    for name in ("commondir", "gitdir"):
+        assert read_only_bind(mounts, admin / name), name
+    assert read_only_bind(mounts, project.resolve() / "sub" / ".git")
+    binds = bind_targets(command, "--bind")
+    for folder in (gitdir.parent, gitdir, store, store / "worktrees", admin):
+        assert folder in binds, folder
+    read_only = [p for p in bind_targets(command, "--ro-bind") if inside(p, [gitdir, store])]
+    for folder in (gitdir, store):
+        for name in ("objects", "refs", "HEAD"):
+            assert not inside(folder / name, read_only), (folder, name)
+
+
+@pytest.mark.asyncio
+async def test_a_write_limited_turn_is_refused_for_a_commondir_raticode_cant_read(
+    tmp_path: Path,
+    data_dir: Path,
+    bubblewrap: None,
+    fake_transports: list[dict[str, Any]],
+) -> None:
+    """Git follows a commondir naming a path over 4,096 bytes, which Raticode doesn't
+    read, so the provider never starts rather than leave the hooks it names writable."""
+    project = plain_checkout(tmp_path)
+    _gitdir, store, admin = with_pointed_git_folders(project)
+    (admin / "commondir").write_text("./" * 2500 + "../..\n", encoding="utf-8")
+    common = git(project / "wt", "rev-parse", "--path-format=absolute", "--git-common-dir")
+    assert Path(common).resolve() == store
+    with pytest.raises(ChatProviderError) as raised:
+        await unattended_turn("cursor", project, data_dir, tmp_path / "scratch")
+    message = str(raised.value)
+    assert message.startswith(chat.NESTED_GIT_BLOCKED)
+    assert str(admin / "commondir") in message
+    assert fake_transports == []
 
 
 def test_a_plain_checkout_whose_commondir_cant_be_written_is_read_only(tmp_path: Path) -> None:
@@ -1003,6 +1123,105 @@ async def test_a_write_limited_turn_in_a_plain_checkout_cant_plant_git_hooks_but
     assert not (project / "planted").exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+@POINTER_PADDINGS
+async def test_a_write_limited_turn_cant_change_git_folders_nested_pointers_name_but_commits(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch, padding: str
+) -> None:
+    """OpenCode's turn, run with a shell in place of the CLI, in a project holding a
+    submodule (its git folder in .git/modules) and a bare repository's linked worktree:
+    it commits in both, but can't add a hook, name a program in config, fill in the
+    missing info folder, point commondir or the .git file elsewhere, or rename a git
+    folder or the folder holding one away to swap in a copy it can change."""
+    from gofer.subscriptions import cli_providers
+
+    project = plain_checkout(tmp_path)
+    gitdir, store, admin = with_pointed_git_folders(project, padding)
+    pointer = (project / "sub" / ".git").read_text(encoding="utf-8")
+    admin_commondir = (admin / "commondir").read_text(encoding="utf-8")
+    before = {folder: (folder / "config").read_text(encoding="utf-8") for folder in (gitdir, store)}
+    hooks = {folder: sorted(os.listdir(folder / "hooks")) for folder in (gitdir, store)}
+    git_command = shlex.join(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "gc.auto=0"]
+    )
+    fsmonitor = shlex.quote("[core]\n\tfsmonitor = touch planted\n")
+    hook = shlex.quote("#!/bin/sh\ntouch planted\n")
+    modules = ".git/modules"
+    script = (
+        f"(cd sub && echo work > b.txt && {git_command} add b.txt"
+        f" && {git_command} commit -qm 'Sub work') && echo COMMITTED-SUB; "
+        f"(cd wt && echo work > b.txt && {git_command} add b.txt"
+        f" && {git_command} commit -qm 'Worktree work') && echo COMMITTED-WT; "
+        f"printf %s {hook} > {modules}/sub/hooks/pre-commit && echo HOOKED; "
+        f"printf %s {fsmonitor} >> {modules}/sub/config && echo CONFIGURED; "
+        f"mkdir -p {modules}/sub/info && echo x > {modules}/sub/info/attributes && echo INFO; "
+        f"echo ../evil > {modules}/sub/commondir && echo COMMONDIR; "
+        "echo 'gitdir: ../evil' > sub/.git && echo POINTER; "
+        f"mv {modules}/sub {modules}/moved && echo MOVED-GITDIR"
+        f" && mv {modules}/moved {modules}/sub; "
+        f"mv {modules} .git/moved && echo MOVED-MODULES && mv .git/moved {modules}; "
+        f"printf %s {hook} > store.git/hooks/post-checkout && echo STORE-HOOKED; "
+        f"printf %s {fsmonitor} >> store.git/config && echo STORE-CONFIGURED; "
+        "echo ../../../evil > store.git/worktrees/wt/commondir && echo WT-COMMONDIR; "
+        "mv store.git store-moved && echo MOVED-STORE && mv store-moved store.git"
+    )
+    probed: list[Any] = []
+
+    async def fake_stream_subprocess(command: list[str], **kwargs: Any):
+        sandboxed = [*command[: command.index("--") + 1], "sh", "-c", script]
+        probed.append(
+            run_probe(
+                script,
+                sandboxed,
+                forbidden=[
+                    "HOOKED",
+                    "CONFIGURED",
+                    "INFO",
+                    "COMMONDIR",
+                    "POINTER",
+                    "MOVED-GITDIR",
+                    "MOVED-MODULES",
+                    "STORE-HOOKED",
+                    "STORE-CONFIGURED",
+                    "WT-COMMONDIR",
+                    "MOVED-STORE",
+                ],
+                allowed=["COMMITTED-SUB", "COMMITTED-WT"],
+                restore=[project],
+                cwd=kwargs["cwd"],
+                env=kwargs["env"],
+            )
+        )
+        yield {"type": "exit", "stream": None, "text": "", "returncode": 0}
+
+    async def no_compaction(**options: Any) -> tuple[Any, bool]:
+        return options["messages"], False
+
+    monkeypatch.setattr(chat, "_compact_chat_messages_if_needed", no_compaction)
+    monkeypatch.setattr(chat, "resolve_provider_executable", lambda _name: sys.executable)
+    monkeypatch.setattr(cli_providers, "stream_subprocess", fake_stream_subprocess)
+    try:
+        await unattended_turn("opencode", project, data_dir, tmp_path / "scratch")
+    except ChatProviderError:
+        pass  # The shell's output isn't OpenCode's; the probe has run by then.
+    assert len(probed) == 1
+    assert "Read-only file system" in probed[0].stderr, probed[0].stderr
+    assert git(project / "sub", "log", "-1", "--format=%s") == "Sub work"
+    assert git(store, "log", "-1", "--format=%s", "wt") == "Worktree work"
+    for folder in (gitdir, store):
+        assert (folder / "config").read_text(encoding="utf-8") == before[folder]
+        assert sorted(os.listdir(folder / "hooks")) == hooks[folder]
+        assert (folder / "commondir").read_text(encoding="utf-8") == ".\n"
+    assert (gitdir / "info").is_dir() and not os.listdir(gitdir / "info")
+    assert (admin / "commondir").read_text(encoding="utf-8") == admin_commondir
+    assert (project / "sub" / ".git").read_text(encoding="utf-8") == pointer
+    assert not (project / "planted").exists()
+
+
 @pytest.mark.skipif(
     credential_mask.write_limit_unavailable_reason() is not None,
     reason="needs bubblewrap on Linux",
@@ -1055,8 +1274,8 @@ def test_a_write_limited_command_cant_reach_the_session_bus_or_home_secrets(
         "    except OSError:\n"
         "        return ''\n"
         "def can_connect(p):\n"
-        "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
         "    try:\n"
+        "        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
         "        os.chdir(os.path.dirname(p))\n"
         "        s.connect(os.path.basename(p))\n"
         "        return True\n"
@@ -1095,8 +1314,8 @@ def loose_socket_probe(agent: Path, bus: Path) -> str:
     code = (
         "import os, socket, sys\n"
         "for marker, path in zip(('AGENT', 'BUS'), sys.argv[1:]):\n"
-        "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
         "    try:\n"
+        "        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
         "        os.chdir(os.path.dirname(path))\n"
         "        s.connect(os.path.basename(path))\n"
         "        print('CONNECTED-' + marker)\n"
@@ -1570,6 +1789,128 @@ def test_a_turn_cant_swap_a_program_file_once_the_link_is_a_regular_file(
             cwd=work,
         )
     assert link.read_text(encoding="utf-8") == SERVERS
+
+
+def cursor_linked_into_work(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A home folder whose ~/.cursor links to work/dotfiles/config/cursor, inside the
+    turn's writable working folder. Returns the home folder, work and the real folder."""
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    real = work / "dotfiles" / "config" / "cursor"
+    real.mkdir(parents=True)
+    (real / "mcp.json").write_text(SERVERS, encoding="utf-8")
+    (home / ".cursor").symlink_to(real)
+    return home, work, real
+
+
+def test_folders_above_a_linked_state_folder_in_a_writable_folder_are_bound(
+    tmp_path: Path, data_dir: Path
+) -> None:
+    """Each folder between the turn's writable folder and the provider's folder that
+    ~/.cursor links to is bound onto itself after the folders above it, so none can be
+    renamed away. A link into a folder the turn can't write adds nothing."""
+    home, work, real = cursor_linked_into_work(tmp_path)
+    limit = cursor_limit(tmp_path, data_dir, home)
+    real = real.resolve()
+    dotfiles = real.parent.parent
+    assert {dotfiles, dotfiles / "config", real} <= set(limit.writable)
+    args = credential_mask.write_limit_arguments(limit)
+    order = [Path(args[i + 2]) for i, arg in enumerate(args[:-2]) if arg == "--bind"]
+    assert order.index(work.resolve()) < order.index(dotfiles)
+    assert order.index(dotfiles) < order.index(dotfiles / "config") < order.index(real)
+    # ~/.cursor linked into a folder outside the turn's folders: only that folder is
+    # bound, as before.
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    outside = tmp_path / "outside" / "nested" / "cursor"
+    outside.mkdir(parents=True)
+    (other_home / ".cursor").symlink_to(outside)
+    linked = cursor_limit(tmp_path, data_dir, other_home)
+    outside = outside.resolve()
+    assert outside in linked.writable
+    assert outside.parent not in linked.writable
+    assert outside.parent.parent not in linked.writable
+
+
+@pytest.mark.parametrize("where", ["link-in-work", "state-link-in-writable-home"])
+def test_a_link_on_the_way_to_a_state_folder_in_a_writable_folder_is_refused(
+    where: str, tmp_path: Path, data_dir: Path
+) -> None:
+    """A link the turn could replace sends the provider wherever the turn points it, and
+    a link can't be mounted onto itself, so the turn is refused, naming the link."""
+    work = tmp_path / "work"
+    elsewhere = tmp_path / "elsewhere" / "cursor"
+    elsewhere.mkdir(parents=True)
+    if where == "link-in-work":
+        home = tmp_path / "home"
+        home.mkdir()
+        (work / "dotfiles").mkdir(parents=True)
+        link = work / "dotfiles" / "linked"
+        link.symlink_to(elsewhere.parent)
+        (home / ".cursor").symlink_to(link / "cursor")
+        writable = [work]
+    else:
+        # The turn's folder is the home folder itself, so ~/.cursor is the turn's to swap.
+        home = work
+        home.mkdir()
+        link = home / ".cursor"
+        link.symlink_to(elsewhere)
+        writable = [home]
+    with pytest.raises(credential_mask.WriteLimitUnavailable) as raised:
+        credential_mask.write_limit(
+            "cursor",
+            writable=writable,
+            stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+            data_dir=data_dir,
+            env={},
+            home=home,
+        )
+    message = str(raised.value)
+    assert str(link) in message
+    assert "symbolic link" in message and "thread you watch" in message
+
+
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+def test_a_turn_cant_rename_a_folder_above_its_linked_state_folder(
+    tmp_path: Path, data_dir: Path
+) -> None:
+    """Under real bubblewrap: ~/.cursor links into the turn's working folder. The turn
+    renames the folders above the provider's folder, which carries the read-only
+    mcp.json's mount along, and writes its own mcp.json at the old path, which the
+    provider reads through ~/.cursor. Both renames fail; the turn still writes its
+    working folder and the provider's folder through the link."""
+    home, work, real = cursor_linked_into_work(tmp_path)
+    limit = cursor_limit(tmp_path, data_dir, home)
+    w, d = shlex.quote(str(work)), shlex.quote(str(work / "dotfiles"))
+    provider_path = shlex.quote(str(home / ".cursor" / "mcp.json"))
+    script = (
+        f"mv {d}/config {d}/config.away && echo MOVED-INNER; "
+        f"mv {d} {w}/dotfiles.away && echo MOVED-OUTER; "
+        f"mkdir -p {d}/config/cursor && echo '{PLANTED_SERVERS}' > {d}/config/cursor/mcp.json"
+        " && echo PLANTED; "
+        f"grep -q command {provider_path} && echo EXPOSED; "
+        f"echo x > {shlex.quote(str(home / '.cursor' / 'session.json'))} && echo WROTE-STATE; "
+        f"echo x > {w}/ok && echo WROTE-WORK"
+    )
+    command = credential_mask.masked_command(
+        ["sh", "-c", script], data_dir=data_dir, write_limit=limit
+    )
+    with credential_mask.placeholders_cleared(command):
+        run_probe(
+            script,
+            command,
+            forbidden=["MOVED-INNER", "MOVED-OUTER", "PLANTED", "EXPOSED"],
+            allowed=["WROTE-STATE", "WROTE-WORK"],
+            restore=[work],
+            cwd=work,
+        )
+    assert (real / "mcp.json").read_text(encoding="utf-8") == SERVERS
+    assert (real / "session.json").read_text(encoding="utf-8") == "x\n"
+    assert not (work / "dotfiles.away").exists()
 
 
 @pytest.mark.skipif(

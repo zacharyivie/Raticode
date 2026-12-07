@@ -188,6 +188,55 @@ Node notify:
     assert result.ready
 
 
+def test_notification_preflight_refuses_a_webhook_outside_the_network_allowlist(
+    tmp_path: Path,
+) -> None:
+    # The allowlist lets a node reach a private address it names; one it doesn't name is
+    # refused before the run, the same as the send would be.
+    source = """Rattish: 1
+Workflow:
+  name: Private webhook
+Node notify:
+  type: notification
+  channel: slack
+  webhook-url: https://127.0.0.1/hooks/build
+  network-allowlist:
+    - hooks.example.com
+"""
+
+    result = run_preflight(compile_source(source, tmp_path), data_dir=tmp_path / "data")
+
+    assert not result.ready
+    (problem,) = result.diagnostics
+    assert problem.code == "RATTISH_PREFLIGHT_NETWORK_POLICY"
+    assert problem.details["channel"] == "slack"
+    assert "127.0.0.1" in problem.message
+
+    allowed = source.replace("hooks.example.com", "127.0.0.1")
+    assert run_preflight(compile_source(allowed, tmp_path), data_dir=tmp_path / "data").ready
+
+
+def test_notification_preflight_names_missing_email_settings(tmp_path: Path) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: Email without a server
+Node notify:
+  type: notification
+  channel: email
+  email-from: raticode@example.com
+  email-to:
+    - owner@example.com
+"""
+
+    result = run_preflight(compile_source(source, tmp_path), data_dir=tmp_path / "data")
+
+    assert not result.ready
+    (problem,) = result.diagnostics
+    assert problem.code == "RATTISH_PREFLIGHT_NOTIFICATION_CONFIGURATION"
+    assert problem.message == "Email notification settings are missing: smtp-host"
+    assert problem.details["fields"] == ["smtp-host"]
+
+
 def test_notification_plaintext_smtp_password_warns_without_blocking_ir(
     tmp_path: Path,
 ) -> None:

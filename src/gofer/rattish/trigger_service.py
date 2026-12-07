@@ -112,6 +112,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -853,12 +854,14 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding"):
             self._reply(411, {"error": "Send a Content-Length header."})
             return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
+        declared = self.headers.get("Content-Length") or "0"
+        # int() also takes "1_0", " 5", "+5" and "-1"; a length is plain digits only.
+        # 16 digits is far past the body cap and keeps int() clear of its digit limit.
+        if not re.fullmatch(r"[0-9]{1,16}", declared):
             self._reply(400, {"error": "Invalid Content-Length."})
             return
-        if length < 0 or length > WEBHOOK_MAX_BODY_BYTES:
+        length = int(declared)
+        if length > WEBHOOK_MAX_BODY_BYTES:
             self._reply(413, {"error": "The webhook body is too large."})
             return
         raw = self.rfile.read(length) if length else b""

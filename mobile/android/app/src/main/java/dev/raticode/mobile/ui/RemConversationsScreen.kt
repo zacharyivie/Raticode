@@ -8,17 +8,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.raticode.mobile.live.LinkSource
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.RemConversationThread
 import dev.raticode.mobile.live.RemConversations
@@ -31,17 +35,22 @@ import dev.raticode.mobile.live.Rems
 
 /**
  * The Conversations screen, opened from Rem's chat as the desktop's Conversations pane is beside it: each conversation
- * thread in Pinned, Unread and Read, newest activity first, with a spinner while its tasks run. A thread opens read only;
+ * thread in Pinned, For you, Unread and Read, newest activity first, with a spinner while its tasks run. For you holds the
+ * unread threads you started or replied in, as the desktop decides; tapping a section's header closes or opens it. A thread opens read only;
  * Reply under a message, or at the end for its first message, goes back to the chat with that message quoted in the
- * message box ([onReply]). Nothing else here writes but pinning, renaming and marking read.
+ * message box ([onReply]). A task line opens its task ([onTask]). Nothing else here writes but pinning, renaming and
+ * marking read.
  */
 @RequiresApi(29)
 @Composable
 internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHome?, openId: String?, onOpen: (String?) -> Unit,
-                                    onReply: (RemMessage) -> Unit, onBack: () -> Unit) {
+                                    onReply: (RemMessage) -> Unit, onTask: (String) -> Unit, onBack: () -> Unit) {
     val threads = home?.conversationThreads.orEmpty()
     val open = openId?.let { id -> threads.firstOrNull { it.id == id } ?: RemConversationThread(id, "Conversation") }
     val canChange = client.connected && client.desktopControl
+    // Closed sections, by name, kept while threads open and close and across a rotation.
+    var closed by rememberSaveable { mutableStateOf("") }
+    val collapsed = closed.split(',').filter { it.isNotBlank() }.toSet()
     fun change(id: String, pinned: Boolean? = null, title: String? = null, read: Boolean? = null) {
         if (canChange) client.desktopAction(RemConversations.CHANGE, RemConversations.change(id, pinned, title, read))
     }
@@ -50,8 +59,9 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
     Box(Modifier.weight(1f)) {
         DesktopGate(client, "rem.home", "Loading Rem's conversations from your desktop…") {
             if (home == null) return@DesktopGate
-            if (open != null) ConversationThreadView(client, home, open, onReply)
-            else ConversationList(threads, home.rems, home.remsFormer, canChange, onOpen = { thread ->
+            if (open != null) ConversationThreadView(client, home, open, onReply, onTask)
+            else ConversationList(threads, home.rems, home.remsFormer, canChange, collapsed,
+                onToggle = { closed = RemConversations.toggle(collapsed, it).joinToString(",") }, onOpen = { thread ->
                 onOpen(thread.id)
                 if (thread.unread) change(thread.id, read = true)
             }, onChange = ::change)
@@ -60,8 +70,8 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
 }
 
 @Composable
-private fun ConversationList(threads: List<RemConversationThread>, rems: List<RemPerson>, former: Map<String, RemPerson>, canChange: Boolean,
-                             onOpen: (RemConversationThread) -> Unit, onChange: (String, Boolean?, String?, Boolean?) -> Unit) {
+internal fun ConversationList(threads: List<RemConversationThread>, rems: List<RemPerson>, former: Map<String, RemPerson>, canChange: Boolean,
+                             collapsed: Set<String>, onToggle: (String) -> Unit, onOpen: (RemConversationThread) -> Unit, onChange: (String, Boolean?, String?, Boolean?) -> Unit) {
     if (threads.isEmpty()) {
         Text("No conversation threads yet. Reply to a message in Rem's chat and it starts one here.",
             Modifier.padding(20.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -75,20 +85,26 @@ private fun ConversationList(threads: List<RemConversationThread>, rems: List<Re
     }
     LazyColumn(Modifier.fillMaxSize().testTag("remConversations"), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (groups.pinned.isNotEmpty()) {
-            item(key = "pinned") { ThreadGroupHeader("Pinned", groups.pinned.size, { Icon(ThreadIcons.Pin, null, Modifier.size(12.dp)) }) }
-            items(groups.pinned, key = { "p-${it.id}" }) { row(it) }
-        }
-        if (groups.unread.isNotEmpty()) {
-            item(key = "unread") {
-                ThreadGroupHeader("Unread", groups.unread.size, { UnreadDot() }, action = {
-                    if (canChange) TextButton(onClick = { groups.unread.forEach { onChange(it.id, null, null, true) } }) { Text("Mark all read") }
-                })
+        // Mark all read clears For you and Unread together; it sits on the first of the two shown.
+        val unread = groups.forYou + groups.unread
+        val markAll: @Composable () -> Unit = {
+            if (canChange) TextButton(onClick = { unread.forEach { onChange(it.id, null, null, true) } },
+                modifier = Modifier.semantics { contentDescription = "Mark all ${unread.size} unread conversation ${if (unread.size == 1) "thread" else "threads"} as read" }) {
+                Text("Mark all read")
             }
-            items(groups.unread, key = { "u-${it.id}" }) { row(it) }
         }
-        item(key = "read") { ThreadGroupHeader("Read", groups.read.size, { Icon(ThreadIcons.Check, null, Modifier.size(12.dp)) }) }
-        items(groups.read, key = { "r-${it.id}" }) { row(it) }
+        fun section(name: String, label: String, list: List<RemConversationThread>, icon: @Composable () -> Unit, action: (@Composable () -> Unit)? = null) {
+            val open = name !in collapsed
+            item(key = name) {
+                ThreadGroupHeader(label, list.size, icon, open = open, onToggle = { onToggle(name) }, headerToggles = true, action = action)
+            }
+            if (open) items(list, key = { "$name-${it.id}" }) { row(it) }
+        }
+        if (groups.pinned.isNotEmpty()) section("pinned", "Pinned", groups.pinned, { Icon(ThreadIcons.Pin, null, Modifier.size(12.dp)) })
+        if (groups.forYou.isNotEmpty()) section("for-you", "For you", groups.forYou,
+            { Icon(ThreadIcons.User, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary) }, markAll)
+        if (groups.unread.isNotEmpty()) section("unread", "Unread", groups.unread, { UnreadDot() }, markAll.takeIf { groups.forYou.isEmpty() })
+        section("read", "Read", groups.read, { Icon(ThreadIcons.Check, null, Modifier.size(12.dp)) })
     }
     renaming?.let { thread ->
         var name by remember(thread.id) { mutableStateOf(thread.title) }
@@ -117,7 +133,7 @@ private fun ConversationRow(thread: RemConversationThread, people: RemConversati
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(thread.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(threadDate(thread.updatedAt), style = MaterialTheme.typography.labelSmall, color = LocalRemColors.current.muted, maxLines = 1)
+                ConversationStamp(thread.updatedAt, LocalRemColors.current.muted)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ThreadPictures(people)
@@ -143,6 +159,19 @@ private fun ConversationRow(thread: RemConversationThread, people: RemConversati
     }
 }
 
+/**
+ * When a thread last changed or a message was sent, worded as Rem's chat words its stamps and as the desktop's
+ * Conversations pane does: "1:51 PM" today, "Yesterday, 4:30 PM", "Dec 1, 11:08 AM", with the year only for another
+ * year. TalkBack reads the full date. Nothing shows when the desktop sent no usable date.
+ */
+@Composable
+private fun ConversationStamp(value: String, color: androidx.compose.ui.graphics.Color) {
+    val use24Hour = use24HourClock()
+    val stamp = messageDate(value)?.let { messageStamp(it, use24Hour = use24Hour) } ?: return
+    Text(stamp.label, Modifier.semantics { contentDescription = stamp.full }.testTag("conversationStamp"),
+        style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1)
+}
+
 /** The pictures of the Rems that wrote in a thread, left to right, each overlapping the one before a little, then "+N". */
 @Composable
 private fun ThreadPictures(people: RemConversations.People) {
@@ -155,7 +184,7 @@ private fun ThreadPictures(people: RemConversations.People) {
         .semantics(mergeDescendants = true) { contentDescription = "Rems in it: ${people.names.joinToString(", ")}" }) {
         people.pictures.forEachIndexed { index, person ->
             Box(Modifier.offset(x = step * index).size(size).background(ring, CircleShape), contentAlignment = Alignment.Center) {
-                RemPicture(person, size - 4.dp, 14.dp)
+                RemPicture(person, size - 4.dp)
             }
         }
         if (people.more > 0) Box(Modifier.offset(x = step * people.pictures.size).size(size).background(ring, CircleShape).padding(2.dp)
@@ -175,9 +204,15 @@ private fun StarterPill(label: String, yours: Boolean) {
         maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
+/**
+ * One conversation thread, read only. Each message shows as Rem's chat shows it: Rem's words as Markdown with its file
+ * mentions and links, yours as you wrote them, folded with Show more when long; the files it links as tiles; and its
+ * task line, which opens the task.
+ */
 @RequiresApi(29)
 @Composable
-private fun ConversationThreadView(client: LiveClient, home: RemHome, thread: RemConversationThread, onReply: (RemMessage) -> Unit) {
+internal fun ConversationThreadView(client: LiveClient, home: RemHome, thread: RemConversationThread, onReply: (RemMessage) -> Unit,
+                                    onTask: (String) -> Unit) {
     val loaded = client.remEarlierExtras + client.remEarlier + home.replyExtras + home.messages
     val messages = remember(thread.id, loaded) { RemConversations.messages(thread.id, loaded) }
     // An older thread: the chat reads back to its first message, which brings every reply with it.
@@ -197,15 +232,23 @@ private fun ConversationThreadView(client: LiveClient, home: RemHome, thread: Re
                 modifier = Modifier.fillMaxWidth().testTag("conversationMessage-${message.id}")) {
                 Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        person?.let { RemPicture(it, 20.dp, 13.dp) }
+                        person?.let { RemPicture(it, 20.dp) }
                         Text(author, style = MaterialTheme.typography.labelLarge)
-                        Text(threadDate(message.createdAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ConversationStamp(message.createdAt, MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (message.body.isNotBlank()) Text(message.body.trim(), style = MaterialTheme.typography.bodyMedium, maxLines = 12, overflow = TextOverflow.Ellipsis)
-                    message.work?.let { work ->
-                        Text(threadWorkLine(work, home.tasks.firstOrNull { it.id == work.taskId }), style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val source = LinkSource.of("rem", null, message.id)
+                    val body = message.body.trim()
+                    if (body.isNotBlank()) FoldableText(toggleColor = MaterialTheme.colorScheme.primary) {
+                        SelectionContainer {
+                            if (person == null) Text(body, style = MaterialTheme.typography.bodyMedium)
+                            // The size of the text before, as shared threads draw Markdown.
+                            else CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle()) {
+                                ChatMarkdown(body, source = source, mentions = message.fileMentions)
+                            }
+                        }
                     }
+                    if (message.linkedFiles.isNotEmpty()) LinkedFileTiles(message.linkedFiles, source)
+                    message.work?.let { work -> ThreadTaskLine(work, home.tasks.firstOrNull { it.id == work.taskId }, message.id, onTask) }
                     if (canReply && message.state != "failed") TextButton(onClick = { onReply(message) }, contentPadding = PaddingValues(horizontal = 6.dp),
                         modifier = Modifier.heightIn(min = 32.dp).testTag("conversationReply-${message.id}")) { Text("Reply") }
                 }
@@ -217,11 +260,25 @@ private fun ConversationThreadView(client: LiveClient, home: RemHome, thread: Re
     }
 }
 
+/** A task message's line, which opens the task as the chat's task card does while the desktop still has it. */
+@Composable
+private fun ThreadTaskLine(work: RemWork, task: RemTask?, messageId: String, onTask: (String) -> Unit) {
+    val opens = work.taskId.isNotBlank() && work.taskAvailable
+    Row(Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(8.dp))
+        .clickable(enabled = opens, role = Role.Button, onClickLabel = "Open task") { onTask(work.taskId) }
+        .padding(end = 6.dp).testTag("conversationTask-$messageId"),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(threadWorkLine(work, task, use24HourClock()), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+            color = if (opens) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        if (opens) Icon(ThreadIcons.ChevronRight, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+    }
+}
+
 /**
  * A task message's line in a conversation thread: its title and where it stands now in words, such as "Fix it · Working",
  * as the desktop's thread shows it. A task the phone doesn't list falls back to the run state the message was written with.
  */
-internal fun threadWorkLine(work: RemWork, task: RemTask?): String {
-    val status = workStatus(work, task) ?: work.state.takeIf { it.isNotBlank() }?.let { RemTaskStatus.run(it).label }
+internal fun threadWorkLine(work: RemWork, task: RemTask?, use24Hour: Boolean = false): String {
+    val status = workStatus(work, task, use24Hour) ?: work.state.takeIf { it.isNotBlank() }?.let { RemTaskStatus.run(it).label }
     return listOf(task?.title ?: work.title, status.orEmpty()).filter { it.isNotBlank() }.joinToString(" · ")
 }

@@ -14,6 +14,9 @@ internal data class RemNav(val tasks: Boolean = false, val taskId: String? = nul
     val chatShown get() = !tasks && taskId == null && threadId == null && !memories && !decisions && !conversations
 
     fun back(): RemNav = when {
+        // A task opened from a conversation thread, and its work thread, sit on top of that conversation thread.
+        conversations && threadId != null -> copy(threadId = null)
+        conversations && taskId != null -> copy(taskId = null)
         // A conversation thread opens on the Conversations list; Back goes to the list, then the chat.
         conversations && conversationId != null -> copy(conversationId = null)
         conversations -> copy(conversations = false)

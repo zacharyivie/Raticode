@@ -35,6 +35,12 @@ class LiveFileLinksTest {
         compose.onNodeWithContentDescription(target).performClick()
     }
 
+    /** Taps a link in Rem's chat after scrolling it into view; the message's file tiles can push it off screen. */
+    private fun tapLink(text: String) {
+        compose.onNodeWithTag("remMessages").performScrollToNode(hasText(text))
+        compose.onNodeWithText(text).performClick()
+    }
+
     private fun screenshot(name: String) {
         compose.waitForIdle()
         InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
@@ -67,7 +73,9 @@ class LiveFileLinksTest {
             navigate("Rem")
             waitFor("Rem reply with links", client) { (client.desktopViews["rem.home"] as? RemHome)?.messages?.any { it.id == "links" } == true }
             assertFalse(client.fileLinks)
-            compose.onNodeWithText("the fixture report").performClick()
+            tapLink("the fixture report")
+            // A tap before this session's overview answers waits for it; only its answer says the desktop is older.
+            waitFor("older desktop note", client) { compose.onAllNodesWithText(FILE_LINKS_OLD).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText(FILE_LINKS_OLD).assertIsDisplayed()
             compose.onNodeWithText("Close").performClick()
             compose.onNodeWithTag("remComposer").performTextInput("Still there?")
@@ -113,6 +121,35 @@ class LiveFileLinksTest {
         compose.waitUntil(10000) { foreground() == own }
     }
 
+    /**
+     * The reported case: back on the phone, the chat still shows the last session's messages while the reconnect's
+     * overview is on its way. A link tapped then waits for it and downloads; a current desktop is never called old.
+     */
+    @Test fun aLinkTappedJustAfterReconnectingDownloadsInsteadOfAskingForAnUpdate() {
+        val path = InstrumentationRegistry.getArguments().getString("linksInvitationFile")
+        assumeTrue("Requires disposable fixture with --workspace --remote --desktop --links", path != null)
+        val owners = ViewModelStore()
+        val client = pair(path!!, owners)
+        try {
+            waitFor("desktop control", client, 30000) { client.connected && client.desktopControl && client.fileLinks }
+            navigate("Rem")
+            waitFor("Rem reply with links", client) { (client.desktopViews["rem.home"] as? RemHome)?.messages?.any { it.id == "links" } == true }
+            compose.runOnUiThread { client.disconnect() }
+            waitFor("disconnected", client) { !client.connected }
+            compose.runOnUiThread { client.connect() }
+            waitFor("reconnected", client, 30000) { client.connected }
+            tapLink("the fixture report")
+            var calledOld = false
+            waitFor("downloaded report", client, 30000) {
+                calledOld = calledOld || client.linkFetch?.error == FILE_LINKS_OLD
+                calledOld || client.files.any { it.name == "Fixture report.md" && it.state == "available" }
+            }
+            assertFalse("A current desktop was called old: ${client.linkFetch}", calledOld)
+        } finally {
+            compose.runOnUiThread { owners.clear() }
+        }
+    }
+
     @Test fun fileLinksDownloadWithoutRemAndRefuseOtherFolders() {
         val path = InstrumentationRegistry.getArguments().getString("linksInvitationFile")
         assumeTrue("Requires disposable fixture with --workspace --remote --desktop --links", path != null)
@@ -125,14 +162,14 @@ class LiveFileLinksTest {
             navigate("Rem")
             waitFor("Rem reply with links", client) { (client.desktopViews["rem.home"] as? RemHome)?.messages?.any { it.id == "links" } == true }
             screenshot("link-rendering.png")
-            compose.onNodeWithText("the fixture report").performClick()
+            tapLink("the fixture report")
             waitFor("downloaded report", client) { client.files.any { it.name == "Fixture report.md" && it.state == "available" } }
             // Markdown has no viewer here, so it opens as plain text (in Android's own app chooser when several apps can).
             leftForViewer(screenshot = "link-file-opened-report.png")
             assertNull(client.linkFetch)
             assertEquals("# Fixture report\n\nNo failed runs.\n".length.toLong(), client.files.single { it.name == "Fixture report.md" }.size)
             // Tapping it again opens the same download instead of asking for another copy.
-            compose.onNodeWithText("the fixture report").performClick()
+            tapLink("the fixture report")
             leftForViewer()
             assertEquals(1, client.files.count { it.name == "Fixture report.md" })
 

@@ -10,6 +10,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.util.Locale
 
 /** A task's status, color family and group match the desktop's lib/remHome.js taskActivity and groupTasks. */
 class RemTaskStatusTest {
@@ -149,5 +152,42 @@ class RemTaskStatusTest {
         assertEquals(listOf("question", "held"), attention.tasks.map { it.first.id })
         assertEquals("Needs you", attention.label)
         assertTrue(RemTaskStatus.dismissible(emptyList()).isEmpty())
+    }
+
+    /**
+     * A task's next and last run read as the desktop's relativeWhen words them. The phone used to print the whole date
+     * with this year's number ("Next Dec 7, 2026, 7:00 AM") where the desktop says "Next tomorrow 7:00 AM".
+     */
+    @Test fun whenReadsAsOnTheDesktop() {
+        val zone = ZoneId.of("America/Denver")
+        val now = ZonedDateTime.of(2026, 12, 6, 14, 0, 0, 0, zone) // A Sunday.
+        fun at(day: Int, hour: Int, minute: Int = 0, month: Int = 12, year: Int = 2026) = ZonedDateTime.of(year, month, day, hour, minute, 0, 0, zone).toOffsetDateTime().toString()
+        fun relative(value: String, past: Boolean = false) = RemTaskStatus.relativeWhen(value, past, now, locale = Locale.US)
+        assertEquals("in a minute", relative(at(6, 14, 1)))
+        assertEquals("in 20 min", relative(at(6, 14, 20)))
+        assertEquals("just now", relative(at(6, 14), past = true))
+        assertEquals("25 min ago", relative(at(6, 13, 35), past = true))
+        assertEquals("today 7:00 PM", relative(at(6, 19)))
+        assertEquals("today 9:05 AM", relative(at(6, 9, 5), past = true))
+        assertEquals("tomorrow 7:00 AM", relative(at(7, 7)))
+        assertEquals("yesterday 4:30 PM", relative(at(5, 16, 30), past = true))
+        assertEquals("Wed 12:15 AM", relative(at(9, 0, 15)))
+        assertEquals("Dec 20", relative(at(20, 7)))
+        assertEquals("Nov 30", relative(at(30, 7, month = 11), past = true))
+        assertEquals("Jan 4, 2027", relative(at(4, 7, month = 1, year = 2027)))
+        assertEquals("not a date", relative("not a date"))
+        // On a phone set to 24-hour time, the clock reads as Rem's chat stamps do there.
+        fun relative24(value: String, past: Boolean = false) = RemTaskStatus.relativeWhen(value, past, now, use24Hour = true, locale = Locale.US)
+        assertEquals("today 19:00", relative24(at(6, 19)))
+        assertEquals("tomorrow 07:00", relative24(at(7, 7)))
+        assertEquals("yesterday 16:30", relative24(at(5, 16, 30), past = true))
+        assertEquals("Wed 00:15", relative24(at(9, 0, 15)))
+        assertEquals("Dec 20", relative24(at(20, 7)))
+        assertEquals(clockText(ZonedDateTime.of(2026, 12, 7, 7, 0, 0, 0, zone), true), relative24(at(7, 7)).removePrefix("tomorrow "))
+        assertEquals("Next tomorrow 07:00", RemTaskStatus.activity(task("n24", next = at(7, 7)), { value, past ->
+            RemTaskStatus.relativeWhen(value, past, now, use24Hour = true, locale = Locale.US) }).label)
+        // The task status uses it unless told otherwise, so a scheduled task's line has no year in it.
+        val tomorrow = ZonedDateTime.now(ZoneId.systemDefault()).plusDays(1).withHour(7).withMinute(0).toOffsetDateTime().toString()
+        assertEquals("Next tomorrow 7:00 AM", RemTaskStatus.activity(task("n", next = tomorrow)).label)
     }
 }

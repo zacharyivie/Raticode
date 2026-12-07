@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { commandWarning, needsReview, setupCandidate, setupTitle, setupTone, stepLabel } from "./worktreeSetup.js";
+import { accessChangedNote, commandWarning, needsReview, setupCandidate, setupTitle, setupTone, stepLabel } from "./worktreeSetup.js";
 
 const file = { text: '{"setup": "npm ci"}', sha256: "a".repeat(64), effective: { setup: ["npm ci"], link: [], copy: [] } };
 
@@ -43,4 +43,12 @@ test("the review says what setup commands may change on this computer", () => {
   assert.match(commandWarning(full), /full access on this computer.*bwrap/);
   // An older backend that doesn't say: full access, as it was.
   assert.match(commandWarning({}), /full access on this computer/);
+});
+
+test("an approval the computer can no longer limit offers the same file again", () => {
+  const status = { state: "access_changed", file, approved: { sha256: file.sha256 }, pending: null, writeLimitLost: "bubblewrap (bwrap) isn't installed" };
+  assert.equal(setupCandidate(status), file);
+  assert.match(accessChangedNote(status), /approved these commands to run write-limited.*bubblewrap \(bwrap\) isn't installed.*approve this setup again to run them with full access/);
+  assert.equal(accessChangedNote({ state: "approved", file }), null);
+  assert.equal(accessChangedNote(null), null);
 });

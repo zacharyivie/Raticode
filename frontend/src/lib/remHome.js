@@ -2,6 +2,7 @@
 // The backend owns task authority, scheduling and completion; these helpers only
 // describe server state in plain words and shape editor drafts into requests.
 
+import { selfWorkRoundTag } from "./backgroundNotices.js";
 import { clockTime, localTimeZone, longDate, shortDate, timeAgo, weekdayName } from "./timeText.js";
 
 export const TASK_TYPES = Object.freeze({
@@ -562,22 +563,57 @@ export function reviewNotes(notes) {
 
 // Desktop notifications for runs that finished since the previous poll. Only a
 // run seen active before can notify, so the first load and old results stay quiet.
-export function finishedRunNotifications(previous, tasks) {
+// Runs self-work started notify once per self-work round as they end: they share one
+// notice, apart from the round's start notice, tagged by the round (the run's `self_work.batch`, else its chat card's), so the rest of the
+// round stays quiet. `messages` are Rem's chat, for runs that predate the run's own batch.
+export function finishedRunNotifications(previous, tasks, messages = []) {
   if (!Array.isArray(previous) || !Array.isArray(tasks)) return [];
   const active = new Set();
   for (const task of previous) {
     for (const run of [task.active_run, task.last_run]) if (run?.id && runState(run.state).active) active.add(run.id);
   }
+  const cardRounds = new Map();
+  for (const message of Array.isArray(messages) ? messages : []) {
+    const runId = message?.work?.run_id;
+    const batch = message?.self_work?.batch;
+    if (runId && typeof batch === "string" && batch) cardRounds.set(runId, batch);
+  }
   const notices = [];
+  const rounds = new Map();
   for (const task of tasks) {
     const run = task.last_run;
     if (task.deleted_at || !run?.id || !active.has(run.id) || runState(run.state).active || task.active_run?.id === run.id) continue;
     if (run.state === "cancelled") continue;
     const info = runState(run.state, run.needs_user);
     const summary = String(run.state === "succeeded" ? taskRecap(run.summary_short || "") : plainMarkdown(run.summary_short)).trim();
-    notices.push({ tag: `rem-run-${run.id}`, taskId: task.id, title: `${info.label}: ${task.title}`, body: summary.length > 180 ? `${summary.slice(0, 179)}…` : summary });
+    const notice = { tag: `rem-run-${run.id}`, kind: "run", taskId: task.id, title: `${info.label}: ${task.title}`, body: summary.length > 180 ? `${summary.slice(0, 179)}…` : summary };
+    const work = run.self_work && typeof run.self_work === "object" ? run.self_work : null;
+    // A ticket the user moved to In progress is theirs, and keeps its own notice.
+    if (!work || work.origin === "user") { notices.push(notice); continue; }
+    // Without a known round, this poll's self-work runs count as one.
+    const round = (typeof work.batch === "string" && work.batch) || cardRounds.get(run.id) || "";
+    const group = rounds.get(round);
+    if (group) { group.runs.push({ info, notice }); continue; }
+    const created = { round: round || `run-${run.id}`, runs: [{ info, notice }] };
+    rounds.set(round, created);
+    notices.push(created);
   }
-  return notices;
+  return notices.map(item => item.runs ? selfWorkRoundNotice(item) : item);
+}
+
+function selfWorkRoundNotice({ round, runs }) {
+  const [{ notice }] = runs;
+  const tag = selfWorkRoundTag(round, "ended");
+  if (runs.length === 1) return { ...notice, tag, kind: "self-work round" };
+  const counts = new Map();
+  for (const { info } of runs) counts.set(info.label, (counts.get(info.label) || 0) + 1);
+  return {
+    tag,
+    kind: "self-work round",
+    taskId: notice.taskId,
+    title: `${runs.length} self-work tasks ended`,
+    body: [...counts].map(([label, count]) => `${label}: ${count}`).join(" · "),
+  };
 }
 
 // Editor drafts keep raw strings; they only become a request on save.

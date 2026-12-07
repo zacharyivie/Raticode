@@ -630,6 +630,9 @@ def project_setup(
             "approved": "Approved. New worktrees run it.",
             "changed": "Changed since you approved it; new worktrees run the approved version.",
             "unapproved": "Not approved yet; new worktrees skip it.",
+            "access_changed": "Approved to run write-limited, which isn't possible here now ("
+            + str(data.get("writeLimitLost") or "")
+            + "); new worktrees skip its commands until you approve it again.",
             "invalid": "The setup file is invalid: "
             + str((data.get("file") or {}).get("error") or ""),
         }

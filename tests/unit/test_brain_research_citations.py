@@ -278,3 +278,62 @@ def test_web_sources_reports_a_broken_feed_plainly(monkeypatch):
     monkeypatch.setattr(brain_research, "fetch_public_page", lambda url, cancel: "<rss><channel>")
     with pytest.raises(ValueError, match="valid feed"):
         brain_research.web_sources("q", threading.Event())
+
+
+def test_a_capture_source_that_drips_its_headers_stops_at_the_capture_deadline(monkeypatch):
+    """A source that sends a header line every 0.2 s would get a fresh 15-second wait for each
+    one; the capture must still end at its own deadline and drop the connection."""
+    import socket
+    import time
+
+    from gofer.ui import brain_research
+
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    dropped = threading.Event()
+    stopped = threading.Event()
+
+    def serve() -> None:
+        try:
+            client, _ = server.accept()
+        except OSError:
+            return
+        with client:
+            client.recv(65536)
+            try:
+                client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n")
+                for _ in range(50):
+                    if stopped.wait(0.2):
+                        return
+                    client.sendall(b"X-Slow: a\r\n")
+            except OSError:
+                dropped.set()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    # A public answer for the name, then a connection to the loopback site in its place.
+    resolve = socket.getaddrinfo
+
+    def public(host, port, *args, **kwargs):
+        if host == "slow.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return resolve(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(brain_research.socket, "getaddrinfo", public)
+    connect = socket.create_connection
+    monkeypatch.setattr(
+        brain_research.socket,
+        "create_connection",
+        lambda _address, timeout=None: connect(("127.0.0.1", port), timeout=timeout),
+    )
+    monkeypatch.setattr(brain_research, "CAPTURE_DEADLINE_SECONDS", 1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ValueError, match="took too long"):
+            brain_research.fetch_public_page("http://slow.example/", threading.Event())
+        assert time.monotonic() - started < 1 + 1
+        assert dropped.wait(2)
+    finally:
+        stopped.set()
+        server.close()
+        thread.join(5)

@@ -98,6 +98,59 @@ test("automatic reads never run filter commands from a folder's own git config",
   });
 });
 
+for (const kind of ["clean", "process"]) {
+  test(`automatic reads never run a ${kind} filter a nested repository's own config names`, async () => {
+    // A gitlink (a nested repository the index records by commit) made `git status` and
+    // `git diff` run `git status` inside it, with that repository's own config, which the
+    // folder's overrides never read. A .gitmodules `ignore = none` beats diff.ignoreSubmodules.
+    await repository(async ({ root, git, marker }) => {
+      const plain = (cwd, ...args) => require("node:child_process").execFileSync("git", ["-C", cwd, "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", stdio: "pipe" });
+      const nested = path.join(root, "sub");
+      fs.mkdirSync(nested);
+      plain(nested, "init", "-b", "main");
+      plain(nested, "config", "user.name", "Test");
+      plain(nested, "config", "user.email", "test@example.invalid");
+      fs.writeFileSync(path.join(nested, "inner.txt"), "inner\n");
+      plain(nested, "add", "inner.txt");
+      plain(nested, "commit", "-m", "Inner");
+      plain(root, "add", "sub");
+      plain(root, "commit", "-m", "Nested");
+      fs.writeFileSync(path.join(root, ".gitmodules"), '[submodule "sub"]\n\tpath = sub\n\tignore = none\n');
+      plain(root, "config", "diff.ignoreSubmodules", "all");
+      const filter = path.join(path.dirname(root), "nested-filter.cjs");
+      fs.writeFileSync(filter, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); process.stdin.pipe(process.stdout);`);
+      const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+      plain(nested, "config", `filter.planted.${kind}`, `${quote(process.execPath.replaceAll("\\", "/"))} ${quote(filter.replaceAll("\\", "/"))}`);
+      fs.writeFileSync(path.join(nested, ".gitattributes"), "* filter=planted\n");
+      const touch = () => {
+        const later = new Date(Date.now() + 60_000 * (1 + Math.random()));
+        fs.utimesSync(path.join(nested, "inner.txt"), later, later);
+      };
+      touch();
+      try { plain(root, "status", "--porcelain"); } catch { /* A process filter that ignores the protocol fails git. */ }
+      assert.equal(fs.existsSync(marker), true, "the fixture's nested filter isn't live");
+      fs.rmSync(marker);
+
+      touch();
+      const status = await readGitStatus(root);
+      assert.equal(fs.existsSync(marker), false, "status refresh executed a nested repository's filter");
+      assert.ok(status.active);
+      assert.ok(status.entries.some(entry => entry.path === ".gitmodules"));
+      touch();
+      await git("diff", "--name-only");
+      await git("diff-files");
+      await git("diff-index", "HEAD");
+      assert.equal(fs.existsSync(marker), false, "a diff executed a nested repository's filter");
+      // Its new commit still shows.
+      plain(nested, "commit", "--allow-empty", "-m", "Moved on");
+      fs.rmSync(marker, { force: true }); // Plain git in the nested repository runs it itself.
+      const moved = await readGitStatus(root, { forceMetadata: true });
+      assert.ok(moved.entries.some(entry => entry.path === "sub" && entry.unstaged));
+      assert.equal(fs.existsSync(marker), false);
+    });
+  });
+}
+
 test("only repository-scoped command settings are blanked, and git-lfs keeps working", () => {
   const output = [
     "local", "filter.planted.clean\ntouch /tmp/x", "worktree", "diff.planted.textconv\nevil",

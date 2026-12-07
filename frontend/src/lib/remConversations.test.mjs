@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conversationThreadMessages, groupConversationThreads, needsThreadLoad, threadPeople } from "./remConversations.js";
+import { collapsedConversationGroups, conversationThreadMessages, groupConversationThreads, needsThreadLoad, threadPeople, threadsReadInChat, toggleConversationGroup, windowAttentive } from "./remConversations.js";
 
 test("conversation threads list pinned, then unread, then read, newest activity first", () => {
   const groups = groupConversationThreads([
@@ -14,6 +14,47 @@ test("conversation threads list pinned, then unread, then read, newest activity 
   assert.deepEqual(groups.pinned.map(thread => thread.id), ["c"]);
   assert.deepEqual(groups.unread.map(thread => thread.id), ["e", "b"]);
   assert.deepEqual(groups.read.map(thread => thread.id), ["d", "a"]);
+  assert.deepEqual(groups.forYou, []);
+});
+
+test("unread threads you started or replied in list in For you, read ones in Read, and new activity brings them back to For you", () => {
+  const ids = list => list.map(thread => thread.id);
+  const threads = [
+    { id: "mine", seq: 9, unread: true, for_you: true },
+    { id: "rems", seq: 8, unread: true },
+    { id: "older-mine", seq: 4, unread: true, for_you: true },
+    { id: "pinned-mine", seq: 7, unread: true, for_you: true, pinned: true },
+    { id: "read-mine", seq: 6 },
+  ];
+  const groups = groupConversationThreads(threads);
+  assert.deepEqual([ids(groups.pinned), ids(groups.forYou), ids(groups.unread), ids(groups.read)],
+    [["pinned-mine"], ["mine", "older-mine"], ["rems"], ["read-mine"]]);
+  // Read, the desktop sends it with neither flag: it goes to Read, not back to Unread.
+  const read = groupConversationThreads(threads.map(thread => thread.id === "mine" ? { ...thread, unread: false, for_you: false } : thread));
+  assert.deepEqual([ids(read.forYou), ids(read.unread), ids(read.read)], [["older-mine"], ["rems"], ["mine", "read-mine"]]);
+  // A new message in it: unread and yours again, so For you, first.
+  const again = groupConversationThreads(threads.map(thread => thread.id === "read-mine" ? { ...thread, seq: 12, unread: true, for_you: true } : thread));
+  assert.deepEqual([ids(again.forYou), ids(again.unread)], [["read-mine", "mine", "older-mine"], ["rems"]]);
+  // A for_you mark on a read thread doesn't keep it out of Read.
+  assert.deepEqual(ids(groupConversationThreads([{ id: "x", seq: 1, for_you: true }]).read), ["x"]);
+});
+
+test("a closed Conversations section stays closed on this computer until its header opens it", () => {
+  const saved = new Map();
+  const storage = { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) };
+  assert.deepEqual([...collapsedConversationGroups(storage)], []);
+  let collapsed = toggleConversationGroup(new Set(), "for-you", storage);
+  collapsed = toggleConversationGroup(collapsed, "read", storage);
+  assert.deepEqual([...collapsedConversationGroups(storage)], ["for-you", "read"]);
+  collapsed = toggleConversationGroup(collapsed, "for-you", storage);
+  assert.deepEqual([...collapsed], ["read"]);
+  assert.deepEqual([...collapsedConversationGroups(storage)], ["read"]);
+  // An unknown name isn't kept; damaged or missing storage opens every section.
+  assert.deepEqual([...toggleConversationGroup(collapsed, "archived", storage)], ["read"]);
+  saved.set("raticode.remConversations.collapsed", "{not json");
+  assert.deepEqual([...collapsedConversationGroups(storage)], []);
+  assert.deepEqual([...collapsedConversationGroups(null)], []);
+  assert.deepEqual([...toggleConversationGroup(new Set(), "unread", { setItem() { throw new Error("full"); } })], ["unread"]);
 });
 
 test("a conversation thread's messages are its root, then its replies in the desktop's order", () => {
@@ -55,4 +96,26 @@ test("a listed thread names who started it and stacks every Rem that wrote in it
   assert.deepEqual(old.names, ["Old Rem", "Rem"]);
   // An older desktop sends neither field: no pill, no pictures.
   assert.deepEqual(threadPeople({ id: "x" }, rems), { starter: null, pictures: [], more: 0, names: [] });
+});
+
+test("reading a thread's replies in the chat marks it read once per new message, and a mark as unread sticks until the next", () => {
+  const seen = new Map();
+  const shown = new Set(["a"]);
+  // Hidden or unfocused, or with its replies off screen, nothing is marked.
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, unread: true }], shown, seen, false), []);
+  assert.deepEqual(threadsReadInChat([{ id: "b", seq: 4, unread: true }], shown, seen, true), []);
+  // Looking at its open replies marks it read, once for that message.
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, unread: true }], shown, seen, true), ["a"]);
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 4, unread: true }], shown, seen, true), []);
+  // Read at seq 5, then marked unread from the pane: it stays unread until a new message.
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 5 }], shown, seen, true), []);
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 5, unread: true }], shown, seen, true), []);
+  assert.deepEqual(threadsReadInChat([{ id: "a", seq: 6, unread: true }], shown, seen, true), ["a"]);
+});
+
+test("the chat counts as read only while its window is visible and focused", () => {
+  assert.equal(windowAttentive({ visibilityState: "visible", hasFocus: () => true }), true);
+  assert.equal(windowAttentive({ visibilityState: "hidden", hasFocus: () => true }), false);
+  assert.equal(windowAttentive({ visibilityState: "visible", hasFocus: () => false }), false);
+  assert.equal(windowAttentive(null), false);
 });

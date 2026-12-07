@@ -340,3 +340,50 @@ Node review:
         compile_rattish_file(source, data_dir=tmp_path / "data")
 
     assert any(item.code == "RATTISH_UNKNOWN_FIELD" for item in exc_info.value.diagnostics)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("schema", "remembered"),
+    [('"format": "password"', False), ("", True)],
+    ids=["password", "plain"],
+)
+async def test_common_llm_task_memory_never_saves_a_password_input(
+    tmp_path: Path, schema: str, remembered: bool
+) -> None:
+    source = tmp_path / "workflow.rattish"
+    source.write_text(
+        f"""Rattish: 1
+Workflow:
+  name: Common task memory
+  inputs:
+    token:
+      schema: {{"type": "string"{", " + schema if schema else ""}}}
+      required: true
+Node summarize:
+  type: common-llm-task
+  provider: codex
+  task: summarize
+  memory: all
+  with:
+    target: input.token
+""",
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "data"
+    artifact = compile_rattish_file(source, data_dir=data_dir)
+    subscription = FakeAgentSubscription(["summary of hunter2-secret"])
+
+    result = await execute_workflow(
+        artifact.ir,
+        workflow_inputs={"token": "hunter2-secret"},
+        subscriptions={"codex": subscription},
+        data_dir=data_dir,
+    )
+
+    assert result.outcome == "pass", result
+    assert "hunter2-secret" in subscription.calls[0]["prompt"]
+    saved = list(data_dir.rglob("agent-memory/**/summarize.json"))
+    assert bool(saved) is remembered
+    leaked = [path for path in data_dir.rglob("*") if path.is_file()]
+    assert remembered or not any(b"hunter2-secret" in path.read_bytes() for path in leaked)

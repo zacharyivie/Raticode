@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail when a function, class, constant, export, module, dependency, CSS class or script is unused.
 
-The check looks for thirteen kinds of unused code:
+The check looks for fifteen kinds of unused code:
 
 - module-level functions, classes and methods in ``src/gofer`` whose names appear
   nowhere except on the line that defines them
@@ -77,6 +77,16 @@ The check looks for thirteen kinds of unused code:
   lists count; another browser test that requires it counts too. ``*.test.cjs``
   files are skipped, since ``run-tests.cjs`` runs every file with that ending.
   These print with ``(script nothing runs)``.
+- imports of gofer code that's gone. A Python file under ``benchmarks/`` or
+  ``scripts/`` whose ``import gofer.X`` or ``from gofer.X import Y`` names a module
+  with no file or package under ``src/gofer`` prints the module with
+  ``(imports a gofer module that doesn't exist)``. When the module is there but
+  neither binds ``Y`` at its top level nor has a ``Y`` submodule, ``gofer.X.Y``
+  prints with ``(imports a gofer name that doesn't exist)``. A module with a star
+  import or a module ``__getattr__`` can supply any name, so its names aren't checked.
+- benchmarks the README doesn't name. Each ``benchmarks/*.py`` must be named by file
+  name in ``benchmarks/README.md``, which says how to run it and where its samples
+  are, or it prints with ``(benchmark benchmarks/README.md doesn't name)``.
 
 A name counts as used when it appears as a word in any file under ``SEARCH_PATHS``:
 code, tests (including ``frontend/browser-tests`` and ``frontend/electron/tests``),
@@ -284,6 +294,16 @@ SCRIPT_NAME_PATHS = ("docs", "benchmarks")
 ENTRY_DIRS = ("frontend/browser-tests", "frontend/electron/tests")
 BROWSER_TEST_SUFFIX = ".browser.cjs"
 UNRUN = "(script nothing runs)"
+# The stale import pass. A Python file under GOFER_IMPORT_DIRS that imports from gofer
+# must name a module under GOFER_SOURCE and, for 'from gofer.x import y', a name that
+# module binds or a submodule of it. Each benchmarks/*.py must be named in its README.
+GOFER_IMPORT_DIRS = ("benchmarks", "scripts")
+GOFER_SOURCE = "src"
+MISSING_MODULE = "(imports a gofer module that doesn't exist)"
+MISSING_NAME = "(imports a gofer name that doesn't exist)"
+BENCHMARKS_DIR = "benchmarks"
+BENCHMARKS_README = "benchmarks/README.md"
+UNLISTED_BENCHMARK = "(benchmark benchmarks/README.md doesn't name)"
 # A class name as code writes it: a run of word characters and hyphens, or a whole
 # space- or quote-delimited token for a utility such as `hover:bg-sky-200` or `bg-white/70`.
 CLASS_WORD = re.compile(r"[\w-]+")
@@ -1264,6 +1284,115 @@ def unrun_files(root: Path, files: Mapping[str, str]) -> list[Finding]:
     return found
 
 
+def _gofer_module(root: Path, module: str) -> Path | None:
+    """The file or package folder ``module`` (``gofer.ui.server``) loads from, if any."""
+    base = root / GOFER_SOURCE / Path(*module.split("."))
+    for path in (base.parent / f"{base.name}.py", base / "__init__.py"):
+        if path.is_file():
+            return path
+    return base if base.is_dir() else None
+
+
+def _top_level_names(path: Path) -> set[str] | None:
+    """Names a module binds at its top level, or None when it can't tell.
+
+    A star import or a module ``__getattr__`` can supply any name, so neither is checked.
+    """
+    if not path.is_file():
+        return set()
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return None
+    names: set[str] = set()
+
+    def visit(node: ast.AST) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            # A function that declares 'global X' and assigns it binds X too.
+            names.update(
+                n for sub in ast.walk(node) if isinstance(sub, ast.Global) for n in sub.names
+            )
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return False
+                names.add(alias.asname or alias.name.split(".")[0])
+            return True
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        return all(visit(child) for child in ast.iter_child_nodes(node))
+
+    if not visit(tree) or "__getattr__" in names:
+        return None
+    return names
+
+
+def missing_gofer_imports(root: Path) -> list[Finding]:
+    """Imports in ``benchmarks/`` and ``scripts/`` of a gofer module or name that's gone.
+
+    ``from gofer.ui.organizations import OrganizationManager`` prints the module when
+    ``src/gofer/ui/organizations.py`` is missing, and ``gofer.ui.Y`` when the module is
+    there but neither binds ``Y`` nor has a ``Y`` submodule.
+    """
+    found = []
+    bindings: dict[Path, set[str] | None] = {}
+    for folder in GOFER_IMPORT_DIRS:
+        if not (root / folder).is_dir():
+            continue
+        for path in _walk(root / folder):
+            if path.suffix != ".py":
+                continue
+            relative = path.relative_to(root).as_posix()
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+            except (SyntaxError, UnicodeDecodeError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imports = [(alias.name, ()) for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                    imports = [(node.module, tuple(alias.name for alias in node.names))]
+                else:
+                    continue
+                for module, imported in imports:
+                    if module.split(".")[0] != "gofer":
+                        continue
+                    source = _gofer_module(root, module)
+                    if source is None:
+                        found.append(Finding(relative, node.lineno, module, MISSING_MODULE))
+                        continue
+                    if source not in bindings:
+                        bindings[source] = _top_level_names(source)
+                    names = bindings[source]
+                    for name in imported:
+                        if names is None or name == "*" or name in names:
+                            continue
+                        if _gofer_module(root, f"{module}.{name}") is None:
+                            found.append(
+                                Finding(relative, node.lineno, f"{module}.{name}", MISSING_NAME)
+                            )
+    return found
+
+
+def unlisted_benchmarks(root: Path) -> list[Finding]:
+    """Each ``benchmarks/*.py`` that ``benchmarks/README.md`` doesn't name by file name."""
+    folder = root / BENCHMARKS_DIR
+    if not folder.is_dir():
+        return []
+    readme = root / BENCHMARKS_README
+    text = readme.read_text(encoding="utf-8") if readme.is_file() else ""
+    named = {word.rstrip(".") for word in FILE_NAME_WORD.findall(text)}
+    return [
+        Finding(path.relative_to(root).as_posix(), 1, path.name, UNLISTED_BENCHMARK)
+        for path in sorted(folder.glob("*.py"))
+        if path.is_file() and path.name not in named
+    ]
+
+
 def _allowed(finding: Finding, allowed: Mapping[str, str]) -> bool:
     keys = (f"{finding.path}:{finding.name}", finding.name)
     reason = allowed.get(keys[0], allowed.get(keys[1]))
@@ -1316,6 +1445,8 @@ def find_unused(root: Path) -> list[Finding]:
     unused += unused_routes(root, files, kotlin)
     unused += unused_css_classes(files)
     unused += unrun_files(root, files)
+    unused += missing_gofer_imports(root)
+    unused += unlisted_benchmarks(root)
 
     kept = [finding for finding in set(unused) if not _allowed(finding, allowed)]
     return sorted(kept + stale_allowlist_lines(root, files))
@@ -1340,7 +1471,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"against the production path. Drop the export keyword from an "
             f"{OWN_FILE_EXPORT}. Take an unused dependency out of "
             "pyproject.toml or frontend/package.json and relock; move one only tests "
-            f"import to the dev extra. Delete an allowlist line {ALLOWLIST_STALE}."
+            "import to the dev extra. Fix or delete a file that imports gofer code that's "
+            f"gone, and describe each benchmark in {BENCHMARKS_README}. Delete an "
+            f"allowlist line {ALLOWLIST_STALE}."
         )
         return 1
     print("check-dead-code: nothing unused")

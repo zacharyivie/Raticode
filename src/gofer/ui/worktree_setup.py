@@ -37,7 +37,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -56,6 +55,7 @@ from gofer.utils.atomic_output import replace_file
 from gofer.utils.process import (
     build_subprocess_env,
     run_repository_git,
+    stop_process_tree,
 )
 
 CONFIG_PATH = ".raticode/worktree-setup.json"
@@ -394,6 +394,9 @@ class Approvals:
             "sha256": sha256_text(text),
             "text": text,
             "approvedAt": _now(),
+            # What the approval card said the commands could change (``command_access``):
+            # an approval to run write-limited never becomes one to run with full access.
+            "writeLimited": command_access()["limited"],
         }
         with _lock:
             document = self._read()
@@ -450,6 +453,30 @@ def command_access(
     }
 
 
+def lost_write_limit(record: dict[str, Any] | None) -> str | None:
+    """Why an approval to run setup commands write-limited can't be kept now, or None.
+
+    The record's ``writeLimited`` is what the approval card said; an approval from before
+    Raticode stored it counts as write-limited on Linux, where the card said so whenever
+    bubblewrap was installed. Its commands then wait for the user to approve again with
+    full access rather than run that way unseen. A setup that runs no commands here
+    keeps its approval: links and copies don't depend on the limit.
+    """
+    if not isinstance(record, dict):
+        return None
+    limited = record.get("writeLimited")
+    if limited is None:
+        limited = sys.platform.startswith("linux")
+    reason = _write_limit_reason() if limited is True else None
+    if reason is None:
+        return None
+    try:
+        commands = effective_config(parse_config(str(record.get("text"))))["setup"]
+    except SetupConfigError:
+        return None
+    return reason if commands else None
+
+
 def status(data_dir: Path | str, project: Path | str) -> dict[str, Any]:
     """What the app shows for a project: its setup file and whether it's approved."""
     folder = Path(project)
@@ -467,7 +494,9 @@ def status(data_dir: Path | str, project: Path | str) -> dict[str, Any]:
     elif current.get("error"):
         state = "invalid"
     elif approved and approved.get("sha256") == current["sha256"]:
-        state = "approved"
+        # Approved to run write-limited, which this computer can't do any more: the same
+        # file waits for the user to approve it again with full access.
+        state = "access_changed" if lost_write_limit(approved) else "approved"
     elif approved:
         state = "changed"
     else:
@@ -493,6 +522,8 @@ def status(data_dir: Path | str, project: Path | str) -> dict[str, Any]:
         "state": state,
         "file": file,
         "approved": approved,
+        # Why the approved commands no longer run (they were approved write-limited), or None.
+        "writeLimitLost": lost_write_limit(approved),
         "pending": pending,
     }
 
@@ -674,8 +705,15 @@ def waiting(
             versions = committed_versions(approvals, key, tip, note=True)
         except (OSError, ValueError):
             continue
+        # The approved version waits again when it was approved write-limited and this
+        # computer can't limit it any more.
+        lost = lost_write_limit(approved)
         for version in versions:
-            if version["sha256"] == approved.get("sha256") or (key, version["sha256"]) in seen:
+            again = lost is not None and version["sha256"] == approved.get("sha256")
+            if (version["sha256"] == approved.get("sha256") and not again) or (
+                key,
+                version["sha256"],
+            ) in seen:
                 continue
             try:
                 effective = effective_config(parse_config(version["text"]))
@@ -687,7 +725,9 @@ def waiting(
                     "project": str(Path(root)),
                     "sha256": version["sha256"],
                     "found_in": version["found_in"],
-                    "state": "changed" if approved else "unapproved",
+                    "state": "access_changed"
+                    if again
+                    else ("changed" if approved else "unapproved"),
                     "runs": effective["setup"],
                     "links": effective["link"],
                     "copies": effective["copy"],
@@ -1035,6 +1075,184 @@ def _loads_project_code(installs: str, origin: Path, project: Path) -> str | Non
     return None
 
 
+# Lockfiles and package lists are read whole to compare versions; past this, not at all.
+MAX_PIN_FILE_BYTES = 32 * 1024 * 1024
+# ``Django==5.2.19`` or ``requests[socks] == 2.32.3 ; python_version < "3.13"`` in a
+# requirements file: an exact pin, with its environment marker if it has one.
+_REQUIREMENT_PIN = re.compile(
+    r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*===?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9.+!_-]*)\s*(;.*)?"
+)
+
+
+def _python_name(name: str) -> str:
+    """A Python package name as PEP 503 compares them: ``Typing_Extensions`` and
+    ``typing-extensions`` are the same package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _read_pin_file(path: Path) -> str | None:
+    try:
+        if not path.is_file() or path.stat().st_size > MAX_PIN_FILE_BYTES:
+            return None
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+# A pin: the name as the pin file writes it, every version it locks for that name, and
+# whether a folder without the package still matches (another platform's or an optional
+# package the lockfile also lists).
+_Pin = tuple[str, set[str], bool]
+
+
+def _python_lock_pins(text: str) -> dict[str, _Pin]:
+    """``uv.lock`` and ``poetry.lock``: each ``[[package]]`` name and version. Every
+    version of a name counts (uv.lock splits one package by environment markers), and a
+    locked package may be missing: these lockfiles also list other platforms' packages and
+    optional groups, and which of them belong in this folder can't be told without
+    resolving the markers."""
+    import tomllib
+
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    packages = document.get("package")
+    pins: dict[str, _Pin] = {}
+    for entry in packages if isinstance(packages, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        name, version, origin = entry.get("name"), entry.get("version"), entry.get("source")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        if isinstance(origin, dict) and {"editable", "virtual", "directory"} & set(origin):
+            # The project's own packages, which the project folder may install from its
+            # own files or not at all.
+            continue
+        pins.setdefault(_python_name(name), (name, set(), True))[1].add(version)
+    return pins
+
+
+def _requirements_pins(text: str) -> dict[str, _Pin]:
+    """Exact ``name==version`` lines of a requirements file. A pin with an environment
+    marker may be missing (it may be for another platform)."""
+    pins: dict[str, _Pin] = {}
+    for line in text.replace("\\\n", " ").splitlines():
+        line = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]
+        # ``--hash=...`` and other per-line options.
+        line = re.split(r"\s--?[A-Za-z]", f" {line}", maxsplit=1)[0].strip()
+        match = _REQUIREMENT_PIN.fullmatch(line)
+        if not match:
+            continue
+        name, version, marker = match.groups()
+        key = _python_name(name)
+        _, versions, optional = pins.get(key, (name, set(), True))
+        pins[key] = (name, versions | {version}, optional and marker is not None)
+    return pins
+
+
+def _npm_lock_pins(text: str, prefix: str) -> dict[str, _Pin]:
+    """``package-lock.json``'s top-level entries for the ``node_modules`` at ``prefix``
+    (``node_modules/`` beside the lockfile), as ``frontend/dev/installed-packages.cjs``
+    checks them: workspace links are left out, and optional packages and packages only
+    there as another's peer may be missing."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return {}
+    packages = document.get("packages") if isinstance(document, dict) else None
+    pins: dict[str, _Pin] = {}
+    for key, entry in packages.items() if isinstance(packages, dict) else ():
+        if not key.startswith(prefix) or not isinstance(entry, dict) or entry.get("link"):
+            continue
+        name = key[len(prefix) :]
+        version = entry.get("version")
+        if not name or "/node_modules/" in f"/{name}/" or not isinstance(version, str):
+            continue
+        optional = bool(entry.get("optional") or entry.get("peer"))
+        pins[name] = (name, {version}, optional)
+    return pins
+
+
+def _installed_python(venv: Path) -> dict[str, set[str]]:
+    """The versions of each package in a virtual environment, from the names of its
+    ``*.dist-info`` folders (``Django-5.0.1.dist-info``)."""
+    found = list(venv.glob("lib/python*/site-packages/*.dist-info"))
+    found += list(venv.glob("Lib/site-packages/*.dist-info"))
+    installed: dict[str, set[str]] = {}
+    for record in found:
+        name, _, version = record.name.removesuffix(".dist-info").rpartition("-")
+        if name and version:
+            installed.setdefault(_python_name(name), set()).add(version)
+    return installed
+
+
+def _installed_npm(modules: Path, name: str) -> str | None:
+    """The version ``node_modules/<name>/package.json`` says, or None when it isn't there."""
+    text = _read_pin_file(modules / name / "package.json")
+    try:
+        document = json.loads(text) if text is not None else None
+    except ValueError:
+        return None
+    version = document.get("version") if isinstance(document, dict) else None
+    return version if isinstance(version, str) else None
+
+
+def _package_mismatch(relative: str, origin: Path, pins: list[str], worktree: Path) -> str | None:
+    """The first package in the installed folder ``origin`` (``relative`` in the project)
+    that is missing or at another version than a pin file in ``pins`` locks, said as
+    "the project folder's .venv has Django 5.0.1, requirements.txt pins 5.2.19". Only
+    what is installed is read: nothing is run. Pin files without exact versions (a
+    ``pyproject.toml`` range, ``yarn.lock``) aren't compared."""
+    installs = PurePosixPath(relative).name
+    folder = PurePosixPath(relative).parent
+    for pin in pins:
+        path = PurePosixPath(pin)
+        text = _read_pin_file(worktree / pin)
+        if text is None:
+            continue
+        if installs == ".venv" and path.name in ("uv.lock", "poetry.lock"):
+            locked = _python_lock_pins(text)
+        elif installs == ".venv" and path.name == "requirements.txt":
+            locked = _requirements_pins(text)
+        elif installs == "node_modules" and path.name in (
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+        ):
+            # A workspace's lockfile sits above the folder: its entries say where.
+            if not folder.is_relative_to(path.parent):
+                continue
+            under = folder.relative_to(path.parent).as_posix()
+            locked = _npm_lock_pins(text, ("" if under == "." else f"{under}/") + "node_modules/")
+        else:
+            continue
+        python = _installed_python(origin) if installs == ".venv" else {}
+        for key, (name, versions, optional) in locked.items():
+            if installs == ".venv":
+                have = python.get(key, set())
+            else:
+                one = _installed_npm(origin, name)
+                have = {one} if one is not None else set()
+            if have & versions or (not have and optional):
+                continue
+            wanted = " or ".join(sorted(versions))
+            held = f"{name} {' and '.join(sorted(have))}" if have else f"no {name}"
+            return f"the project folder's {relative} has {held}, {pin} pins {wanted}"
+    return None
+
+
+def _link_pins(relative: str, worktree: Path, tracked: set[str] | None = None) -> list[str]:
+    """The pin files for a package folder a setup file links, as ``derived_links`` finds
+    them; none for a path that isn't a ``.venv`` or ``node_modules``."""
+    path = PurePosixPath(relative)
+    for installs, manifests, locks in DERIVED_RULES:
+        if path.name == installs and installs != "vendor":
+            known = tracked if tracked is not None else set(_tracked(worktree))
+            return _pins(known, path.parent, manifests, locks)
+    return []
+
+
 def derived_links(source: Path, worktree: Path) -> list[dict[str, Any]]:
     """Link the package folders the project folder already has into a new worktree.
 
@@ -1044,10 +1262,12 @@ def derived_links(source: Path, worktree: Path) -> list[dict[str, Any]]:
     project folder when it is installed there, Git ignores it, and the lockfiles pinning
     it (or, without one, the manifests) are the same in both. A worktree whose lockfile
     differs would get packages that don't match it, so that folder is left out and the
-    step says why. So is a folder that loads the project folder's own code (an editable
-    install of the project in ``.venv``, a workspace link in ``node_modules``, the
-    project's classes in Composer's ``vendor`` autoloader): the worktree would run the
-    project folder's code instead of its own. Nothing is installed or run.
+    step says why. So is a folder whose installed packages don't match the versions its
+    lockfile (or ``requirements.txt``) pins (``_package_mismatch``). So is a folder that
+    loads the project folder's own code (an editable install of the project in ``.venv``,
+    a workspace link in ``node_modules``, the project's classes in Composer's ``vendor``
+    autoloader): the worktree would run the project folder's code instead of its own.
+    Nothing is installed or run.
     """
     project = source.resolve()
     tracked = set(_tracked(worktree))
@@ -1072,7 +1292,8 @@ def derived_links(source: Path, worktree: Path) -> list[dict[str, Any]]:
             continue
         step: dict[str, Any] = {"kind": "link", "path": relative, "derived": True}
         differs = [pin for pin in pins if not _same_file(source / pin, worktree / pin)]
-        own = None if differs else _loads_project_code(origin.name, origin, project)
+        mismatch = None if differs else _package_mismatch(relative, origin, pins, worktree)
+        own = None if differs or mismatch else _loads_project_code(origin.name, origin, project)
         if differs:
             step.update(
                 ok=True,
@@ -1080,6 +1301,8 @@ def derived_links(source: Path, worktree: Path) -> list[dict[str, Any]]:
                 detail=f"Not linked: {differs[0]} differs from the project folder's, so its "
                 "installed packages may not match this worktree",
             )
+        elif mismatch is not None:
+            step.update(ok=True, skipped=True, detail=f"Not linked: {mismatch}")
         elif own is not None:
             step.update(
                 ok=True,
@@ -1122,21 +1345,6 @@ def derived_summary(steps: list[dict[str, Any]]) -> str:
         parts.append("Raticode didn't link the project's installed packages.")
     parts += [f"{s['path']}: {s['detail']}." for s in left]
     return " ".join(parts)
-
-
-def _kill(process: subprocess.Popen[bytes]) -> None:
-    try:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                capture_output=True,
-                check=False,
-                timeout=30,
-            )
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        process.kill()
 
 
 _READ_BYTES = 65536
@@ -1233,8 +1441,7 @@ def _run_command(
                     elif time.monotonic() > deadline:
                         stopped = "Setup ran past its time limit"
                     if stopped:
-                        _kill(process)
-                        process.wait()
+                        stop_process_tree(process)
                 if process.poll() is not None:
                     drain_until = time.monotonic() + _DRAIN_SECONDS
             if at_end:
@@ -1256,7 +1463,7 @@ def _run_command(
     finally:
         stdout.close()
         if process.poll() is None:
-            _kill(process)
+            stop_process_tree(process)
         process.wait()
     output = "".join(chunks)[-OUTPUT_TAIL_CHARS:]
     step.update(
@@ -1370,11 +1577,29 @@ def apply(
     On Linux with bubblewrap each command runs write-limited (``setup_write_limit``),
     with its temp files and caches in a folder removed when setup ends. ``data_dir`` is
     Raticode's data folder, whose credential folders are hidden from the commands.
+    Without the limit they run with full access: ``prepare`` never gets here with the
+    commands of an approval to run them write-limited (``lost_write_limit``).
     """
     steps: list[dict[str, Any]] = []
+    tracked: set[str] | None = None
     for kind in ("link", "copy"):
         for relative in settings[kind]:
-            steps.append(_place(kind, relative, source, worktree))
+            step = _place(kind, relative, source, worktree)
+            steps.append(step)
+            if kind != "link" or not step["ok"] or step.get("skipped"):
+                continue
+            # The user approved this link, so it stays; the step still says when the
+            # packages in it aren't the ones the worktree's lockfile pins.
+            if tracked is None and PurePosixPath(relative).name in _DERIVED_FOLDERS:
+                tracked = set(_tracked(worktree))
+            pins = _link_pins(relative, worktree, tracked)
+            mismatch = _package_mismatch(relative, source / relative, pins, worktree)
+            if mismatch is not None:
+                step["packages"] = (
+                    f"Linked as approved, but {mismatch}, so what runs here uses other "
+                    "packages than the lockfile says"
+                )
+                step["detail"] = step["packages"]
     if not settings["setup"]:
         return steps
     env = build_subprocess_env(
@@ -1543,6 +1768,28 @@ def prepare(
             "them outside the agent's sandbox on work nobody has reviewed yet.",
         )
         return result
+    lost = lost_write_limit(approved)
+    if lost and settings["setup"]:
+        # Approved to run write-limited: never with full access unless the user says so.
+        try:
+            result["steps"] = apply({**settings, "setup": []}, source, worktree)
+        except Exception as exc:
+            result["steps"].append({"kind": "error", "ok": False, "detail": str(exc)})
+        failed = next((step for step in result["steps"] if not step["ok"]), None)
+        placed = (
+            f" {failed.get('detail') or 'A link or copy failed'}."
+            if failed
+            else (" Its links and copies were made." if result["steps"] else "")
+        )
+        result.update(
+            status="needs_approval",
+            seconds=round(time.monotonic() - started, 1),
+            summary="Project setup's commands didn't run: you approved them to run "
+            f"write-limited, and that isn't possible on this computer now: {lost}. Review "
+            "the project's setup and approve it again to run them with full access, or "
+            "tell Rem in chat to approve it." + placed + _packages_note(result["steps"]),
+        )
+        return result
     try:
         result["steps"] = apply(settings, source, worktree, cancel, Path(data_dir))
     except Exception as exc:  # setup must never take down the run that asked for it
@@ -1567,7 +1814,15 @@ def prepare(
             status="passed",
             summary=f"Project setup finished in {result['seconds']:g}s." + changed,
         )
+    result["summary"] += _packages_note(result["steps"])
     return result
+
+
+def _packages_note(steps: list[dict[str, Any]]) -> str:
+    """What the summary adds for approved links whose packages don't match the lockfile,
+    so the worker's prompt and the project check's result say their checks ran on
+    other packages."""
+    return "".join(f" {s['path']}: {s['packages']}." for s in steps if s.get("packages"))
 
 
 def prepare_quietly(

@@ -31,28 +31,28 @@ import java.util.concurrent.atomic.AtomicInteger
  * What phone commands do on this phone. Calls go through Android's Telecom service and texts through its SMS manager,
  * each only after the user's own spoken command, on an unlocked phone, with the permission the user granted; they
  * never run from text Rem wrote, a shared screen or a notification. Numbers and messages are never logged or sent to
- * the desktop.
+ * the desktop. The call and text gate is open so device tests can stand in for Telecom and SMS and see what went out.
  */
 @RequiresApi(29)
-class PhoneEffects(private val context: Context, private val isAssistant: () -> Boolean = { holdsAssistantRole(context) }) {
-    fun canCall(): Boolean = granted(Manifest.permission.CALL_PHONE)
+open class PhoneEffects(private val context: Context, private val isAssistant: () -> Boolean = { holdsAssistantRole(context) }) {
+    open fun canCall(): Boolean = granted(Manifest.permission.CALL_PHONE)
 
     /**
      * Google Play lets an app send texts itself only while it is the phone's default assistant, and it must stop as
      * soon as it isn't. Otherwise a dictated text opens as a draft in the messaging app.
      */
-    fun mayText(): Boolean = isAssistant()
-    fun canText(): Boolean = mayText() && granted(Manifest.permission.SEND_SMS)
+    open fun mayText(): Boolean = isAssistant()
+    open fun canText(): Boolean = mayText() && granted(Manifest.permission.SEND_SMS)
     private fun granted(permission: String) = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
-    fun hasTelephony(): Boolean = context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+    open fun hasTelephony(): Boolean = context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
 
     /** Emergency numbers are never called directly; the dialer opens for the user instead. */
-    fun isEmergency(number: String): Boolean =
+    open fun isEmergency(number: String): Boolean =
         runCatching { context.getSystemService(TelephonyManager::class.java)?.isEmergencyNumber(number) == true }.getOrDefault(false)
 
     /** Places the call with the phone's own dialer. Returns a problem sentence, or null once Android took the call. */
-    fun placeCall(number: String): String? = try {
+    open fun placeCall(number: String): String? = try {
         val telecom = context.getSystemService(TelecomManager::class.java) ?: return NO_PHONE
         telecom.placeCall(Uri.fromParts("tel", number, null), Bundle())
         null
@@ -62,7 +62,7 @@ class PhoneEffects(private val context: Context, private val isAssistant: () -> 
      * Sends the text, in parts when it is long, and reports once the phone's radio has accepted every part, or why
      * not. The system's messaging app records it like any sent text.
      */
-    fun sendText(number: String, body: String, done: (String?) -> Unit) {
+    open fun sendText(number: String, body: String, done: (String?) -> Unit) {
         val sms = runCatching { context.getSystemService(SmsManager::class.java) }.getOrNull()
         if (sms == null) { done(NO_SMS); return }
         val parts = sms.divideMessage(body)

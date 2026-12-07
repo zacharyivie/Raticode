@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 from gofer.core.network_policy import allowlist_match, is_global_address
-from gofer.utils.http_read import read_before
+from gofer.utils.http_read import read_before, response_before
 from gofer.utils.images import sniff_image_type
 
 PAGE_LIMIT = 512 * 1024
@@ -104,12 +104,18 @@ def fetch(
 ) -> tuple[str, str, bytes, bool]:
     """GET a public URL. Returns final URL, MIME type, body and whether it was cut short.
 
-    The whole fetch, redirects included, ends after FETCH_DEADLINE_SECONDS.
+    The whole fetch, redirects included, ends after FETCH_DEADLINE_SECONDS: every
+    connect and socket read, status line and headers too, waits only for the time left.
     """
     if redirects > 4:
         raise PreviewError("Too many redirects")
     if deadline is None:
         deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PreviewError("The site did not answer") from TimeoutError(
+            "The site took too long to answer"
+        )
     parsed = urlparse(url)
     if (
         parsed.scheme not in {"https", "http"}
@@ -123,9 +129,10 @@ def fetch(
         raise PreviewError("Previews only use standard web ports")
     address = public_address(parsed.hostname, port, resolver)
     connection = http.client.HTTPConnection(parsed.hostname, port=port, timeout=TIMEOUT_SECONDS)
+    connection.response_class = response_before(deadline, TIMEOUT_SECONDS)
     try:
         # A refused connection or a failed certificate check is a site that didn't answer.
-        sock = socket.create_connection((address, port), timeout=TIMEOUT_SECONDS)
+        sock = socket.create_connection((address, port), timeout=min(TIMEOUT_SECONDS, remaining))
         if parsed.scheme == "https":
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
         connection.sock = sock

@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -413,13 +414,22 @@ internal fun ThreadHome(client: LiveClient, onOpen: (String, String?) -> Unit, o
 @Composable
 internal fun ThreadGroupHeader(label: String, count: Int, icon: @Composable () -> Unit, description: String? = null,
                               open: Boolean? = null, onToggle: (() -> Unit)? = null, onSelectAll: (() -> Unit)? = null,
-                              allSelected: Boolean = false, action: (@Composable () -> Unit)? = null) {
+                              allSelected: Boolean = false, headerToggles: Boolean = false, action: (@Composable () -> Unit)? = null) {
     val countText = "$count ${if (count == 1) "thread" else "threads"}"
     val tag = Modifier.testTag("group-${label.lowercase()}")
+    // [headerToggles]: the whole name opens and closes the group, as the Conversations screen's sections do, with the
+    // chevron drawn inside it rather than as a second button.
+    val toggles = headerToggles && onToggle != null
     Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp).then(if (onToggle == null) tag else Modifier),
         verticalAlignment = Alignment.CenterVertically) {
         val name = Modifier.weight(1f).heightIn(min = if (onSelectAll != null || onToggle != null) 48.dp else 32.dp)
-        val title = if (onSelectAll != null) name.clickable(role = Role.Button, onClickLabel = if (allSelected) "Clear selection" else "Select all $label threads", onClick = onSelectAll)
+        val title = if (toggles) name.then(tag).clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClickLabel = "${if (open == true) "Hide" else "Show"} $label threads", onClick = onToggle!!)
+            .semantics(mergeDescendants = true) {
+                heading(); stateDescription = if (open == true) "Expanded" else "Collapsed"
+                contentDescription = listOfNotNull("$label, $countText", description).joinToString(". ")
+            }
+            else if (onSelectAll != null) name.clickable(role = Role.Button, onClickLabel = if (allSelected) "Clear selection" else "Select all $label threads", onClick = onSelectAll)
             .semantics(mergeDescendants = true) { heading(); selected = allSelected; contentDescription = listOfNotNull("$label, $countText", description).joinToString(". ") }
             else name.semantics(mergeDescendants = true) { heading(); contentDescription = listOfNotNull("$label, $countText", description).joinToString(". ") }
         Row(title.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -428,9 +438,12 @@ internal fun ThreadGroupHeader(label: String, count: Int, icon: @Composable () -
             Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                 Text("$count", Modifier.padding(horizontal = 5.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            if (toggles) {
+                Icon(ThreadIcons.ExpandMore, null, Modifier.size(16.dp).rotate(if (open == true) 0f else -90f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         action?.invoke()
-        if (onToggle != null) IconButton(onClick = onToggle, modifier = tag.semantics { stateDescription = if (open == true) "Expanded" else "Collapsed" }) {
+        if (onToggle != null && !toggles) IconButton(onClick = onToggle, modifier = tag.semantics { stateDescription = if (open == true) "Expanded" else "Collapsed" }) {
             Icon(ThreadIcons.ChevronRight, if (open == true) "Hide $label threads" else "Show $label threads",
                 Modifier.size(14.dp).rotate(if (open == true) 90f else 0f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }

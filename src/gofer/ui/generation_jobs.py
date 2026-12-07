@@ -22,7 +22,11 @@ from gofer.ui.commit_message import generate_commit_message
 from gofer.ui.report_theme_generation import generate_report_theme
 from gofer.utils.atomic_output import atomic_binary_output, mkdir_without_links, open_binary_input
 from gofer.utils.logging import get_logger
-from gofer.utils.process import build_subprocess_env, run_subprocess
+from gofer.utils.process import (
+    COMMIT_BUTTON_GIT_SETTINGS,
+    build_subprocess_env,
+    run_subprocess,
+)
 
 log = get_logger(__name__)
 
@@ -68,7 +72,7 @@ def git(root: Path, *args: str, input_text: str | None = None) -> str:
     # repository's hooks and signing run on purpose. That is the exception
     # tests/unit/test_git_repository_programs.py allows for this file's git commands.
     result = subprocess.run(
-        ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+        ["git", *COMMIT_BUTTON_GIT_SETTINGS, "-C", str(root), *args],
         env=build_subprocess_env(),
         input=input_text,
         capture_output=True,
@@ -297,8 +301,7 @@ class GenerationJobs:
                         run_subprocess(
                             [
                                 "git",
-                                "-c",
-                                "core.fsmonitor=false",
+                                *COMMIT_BUTTON_GIT_SETTINGS,
                                 "diff",
                                 "--no-ext-diff",
                                 "--no-textconv",

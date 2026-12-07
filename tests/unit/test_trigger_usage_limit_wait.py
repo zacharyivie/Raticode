@@ -478,6 +478,33 @@ def test_a_wait_due_while_triggers_are_paused_is_skipped(data_dir: Path, project
     assert engine.store.usage_waits() == [] and len(runs.started) == 1
 
 
+def test_a_wait_due_after_its_trigger_was_turned_off_is_skipped(
+    data_dir: Path, project: Path
+) -> None:
+    source = _bash_workflow(project)
+    runs = LimitedRuns(project / "run.json", passes_after=1)
+    clock = Clock()
+    engine = _fake_engine(data_dir, project, runs, clock)
+    trigger_id = _once(engine.store, source)
+    engine.become_owner()
+    clock.advance(31)
+    engine.tick()
+    _wait_for(lambda: _history(engine.store, trigger_id)[0][0] == "waiting")
+    _wait_for(lambda: not engine._threads)
+    [wait] = engine.store.usage_waits()
+    engine.store.update(trigger_id, enabled=False)
+    clock.moment = RESET + timedelta(minutes=3)
+
+    engine.tick()
+
+    assert _history(engine.store, trigger_id)[0] == (
+        "skipped",
+        f"Run {wait.run_id} wasn't resumed because its trigger was off.",
+    )
+    assert engine.store.usage_waits() == []
+    assert not engine._threads and len(runs.started) == 1
+
+
 def test_only_provider_errors_count_as_a_usage_limit() -> None:
     error = {"kind": "provider", "message": LIMITED, "details": {"provider": "codex"}}
     hit = usage_limit_failure({"status": "failed", "error": error})

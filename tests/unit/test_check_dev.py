@@ -798,6 +798,121 @@ def test_frontend_tests_select_each_import_form_and_changed_tests(
     ]
 
 
+MAIN_JS = "frontend/electron/main.js"
+LIFECYCLE_TEST = "frontend/electron/tests/background-lifecycle.test.cjs"
+HARDENING_TEST = "frontend/electron/tests/security-hardening.test.cjs"
+BACKGROUND_DISPLAY = "frontend/electron/tests/background-display.test.cjs"
+TEST_TMP = "frontend/electron/tests/test-tmp.test.cjs"
+
+
+def test_changing_main_js_selects_the_tests_that_read_it_by_path(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    files = {
+        MAIN_JS: "",
+        LIFECYCLE_TEST: (ROOT / LIFECYCLE_TEST).read_text(encoding="utf-8"),
+        HARDENING_TEST: (ROOT / HARDENING_TEST).read_text(encoding="utf-8"),
+        "frontend/electron/tests/parts.test.cjs": 'path.resolve(__dirname, "..", "main.js");\n',
+        "frontend/src/lib/meta.test.mjs": (
+            'path.join(import.meta.dirname, "../../electron/main.js");\n'
+        ),
+        # Not reads of main.js: another folder, a template with a value, a name
+        # finished at run time, and a different file.
+        "frontend/electron/tests/elsewhere.test.cjs": 'path.join(root, "../main.js");\n',
+        "frontend/electron/tests/template.test.cjs": "path.join(__dirname, `../${name}.js`);\n",
+        "frontend/electron/tests/variable.test.cjs": 'path.join(__dirname, "..", name);\n',
+        "frontend/electron/tests/other.test.cjs": 'path.join(__dirname, "../main.json");\n',
+    }
+    repo = _frontend_repo(tmp_path, files, [MAIN_JS])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert check.outcome is None
+    assert _frontend_selected(check) == [
+        "electron/tests/background-lifecycle.test.cjs",
+        "electron/tests/parts.test.cjs",
+        "electron/tests/security-hardening.test.cjs",
+        "src/lib/meta.test.mjs",
+    ]
+    # The real tree reads main.js the same way.
+    readers = check_dev.frontend_tests_importing(ROOT, {MAIN_JS})
+    assert {LIFECYCLE_TEST, HARDENING_TEST} <= set(readers)
+
+
+def test_frontend_reads_follow_path_join_and_path_resolve(check_dev: Any) -> None:
+    test_file = "frontend/electron/tests/x.test.cjs"
+    source = "\n".join(
+        [
+            "path.join(__dirname, '../main.js')",
+            'path.join(__dirname, "..", "..", "src", "pages", "App.jsx")',
+            'path.join(__dirname,"git-status.cjs",)',
+            'path.resolve(__dirname, "/etc", "passwd")',
+            'path.join(__dirname, "/abs.cjs")',
+            'path.join(__dirname, "..", name)',
+        ]
+    )
+    assert check_dev.frontend_reads(test_file, source) == {
+        "frontend/electron/main.js",
+        "frontend/src/pages/App.jsx",
+        "frontend/electron/tests/git-status.cjs",
+        "/etc/passwd",
+        "frontend/electron/tests/abs.cjs",
+    }
+
+
+def test_adding_a_file_where_a_guard_reads_selects_the_guard(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    guards = {
+        guard: (ROOT / guard).read_text(encoding="utf-8")
+        for guard in (BACKGROUND_DISPLAY, TEST_TMP)
+    }
+    # Git doesn't follow an empty file's rename, so x.cjs has text.
+    files = {
+        "frontend/electron/tests/old-app.cjs": "",
+        "frontend/electron/x.cjs": "module.exports = { x: 1 };\n",
+        **guards,
+    }
+    repo = _frontend_repo(tmp_path, files, ["frontend/electron/tests/new-app.cjs"])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert check.outcome is None
+    assert _frontend_selected(check) == [
+        "electron/tests/background-display.test.cjs",
+        "electron/tests/test-tmp.test.cjs",
+    ]
+
+    # A file renamed into a folder a guard reads counts as added there.
+    git(repo, "branch", "renamed-base")
+    (repo / "frontend/benchmarks").mkdir()
+    git(repo, "mv", "frontend/electron/x.cjs", "frontend/benchmarks/x.cjs")
+    git(repo, "commit", "-q", "-m", "rename")
+    check = check_dev.frontend_tests_check(repo, "renamed-base", "node")
+    assert _frontend_selected(check) == ["electron/tests/background-display.test.cjs"]
+
+    # Changing a file that was already there selects no guard.
+    git(repo, "branch", "edited-base")
+    (repo / "frontend/electron/tests/old-app.cjs").write_text("// edited\n")
+    git(repo, "commit", "-q", "-am", "edit")
+    result = check_dev.run_check(check_dev.frontend_tests_check(repo, "edited-base"), repo, {})
+    assert result.passed
+    assert result.skip_reason is not None and "no frontend test file" in result.skip_reason
+
+
+def test_a_guard_outside_frontend_runs_when_its_folder_gets_a_file(
+    check_dev: Any, tmp_path: Path
+) -> None:
+    guard = "frontend/src/lib/rattishFieldEditors.test.mjs"
+    repo = _frontend_repo(tmp_path, {guard: ""}, ["rattish/contracts/new.json"])
+    check = check_dev.frontend_tests_check(repo, "base", "node")
+    assert _frontend_selected(check) == ["src/lib/rattishFieldEditors.test.mjs"]
+
+
+def test_every_frontend_guard_exists_and_reads_the_folders_listed(check_dev: Any) -> None:
+    for guard, folders in check_dev.FRONTEND_GUARDS.items():
+        assert check_dev.is_frontend_test_file(guard), guard
+        source = (ROOT / guard).read_text(encoding="utf-8")
+        assert "readdirSync(" in source, guard
+        assert all((ROOT / folder).is_dir() for folder, _ in folders), guard
+
+
 def test_frontend_tests_run_in_frontend_with_the_serial_flags(
     check_dev: Any, tmp_path: Path
 ) -> None:

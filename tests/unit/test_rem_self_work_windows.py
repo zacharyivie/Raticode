@@ -135,6 +135,34 @@ def test_named_times_resolve_in_the_users_zone_or_the_one_they_name():
     ) == ("7:00 PM today (Asia/Irkutsk)")
 
 
+def test_an_end_before_the_windows_start_says_so_and_a_passed_one_still_has_passed():
+    # From 10 AM tomorrow until 9 AM tomorrow: 9 AM is still to come, but before the start.
+    start = resolve(MONDAY, time="10:00", day="tomorrow")
+    assert start == datetime(2026, 11, 10, 15, tzinfo=UTC)
+    sentence = (
+        "The window would end at 9:00 AM tomorrow, before it starts at 10:00 AM tomorrow "
+        "(America/New_York)."
+    )
+    for end in (
+        clock_time(time="09:00", day="tomorrow"),
+        clock_time(time="09:00", date="2026-11-10"),
+        clock_time(at="2026-11-10T14:00:00+00:00"),
+    ):
+        with pytest.raises(windows.WindowRefused) as refused:
+            windows.resolve(end, zone_name=None, clock=MONDAY, after=start)
+        assert str(refused.value) == sentence
+    # An end at the start is no window either.
+    with pytest.raises(windows.WindowRefused, match="would end at 10:00 AM tomorrow, before"):
+        windows.resolve(
+            clock_time(time="10:00", day="tomorrow"), zone_name=None, clock=MONDAY, after=start
+        )
+    # 6 AM today is before now as well as before the start: that has already passed.
+    with pytest.raises(windows.WindowRefused, match=r"^6:00 AM today .*has already passed"):
+        windows.resolve(
+            clock_time(time="06:00", day="today"), zone_name=None, clock=MONDAY, after=start
+        )
+
+
 def test_daylight_saving_gaps_and_repeats_are_refused_and_windows_span_them():
     # New York springs forward at 2 AM on Sunday 14 March 2027: 2:30 AM never happens.
     saturday = datetime(2027, 3, 13, 17, tzinfo=UTC)

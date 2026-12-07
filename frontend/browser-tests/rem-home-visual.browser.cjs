@@ -675,6 +675,24 @@ async function main() {
           const start = await evaluate("(() => { const b = document.activeElement.getBoundingClientRect(); const v = document.querySelector('.rem-stream').getBoundingClientRect(); return b.top >= v.top && b.bottom <= v.bottom; })()");
           assert.equal(start, true, "The whole start message is in view");
           await shot(`${tag}-task-reply`);
+          // A longer thread ends with Hide replies again under its last reply, so it closes
+          // without scrolling back up; the toggle above then has the focus and is in view.
+          await evaluate(`window.__chat.push(
+            { id: "u-thread", role: "user", body: "Which three problems?", refers_to: "finished-audit-0", created_at: new Date().toISOString() },
+            { id: "rem-thread-1", role: "rem", body: "A wrong exit code on \`raticode sync\`, a missing --json flag on \`status\`, and help text that named a removed command. " + "Each fix has a test. ".repeat(6), refers_to: "u-thread", created_at: new Date().toISOString() },
+            { id: "rem-thread-2", role: "rem", body: "All three are on dev now.", refers_to: "u-thread", created_at: new Date().toISOString() }); __rem.refreshRemHome()`); await sleep(400);
+          await evaluate("document.querySelector('.rem-stream').scrollTop = document.querySelector('.rem-stream').scrollHeight"); await sleep(200);
+          const end = `(() => { const group = document.querySelector('[data-root=queued-audit]'); const button = group?.querySelector('.rem-replies > .rem-reply-hide-end');
+            const last = group?.querySelector('.rem-replies > [data-message-id]:last-of-type'), stream = document.querySelector('.rem-stream').getBoundingClientRect();
+            if (!button) return null; const b = button.getBoundingClientRect(), l = last.getBoundingClientRect();
+            return { text: button.textContent, last: last.dataset.messageId, below: b.top >= l.bottom - .5, inView: b.top >= stream.top && b.bottom <= stream.bottom }; })()`;
+          assert.deepEqual(await evaluate(end), { text: "Hide replies", last: "rem-thread-2", below: true, inView: true });
+          await shot(`${tag}-hide-replies-end`);
+          await evaluate("document.querySelector('[data-root=queued-audit] .rem-reply-hide-end').click()"); await sleep(300);
+          assert.equal(await evaluate(end), null, "Hide replies at the end closed the thread");
+          const back = await evaluate("(() => { const t = document.querySelector('[data-root=queued-audit] .rem-reply-toggle'), s = document.querySelector('.rem-stream').getBoundingClientRect(), b = t.getBoundingClientRect(); return { focused: document.activeElement === t, text: t.textContent, inView: b.top >= s.top && b.bottom <= s.bottom }; })()");
+          assert.deepEqual(back, { focused: true, text: "4 replies", inView: true });
+          await shot(`${tag}-hide-replies-closed`);
           // After Cancel, the user's last message offers Edit; the edit takes its place when sent.
           await evaluate(`window.__chat.push({ id: "u-cancel", request_id: "u-cancel", role: "user", body: "Summarize the repo", created_at: new Date().toISOString() },
             { id: "reply-u-cancel", role: "rem", body: "Cancelled. Tap your request below to send it again.", cancelled: true, created_at: new Date().toISOString() }); __rem.refreshRemHome()`); await sleep(400);

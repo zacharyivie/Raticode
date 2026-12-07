@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
-const { changeGitFile, readGitFileBaseline } = require('../git-status.cjs');
+const { changeGitFiles, readGitFileBaseline } = require('../git-status.cjs');
 
 function fixture(t, beforeRead = () => {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'raticode-git-read-')));
@@ -13,11 +13,13 @@ function fixture(t, beforeRead = () => {}) {
   const root = path.join(base, 'repo');
   const parent = path.join(root, 'folder');
   fs.mkdirSync(parent, { recursive: true });
+  // Staging locks the index and works on a copy of it.
+  fs.mkdirSync(path.join(root, '.git'));
   const target = path.join(parent, 'file.txt');
   fs.writeFileSync(target, 'resolved text\n');
   let staged = false;
   const runGit = async args => {
-    if (args[2] === 'rev-parse') return root;
+    if (args[2] === 'rev-parse') return args.includes('--git-path') ? `${root}\n${path.join(root, '.git', 'index')}\n` : root;
     if (args[2] === 'status') {
       beforeRead();
       return 'UU folder/file.txt\0';
@@ -58,7 +60,7 @@ for (const action of ['preview', 'stage']) {
         const result = await readGitFileBaseline(f.target, { runGit: f.runGit });
         assert.equal(result.modifiedContent, undefined, 'outside content must not enter the preview');
       } else {
-        await assert.rejects(changeGitFile(f.root, 'folder/file.txt', 'stage', { runGit: f.runGit }));
+        await assert.rejects(changeGitFiles(f.root, ['folder/file.txt'], 'stage', { runGit: f.runGit }));
         assert.equal(f.staged(), false);
       }
       assert.equal(swapped, true);
@@ -112,7 +114,7 @@ for (const action of ['preview', 'stage']) {
       const result = await readGitFileBaseline(f.target, { runGit: f.runGit });
       assert.equal(result.modifiedContent, undefined);
     } else {
-      await assert.rejects(changeGitFile(f.root, 'folder/file.txt', 'stage', { runGit: f.runGit }), /size limit/);
+      await assert.rejects(changeGitFiles(f.root, ['folder/file.txt'], 'stage', { runGit: f.runGit }), /size limit/);
       assert.equal(f.staged(), false);
     }
     assert.equal(grown, true);
@@ -125,7 +127,7 @@ for (const action of ['preview', 'stage']) {
       const fs = require('node:fs');
       const assert = require('node:assert/strict');
       const { execFileSync } = require('node:child_process');
-      const { changeGitFile, readGitFileBaseline } = require(process.argv[1]);
+      const { changeGitFiles, readGitFileBaseline } = require(process.argv[1]);
       const [root, target, action] = process.argv.slice(2);
       const runGit = async args => {
         if (args[2] === 'rev-parse') return root;
@@ -142,7 +144,7 @@ for (const action of ['preview', 'stage']) {
           const result = await readGitFileBaseline(target, { runGit });
           assert.equal(result.modifiedContent, undefined);
         } else {
-          await assert.rejects(changeGitFile(root, 'folder/file.txt', 'stage', { runGit }), /linked or replaced/);
+          await assert.rejects(changeGitFiles(root, ['folder/file.txt'], 'stage', { runGit }), /linked or replaced/);
         }
       })().catch(error => { console.error(error); process.exitCode = 1; });
     `, require.resolve('../git-status.cjs'), f.root, f.target, action], { timeout: 3000, encoding: 'utf8' });
@@ -155,7 +157,7 @@ for (const conflict of [false, true]) {
   test(`conflict staging ${conflict ? 'rejects remaining markers' : 'accepts resolved text'}`, async t => {
     const f = fixture(t);
     if (conflict) fs.writeFileSync(f.target, '<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n');
-    const result = changeGitFile(f.root, 'folder/file.txt', 'stage', { runGit: f.runGit });
+    const result = changeGitFiles(f.root, ['folder/file.txt'], 'stage', { runGit: f.runGit });
     if (conflict) await assert.rejects(result, /Remove the conflict markers/);
     else await result;
     assert.equal(f.staged(), !conflict);

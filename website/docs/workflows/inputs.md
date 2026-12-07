@@ -44,7 +44,7 @@ Raticode rattish run WORKFLOW_PATH --input 'message="Hello from an input"' --for
 - The value after `=` is JSON, so a string needs JSON quotes inside the shell argument.
 - Repeat `--input` for more values.
 - Invalid inputs fail before anything runs.
-- Each run saves its input values in its run folder so you can [resume it or run it again](../studio/runs.md#saved-inputs-and-trigger-events) (from 0.5.5). An input whose schema says `"format": "password"` is never saved; you enter it again when you resume or run again.
+- Each run saves its input values in its run folder so you can [resume it or run it again](../studio/runs.md#saved-inputs-and-trigger-events) (from 0.5.5). An input whose schema says `"format": "password"` is never saved; you enter it again when you resume or run again. A step that reads one is treated like a step that reads a [secret](#what-raticode-keeps-out-of-records): its value shows as `[REDACTED]` in the step's output and errors, the step's answer isn't cached, and an agent or common LLM task step doesn't add the exchange to its `memory`.
 
 ## File inputs
 
@@ -209,6 +209,7 @@ Preflight stops the run with `RATTISH_PREFLIGHT_SECRET_UNAVAILABLE`. The message
 - Compilation records the reference, never the credential.
 - Secrets can't be route predicates or public workflow outputs.
 - A node's output and errors show `[REDACTED]` wherever a secret's value appears, and run records keep only the redacted copy.
+- A node that reads a secret never saves its answer to the result cache or, for an agent or common LLM task step, to its `memory`.
 - The keychain holds the values. A small `workflow-secrets.json` in the data folder lists only the saved names and when they were saved. Raticode never writes a value to the secrets folder. See [Permissions and local data](../advanced/security.md#credentials).
 
 ## Reuse a child workflow

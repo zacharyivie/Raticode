@@ -19,6 +19,7 @@ from typing import Any, ParamSpec
 
 from gofer.core.sqlite_busy import begin
 from gofer.utils.paths import get_data_dir
+from gofer.utils.sql_ids import rows_for_ids
 
 P = ParamSpec("P")
 TOKEN_FIELDS = (
@@ -54,7 +55,7 @@ def _is_account_profile(name: str, provider: str, data_dir: Path | None) -> bool
 
 
 def profile_usage_identity(name: str, data_dir: Path | None = None) -> str:
-    from gofer.core.provider_profiles import load_provider_profiles
+    from gofer.core.provider_profiles import load_provider_profiles, provider_profile_json
 
     profile = load_provider_profiles(data_dir).get(name)
     if profile is None:
@@ -69,7 +70,7 @@ def profile_usage_identity(name: str, data_dir: Path | None = None) -> str:
         )
         fingerprint = hashlib.sha256(f"{kind}:{profile.account_id}".encode()).hexdigest()[:16]
         return f"profile:{name}:{fingerprint}"
-    fingerprint = hashlib.sha256(profile.model_dump_json().encode()).hexdigest()[:16]
+    fingerprint = hashlib.sha256(provider_profile_json(profile).encode()).hexdigest()[:16]
     return f"profile:{name}:{fingerprint}"
 
 
@@ -611,17 +612,16 @@ def run_usage(
         bounds.append(until.astimezone(UTC).isoformat())
     try:
         with usage_db(data_dir) as db:
-            for start in range(0, len(wanted), 500):
-                chunk = wanted[start : start + 500]
-                rows = db.execute(
-                    "SELECT run_id, tokens, estimated, partial FROM usage_invocations "
-                    f"WHERE run_id IN ({','.join('?' * len(chunk))}){between}",
-                    [*chunk, *bounds],
-                ).fetchall()
-                for row in rows:
-                    tokens = {} if row["estimated"] else json.loads(row["tokens"])
-                    target = totals.setdefault(row["run_id"], empty_usage())
-                    count_tokens(target, tokens, bool(row["partial"]))
+            for row in rows_for_ids(
+                db,
+                "SELECT run_id, tokens, estimated, partial FROM usage_invocations "
+                f"WHERE run_id IN ({{ids}}){between}",
+                wanted,
+                after=bounds,
+            ):
+                tokens = {} if row["estimated"] else json.loads(row["tokens"])
+                target = totals.setdefault(row["run_id"], empty_usage())
+                count_tokens(target, tokens, bool(row["partial"]))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.warning("Could not read run usage (%s)", type(exc).__name__)
     return totals
@@ -653,18 +653,17 @@ def run_usage_by_account(
         bounds.append(until.astimezone(UTC).isoformat())
     try:
         with usage_db(data_dir) as db:
-            for start in range(0, len(wanted), 500):
-                chunk = wanted[start : start + 500]
-                rows = db.execute(
-                    "SELECT provider, profile, tokens, estimated, partial FROM usage_invocations "
-                    f"WHERE run_id IN ({','.join('?' * len(chunk))}){between}",
-                    [*chunk, *bounds],
-                ).fetchall()
-                for row in rows:
-                    tokens = {} if row["estimated"] else json.loads(row["tokens"])
-                    key = (str(row["provider"]), str(row["profile"] or ""))
-                    target = groups.setdefault(key, empty_usage())
-                    count_tokens(target, tokens, bool(row["partial"]))
+            for row in rows_for_ids(
+                db,
+                "SELECT provider, profile, tokens, estimated, partial FROM usage_invocations "
+                f"WHERE run_id IN ({{ids}}){between}",
+                wanted,
+                after=bounds,
+            ):
+                tokens = {} if row["estimated"] else json.loads(row["tokens"])
+                key = (str(row["provider"]), str(row["profile"] or ""))
+                target = groups.setdefault(key, empty_usage())
+                count_tokens(target, tokens, bool(row["partial"]))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.warning("Could not read run usage by account (%s)", type(exc).__name__)
     found = [{"provider": p, "profile": a, **usage} for (p, a), usage in groups.items()]

@@ -5,15 +5,17 @@ import org.json.JSONArray
 /**
  * One conversation thread: a message in Rem's chat with the replies under it, as the desktop lists it
  * (rem_chat_replies.conversation_threads). [id] is its first message. [startedBy] is "user" or the ID of the Rem that wrote
- * it, and [rems] every Rem that wrote in it, in the order each first did; an older desktop sends neither.
+ * it, and [rems] every Rem that wrote in it, in the order each first did; an older desktop sends neither. [forYou] is the
+ * desktop's word that it is unread and you started it or replied in it, so it lists in For you; an older desktop never says so.
  */
 data class RemConversationThread(val id: String, val title: String, val renamed: Boolean = false, val pinned: Boolean = false,
                                  val unread: Boolean = false, val running: Boolean = false, val replies: Int = 0,
-                                 val updatedAt: String = "", val startedBy: String = "", val rems: List<String> = emptyList())
+                                 val updatedAt: String = "", val startedBy: String = "", val rems: List<String> = emptyList(),
+                                 val forYou: Boolean = false)
 
 /**
- * The Conversations screen, as the desktop's Conversations pane: conversation threads in Pinned, Unread and Read, newest
- * activity first, each opening read only with Reply under every message. Pinning, renaming and marking read go to the
+ * The Conversations screen, as the desktop's Conversations pane: conversation threads in Pinned, For you, Unread and Read,
+ * newest activity first, each opening read only with Reply under every message. Pinning, renaming and marking read go to the
  * desktop with [CHANGE].
  */
 object RemConversations {
@@ -41,7 +43,11 @@ object RemConversations {
         return People(starter, everyone.take(shown), everyone.size - shown, everyone.map { it.name })
     }
 
-    data class Groups(val pinned: List<RemConversationThread>, val unread: List<RemConversationThread>, val read: List<RemConversationThread>)
+    data class Groups(val pinned: List<RemConversationThread>, val forYou: List<RemConversationThread>, val unread: List<RemConversationThread>,
+                      val read: List<RemConversationThread>)
+
+    /** The sections, by the names the desktop keeps them under, in the order they show. */
+    val SECTIONS = listOf("pinned", "for-you", "unread", "read")
 
     /** Null when the desktop sent no list (an older desktop), so the phone offers no Conversations screen. */
     fun parse(array: JSONArray?): List<RemConversationThread>? {
@@ -53,13 +59,21 @@ object RemConversations {
                 t.optBoolean("pinned"), t.optBoolean("unread"), t.optBoolean("running"), t.optInt("replies").coerceAtLeast(0),
                 t.optString("updated_at").take(64), t.optString("started_by").take(64),
                 t.optJSONArray("rems")?.let { ids -> (0 until ids.length()).mapNotNull { ids.optString(it).take(64).takeIf(String::isNotBlank) } }
-                    .orEmpty().take(20))
+                    .orEmpty().take(20), forYou = t.optBoolean("for_you"))
         }.distinctBy { it.id }.take(MAX)
     }
 
-    /** Pinned first whatever its read state, then unread, then read; each keeps the desktop's newest-first order. */
+    /**
+     * Pinned first whatever its read state, then For you (unread and yours, as the desktop decides), then the other unread
+     * ones, then read; each keeps the desktop's newest-first order. Read, a thread of yours goes to Read like any other.
+     */
     fun groups(threads: List<RemConversationThread>) = Groups(threads.filter { it.pinned },
-        threads.filter { !it.pinned && it.unread }, threads.filter { !it.pinned && !it.unread })
+        threads.filter { !it.pinned && it.unread && it.forYou }, threads.filter { !it.pinned && it.unread && !it.forYou },
+        threads.filter { !it.pinned && !it.unread })
+
+    /** [collapsed] with the section [name] opened if closed or closed if open; an unknown name changes nothing. */
+    fun toggle(collapsed: Set<String>, name: String): Set<String> =
+        if (name in collapsed) collapsed - name else if (name in SECTIONS) collapsed + name else collapsed
 
     /**
      * A thread's messages: its first message, then its replies in the order the desktop lists them on it, then any it
@@ -74,6 +88,34 @@ object RemConversations {
         val replies = byId.values.filter { it.replyRoot == id && it.id != id }
             .withIndex().sortedWith(compareBy({ order[it.value.id] ?: order.size }, { it.index })).map { it.value }
         return listOf(root) + replies
+    }
+
+    /**
+     * The count beside Conversations in the Rem menu: "2 unread", or empty with none. Not a waiting badge: an unread
+     * thread has news, not something that needs you.
+     */
+    fun unreadDetail(threads: List<RemConversationThread>?): String =
+        threads.orEmpty().count { it.unread }.let { if (it > 0) "$it unread" else "" }
+
+    /** Whether the thread starting at the message [id] is unread, so its "N replies" in the chat gets a dot. */
+    fun unread(threads: List<RemConversationThread>?, id: String): Boolean = threads.orEmpty().any { it.id == id && it.unread }
+
+    /**
+     * The unread threads that reading their replies in Rem's chat marks read, as on the desktop (threadsReadInChat): those
+     * in [shown] (replies open and on screen) while [looking] (the app in the foreground). [seen] holds the newest message
+     * this chat already counted for each thread (its reply count and newest message's time) and is updated here: a thread
+     * seen read counts as seen, so one change goes per new message and Mark as unread sticks until the next one.
+     */
+    fun readInChat(threads: List<RemConversationThread>, shown: Set<String>, seen: MutableMap<String, String>, looking: Boolean): List<String> {
+        val marks = mutableListOf<String>()
+        for (thread in threads) {
+            val newest = "${thread.replies}/${thread.updatedAt}"
+            if (!thread.unread) { seen[thread.id] = newest; continue }
+            if (!looking || thread.id !in shown || seen[thread.id] == newest) continue
+            seen[thread.id] = newest
+            marks.add(thread.id)
+        }
+        return marks
     }
 
     /** The change to send: [pinned], a new [title] (empty goes back to the first message's words) or [read]. */

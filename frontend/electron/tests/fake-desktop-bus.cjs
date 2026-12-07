@@ -73,6 +73,18 @@ function unixSocketRefusal() {
   return socketCheck;
 }
 
+/**
+ * Skips test `t` by name where this process can't listen on a Unix socket, and returns
+ * the reason, or null when the test can go on. Tests that start their own Xvfb or
+ * dbus-daemon, or a real main.js (its single-instance lock is a socket), call it before
+ * starting anything, so a sandbox that refuses sockets shows them as skipped, not failed.
+ */
+async function skipWithoutUnixSockets(t, refusal = unixSocketRefusal) {
+  const reason = await refusal();
+  if (reason) t.skip(reason);
+  return reason;
+}
+
 /** Why a test can't have a private bus here, or null when it can. */
 async function fakeBusSkipReason() {
   if (!dbusDaemonInstalled()) return "dbus-daemon is not installed";
@@ -337,4 +349,4 @@ async function startFakeKde(socketPath, options = {}) {
   };
 }
 
-module.exports = { fakeBusSkipReason, startBus, startFakeKde, startFakePortal, unixSocketRefusal };
+module.exports = { fakeBusSkipReason, skipWithoutUnixSockets, startBus, startFakeKde, startFakePortal, unixSocketRefusal };

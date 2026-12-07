@@ -295,6 +295,24 @@ def test_the_shipped_dompurify_has_the_safe_for_templates_fix_and_a_review():
     assert reviews.get(f"dompurify@{locked}", {}).get("version") == locked
 
 
+def test_the_shipped_filelock_has_its_december_lock_fixes_and_a_review():
+    """filelock before 4.3.0 has 30 advisories published 4 December 2026 (CVE-2026-144333 to
+    CVE-2026-144405), several of them another local account turning a lock into a write or
+    delete of the owner's files. It ships with the backend through fastembed's
+    huggingface-hub, which takes its download locks with it."""
+    import tomllib
+
+    locked = [
+        package["version"]
+        for package in tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+        if package["name"] == "filelock"
+    ]
+    assert len(locked) == 1
+    assert tuple(int(part) for part in locked[0].split(".")) >= (4, 3, 0)
+    reviews = json.loads((ROOT / "packaging/licenses/reviewed.json").read_text())["python"]
+    assert reviews.get("filelock", {}).get("version") == locked[0]
+
+
 def test_bundle_includes_packages_only_the_pairing_extra_needs(license_build):
     # The backend binary is built with the devices extra, so its packages ship and need notices.
     root, distributions, output = license_build

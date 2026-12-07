@@ -26,19 +26,46 @@ export function threadPeople(thread, rems = [], former = {}) {
   return { starter, pictures: people.slice(0, shown), more: people.length - shown, names: people.map(rem => rem.name) };
 }
 
-// Pinned first, then unread, then read; each newest activity first, as the desktop sends it.
-// A pinned thread stays in Pinned whether or not it is read, as Rem threads do.
+// Pinned first, then For you, then unread, then read; each newest activity first, as the desktop
+// sends it. A pinned thread stays in Pinned whether or not it is read, as Rem threads do. For you
+// holds the unread threads you started or replied in: the desktop decides it (for_you), so the
+// phone lists the same ones. Read, such a thread goes to Read like any other; an older desktop
+// sends no for_you and lists every unread thread in Unread.
 export function groupConversationThreads(threads = []) {
-  const groups = { pinned: [], unread: [], read: [] };
+  const groups = { pinned: [], forYou: [], unread: [], read: [] };
   for (const thread of threads) {
     if (!thread?.id) continue;
     if (thread.pinned) groups.pinned.push(thread);
+    else if (thread.unread && thread.for_you) groups.forYou.push(thread);
     else if (thread.unread) groups.unread.push(thread);
     else groups.read.push(thread);
   }
   const newest = (a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0);
   for (const list of Object.values(groups)) list.sort(newest);
   return groups;
+}
+
+// Which sections of the Conversations pane are closed, by name ("pinned", "for-you", "unread",
+// "read"), kept on this computer so a closed one stays closed after the pane comes back.
+const COLLAPSED_KEY = "raticode.remConversations.collapsed";
+const SECTIONS = new Set(["pinned", "for-you", "unread", "read"]);
+
+export function collapsedConversationGroups(storage = globalThis.window?.localStorage) {
+  try {
+    const saved = JSON.parse(storage?.getItem(COLLAPSED_KEY) || "[]");
+    return new Set(Array.isArray(saved) ? saved.filter(name => SECTIONS.has(name)) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+// [collapsed] with the section [name] opened if closed or closed if open, saved for next time.
+export function toggleConversationGroup(collapsed, name, storage = globalThis.window?.localStorage) {
+  const next = new Set(collapsed);
+  if (next.has(name)) next.delete(name);
+  else if (SECTIONS.has(name)) next.add(name);
+  try { storage?.setItem(COLLAPSED_KEY, JSON.stringify([...next])); } catch { /* not kept: still toggles */ }
+  return next;
 }
 
 // A conversation thread's messages, its root first and then its replies oldest first, from
@@ -49,6 +76,33 @@ export function conversationThreadMessages(rootId, messages = [], extras = []) {
   const { byId, members } = replyGroups(messages, extras);
   const root = byId.get(rootId);
   return root ? [root, ...(members.get(rootId) || [])] : [];
+}
+
+// The IDs (their first messages) of the unread conversation threads, so the chat can mark
+// their "N replies" with a dot.
+export const unreadThreadIds = (threads = []) => new Set((threads || []).filter(thread => thread?.id && thread.unread).map(thread => thread.id));
+
+// The unread conversation threads that reading their replies in the chat marks read: those in
+// [shown] (replies open and on screen) while [looking] (the window visible and focused). [seen]
+// maps a thread to the newest message (seq) this chat already counted for it, and is updated
+// here: a thread seen read at a seq counts as seen, so one request goes per new message and
+// "Mark as unread" from the pane sticks until the next one.
+export function threadsReadInChat(threads = [], shown = new Set(), seen = new Map(), looking = false) {
+  const marks = [];
+  for (const thread of threads) {
+    if (!thread?.id) continue;
+    const seq = Number(thread.seq) || 0;
+    if (!thread.unread) { seen.set(thread.id, seq); continue; }
+    if (!looking || !shown.has(thread.id) || seen.get(thread.id) === seq) continue;
+    seen.set(thread.id, seq);
+    marks.push(thread.id);
+  }
+  return marks;
+}
+
+// Whether the person can be reading the chat: its window is visible and has the focus.
+export function windowAttentive(doc = globalThis.document) {
+  return Boolean(doc) && doc.visibilityState !== "hidden" && doc.hasFocus?.() !== false;
 }
 
 // Whether the thread's root needs loading before its messages can show.

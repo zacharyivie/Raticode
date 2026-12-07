@@ -7,6 +7,10 @@ A box left focused with a half-typed draft and no keys pressed doesn't count as 
 
 from __future__ import annotations
 
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -191,6 +195,55 @@ def test_phone_typing_reaches_the_wait_like_desktop_typing(waiting_home: RemHome
     assert answer == {"typing": True, "dictating": True}
     assert home.typed_at > 0
     assert home.store.conversation()["conversation"]["turn_label"] == unread.TYPING_LABEL
+
+
+@contextmanager
+def write_held(home: RemHome) -> Iterator[None]:
+    """Another connection holds Rem's write lock, as a slow write does.
+
+    Rem's writers give up after a second here, so a ping that waits for the lock fails
+    quickly instead of after the usual LOCK_WAIT.
+    """
+    home.store.busy_timeout = 0.2
+    home.store.lock_wait = 1.0
+    holder = sqlite3.connect(home.store.path, timeout=0)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    finally:
+        holder.rollback()
+        holder.close()
+
+
+def conversation_setting(home: RemHome) -> dict[str, Any]:
+    with home.store.read() as db:
+        return home.store.setting(db, "conversation")
+
+
+def test_typing_while_rem_is_idle_never_waits_for_a_slow_write(waiting_home: RemHome):
+    home = waiting_home
+    before = conversation_setting(home)
+    assert before.get("turn_state") == "idle"
+    with write_held(home):
+        started = time.monotonic()
+        assert home.note_typing() == {"typing": True, "dictating": False}
+        assert time.monotonic() - started < 0.5
+    assert home.typed_at > 0
+    assert conversation_setting(home) == before
+
+
+def test_typing_again_while_rem_waits_never_waits_for_a_slow_write(waiting_home: RemHome):
+    home = waiting_home
+    home.submit_message({"request_id": "one", "body": "Fix the login page"})
+    home.note_typing()
+    shown = conversation_setting(home)
+    assert shown["turn_label"] == unread.TYPING_LABEL
+    # The line says so already: the next keystrokes have nothing to write.
+    with write_held(home):
+        started = time.monotonic()
+        home.note_typing(dictating=True)
+        assert time.monotonic() - started < 0.5
+    assert conversation_setting(home) == shown
 
 
 def test_unread_messages_are_read_together_in_one_call_and_marked_read(waiting_home: RemHome):

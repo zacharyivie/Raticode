@@ -55,7 +55,8 @@ if (!app.commandLine.hasSwitch("user-data-dir") && !fs.existsSync(currentProfile
 }
 const {
   gitRepositoryAction,
-  changeGitFile,
+  changeGitFiles,
+  changeGitHunk,
   switchGitBranch,
   addGitWorktree,
   readGitFileBaseline,
@@ -1454,6 +1455,7 @@ function setupIpcHandlers() {
     getGoferDataDir,
     gitRepoAction,
     gitFileAction,
+    gitChangeAction,
     gitSwitchBranch,
     gitStatus,
     gitBranches,
@@ -2954,9 +2956,11 @@ async function setFeaturePreview(_event, { id, enabled } = {}) {
 }
 // Aborted requests, cancelled editor work and the ResizeObserver notice are routine.
 const ROUTINE_RENDERER_ERRORS = /^(?:AbortError\b|Canceled\b|Error: Canceled\b|ResizeObserver loop)|\bThe (?:operation|user) (?:was )?aborted\b/;
-function rendererLog(_event, { message } = {}) {
+// The page may ask for "info" (routine records such as a background notice shown);
+// anything else it sends is an error report.
+function rendererLog(_event, { message, level } = {}) {
   const text = String(message || "");
-  applicationLog?.write(ROUTINE_RENDERER_ERRORS.test(text) ? "debug" : "error", "renderer", text);
+  applicationLog?.write(level === "info" ? "info" : ROUTINE_RENDERER_ERRORS.test(text) ? "debug" : "error", "renderer", text);
 }
 // Purging archive copies of deleted threads is off unless the user picks an age.
 const ARCHIVE_PURGE_CHOICES = ["never", "7", "30", "90"];
@@ -3043,9 +3047,26 @@ async function gitRepoAction(_event, options = {}) {
   finally { if (!/(^|-)preview$|^commit-diff$|^stash-list$|^integration-targets$/.test(String(options.action))) notifyGitChanged(projectRoot, ["index", "refs", "worktrees"]); }
 }
 
+// relativePath is one path or, for Stage all, Unstage all and Discard all, a list of them.
 async function gitFileAction(_event, options = {}) {
   const projectRoot = await resolveGitProjectDirectory(options);
-  return changeGitFile(projectRoot, options.relativePath, options.action, { trashItem: (target) => shell.trashItem(target) });
+  const paths = Array.isArray(options.relativePath) ? options.relativePath : [options.relativePath];
+  return changeGitFiles(projectRoot, paths, options.action, { trashItem: (target) => shell.trashItem(target) });
+}
+
+// "Stage this change" and "Unstage this change" in a file's diff: one change, picked by
+// a line of the newer side. A refusal, such as a conflict, comes back as { error }.
+async function gitChangeAction(_event, options = {}) {
+  const targetPath = resolveExactPath(options.targetPath, { grantId: options.grantId, mustExist: false });
+  try {
+    const { root } = await changeGitHunk(targetPath, options.action, options.line);
+    notifyGitChanged(root, ["index"]);
+    return { ok: true };
+  } catch (error) {
+    const reason = String(error.stderr || error.message).replace(/^Command failed:[^\n]*\n?/, "").trim();
+    applicationLog?.write("warn", "git", `Git ${options.action === "unstage" ? "unstage" : "stage"} of one change failed for ${targetPath}: ${reason.split("\n")[0].slice(0, 300)}`);
+    return { error: reason };
+  }
 }
 
 async function gitSwitchBranch(_event, options = {}) {

@@ -12,6 +12,14 @@ class RemsTest {
     private val rems = listOf(Rems.DEFAULT, RemPerson("hamtaro-1a2b", "Hamtaro", "amber"), RemPerson("pax-9f00", "Pax", "teal"))
 
     @Test
+    fun settingsRemsReadsAndChangesAreOperationsThePhoneSends() {
+        // Opening Settings › Rems reads Rems.READ and each change sends Rems.CHANGE; missing from these sets, both closed the app.
+        assertTrue(Rems.READ in DesktopViews.READS)
+        assertTrue(Rems.CHANGE in DesktopViews.ACTIONS)
+        assertEquals(Rems.READ, DesktopViews.key(Rems.CHANGE, JSONObject()))
+    }
+
+    @Test
     fun atHaSuggestsHamtaroAndCompletesIt() {
         val mention = Rems.mentionAt("please @Ha")!!
         assertEquals(Rems.Mention(7, "Ha"), mention)
@@ -178,6 +186,25 @@ class RemsTest {
         assertEquals(mapOf("rem" to "#686ea3", "teal" to "#3e7f7a", "amber" to "#8a6d44", "rose" to "#a46175", "violet" to "#8266a1",
             "lime" to "#4f7e4a", "sky" to "#4d7895", "coral" to "#9f655b", "slate" to "#6f7078"), skins)
         assertEquals("#686ea3", "#%06x".format(Rems.skin("unknown")))
+    }
+
+    @Test
+    fun eachPictureTurnsRemsFaceIntoItsSkin() {
+        // Rem's own indigo is the picture as drawn; every other picture's matrix turns the fur into that Rem's skin.
+        assertNull(Rems.pictureColorMatrix("rem"))
+        assertNull(Rems.pictureColorMatrix("unknown"))
+        val fur = doubleArrayOf(104.0, 110.0, 163.0)
+        for (picture in listOf("teal", "amber", "rose", "violet", "lime", "sky", "coral", "slate")) {
+            val matrix = Rems.pictureColorMatrix(picture)!!
+            assertEquals(20, matrix.size)
+            val turned = (0..2).fold(0) { colour, row ->
+                val channel = Math.round((0..2).sumOf { matrix[row * 5 + it] * fur[it] }).toInt().coerceIn(0, 255)
+                (colour shl 8) or channel
+            }
+            assertEquals(picture, "#%06x".format(Rems.skin(picture)), "#%06x".format(turned))
+            // Alpha passes through untouched, so the keyed picture's see-through background stays see-through.
+            assertEquals(listOf(0f, 0f, 0f, 1f, 0f), matrix.slice(15..19))
+        }
     }
 
     @Test

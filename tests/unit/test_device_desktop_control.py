@@ -92,6 +92,13 @@ class RemStore:
     def find_message(self, identity: str, *, waiting: bool = False) -> dict[str, Any] | None:
         return next((m for m in self.messages if m.get("id") == identity), None)
 
+    def group_replies(self, root: str, *, roles: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+        return [
+            m
+            for m in self.messages
+            if m.get("reply_root") == root and (not roles or m.get("role") in roles)
+        ]
+
     def tail(self, limit: int, *, roles: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         kept = [m for m in self.messages if not roles or m.get("role") in roles]
         return kept[-limit:] if limit > 0 else []
@@ -1839,6 +1846,27 @@ def test_a_phone_sees_the_seconds_left_and_reads_now(phone, home):
     # While Rem replies, Read now changes nothing.
     again = send("desktop.action", "rem.read_now", {})["value"]
     assert again["turn_state"] == "replying" and again["messages"] == after["messages"]
+
+
+def test_phone_typing_never_waits_for_a_slow_write_to_rem_s_database(phone, home):
+    # The phone's request holds the device database's write while it runs, so a ping
+    # waiting for Rem's write lock would hold up every other phone request too.
+    from tests.unit.test_rem_unread import write_held
+
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    with home.store.read() as db:
+        before = home.store.setting(db, "conversation")
+    assert before.get("turn_state") == "idle"
+    with write_held(home):
+        started = time.monotonic()
+        typed = send("desktop.action", "rem.typing", {"dictating": True})
+        assert time.monotonic() - started < 0.5
+    assert typed["ok"], typed
+    assert typed["value"]["typing"] is True and typed["value"]["dictating"] is True
+    with home.store.read() as db:
+        assert home.store.setting(db, "conversation") == before
 
 
 def test_a_phone_cancels_rem_s_reply_while_it_thinks_and_sees_cancel_only_then(phone, home):
@@ -4056,6 +4084,12 @@ def test_a_phone_lists_conversation_threads_and_pins_one(phone, home):
     )
     # Who started it and which Rems wrote in it, for its pill and pictures.
     assert (thread["started_by"], thread["rems"]) == ("rem", ["rem"])
+    # You replied in it, so it is yours; your own reply left it read, out of For you.
+    assert (thread["involved"], thread["unread"], thread["for_you"]) == (True, False, False)
+    with home.store.connect() as db:
+        home.store.message(db, "Moved.", identity="reply-u1", refers_to="u1")
+    [thread] = send("desktop.read", "rem.home")["value"]["conversation_threads"]
+    assert (thread["unread"], thread["for_you"]) == (True, True)
     view = send("desktop.action", "rem.conversation_thread", {"root_id": "p1", "pinned": True})[
         "value"
     ]

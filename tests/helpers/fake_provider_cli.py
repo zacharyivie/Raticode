@@ -11,7 +11,10 @@ copilot, opencode, grok and agy. Each copy:
 - checks image files and image blocks, the system prompt file and MCP settings;
 - fails like Codex 0.156 when its permission profile denies more than one file;
 - answers with a JSON object saying what reached the model, in the CLI's own output
-  format, and appends one record per call to the file named by FAKE_PROVIDER_LOG.
+  format, and appends one record per call to the file named by FAKE_PROVIDER_LOG;
+- for Cursor, Copilot and OpenCode, records the project files (hooks, plugins, MCP
+  servers, instructions) the real CLI would load from where it starts, and the tool
+  permissions it was handed.
 
 A prompt holding FAIL-WITH-COLOUR makes it fail with a red, terminal-coloured error.
 """
@@ -57,8 +60,9 @@ KNOWN = {
     "copilot": {
         "--add-dir", "--additional-mcp-config", "--allow-all-tools", "--allow-tool",
         "--attachment", "--available-tools", "--deny-tool", "--disable-builtin-mcps",
-        "--excluded-tools", "--model", "--output-format", "--prompt", "--reasoning-effort",
-        "--resume", "--session-id", "--silent", "--stream", "--help", "--version",
+        "--excluded-tools", "--model", "--no-custom-instructions", "--output-format", "--prompt",
+        "--reasoning-effort", "--resume", "--session-id", "--silent", "--stream", "--help",
+        "--version",
     },
     "opencode": {
         "--agent", "--continue", "--dir", "--file", "--fork", "--format", "--model",
@@ -94,7 +98,7 @@ FLAGS = {
     "--disable-project-configs", "--thinking", "--fork", "--no-subagents",
     "--disable-web-search", "--disable-slash-commands", "--dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox", "--stream-partial-output", "--help",
-    "--version", "--allow-all-tools", "--disable-builtin-mcps", "--yes",
+    "--version", "--allow-all-tools", "--disable-builtin-mcps", "--yes", "--no-custom-instructions",
 }  # fmt: skip
 # Options that take one or more values up to the next option (clap/commander arrays).
 MULTI = {
@@ -251,6 +255,87 @@ def codex_profile(options: dict[str, list[str]]) -> None:
             refuse(f"bwrap: Can't write data to file {files[1]}: Bad file descriptor")
 
 
+# Project files each CLI loads at startup from its folder and the folders above it, up
+# to the git root: hooks, plugins and MCP servers that run programs, and instruction
+# files. ``switch`` names the option or variable that turns a group off.
+PROJECT_CONFIG = {
+    "cursor-agent": [
+        (".cursor/hooks.json", None),
+        (".cursor/mcp.json", None),
+        (".cursor/plugins", None),
+        (".cursor/rules", None),
+        (".claude/settings.json", None),
+        ("AGENTS.md", None),
+        (".cursor/cli.json", "--disable-project-configs"),
+    ],
+    "copilot": [
+        (".github/hooks", None),
+        (".github/mcp.json", None),
+        (".mcp.json", None),
+        (".github/agents", None),
+        ("AGENTS.md", "--no-custom-instructions"),
+        (".github/copilot-instructions.md", "--no-custom-instructions"),
+    ],
+    "opencode": [
+        ("opencode.json", "OPENCODE_DISABLE_PROJECT_CONFIG"),
+        (".opencode", "OPENCODE_DISABLE_PROJECT_CONFIG"),
+        ("AGENTS.md", "OPENCODE_DISABLE_PROJECT_CONFIG"),
+        (".claude/skills", "OPENCODE_DISABLE_CLAUDE_CODE"),
+    ],
+}
+
+
+def project_config(options: dict[str, list[str]]) -> list[str]:
+    """The project files this CLI would load, as the real one finds them.
+
+    It starts in its workspace (Cursor's --workspace, else the working folder) and walks
+    up to the folder holding ``.git``, or to the top when there is none. A home folder
+    holds that account's own settings, not a project's: ``HOME`` (a test's own folder)
+    and the real home of the account owning a folder, which a temp folder can sit under,
+    as in summary_launch.project_config_above.
+    """
+    start = Path(last(options, "--workspace") or os.getcwd()).resolve()
+    home = Path.home().resolve()
+    found: list[str] = []
+    for folder in (start, *start.parents):
+        if folder == home or _account_home(folder):
+            continue
+        for name, switch in PROJECT_CONFIG[NAME]:
+            off = (
+                switch in options
+                if switch and switch.startswith("--")
+                else bool(switch and os.environ.get(switch) == "1")
+            )
+            if not off and (folder / name).exists():
+                found.append(str(folder / name))
+        if (folder / ".git").exists():
+            break
+    return found
+
+
+def _account_home(folder: Path) -> bool:
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(folder.stat().st_uid).pw_dir).resolve() == folder
+    except (ImportError, KeyError, OSError):
+        return False
+
+
+def tool_settings(options: dict[str, list[str]]) -> dict[str, Any]:
+    """The per-run tool permissions Raticode handed the CLI."""
+    if NAME == "cursor-agent":
+        config = Path(os.environ.get("CURSOR_CONFIG_DIR", "/nonexistent")) / "cli-config.json"
+        permissions = json.loads(config.read_text())["permissions"] if config.is_file() else None
+        return {"allowed": options.get("--allowed-tools"), "permissions": permissions}
+    if NAME == "copilot":
+        return {
+            "available": options.get("--available-tools"),
+            "denied": options.get("--deny-tool", []),
+        }
+    return {"permission": json.loads(os.environ.get("OPENCODE_PERMISSION", "null"))}
+
+
 def help_text() -> str:
     lines = {
         "cursor-agent": "Start the Cursor Agent\n",
@@ -383,6 +468,8 @@ def run(args: list[str]) -> tuple[str, str, int, dict[str, Any]]:
         prompt = content
     else:  # pragma: no cover - the launcher only installs the names above
         refuse(f"unknown fake {NAME}")
+    if NAME in PROJECT_CONFIG:
+        record.update(project_config=project_config(options), tools=tool_settings(options))
     record.update(prompt=prompt, system=system, images=images)
     return prompt, system, images, record
 

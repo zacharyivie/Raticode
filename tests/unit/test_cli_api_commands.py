@@ -352,6 +352,189 @@ def test_unknown_workflow_and_bad_input_exit_codes(backend) -> None:
     assert run("projects", "list", "--format", "yaml", json_output=False)[0] == 2
 
 
+FILE_INPUT = """Rattish: 1
+Workflow:
+  name: Summarize
+  inputs:
+    document:
+      schema: {"type": "string", "format": "file"}
+      required: true
+      accept: [".txt"]
+      max-size: 1 KB
+    note:
+      schema: {"type": "string"}
+Node read:
+  type: bash-command
+  command: echo read
+"""
+
+
+def test_start_checks_a_file_input_here_and_sends_its_absolute_path(
+    backend, monkeypatch, tmp_path
+) -> None:
+    workflow_id = backend.workflow(FILE_INPUT, "Summarize")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "small.txt").write_text("short note\n", encoding="utf-8")
+    (elsewhere / "big.txt").write_bytes(b"x" * 2048)
+    (elsewhere / "picture.png").write_bytes(b"png")
+    (elsewhere / "folder.txt").mkdir()
+    monkeypatch.chdir(elsewhere)
+    from gofer.cli.commands._resources import Backend as CliBackend
+    from gofer.rattish.run_service import rattish_run_directory
+
+    sent: list[Any] = []
+    request = CliBackend.request
+    old_backend = False
+
+    def recording(self: Any, method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        dry_run = isinstance(body, dict) and body.get("dryRun")
+        if path.endswith("/run") and isinstance(body, dict) and not dry_run:
+            sent.append(json.loads(json.dumps(body)))
+        result = request(self, method, path, body, **kwargs)
+        if dry_run and old_backend:
+            # A backend from before file inputs: its plan doesn't list them.
+            result["plan"].pop("inputs")
+        return result
+
+    monkeypatch.setattr(CliBackend, "request", recording)
+
+    started = ok(
+        "rattish",
+        "start",
+        workflow_id,
+        "--input",
+        "document=small.txt",
+        "--input",
+        "note=hello",
+        "--wait",
+        "--timeout",
+        "60",
+    )
+    assert started["status"] == "success", started
+    # The backend may run in another folder, so the CLI sends the path made absolute here.
+    # Other inputs go as given.
+    assert [body["inputs"] for body in sent] == [
+        {"document": str((elsewhere / "small.txt").resolve()), "note": "hello"}
+    ]
+    copied = rattish_run_directory(backend.data, workflow_id) / f"{started['id']}.files"
+    assert (copied / "document" / "small.txt").read_text(encoding="utf-8") == "short note\n"
+
+    for value, reason in (
+        ("big.txt", "more than the 1 KB this input takes"),
+        ("picture.png", "isn't a kind of file this input takes (.txt)"),
+        ("missing.txt", "doesn't exist"),
+        ("folder.txt", "is not a file"),
+    ):
+        code, payload, _ = run("rattish", "start", workflow_id, "--input", f"document={value}")
+        assert code == 2, (value, payload)
+        assert payload["error"]["code"] == "invalid_input"
+        assert "File input 'document'" in payload["error"]["message"], value
+        assert reason in payload["error"]["message"], value
+    # Only the good file started a run.
+    assert [r["id"] for r in ok("rattish", "runs", workflow_id)["runs"]] == [started["id"]]
+
+    inputs_file = elsewhere / "inputs.json"
+    inputs_file.write_text(json.dumps({"document": "big.txt"}), encoding="utf-8")
+    code, payload, _ = run("rattish", "start", workflow_id, "--inputs-file", str(inputs_file))
+    assert code == 2 and "File input 'document'" in payload["error"]["message"]
+    # --input wins over the same name in the inputs file.
+    from_file = ok(
+        "rattish", "start", workflow_id, "--inputs-file", str(inputs_file),
+        "--input", "document=small.txt", "--wait", "--timeout", "60",
+    )  # fmt: skip
+    assert from_file["status"] == "success"
+    inputs_file.write_text("[1, 2]", encoding="utf-8")
+    code, payload, _ = run("rattish", "start", workflow_id, "--inputs-file", str(inputs_file))
+    assert code == 2 and payload["error"]["message"] == "The inputs file must hold a JSON object"
+
+    code, payload, _ = run(
+        "rattish", "start", workflow_id, "--input", "document=small.txt",
+        "--expected-revision", "not-the-revision",
+    )  # fmt: skip
+    assert code == 2 and payload["error"]["code"] == "invalid_request", payload
+    assert "source changed" in payload["error"]["message"]
+    assert len(ok("rattish", "runs", workflow_id)["runs"]) == 2
+
+    # Without file inputs in the plan the CLI sends the path as given, and the backend
+    # takes it from the workflow's project folder instead of the folder the CLI ran in.
+    old_backend = True
+    sent.clear()
+    code, payload, _ = run(
+        "rattish", "start", workflow_id, "--input", "document=big.txt", "--wait", "--timeout", "60"
+    )
+    assert sent[0]["inputs"] == {"document": "big.txt"}
+    assert code == 1 and payload["data"]["status"] == "error", payload
+    project = backend.data / "projects" / "summarize"
+    assert payload["data"]["error"] == (
+        f"File input 'document': {project / 'big.txt'} doesn't exist."
+    )
+
+
+def test_stop_without_a_backend_writes_stop_markers(monkeypatch, tmp_path) -> None:
+    import os
+
+    from gofer.rattish.run_service import rattish_run_directory, run_stop_marker
+
+    data = tmp_path / "data"
+    project = data / "projects" / "nightly"
+    project.mkdir(parents=True)
+    workflow_id = create_registered_workflow(project, "Nightly", registry_dir=data).workflow_id
+    token = tmp_path / "token"
+    token.write_text("x")
+    token.chmod(0o600)
+    # Nothing listens on port 9, so the CLI falls back to this computer's run records.
+    monkeypatch.setenv("RATICODE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("RATICODE_TOKEN_FILE", str(token))
+
+    idle = ok("rattish", "stop", workflow_id, "--data-dir", str(data))
+    assert idle == {
+        "workflowId": workflow_id,
+        "stopped": False,
+        "runIds": [],
+        "backend": False,
+        "message": "No active run",
+    }
+    _, text, _ = run(
+        "rattish", "stop", workflow_id, "--data-dir", str(data), "--output", "text",
+        json_output=False,
+    )  # fmt: skip
+    assert text == "No active run"
+
+    runs = rattish_run_directory(data, workflow_id)
+    runs.mkdir(parents=True, exist_ok=True)
+    record = runs / "20261205T000000Z-abcdef12.json"
+    # A live process that isn't this one stands in for another process's runner.
+    record.write_text(
+        json.dumps({"run_id": record.stem, "status": "running", "runner_pid": os.getppid()}),
+        encoding="utf-8",
+    )
+    asked = ok("rattish", "stop", workflow_id, "--run", record.stem, "--data-dir", str(data))
+    assert asked["stopped"] is True and asked["backend"] is False
+    assert asked["runId"] == record.stem and asked["runIds"] == [record.stem]
+    assert asked["message"] == "Stop requested"
+    assert run_stop_marker(record).is_file()
+
+    # A run folder this user can't write to: the stop marker can't be saved.
+    run_stop_marker(record).unlink()
+    runs.chmod(0o500)
+    try:
+        code, payload, _ = run("rattish", "stop", workflow_id, "--data-dir", str(data))
+    finally:
+        runs.chmod(0o700)
+    assert code == 1, payload
+    assert payload["error"]["message"].startswith("Could not ask the run to stop:")
+
+    code, payload, _ = run("rattish", "stop", workflow_id, "--run", "../x", "--data-dir", str(data))
+    assert code == 2 and "Invalid run ID" in payload["error"]["message"]
+    # A backend named with --endpoint may be another data folder's: no fallback.
+    code, _, _ = run(
+        "rattish", "stop", workflow_id, "--endpoint", "http://127.0.0.1:9",
+        "--data-dir", str(data),
+    )  # fmt: skip
+    assert code == 6
+
+
 def test_workflow_export_and_import_round_trip(backend) -> None:
     workflow_id = backend.workflow(ECHO)
     bundle = backend.tmp / "nightly.raticode"

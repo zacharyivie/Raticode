@@ -286,6 +286,26 @@ def test_land_is_refused_while_the_project_has_uncommitted_changes(
     assert Path(result.document["worktree"]["checkout"]).is_dir()
 
 
+def test_land_is_refused_for_a_run_started_while_the_project_was_off_a_branch(
+    repo: Path, data_dir: Path
+) -> None:
+    git(repo, "checkout", "-q", "--detach")
+    head = git(repo, "rev-parse", "HEAD")
+    result = _run(_source(repo), data_dir)
+    record = result.document["worktree"]
+    assert record["state"] == "pending"
+    assert not record.get("base_branch")
+
+    with pytest.raises(run_worktrees.RunWorktreeError, match="wasn't on a branch"):
+        run_worktrees.land(result.document, _save(result))
+
+    assert _stored(result)["worktree"]["state"] == "pending"
+    assert record["branch"] in _branches(repo)
+    assert Path(record["checkout"]).is_dir()
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert not (repo / "notes.txt").exists()
+
+
 def test_discard_removes_the_worktree_and_branch(repo: Path, data_dir: Path) -> None:
     result = _run(_source(repo), data_dir)
     record = result.document["worktree"]
@@ -999,6 +1019,53 @@ def test_deleting_a_workflow_removes_its_waiting_worktrees_and_branches(
     assert _worktree_count(repo) == 1
     # The project itself is untouched: nothing was landed.
     assert not (repo / "notes.txt").exists()
+    assert git(repo, "log", "--format=%s") == "base"
+
+
+def test_deleting_a_workflow_deletes_the_branch_of_a_run_whose_folder_is_already_gone(
+    repo: Path, data_dir: Path
+) -> None:
+    from gofer.ui.api import delete_workflow_payload
+
+    workflow = _registered(repo, data_dir)
+    run = _run(workflow.entrypoint, data_dir)
+    record = run.document["worktree"]
+    assert record["state"] == "pending"
+    # Someone removes the run's folder by hand; git still lists the worktree and branch.
+    shutil.rmtree(record["checkout"])
+    assert record["branch"] in _branches(repo)
+
+    result = delete_workflow_payload(workflow.workflow_id, data_dir)
+
+    assert result["deleted"] is True
+    assert result["runWorktreeErrors"] == []
+    assert result["runWorktreesRemoved"] == 0
+    assert not [b for b in _branches(repo) if b.startswith("raticode/run/")]
+    assert _worktree_count(repo) == 1
+    assert not run_worktrees.worktrees_dir(data_dir, workflow.workflow_id).exists()
+
+
+def test_deleting_a_workflow_removes_a_plain_folder_in_its_worktrees_folder(
+    repo: Path, data_dir: Path
+) -> None:
+    from gofer.ui.api import delete_workflow_payload
+
+    workflow = _registered(repo, data_dir)
+    run = _run(workflow.entrypoint, data_dir)
+    # A folder with no git in it, which no run record names.
+    stray = run_worktrees.worktrees_dir(data_dir, workflow.workflow_id) / "stray-folder"
+    stray.mkdir()
+    (stray / "leftover.txt").write_text("left\n")
+
+    result = delete_workflow_payload(workflow.workflow_id, data_dir)
+
+    assert result["runWorktreeErrors"] == []
+    assert result["runWorktreesRemoved"] == 2
+    assert not stray.exists()
+    assert not run_worktrees.worktrees_dir(data_dir, workflow.workflow_id).exists()
+    assert run.document["worktree"]["branch"] not in _branches(repo)
+    assert _branches(repo) == ["main"]
+    # Nothing was landed in the project.
     assert git(repo, "log", "--format=%s") == "base"
 
 

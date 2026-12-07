@@ -337,6 +337,26 @@ export function reportSeriesRows(reports, documents, series = []) {
   });
 }
 
+// The rows of the Reports page and sidebar: newest first by when each report was generated
+// (a series row by its newest edition), with reports the user marked replaced after the
+// current ones. replacedBy is the newer report's document ID, or "".
+export function reportListRows(reports, documents, series = []) {
+  const docByPath = new Map(documents.map(doc => [`${doc.brainId}\u0000${doc.path}`, doc]));
+  const time = report => Date.parse(report.generatedAt || "") || 0;
+  return reportSeriesRows(reports, documents, series)
+    .map(row => ({ ...row, replacedBy: docByPath.get(`${row.report.brainId}\u0000${row.report.artifactPath}`)?.replacedBy?.docId || "" }))
+    .sort((a, b) => Number(Boolean(a.replacedBy)) - Number(Boolean(b.replacedBy)) || time(b.report) - time(a.report));
+}
+
+// Rows whose report (or an earlier edition) has every word of text in its title, the
+// task or thread that saved it, or its summary.
+export function filterReportRows(rows, text, documents) {
+  const words = text.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return rows;
+  const searchText = report => [report.title, report.provenance?.taskTitle, report.provenance?.threadTitle, reportSummary(report, documents)].filter(Boolean).join(" ").toLocaleLowerCase();
+  return rows.filter(row => [row.report, ...row.editions.map(edition => edition.report)].some(report => { const text = searchText(report); return words.every(word => text.includes(word)); }));
+}
+
 const isReplaced = doc => Number(Boolean(doc?.replacedBy?.docId));
 const isLowered = (doc, library = {}) => Number(Boolean(loweredBy(doc, library.folderRules?.[doc?.brainId])));
 // Keeps the order of current results and moves replaced reports after them, with files in a

@@ -90,7 +90,7 @@ class TicketDetailUiTest {
         compose.onNodeWithTag("kanbanWaitedOn").assertTextContains("REM-210", substring = true)
         screenshot("ticket-detail-related.png")
         compose.onNodeWithTag("kanbanWaitedOn").performClick()
-        assertEquals(listOf("/t196", "/t210"), opened)
+        assertEquals(listOf("t196", "t210"), opened)
         compose.onNodeWithTag("kanbanHistory").performScrollTo().assertExists()
     }
 

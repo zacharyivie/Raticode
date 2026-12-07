@@ -130,6 +130,76 @@ def test_links_outside_rems_folders_or_messages_are_refused(linked, tmp_path):
     assert _offers(app, peer=linked[1], before=before) == []
 
 
+def test_files_under_a_group_of_replies_open_by_the_groups_first_message(linked):
+    """The phone opens a group's Files by its first message, as it shows them under it.
+
+    A task update linked rem-chat-dark.png in its Details; the group started with the
+    user's own question, so the desktop found no Rem text there and said the message was
+    gone. Rem's replies in the group hold the link, so it opens.
+    """
+    app, _, _, send, report, outside = linked
+    shot = report.parent / "rem-chat-dark.png"
+    shot.write_bytes(b"\x89PNG" + b"0" * 64)
+    sent = report.parent / "sent.txt"
+    sent.write_text("sent")
+    app.desktop.rem.store.messages += [
+        {"id": "ask", "role": "user", "body": "Send me a screenshot.", "created_at": "t6"},
+        {
+            "id": "finished-1",
+            "role": "rem",
+            "kind": "task_update",
+            "reply_root": "ask",
+            "body": "Done. Screenshots attached.",
+            "details": f"- [rem-chat-dark.png](<{shot}>)",
+            "created_at": "t7",
+        },
+        # A file Rem sent with a reply is named by its full path, not in the text.
+        {
+            "id": "finished-2",
+            "role": "rem",
+            "reply_root": "ask",
+            "body": "And the log.",
+            "files": [{"path": str(sent), "name": "sent.txt"}],
+            "created_at": "t8",
+        },
+        # A group Rem started opens its replies' files too.
+        {"id": "rem-root", "role": "rem", "body": "Starting.", "created_at": "t9"},
+        {
+            "id": "rem-reply",
+            "role": "rem",
+            "reply_root": "rem-root",
+            "body": f"See [plan](<{report}>).",
+            "created_at": "t10",
+        },
+        # The user's own reply in the group never vouches for a path.
+        {
+            "id": "user-reply",
+            "role": "user",
+            "reply_root": "ask",
+            "body": f"And [this]({outside})",
+            "created_at": "t11",
+        },
+    ]
+
+    def fetch(message_id: str, href: str) -> Any:
+        params = {"source": "rem", "message_id": message_id, "href": href}
+        return send("desktop.action", "files.link", params)
+
+    opened = fetch("ask", str(shot))
+    assert opened["ok"], opened
+    assert opened["value"]["name"] == "rem-chat-dark.png"
+    assert fetch("ask", str(sent))["value"]["name"] == "sent.txt"
+    assert fetch("rem-root", str(report))["value"]["name"] == "launch plan.html"
+    # What no Rem message in the group holds is refused, and says so accurately.
+    refused = fetch("ask", str(outside))
+    assert (refused["code"], refused["detail"]) == (
+        "not_found",
+        "That link isn't in this message on the desktop.",
+    )
+    gone = fetch("deleted", str(shot))
+    assert gone["detail"] == "This message is no longer on the desktop."
+
+
 def test_symlinks_folders_and_large_files_are_not_sent(linked):
     app, _, _, send, report, outside = linked
     brain = report.parent

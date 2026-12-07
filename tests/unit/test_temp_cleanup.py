@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -274,6 +275,176 @@ def test_a_dry_run_reports_without_removing(tmp_path: Path) -> None:
 
     assert profile.exists()
     assert [path.name for path in result.removed] == ["firefox-port-test-AAAAAA"]
+
+
+class _Reported:
+    """A stat result that reports other values for some of its fields."""
+
+    def __init__(self, info: object, **changes: int) -> None:
+        self._info = info
+        self._changes = changes
+
+    def __getattr__(self, field: str) -> object:
+        if field in self._changes:
+            return self._changes[field]
+        return getattr(self._info, field)
+
+
+class _ReportingEntry:
+    """A directory entry whose ``stat()`` reports other values for some fields."""
+
+    def __init__(self, entry: os.DirEntry[str], changes: dict[str, int]) -> None:
+        self._entry = entry
+        self._changes = changes
+
+    def __getattr__(self, attribute: str) -> object:
+        return getattr(self._entry, attribute)
+
+    def stat(self, *, follow_symlinks: bool = True) -> _Reported:
+        return _Reported(self._entry.stat(follow_symlinks=follow_symlinks), **self._changes)
+
+
+def _report_nested(monkeypatch: pytest.MonkeyPatch, name: str, **changes: int) -> None:
+    """Make the sweep's folder listings report ``changes`` for every entry called
+    ``name``. Only the module's ``os`` is swapped, so nothing else sees it."""
+
+    class Listing:
+        def __init__(self, folder: int) -> None:
+            self._found = os.scandir(folder)
+
+        def __enter__(self) -> Listing:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self._found.close()
+
+        def __iter__(self) -> Iterator[object]:
+            for entry in self._found:
+                yield _ReportingEntry(entry, changes) if entry.name == name else entry
+
+    class ReportingOs:
+        def __getattr__(self, attribute: str) -> object:
+            return getattr(os, attribute)
+
+        @staticmethod
+        def scandir(folder: int) -> Listing:
+            return Listing(folder)
+
+    monkeypatch.setattr(temp_cleanup, "os", ReportingOs())
+
+
+@pytest.mark.parametrize("field", ["st_uid", "st_dev"])
+def test_a_folder_holding_another_accounts_or_file_systems_file_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """A stale profile with one file another account owns (st_uid) or that sits on
+    another file system mounted inside it (st_dev) is never removed: deleting it
+    would reach past what this account made."""
+    root = _root(tmp_path)
+    profile = _profile(root / "firefox-port-test-AAAAAA")
+    other = _profile(root / "firefox-port-test-BBBBBB")
+    nested = profile / "places.sqlite"
+    real = nested.stat()
+    _report_nested(monkeypatch, "places.sqlite", **{field: getattr(real, field) + 1})
+    # Only the one profile's places.sqlite is reported as foreign.
+    (other / "places.sqlite").rename(other / "places.db")
+
+    result = _sweep(root)
+
+    assert profile not in result.removed
+    assert result.kept == 1
+    assert nested.stat().st_size == 64 * 1024
+    assert (profile / "cache2" / "entry").exists()
+    # The sweep did run: the profile with nothing foreign in it went.
+    assert result.removed == [other]
+    assert not other.exists()
+
+
+@pytest.mark.parametrize("field", ["st_uid", "st_dev"])
+@pytest.mark.parametrize("kind", ["folder", "file"])
+def test_a_top_level_entry_of_another_account_or_file_system_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, kind: str
+) -> None:
+    root = _root(tmp_path)
+    if kind == "folder":
+        foreign = _profile(root / "firefox-port-test-AAAAAA")
+    else:
+        foreign = root / "after.txt"
+        foreign.write_text("notes")
+    other = _profile(root / "firefox-port-test-BBBBBB")
+    lstat = temp_cleanup._lstat
+
+    def reporting(unit: temp_cleanup._Unit) -> object:
+        info = lstat(unit)
+        if info is not None and unit.name == foreign.name:
+            return _Reported(info, **{field: getattr(info, field) + 1})
+        return info
+
+    monkeypatch.setattr(temp_cleanup, "_lstat", reporting)
+
+    result = _sweep(root)
+
+    assert foreign.exists()
+    assert foreign not in result.removed
+    assert result.kept == 1
+    assert result.removed == [other]
+
+
+def test_a_folder_swapped_between_its_check_and_its_opening_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The name led to another folder when the survey opened it, and back by the time
+    it was removed. The survey only read the stand-in, so the folder must stay."""
+    root = _root(tmp_path)
+    target = _profile(root / "firefox-port-test-AAAAAA")
+    other = _profile(root / "firefox-port-test-BBBBBB")
+    aside = root.with_name("aside")
+    open_child = temp_cleanup._open_child
+    swaps: list[str] = []
+
+    def open_swapped(parent: int, name: str) -> int | None:
+        if name != target.name or swaps:
+            return open_child(parent, name)
+        swaps.append(name)
+        target.rename(aside)
+        target.mkdir()
+        try:
+            return open_child(parent, name)
+        finally:
+            target.rmdir()
+            aside.rename(target)
+
+    monkeypatch.setattr(temp_cleanup, "_open_child", open_swapped)
+
+    result = _sweep(root)
+
+    assert swaps == [target.name]
+    assert (target / "places.sqlite").stat().st_size == 64 * 1024
+    assert target not in result.removed
+    assert result.kept == 1
+    assert result.removed == [other]
+
+
+def test_an_entry_the_removal_left_behind_is_reported_as_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = _root(tmp_path)
+    stuck = _profile(root / "firefox-port-test-AAAAAA")
+    monkeypatch.setattr(temp_cleanup, "_remove", lambda unit, identity: None)
+
+    with caplog.at_level("WARNING", logger=temp_cleanup.__name__):
+        result = _sweep(root)
+
+    assert stuck.exists()
+    assert result.removed == []
+    assert result.kept == 1
+    assert result.freed_bytes == 0
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "Couldn't fully remove the worker temp entry" in record.getMessage()
+    ]
+    assert warnings == [f"Couldn't fully remove the worker temp entry {stuck}"]
 
 
 def test_running_turns_hold_back_the_sweep_until_they_end() -> None:

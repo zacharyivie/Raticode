@@ -139,8 +139,19 @@ class Subscription(ABC):
                 hidden = provider_settings.hidden_folders if provider_settings else []
                 cmd = mask_unsandboxed(provider_id, cmd, env=step_env, hidden=hidden)
             if provider_id == "codex":
-                from gofer.core.codex_sandbox import session_environment
+                from gofer.core.codex_sandbox import (
+                    session_environment,
+                    unattended_unavailable_reason,
+                )
+                from gofer.core.credential_mask import host_sockets_closed
+                from gofer.core.socket_filter import Unavailable
 
+                # Nobody watches a step: Codex starts kept away from the computer's Unix
+                # sockets, or not at all.
+                reason = unattended_unavailable_reason(cmd, environ={**os.environ, **(env or {})})
+                if reason:
+                    raise Unavailable(reason)
+                cmd = host_sockets_closed(cmd)
                 # The step's commands can't reach the session sockets
                 # (codex_sandbox.step_denied_paths), so the variables naming them go too.
                 child_env = session_environment(cmd, child_env)

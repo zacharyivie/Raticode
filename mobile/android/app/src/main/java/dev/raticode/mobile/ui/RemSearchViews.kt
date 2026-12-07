@@ -59,7 +59,7 @@ internal fun RemSearchBar(query: String, onQuery: (String) -> Unit, onSearch: ()
 internal fun RemSearchResults(state: RemSearchState, opening: String?, openError: String, onPick: (RemSearchResult) -> Unit,
                               onMore: () -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier) {
     val muted = LocalRemColors.current.muted
-    val use24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
+    val use24Hour = use24HourClock()
     val today = LocalDate.now()
     val page = state.page
     Surface(modifier.fillMaxSize().testTag("remSearchResults"), color = MaterialTheme.colorScheme.background) {

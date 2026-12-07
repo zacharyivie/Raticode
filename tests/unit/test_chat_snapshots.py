@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from gofer.ui import chat
+from gofer.utils import bounded_watch
 
 
 @pytest.mark.parametrize("location", [".worktrees/feature", "checkouts/feature"])
@@ -317,9 +318,9 @@ def test_large_files_are_not_read_for_snapshots(tmp_path, monkeypatch):
 
 
 class _FakeObserver:
-    def __init__(self):
+    def __init__(self) -> None:
         self.alive = False
-        self.emitters = set()
+        self.emitters: set[object] = set()
         self.stopped = False
 
     def schedule(self, *args, **kwargs):
@@ -345,7 +346,7 @@ def tracked_project(tmp_path, monkeypatch):
     project.mkdir()
     for index in range(100):
         (project / f"{index}.txt").write_text(f"original {index}\n")
-    monkeypatch.setattr(chat, "Observer", _FakeObserver)
+    monkeypatch.setattr(bounded_watch, "Observer", _FakeObserver)
     tracker = chat._ChatProjectTracker(project)
     tracker.start()
     tracker.capture()  # Initial reconciliation, before relying on events.
@@ -503,7 +504,9 @@ def test_watcher_preflight_is_bounded_including_ignored_trees(tmp_path, monkeypa
     (tmp_path / "node_modules/nested").mkdir()
     monkeypatch.setattr(chat, "CHAT_CHANGE_MAX_WATCH_DIRECTORIES", 1)
     tracker = chat._ChatProjectTracker(tmp_path)
-    monkeypatch.setattr(chat, "Observer", lambda: pytest.fail("allocated unbounded watcher"))
+    monkeypatch.setattr(
+        bounded_watch, "Observer", lambda: pytest.fail("allocated unbounded watcher")
+    )
     tracker.start()
     assert tracker.observer is None
     (tmp_path / "new.txt").write_text("new")
@@ -606,10 +609,35 @@ def test_empty_directories_obey_capture_deadline(tmp_path, monkeypatch):
 
 
 def test_empty_directory_watch_preflight_obeys_deadline(tmp_path, monkeypatch):
+    for index in range(4):
+        (tmp_path / str(index)).mkdir()
     tracker = chat._ChatProjectTracker(tmp_path)
-    ticks = iter([0.0, 0.0, chat.CHAT_CHANGE_MAX_WATCH_SECONDS + 1])
-    monkeypatch.setattr(chat, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(chat, "monotonic", lambda: 0.0)
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 0.0, chat.CHAT_CHANGE_MAX_WATCH_SECONDS + 1])
+    monkeypatch.setattr(bounded_watch, "monotonic", lambda: next(ticks))
     assert not tracker._watch_scope_is_bounded()
+
+
+def test_watcher_that_cannot_start_falls_back_to_recovery_scans(tmp_path, monkeypatch):
+    class _Refusing(_FakeObserver):
+        def start(self):
+            raise RuntimeError("inotify watch limit reached")
+
+    started: list[_Refusing] = []
+
+    def refusing():
+        started.append(_Refusing())
+        return started[-1]
+
+    (tmp_path / "existing.txt").write_text("before")
+    monkeypatch.setattr(bounded_watch, "Observer", refusing)
+    tracker = chat._ChatProjectTracker(tmp_path)
+    tracker.start()
+    assert tracker.observer is None
+    assert started and started[0].stopped
+    (tmp_path / "existing.txt").write_text("after")
+    preview = chat._preview_chat_changes(tmp_path, tracker.before, tracker)
+    assert preview is not None and preview["fileCount"] == 1
 
 
 def test_recovery_releases_watcher_when_native_scope_outgrows_limit(

@@ -3,7 +3,8 @@
 // connection (gecko-control.cjs), Firefox tabs (firefox-contents.cjs) and every
 // browser tool (agent-browser.cjs). Firefox runs on a private Xvfb display with
 // a throwaway home folder and no session bus, so nothing reaches the desktop.
-// Skipped when Firefox or Xvfb is missing. The page's sound is far below hearing.
+// Skipped when Firefox or Xvfb is missing, or where Xvfb can't open its Unix socket, as
+// in an agent's sandbox. The page's sound is far below hearing.
 require("./test-tmp.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -19,6 +20,7 @@ const { PROFILE_PREFS, REM_CONTROL_PREFS, WINDOW_CLASS } = require("../gecko-win
 const { createGeckoControl, listeningAddress } = require("../gecko-control.cjs");
 const { createAgentBrowserController } = require("../agent-browser.cjs");
 const { findExecutable } = require("./background-display.cjs");
+const { skipWithoutUnixSockets } = require("./fake-desktop-bus.cjs");
 const { pageText } = require("./hidden-text-pages.cjs");
 
 const FIREFOX = process.env.RATICODE_SKIP_FIREFOX_TESTS === "1" ? "" : findFirefox();
@@ -59,20 +61,31 @@ async function startSite() {
   return { server, base: `http://127.0.0.1:${server.address().port}` };
 }
 
-// A private X display; -displayfd picks a free number.
+// A private X display; -displayfd picks a free number. When it doesn't start, Xvfb is
+// stopped and the error says how it ended and the last line it printed.
 async function startDisplay() {
-  const xvfb = spawn(XVFB, ["-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp"], { stdio: ["ignore", "pipe", "ignore"] });
-  const display = await new Promise((resolve, reject) => {
-    let text = "";
-    const timer = setTimeout(() => reject(new Error("Xvfb did not start.")), 15000);
-    xvfb.stdout.on("data", (chunk) => {
-      text += chunk;
-      const match = /^(\d+)\s*$/m.exec(text);
-      if (match) { clearTimeout(timer); resolve(`:${match[1]}`); }
+  const xvfb = spawn(XVFB, ["-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp"], { stdio: ["ignore", "pipe", "pipe"] });
+  let said = "";
+  xvfb.stderr.on("data", (chunk) => { said = (said + chunk).slice(-4000); });
+  try {
+    const display = await new Promise((resolve, reject) => {
+      let text = "";
+      const timer = setTimeout(() => reject(new Error("Xvfb gave no display number within 15 s")), 15000);
+      xvfb.stdout.on("data", (chunk) => {
+        text += chunk;
+        const match = /^(\d+)\s*$/m.exec(text);
+        if (match) { clearTimeout(timer); resolve(`:${match[1]}`); }
+      });
+      // After its output, so the last line it printed is in `said`.
+      xvfb.once("close", (code, signal) => { clearTimeout(timer); reject(new Error(`Xvfb ended (exit ${code ?? signal}) before giving its display number`)); });
+      xvfb.once("error", (error) => { clearTimeout(timer); reject(error); });
     });
-    xvfb.once("exit", () => reject(new Error("Xvfb exited.")));
-  });
-  return { xvfb, display };
+    return { xvfb, display };
+  } catch (error) {
+    xvfb.kill("SIGKILL");
+    const line = said.trim().split("\n").pop()?.trim();
+    throw new Error(`${error.message}${line ? `: ${line}` : ""}`, { cause: error });
+  }
 }
 
 // Gecko's launch with Rem's control on: same class, profile prefs and port.
@@ -95,6 +108,10 @@ async function startGecko(root, display, control) {
       if (found) { clearTimeout(timer); resolve(found); }
     });
     firefox.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Firefox exited (${code}).`)); });
+  }).catch((error) => {
+    // The test's cleanup only knows a Firefox that started.
+    firefox.kill("SIGKILL");
+    throw error;
   });
   await control.attach(address, { kill: () => firefox.kill("SIGKILL") });
   return firefox;
@@ -103,12 +120,15 @@ async function startGecko(root, display, control) {
 const fakeImage = { createFromBuffer: (buffer) => ({ isEmpty: () => !buffer.length, getSize: () => ({ width: 1280, height: 800 }), resize() { return this; }, toPNG: () => buffer }) };
 
 test("Rem drives Raticode (gecko): background tabs in its own container, every tool, and playback", { skip: !FIREFOX ? "Firefox is not installed" : !XVFB ? "Xvfb is not installed" : false, timeout: 150000 }, async (t) => {
+  if (await skipWithoutUnixSockets(t)) return;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-gecko-rem-"));
-  const { server, base } = await startSite();
-  const { xvfb, display } = await startDisplay();
   const control = createGeckoControl({ stagingDir: path.join(root, "downloads") });
   control.setHost({ enabled: () => true, available: () => ({ available: true, executable: FIREFOX }), start: async () => { throw new Error("already started"); } });
+  let site = null;
+  let screen = null;
   let firefox = null;
+  // Before anything starts: a site or display left running when a later start fails
+  // kept this file from ever exiting.
   t.after(async () => {
     control.detach({ expected: true });
     if (firefox) {
@@ -117,11 +137,14 @@ test("Rem drives Raticode (gecko): background tabs in its own container, every t
       await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 8000))]);
       firefox.kill("SIGKILL");
     }
-    xvfb.kill("SIGTERM");
-    server.close();
+    screen?.xvfb.kill("SIGTERM");
+    site?.server.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  firefox = await startGecko(root, display, control);
+  site = await startSite();
+  const { base } = site;
+  screen = await startDisplay();
+  firefox = await startGecko(root, screen.display, control);
 
   // The user's own tab, signed in to the site. Rem never sees it.
   const { contexts } = await control.send("browsingContext.getTree", { maxDepth: 0 });

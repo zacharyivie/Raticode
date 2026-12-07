@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Clock3, Download, Eye, FolderKanban, FolderOpen, FolderPlus, HardDrive, MoreHorizontal, Network, PackageOpen, Plus, Quote, ScrollText, Search, Settings2, TriangleAlert, Trash2, Upload, Library } from "lucide-react";
-import { searchLibrary, libraryDay } from "../lib/secondBrain.js";
+import { searchLibrary, libraryDay, reportListRows } from "../lib/secondBrain.js";
 import { clockTime } from "../lib/timeText.js";
 import { useSecondBrain, setActiveBrain, applySavedSearch, navigate, openDialog, openDocument, updateSearch, libraryFor, viewFor, ensureLibrary, graphKey, useBrainData } from "../lib/secondBrainStore.js";
 import { BrainMark, Menu, TypeIcon, ProgressBar, useDismiss } from "./SecondBrainParts.jsx";
@@ -70,7 +70,8 @@ export default function SecondBrainSidebar({ active, open, onOpen }) {
   const savedSearches = store.savedSearches.filter(item => item.brainId === "*" || item.brainId === brain?.id);
   const counts = useMemo(() => Object.fromEntries(savedSearches.map(item => [item.id, searchLibrary(library.documents, { text: item.text, filters: { ...item.filters, brains: [] } }, library).results.length])), [savedSearches, library]);
   const collections = store.collections.filter(item => item.brainId === brain?.id);
-  const reports = store.reports.filter(item => item.brainId === brain?.id);
+  const reports = useMemo(() => store.reports.filter(item => item.brainId === brain?.id), [store.reports, brain?.id]);
+  const reportRows = useMemo(() => reportListRows(reports, store.documents, store.series || []), [reports, store.documents, store.series]);
   const recent = view.tabs.length ? view.tabs.map(tab => library.documents.find(doc => doc.id === tab.docId)).filter(Boolean) : [...library.documents].sort((a, b) => (b.dates.modified || "").localeCompare(a.dates.modified || "")).slice(0, 5);
   const current = (section, id = "") => open && view.section === section && (!id || view.collectionId === id || view.reportId === id || view.search.savedId === id);
   const go = (section, extra) => { navigate(section, extra); onOpen(); };
@@ -108,7 +109,8 @@ export default function SecondBrainSidebar({ active, open, onOpen }) {
           {!collections.length ? <p className="sb-side-hint">Collect documents and passages for a question.</p> : null}
         </Group>
         <Group title="Reports" count={reports.length}>
-          {reports.map(item => { const changed = item.citations.some(citation => citation.state === "changed" || citation.state === "relocate"); return <button key={item.id} type="button" className="sb-side-row" aria-current={current("reports", item.id) ? "page" : undefined} onClick={() => go("reports", { reportId: item.id })}><ScrollText size={14} aria-hidden="true" /><span>{item.title}</span>{changed ? <TriangleAlert size={13} className="sb-side-warn" aria-label="Sources changed" /> : null}</button>; })}
+          {reportRows.slice(0, 8).map(({ report: item, replacedBy }) => { const changed = item.citations.some(citation => citation.state === "changed" || citation.state === "relocate"); return <button key={item.id} type="button" className="sb-side-row" data-replaced={replacedBy ? true : undefined} title={replacedBy ? "Replaced by a newer report" : undefined} aria-current={current("reports", item.id) ? "page" : undefined} onClick={() => go("reports", { reportId: item.id })}><ScrollText size={14} aria-hidden="true" /><span>{item.title}</span>{changed ? <TriangleAlert size={13} className="sb-side-warn" aria-label="Sources changed" /> : null}</button>; })}
+          {reportRows.length > 8 ? <button type="button" className="sb-side-row" onClick={() => go("reports", { reportId: "" })}><ScrollText size={14} aria-hidden="true" /><span>All {reports.length} reports</span></button> : null}
         </Group>
         <Group title={view.tabs.length ? "Open documents" : "Recent documents"}>
           {recent.map(doc => <button key={doc.id} type="button" className="sb-side-row" title={doc.path} aria-current={open && view.section === "search" && view.activeDocId === doc.id ? "page" : undefined} onClick={() => { openDocument(doc.id, { preview: false }); onOpen(); }}><TypeIcon type={doc.type} size={14} /><span>{doc.title}</span></button>)}

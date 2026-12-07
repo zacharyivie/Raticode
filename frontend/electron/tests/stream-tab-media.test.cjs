@@ -13,6 +13,7 @@ const { createFirefoxEngine, findFirefox } = require("../firefox-engine.cjs");
 const { FirefoxContents } = require("../firefox-contents.cjs");
 const { watchMedia } = require("../browser-media.cjs");
 const { chromiumForTesting, waitFor } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
 const WAIT = { timeout: 12_000, interval: 100 };
 
 const CHROME_PATH = process.env.RATICODE_SKIP_CHROME_TESTS === "1" ? "" : (findBrowser(CHROME) || (process.platform === "linux" ? chromiumForTesting() : ""));
@@ -68,7 +69,7 @@ const PAGES = {
 for (const [name, spec] of Object.entries(ENGINES)) {
   const skip = { skip: spec.path ? false : `${name} is not installed` };
 
-  test(`${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab reports what it plays and obeys the media bar`, skip, async () => {
+  test(`${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab reports what it plays and obeys the media bar`, skip, skipWithoutChromeSandbox(async () => {
     const server = http.createServer((request, response) => {
       response.setHeader("Content-Type", "text/html");
       response.end(PAGES[request.url] || "");
@@ -137,5 +138,5 @@ for (const [name, spec] of Object.entries(ENGINES)) {
       server.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 }

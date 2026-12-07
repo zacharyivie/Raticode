@@ -22,7 +22,7 @@ from xml.parsers import expat  # nosemgrep: python.lang.security.use-defused-xml
 
 from gofer.core.network_policy import is_global_address
 from gofer.ui.brain_documents import MAX_TEXT
-from gofer.utils.http_read import read_before
+from gofer.utils.http_read import read_before, response_before
 
 REPORT_QUERY_STOP_WORDS = frozenset(
     "a about also an and are as at be been by can could did do does for from had has have how i in "
@@ -95,12 +95,16 @@ def fetch_public_page(
 ) -> str:
     """Pin a validated public address for each redirect; no cookies, proxy or LAN access.
 
-    The whole capture, redirects included, ends after CAPTURE_DEADLINE_SECONDS.
+    The whole capture, redirects included, ends after CAPTURE_DEADLINE_SECONDS: the
+    connect, the status line, the headers and the body each wait only for the time left.
     """
     if redirects > 4 or cancel.is_set():
         raise ValueError("Capture cancelled or redirect limit exceeded")
     if deadline is None:
         deadline = time.monotonic() + CAPTURE_DEADLINE_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("The source took too long to send the page")
     parsed = urlparse(url)
     if (
         parsed.scheme not in {"https", "http"}
@@ -120,7 +124,10 @@ def fetch_public_page(
     ):
         raise ValueError("Captures cannot access private, loopback or local network addresses")
     connection = http.client.HTTPConnection(parsed.hostname, port=port, timeout=15)
-    sock = socket.create_connection((str(addresses[0][4][0]), port), timeout=15)
+    # getresponse() reads the status line and headers a socket read at a time, so a source
+    # that drips them would otherwise get a fresh 15 seconds for every read.
+    connection.response_class = response_before(deadline, 15)
+    sock = socket.create_connection((str(addresses[0][4][0]), port), timeout=min(15, remaining))
     if parsed.scheme == "https":
         sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
     connection.sock = sock
@@ -137,7 +144,10 @@ def fetch_public_page(
                 "Accept-Encoding": "identity",
             },
         )
-        response = connection.getresponse()
+        try:
+            response = connection.getresponse()
+        except TimeoutError as exc:
+            raise ValueError("The source took too long to send the page") from exc
         if response.status in {301, 302, 303, 307, 308}:
             return fetch_public_page(
                 urljoin(url, response.getheader("Location") or ""), cancel, redirects + 1, deadline

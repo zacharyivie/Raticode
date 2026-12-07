@@ -105,6 +105,12 @@ class LiveClient(app: Application,
     @Volatile private var desktopAllowed = false
     /** What this session's desktop overview said it takes; [DesktopFeatures.NONE] until it arrives. */
     @Volatile private var features = DesktopFeatures.NONE
+    /** Whether this session's overview has answered, so an off field in [features] means the desktop lacks it. */
+    @Volatile private var featuresKnown = false
+    /** The desktop's refusal of this session's overview read, which held taps show instead of waiting on. */
+    @Volatile private var featuresFailed: String? = null
+    /** Taps that need a desktop feature, made before this session's overview answered; see [waitForFeatures]. */
+    private val featureWaiting = java.util.concurrent.ConcurrentLinkedQueue<(String?) -> Unit>()
     /**
      * Whether read and unread changes made here reach the desktop. Older desktops reject those
      * actions and drop the connection, so the phone sends them only after the desktop's overview
@@ -674,7 +680,7 @@ class LiveClient(app: Application,
         reconnect = false; connection?.close(); connection = null; pendingDrafts.clear(); transfers.release(); store.reset(); saved = store.load(); store.save(saved); locked = false
         OpenedFiles.cleanup(getApplication<Application>().cacheDir, keepMillis = 0); OpenedFiles.handedOut.clear()
         dev.raticode.mobile.data.CameraCaptures.cleanup(getApplication<Application>().cacheDir, keepMillis = 0)
-        linkFiles.clear(); linkAuto.clear(); linkDownloads.clear(); awaitingLink = null; awaitingExplorer = null; explorerWaiting = null; mediaRequested.clear(); mediaDownloads.clear(); attachmentAuto.clear(); attachmentWaiting.clear()
+        featureWaiting.clear(); linkFiles.clear(); linkAuto.clear(); linkDownloads.clear(); awaitingLink = null; awaitingExplorer = null; explorerWaiting = null; mediaRequested.clear(); mediaDownloads.clear(); attachmentAuto.clear(); attachmentWaiting.clear()
         main.post { attachmentFetches = emptyMap() }
         alertReplies.clear(); RemNotifications.clear(getApplication())
         // Run a workflow's remembered inputs and direct-share shortcuts name the old desktop's workflows.
@@ -691,7 +697,7 @@ class LiveClient(app: Application,
             if (DeviceRoutes.dropTailnetRequests(next)) { store.save(next); saved = next }
         }
         // This desktop may be older than the last one; ask what it supports before polling workflows again.
-        features = DesktopFeatures.NONE
+        features = DesktopFeatures.NONE; featuresKnown = false; featuresFailed = null
         explorerKnown = false; logRequest = null; kanbanKnown = false; nextSelfWork = 0
         // A new connection may reach an updated desktop: ask for approvals with options again.
         approvalChoices = true
@@ -1109,7 +1115,11 @@ class LiveClient(app: Application,
         // Only an explicit choice changes resources; the desktop ignores the copied list otherwise.
         if (resources != null) payload.put("resource_ids", JSONArray(resources.distinct().take(32))).put("set_resources", true)
         if (account != null) {
-            if (!features.threadAccounts) { main.post { requestError = ThreadAccounts.UPDATE_DESKTOP }; return@enqueue }
+            if (!features.threadAccounts) {
+                main.post { if (!waitForFeatures { failure -> if (failure == null) updateContext(thread, provider, model, project, effort, expectedRevision, permission, resources, account) else requestError = failure })
+                    requestError = ThreadAccounts.UPDATE_DESKTOP }
+                return@enqueue
+            }
             payload.put("account", account)
         }
         queue("thread.context.update", thread, payload)
@@ -1133,6 +1143,8 @@ class LiveClient(app: Application,
             nextApprovals = now + 15000
             requestApprovals()
         }
+        // Asked before the open screen, so a slow screen read doesn't hold up what taps on it may send.
+        if (desktopAllowed && !mediaChecked) { mediaChecked = true; queueDesktop("desktop.read", "overview", JSONObject()) }
         // Voice mode and the share screen wait on Rem's chat whichever screen the app shows.
         val remWaiting = voiceActive || shareActive
         val screen = if (remWaiting) "rem.home" to JSONObject() else desktopScreen
@@ -1155,7 +1167,6 @@ class LiveClient(app: Application,
                 queueDesktop("desktop.read", screen.first, params)
             }
         }
-        if (desktopAllowed && !mediaChecked) { mediaChecked = true; queueDesktop("desktop.read", "overview", JSONObject()) }
         // The outbox holds the read until its answer arrives, so at most one is out.
         if (features.remNotices && desktopAllowed && now >= nextNotices && !pendingDesktop("rem.notices", JSONObject())) {
             nextNotices = now + NOTICE_INTERVAL
@@ -1213,7 +1224,11 @@ class LiveClient(app: Application,
      */
     fun signInAccount(provider: String, name: String) {
         if (!desktopAllowed) { requestError = DESKTOP_OFF; return }
-        if (!features.accountSignIn) { requestError = ThreadAccounts.SIGN_IN_UPDATE_DESKTOP; return }
+        if (!features.accountSignIn) {
+            if (!waitForFeatures { failure -> if (failure == null) signInAccount(provider, name) else requestError = failure })
+                requestError = ThreadAccounts.SIGN_IN_UPDATE_DESKTOP
+            return
+        }
         val id = ThreadAccounts.signInId(provider, name)
         signInIds.add(id)
         accountSignIns = accountSignIns + (id to ThreadAccounts.SignIn("waiting"))
@@ -1270,18 +1285,16 @@ class LiveClient(app: Application,
         require(op in DesktopViews.ACTIONS)
         // Only a desktop that reports this extension receives these events.
         if (!desktopAllowed) { requestError = DESKTOP_OFF; return }
-        // An older desktop would reject the unknown op and close the session.
-        if (Workflows.isWorkflowOp(op) && !features.workflows) { requestError = Workflows.UPDATE_DESKTOP; return }
-        if (op == DesktopBrowser.OPEN && !features.browser) { requestError = DesktopBrowser.UPDATE_DESKTOP; return }
-        if (op in Posts.ACTIONS && !features.posts) { requestError = Posts.UPDATE_DESKTOP; return }
-        if (Computers.blocked(op, features.computers)) { requestError = Computers.UPDATE_DESKTOP; return }
-        if (Computers.placementBlocked(op, features.computerPlacement)) { requestError = Computers.UPDATE_PLACEMENT; return }
-        if (RunThere.blocked(op, features.runThere)) { requestError = RunThere.UPDATE_DESKTOP; return }
-        if ((op == RunPause.PAUSE || op == RunPause.RESUME) && !features.runPause) { requestError = RunPause.UPDATE_DESKTOP; return }
-        if (op == RemDecisions.CHANGE && !features.remDecisions) { requestError = RemDecisions.UPDATE_DESKTOP; return }
-        if ((op == Workflows.TRIGGER || op == Workflows.PAUSE) && !features.workflowTriggers) { requestError = Workflows.UPDATE_TRIGGERS; return }
-        if (op == Workflows.APPROVE && !features.workflowTriggerApproval) { requestError = Workflows.UPDATE_APPROVAL; return }
-        if (op in Workflows.TEST_ACTIONS && !features.workflowTests) { requestError = Workflows.UPDATE_TESTS; return }
+        // An older desktop would reject the unknown op and close the session. Tapped before this session's overview
+        // answered, it goes once the desktop says it takes it.
+        features.actionUpdate(op)?.let { update ->
+            val key = DesktopViews.key(op, params)
+            main.post { desktopBusy = desktopBusy + key }
+            if (!waitForFeatures { failure -> main.post { desktopBusy = desktopBusy - key }; if (failure == null) desktopAction(op, params) else requestError = failure }) {
+                main.post { desktopBusy = desktopBusy - key }; requestError = update
+            }
+            return
+        }
         val copy = JSONObject(params.toString())
         if (Kanban.isOp(op)) {
             // Tapped before this session's overview answered: it goes once the desktop says it takes it.
@@ -1440,13 +1453,20 @@ class LiveClient(app: Application,
     fun fetchLink(link: ChatLink.File, source: LinkSource) {
         val key = ChatLinks.KEY + link.destination
         val known = linkFiles[key]?.takeIf { id -> files.any { it.id == id && it.state in setOf("offered", "receiving", "available") } }
+        val gate = FeatureGate.of(features.fileLinks, featuresKnown)
         linkFetch = when {
             known != null -> LinkFetch(key, link.name, known)
             !desktopAllowed -> LinkFetch(key, link.name, error = FILE_LINKS_OFF)
-            !features.fileLinks -> LinkFetch(key, link.name, error = FILE_LINKS_OLD)
+            gate == FeatureGate.UPDATE -> LinkFetch(key, link.name, error = FILE_LINKS_OLD)
             else -> LinkFetch(key, link.name)
         }
         if (linkFetch?.error != null) return
+        // Just after reconnecting the desktop hasn't said yet whether it sends linked files: the sheet asks until it does.
+        if (known == null && gate == FeatureGate.WAIT && waitForFeatures { failure ->
+                val shown = linkFetch?.takeIf { it.key == key && it.fileId == null && it.error == null } ?: return@waitForFeatures
+                if (failure == null) fetchLink(link, source)
+                else linkFetch = shown.copy(error = if (failure == DESKTOP_OFF) FILE_LINKS_OFF else failure)
+            }) return
         awaitingLink = key
         if (known != null) { if (files.firstOrNull { it.id == known }?.state == "offered") requestFile(known); return }
         val params = JSONObject().put("source", source.kind).put("message_id", source.messageId).put("href", link.destination)
@@ -1455,6 +1475,24 @@ class LiveClient(app: Application,
         if (!enqueue { queueDesktop("desktop.action", "files.link", params) }) linkFetch = LinkFetch(key, link.name, error = "The phone is busy. Try again.")
     }
     fun dismissLinkFetch() { awaitingLink = null; linkFetch = null }
+    /**
+     * Holds a tap that needs a desktop feature while this session's overview hasn't answered, as just after reconnecting,
+     * instead of saying the computer needs an update. [retry] runs on the main thread with null once the overview has
+     * answered, or with the line to show when it can't: at once when the desktop refused this session's overview read,
+     * later when desktop control turns off. False when the overview already answered, so the off feature is missing.
+     */
+    private fun waitForFeatures(retry: (String?) -> Unit): Boolean {
+        if (featuresKnown) return false
+        featuresFailed?.let { retry(it); return true }
+        featureWaiting.add(retry)
+        // The answer may have come between the check and the add.
+        if (featuresKnown) releaseFeatureWaits(null) else featuresFailed?.let(::releaseFeatureWaits)
+        return true
+    }
+    private fun releaseFeatureWaits(failure: String?) {
+        val waiting = generateSequence { featureWaiting.poll() }.toList()
+        if (waiting.isNotEmpty()) main.post { waiting.forEach { it(failure) } }
+    }
     /**
      * Fetches a picture a message links to without a tap, once per session, so it shows as a thumbnail and opens with
      * the message's other pictures. The desktop applies the same checks as for a tapped link. Skipped while this phone
@@ -2016,6 +2054,8 @@ class LiveClient(app: Application,
             desktopRequests.remove(request); desktopParts.drop(request)
             val detail = payload.optString("detail").ifBlank { "The desktop could not complete this request." }
             notePhone(if (action) "warn" else "info", "Desktop answered ${payload.optString("op")} with ${payload.optString("code").ifBlank { "an error" }}: $detail")
+            // Taps held for this session's overview show why it didn't come, rather than waiting on.
+            if (key == "overview") { featuresFailed = detail; releaseFeatureWaits(detail) }
             main.post { desktopErrors = desktopErrors + (key to detail); if (action) { desktopBusy = desktopBusy - key; requestError = detail }; undoReadNow(request) }
             // A decision that changed on the desktop since the phone showed it: read the open screen again, list or chat.
             if (action && key == RemDecisions.READ && payload.optString("code") == "conflict") nextDesktop = 0
@@ -2073,7 +2113,8 @@ class LiveClient(app: Application,
             is DesktopOverview -> {
                 val before = features
                 val reported = DesktopFeatures.from(view)
-                features = reported
+                features = reported; featuresKnown = true; featuresFailed = null
+                releaseFeatureWaits(null)
                 main.post { accountSignInSync = reported.accountSignIn }
                 val accountMenus = reported.threadAccounts
                 main.post { threadAccountsSync = accountMenus; if (!accountMenus) threadAccounts = null }
@@ -2320,7 +2361,7 @@ class LiveClient(app: Application,
                     val full = desktopAllowed
                     // Without desktop control the phone can't learn the setting changed, so it keeps nothing.
                     if (!full) WakeOnLan.remember(next, null)
-                    if (!full) { features = DesktopFeatures.NONE; mediaChecked = false; remFiles = null; imageQueue.clear(); previewQueue.clear()
+                    if (!full) { features = DesktopFeatures.NONE; featuresKnown = false; featuresFailed = null; releaseFeatureWaits(DESKTOP_OFF); mediaChecked = false; remFiles = null; imageQueue.clear(); previewQueue.clear()
                         homeReplying = false; replyDraft = RemRich.Draft() }
                     main.post {
                         remReady = info.getBoolean("rem_ready"); remoteControl = allowed; desktopControl = full

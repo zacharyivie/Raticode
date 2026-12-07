@@ -40,7 +40,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from gofer.core.provider_groups import ACCOUNT_ADAPTER_ORDER
 from gofer.utils.paths import get_data_dir
-from gofer.utils.process import CREDENTIAL_ENV_VARS, UNSET_ENV, without_unset_env
+from gofer.utils.process import (
+    CREDENTIAL_ENV_VARS,
+    UNSET_ENV,
+    stop_process_tree,
+    without_unset_env,
+)
 
 if TYPE_CHECKING:
     from gofer.core.provider_profiles import ProviderProfile
@@ -1226,12 +1231,9 @@ class SignIns:
         return state
 
     def _stop(self, sign_in: _SignIn) -> None:
-        if sign_in.process.poll() is None:
-            sign_in.process.terminate()
-            try:
-                sign_in.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                sign_in.process.kill()
+        # The CLI's helpers (a browser shim, a local callback server) share its group
+        # and may outlive it; the scratch folder goes only once none can write to it.
+        stop_process_tree(sign_in.process, grace=5)
         shutil.rmtree(sign_in.scratch, ignore_errors=True)
 
     def cancel(self, name: str) -> None:

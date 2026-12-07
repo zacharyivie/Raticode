@@ -183,6 +183,8 @@ Node release:
 
 At run time, a sandboxed Claude Code or Codex step stops with `RATTISH_SANDBOX_PRIVATE_BRAIN` when its `working-dir` or an `extra-paths` entry is or sits inside a Second Brain with **Allow cloud processing** off. A Claude Code step also stops when an `extra-paths` entry holds one, since the shell may write there; Codex's profile keeps the brain's folder shut inside a writable one, so a Codex step runs. New in 0.6.2; Codex steps from 0.7.0.
 
+A sandboxed Claude Code step also stops, with `RATTISH_SANDBOX_NESTED_GIT`, when its `working-dir` holds a nested repository whose `commondir` file git can follow but Raticode can't read: one naming a path longer than 4,096 bytes, or one larger than 1 MiB. Its hooks and config couldn't be kept read-only, so the step doesn't start. Shorten or remove that file. See [Nested repositories never run their own programs](../advanced/security.md#nested-repositories-never-run-their-own-programs). *New in Raticode 0.7.1.*
+
 The workflow's [Triggers](../workflows/triggers.md#unsandboxed-steps) section shows the same **Runs unsandboxed** and **Widens its sandbox** lists, and adding a trigger asks you to confirm while either isn't empty. See [Permissions and local data](../advanced/security.md#sandbox-for-workflow-agent-steps) for how this fits with Raticode's other permission layers.
 
 ## Inputs and output

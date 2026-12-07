@@ -14,10 +14,12 @@ from gofer.core.provider_profiles import (
     is_sensitive_env_name,
     load_provider_profiles,
     provider_profile_from_ui_payload,
+    resolve_provider_settings,
     resolved_provider_env,
     save_provider_profiles,
     validate_provider_settings,
 )
+from gofer.core.usage_ledger import profile_usage_identity
 from gofer.subscriptions.claude_code import ClaudeCodeSubscription
 from gofer.subscriptions.codex import CodexSubscription
 from gofer.subscriptions.direct_api import AnthropicApiSubscription, OpenAiApiSubscription
@@ -594,3 +596,179 @@ def test_acp_profiles_reject_unsupported_options(provider, field, value):
     else:
         with pytest.raises(ValueError, match=field):
             validate_provider_settings(settings)
+
+
+# The stored form of these profiles, as dev c2db2c1f wrote it. ProviderProfile and
+# ResolvedProviderSettings share a base class, and Pydantic lists inherited fields
+# first, so this pins "name" first and every other key in its old place.
+STORED_PROFILES_C2DB2C1F = """{
+  "profiles": {
+    "local": {
+      "name": "local",
+      "subscription": "openai_api",
+      "model": "llama3.2",
+      "extra_args": [],
+      "tools": [],
+      "mcp_servers": [],
+      "env": {},
+      "secret_refs": {},
+      "api_base_url": "http://127.0.0.1:11434/v1",
+      "provider_options": {},
+      "local": true
+    },
+    "plain": {
+      "name": "plain",
+      "subscription": "claude_code",
+      "model": "opus",
+      "timeout": 90.0,
+      "effort": "high",
+      "approval_mode": "acceptEdits",
+      "extra_args": [
+        "--verbose"
+      ],
+      "tools": [
+        "Read",
+        "Edit"
+      ],
+      "mcp_servers": [
+        "docs"
+      ],
+      "env": {
+        "LOG_LEVEL": "debug"
+      },
+      "secret_refs": {
+        "GITHUB_TOKEN": "GH_TOKEN"
+      },
+      "provider_options": {
+        "max_turns": 4
+      }
+    },
+    "work": {
+      "name": "work",
+      "subscription": "codex",
+      "sandbox_mode": "workspace-write",
+      "extra_args": [],
+      "tools": [],
+      "mcp_servers": [],
+      "env": {},
+      "secret_refs": {},
+      "provider_options": {},
+      "account_id": "0123456789abcdef"
+    }
+  }
+}
+"""
+
+
+def _plain_local_and_account_profiles() -> dict[str, ProviderProfile]:
+    return {
+        "plain": ProviderProfile(
+            name="plain",
+            subscription="claude_code",
+            model="opus",
+            timeout=90.0,
+            effort="high",
+            approval_mode="acceptEdits",
+            extra_args=["--verbose"],
+            tools=["Read", "Edit"],
+            mcp_servers=["docs"],
+            env={"LOG_LEVEL": "debug"},
+            secret_refs={"GITHUB_TOKEN": "GH_TOKEN"},
+            provider_options={"max_turns": 4},
+        ),
+        "local": ProviderProfile(
+            name="local",
+            subscription="openai_api",
+            model="llama3.2",
+            local=True,
+            api_base_url="http://127.0.0.1:11434/v1",
+        ),
+        "work": ProviderProfile(
+            name="work",
+            subscription="codex",
+            sandbox_mode="workspace-write",
+            account_id="0123456789abcdef",
+        ),
+    }
+
+
+def test_saved_provider_profiles_keep_their_stored_bytes(tmp_path: Path) -> None:
+    profiles = _plain_local_and_account_profiles()
+    save_provider_profiles(profiles, tmp_path)
+
+    stored = (tmp_path / "provider-profiles.json").read_bytes()
+    assert stored == STORED_PROFILES_C2DB2C1F.encode("utf-8")
+    assert load_provider_profiles(tmp_path) == profiles
+    # The UI payload lists the name first too.
+    assert next(iter(provider_profiles_payload(tmp_path)["profiles"][0])) == "name"
+
+
+def test_resolved_settings_apply_overrides_to_the_profile(tmp_path: Path) -> None:
+    save_provider_profiles(_plain_local_and_account_profiles(), tmp_path)
+
+    plain = resolve_provider_settings(
+        agent_subscription="claude_code",
+        profile_name="plain",
+        agent_effort="low",
+        operation_timeout=5.0,
+        data_dir=tmp_path,
+    )
+    assert plain.model_dump() == {
+        "profile_name": "plain",
+        "subscription": "claude_code",
+        "model": "opus",
+        "timeout": 5.0,
+        "effort": "low",
+        "approval_mode": "acceptEdits",
+        "sandbox_mode": None,
+        "extra_args": ["--verbose"],
+        "tools": ["Read", "Edit"],
+        "mcp_servers": ["docs"],
+        "env": {"LOG_LEVEL": "debug"},
+        "secret_refs": {"GITHUB_TOKEN": "GH_TOKEN"},
+        "api_base_url": None,
+        "api_key_env": None,
+        "api_key_secret": None,
+        "organization": None,
+        "provider_options": {"max_turns": 4},
+        "local": False,
+        "account_id": None,
+    }
+
+    local = resolve_provider_settings(
+        agent_subscription="openai_api", profile_name="local", data_dir=tmp_path
+    )
+    assert (local.local, local.api_base_url, local.api_key_env) == (
+        True,
+        "http://127.0.0.1:11434/v1",
+        None,
+    )
+
+    work = resolve_provider_settings(
+        agent_subscription="codex",
+        profile_name=None,
+        operation_profile="work",
+        operation_model="gpt-5",
+        data_dir=tmp_path,
+    )
+    assert (work.profile_name, work.model, work.account_id) == ("work", "gpt-5", "0123456789abcdef")
+    assert work.env["CODEX_HOME"] == str(tmp_path / "codex-accounts" / "0123456789abcdef")
+
+    bare = resolve_provider_settings(
+        agent_subscription="anthropic_api", profile_name=None, agent_model="m", data_dir=tmp_path
+    )
+    assert bare.model_dump(exclude_defaults=True) == {
+        "subscription": "anthropic_api",
+        "model": "m",
+        "api_base_url": "https://api.anthropic.com/v1",
+        "api_key_env": "ANTHROPIC_API_KEY",
+    }
+
+
+def test_profile_usage_identity_keeps_the_fingerprint_dev_recorded(tmp_path: Path) -> None:
+    """Usage history, allowances and rate-limit windows are keyed by this identity, so a
+    profile without an account must hash to what dev c2db2c1f gave it."""
+    profile = ProviderProfile(name="plain", subscription="claude_code", model="opus")
+    save_provider_profiles({"plain": profile}, tmp_path)
+
+    assert profile_usage_identity("plain", tmp_path) == "profile:plain:dc4af07c9a0c8f8c"

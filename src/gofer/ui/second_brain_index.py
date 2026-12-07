@@ -15,22 +15,11 @@ from contextlib import closing
 from itertools import chain
 from pathlib import Path
 
-from watchdog.events import (
-    DirCreatedEvent,
-    DirDeletedEvent,
-    DirModifiedEvent,
-    DirMovedEvent,
-    FileCreatedEvent,
-    FileDeletedEvent,
-    FileModifiedEvent,
-    FileMovedEvent,
-    FileSystemEvent,
-    FileSystemEventHandler,
-)
-from watchdog.observers import Observer
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers.api import BaseObserver
 
 from gofer.utils.atomic_output import open_binary_input, scandir_without_links
+from gofer.utils.bounded_watch import start_recursive_observer, watch_scope_is_bounded
 from gofer.utils.logging import RepeatingFailure, get_logger
 
 log = get_logger(__name__)
@@ -209,66 +198,25 @@ class NoteIndex:
         self.wake.set()
 
     def _native_watch_scope_is_bounded(self, pass_deadline: float | None = None) -> bool:
-        # Watchdog filters delivered events, not native recursive registration.
-        # Include ignored subtrees in this cheap preflight so a large .git or
-        # node_modules tree cannot allocate thousands of otherwise unused watches.
-        directories = [self.root]
-        directory_count = 0
-        entries = 0
         deadline = time.monotonic() + MAX_WATCH_PREFLIGHT_SECONDS
         if pass_deadline is not None:
             deadline = min(deadline, pass_deadline)
-        try:
-            while directories:
-                directory_count += 1
-                if directory_count > MAX_WATCH_DIRECTORIES or time.monotonic() >= deadline:
-                    return False
-                current = directories.pop()
-                with scandir_without_links(current) as children:
-                    for entry in children:
-                        entries += 1
-                        if entries > MAX_WATCH_ENTRIES or time.monotonic() >= deadline:
-                            return False
-                        if entry.is_dir(follow_symlinks=False):
-                            # scandir on a descriptor returns entry.name as its path.
-                            # Resolve against the pinned directory we just enumerated.
-                            directories.append(current / entry.name)
-            return True
-        except OSError:
-            return False
+        return watch_scope_is_bounded(
+            self.root,
+            max_directories=MAX_WATCH_DIRECTORIES,
+            max_entries=MAX_WATCH_ENTRIES,
+            deadline=deadline,
+        )
 
     def _start_observer(self) -> None:
         if self.observer_started:
             return
         self.observer_started = True
-        if not self._native_watch_scope_is_bounded():
-            return
-        observer = Observer()
-        try:
-            # Start before scanning so changes during the scan remain queued.
-            observer.schedule(
-                _Events(self),
-                str(self.root),
-                recursive=True,
-                event_filter=[
-                    FileCreatedEvent,
-                    FileDeletedEvent,
-                    FileModifiedEvent,
-                    FileMovedEvent,
-                    DirCreatedEvent,
-                    DirDeletedEvent,
-                    DirModifiedEvent,
-                    DirMovedEvent,
-                ],
-            )
-            observer.start()
-        except OSError:
-            observer.stop()
-            if observer.is_alive():
-                observer.join(timeout=2)
-            # Network filesystems or exhausted OS watches retain bounded polling.
-            return
-        self.observer = observer
+        if self._native_watch_scope_is_bounded():
+            # Start before scanning so changes during the scan remain queued. When the
+            # watcher can't start (network filesystem, exhausted OS watches), observer
+            # stays None and reconcile keeps bounded polling.
+            self.observer = start_recursive_observer(self.root, _Events(self))
 
     def _paths(self) -> Iterator[str | None]:
         """Yield between directory operations and entries, sharing the pass deadline."""

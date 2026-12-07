@@ -88,6 +88,7 @@ class LiveDesktopControlTest {
             compose.onAllNodesWithText("Chat").assertCountEquals(0)
             compose.onNodeWithTag("remMessages").performScrollToIndex(0)
             compose.onNodeWithText("Hi, I am Rem on your fixture desktop.").assertIsDisplayed()
+            compose.onNodeWithTag("remMenu").performClick()
             compose.onNodeWithTag("remTasks").assertHasClickAction().performClick()
             compose.onNodeWithTag("remTasks").assertIsDisplayed()
             compose.onNodeWithTag("remComposer").assertDoesNotExist()
@@ -96,6 +97,7 @@ class LiveDesktopControlTest {
             compose.waitForIdle()
             compose.onNodeWithTag("remComposer").assert(hasText("A draft I'm keeping"))
             compose.onNodeWithText("Hi, I am Rem on your fixture desktop.").assertIsDisplayed()
+            compose.onNodeWithTag("remMenu").performClick()
             compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("Check failed workflow runs").performClick()
             waitFor("task detail", client) { client.desktopViews["rem.task:fixture-task"] is RemTask }

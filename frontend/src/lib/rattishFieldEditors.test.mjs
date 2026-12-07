@@ -108,3 +108,41 @@ test("values the rows can't show open as JSON", () => {
   assert.equal(rattishRowNoun("headers"), "header");
   assert.equal(rattishRowNoun("unknown_field"), "row");
 });
+
+test("saved lists with empty, space-only or padded-reference items open as JSON instead of losing them", () => {
+  assert.equal(fitsRows("list", ["--flag", ""]), false);
+  assert.equal(fitsRows("list", ["   "]), false);
+  assert.equal(fitsRows("list", ["\t"]), false);
+  assert.equal(fitsRows("list", [" {{ name }} "]), false);
+  // Text with spaces around it comes back from its row as it was, so it stays rows.
+  assert.equal(fitsRows("list", ["  two words  ", "{{ name }}"]), true);
+  assert.equal(fitsRows("list", [1e21], "integer"), false);
+  assert.equal(fitsRows("list", [" {{ code }}"], "integer"), false);
+  assert.equal(fitsRows("list", [-3, 0, "{{ code }}"], "integer"), true);
+});
+
+test("saved names that are blank or have spaces around them open as JSON", () => {
+  assert.equal(fitsRows("map", { "": "x" }), false);
+  assert.equal(fitsRows("map", { " ": "" }), false);
+  assert.equal(fitsRows("map", { " Accept": "x" }), false);
+  assert.equal(fitsRows("map", { Accept: "", Empty: "  " }), true);
+  assert.equal(fitsRows("map", JSON.parse('{"__proto__":"a","constructor":"b"}')), true);
+});
+
+test("name/value rows keep __proto__, constructor and ordinary names as their own keys", () => {
+  const parsed = parseMapRows([["__proto__", "p"], ["constructor", "c"], ["toString", "t"], ["Accept", "a"]]);
+  assert.equal(parsed.ok, true);
+  for (const name of ["__proto__", "constructor", "toString", "Accept"]) {
+    assert.equal(Object.hasOwn(parsed.value, name), true, `${name} is an own key`);
+  }
+  assert.equal(Object.getPrototypeOf(parsed.value), Object.prototype);
+  assert.equal(
+    JSON.stringify(parsed.value),
+    '{"__proto__":"p","constructor":"c","toString":"t","Accept":"a"}',
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.value)), parsed.value);
+  // Duplicate and missing names are still flagged, including for these names.
+  const bad = parseMapRows([["__proto__", "a"], ["__proto__", "b"], ["", "orphan"]]);
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.rowErrors, ["", "__proto__ is already used in row 1.", "Add a name for this value."]);
+});

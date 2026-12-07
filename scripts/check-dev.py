@@ -43,7 +43,14 @@ PASS or FAIL line for each, then the output of any check that failed:
     file that still exists
   - the test files among those whose relative ``require()`` or ``import`` specifier
     names a changed file under ``frontend/src`` or ``frontend/electron`` (direct
-    importers only)
+    importers only), or that read one as text by a path built from their own folder
+    and string literals only: ``path.join(__dirname, "../main.js")``,
+    ``path.resolve(__dirname, "..", "preload.cjs")`` or the same with
+    ``import.meta.dirname``
+  - the guards in ``FRONTEND_GUARDS``, tests that read every file in a folder (such
+    as ``background-display.test.cjs``, which reads each ``.cjs`` file in
+    ``electron/tests``, ``browser-tests``, ``benchmarks`` and ``electron``), when the
+    branch adds a file to a folder one reads or renames a file into it
 
   The files in the ``SEPARATE`` list of ``frontend/electron/tests/run-tests.cjs``
   drive real Firefox, Chrome and Edge, Xvfb or git, so they are left out and named in
@@ -166,6 +173,53 @@ FRONTEND_SPECIFIER = re.compile(
 )
 # The endings Node tries for an extensionless require().
 FRONTEND_EXTENSIONS = ("", ".js", ".cjs", ".mjs", ".jsx", ".json", "/index.js")
+# A path built from the test's own folder and string literals only, as a test that
+# reads a source as text writes it: path.join(__dirname, "../main.js"),
+# path.resolve(__dirname, "..", "preload.cjs") or path.resolve(import.meta.dirname, "x").
+FRONTEND_PATH_CALL = re.compile(
+    r"""\bpath\.(join|resolve)\(\s*(?:__dirname|import\.meta\.dirname)"""
+    r"""((?:\s*,\s*(['"`])[^'"`\n]*\3)+)\s*,?\s*\)"""
+)
+FRONTEND_PATH_PART = re.compile(r"""(['"`])([^'"`\n]*)\1""")
+# Guards: tests that read every file in a folder (every Electron entry script must
+# start on the hidden display, every test must clean up its temporary folders), so a
+# file a branch adds or renames there can break them without changing a file they
+# name. Each guard's checkout path maps to the folders it reads and whether it reads
+# their subfolders too. tests/unit/test_check_dev.py checks each guard still exists
+# and reads folders.
+FRONTEND_GUARDS: dict[str, tuple[tuple[str, bool], ...]] = {
+    "frontend/electron/tests/atomic-file.test.cjs": (("frontend/electron", False),),
+    "frontend/electron/tests/background-display.test.cjs": (
+        ("frontend/browser-tests", False),
+        ("frontend/electron/tests", False),
+        ("frontend/benchmarks", False),
+        ("frontend/electron", False),
+        ("frontend/src/pages", False),
+        ("frontend/src/lib", False),
+    ),
+    "frontend/electron/tests/browser-context-menu.test.cjs": (("frontend/electron", False),),
+    "frontend/electron/tests/installed-packages.test.cjs": (
+        ("frontend/src", True),
+        ("frontend/electron", True),
+        ("frontend/browser-tests", True),
+        ("frontend/dev", True),
+    ),
+    "frontend/electron/tests/test-tmp.test.cjs": (
+        ("frontend/browser-tests", False),
+        ("frontend/electron/tests", False),
+    ),
+    "frontend/electron/tests/vite-test-servers.test.cjs": (
+        ("frontend/src", True),
+        ("frontend/electron", True),
+        ("frontend/browser-tests", True),
+    ),
+    "frontend/src/lib/apiUrlPaths.test.mjs": (("frontend/src", True),),
+    "frontend/src/lib/brandContrast.test.mjs": (("frontend/src", True),),
+    "frontend/src/lib/importCycles.test.mjs": (("frontend/src", True),),
+    "frontend/src/lib/rattishFieldEditors.test.mjs": (("rattish/contracts", False),),
+    "frontend/src/lib/textSizeFloor.test.mjs": (("frontend/src", True),),
+    "frontend/src/lib/useRovingChoice.test.mjs": (("frontend/src", True),),
+}
 
 
 @dataclass(frozen=True)
@@ -276,10 +330,12 @@ def build_checks(python: str, base: str, *, parallel_tests: bool) -> list[Check]
     ]
 
 
-def changed_files(root: Path, base: str) -> list[str]:
-    """Files the branch changes since it left ``base``."""
+def changed_files(root: Path, base: str, *, added: bool = False) -> list[str]:
+    """Files the branch changes since it left ``base``; with ``added``, only the files
+    it adds and the new names of the files it renames."""
+    only = ["-M", "--diff-filter=AR"] if added else []
     done = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--name-only", *only, f"{base}...HEAD"],
         cwd=root,
         capture_output=True,
         text=True,
@@ -349,8 +405,27 @@ def frontend_imports(test_file: str, source: str) -> set[str]:
     return named
 
 
+def frontend_reads(test_file: str, source: str) -> set[str]:
+    """The checkout paths ``source`` builds from its own folder and string literals
+    with ``path.join`` or ``path.resolve``, as a test that reads a source as text does."""
+    folder = posixpath.dirname(test_file)
+    named = set()
+    for match in FRONTEND_PATH_CALL.finditer(source):
+        parts = [part.group(2) for part in FRONTEND_PATH_PART.finditer(match.group(2))]
+        if any("${" in part for part in parts):
+            continue
+        if match.group(1) == "resolve":
+            # path.resolve starts again at an absolute part; path.join doesn't.
+            target = posixpath.join(folder, *parts)
+        else:
+            target = "/".join([folder, *parts])
+        named.add(posixpath.normpath(target))
+    return named
+
+
 def frontend_tests_importing(root: Path, modules: set[str]) -> list[str]:
-    """Frontend test files that import one of ``modules`` (checkout paths) directly."""
+    """Frontend test files that import one of ``modules`` (checkout paths) directly or
+    read it by a path built from their own folder."""
     found = []
     for folder, ending in FRONTEND_TEST_FOLDERS:
         for path in sorted((root / folder).rglob(f"*{ending}")):
@@ -358,24 +433,43 @@ def frontend_tests_importing(root: Path, modules: set[str]) -> list[str]:
             if not is_frontend_test_file(test_file):
                 continue
             source = path.read_text(encoding="utf-8", errors="replace")
-            if frontend_imports(test_file, source) & modules:
+            named = frontend_imports(test_file, source) | frontend_reads(test_file, source)
+            if named & modules:
                 found.append(test_file)
+    return found
+
+
+def frontend_guards_scanning(root: Path, added: Sequence[str]) -> list[str]:
+    """The guards in ``FRONTEND_GUARDS`` that read a folder one of ``added`` (checkout
+    paths of added or renamed files) is in."""
+    found = []
+    for guard, folders in FRONTEND_GUARDS.items():
+        if not (root / guard).is_file():
+            continue
+        if any(
+            posixpath.dirname(file) == folder or (deep and file.startswith(f"{folder}/"))
+            for file in added
+            for folder, deep in folders
+        ):
+            found.append(guard)
     return found
 
 
 def frontend_tests_check(root: Path, base: str, node: str = "node") -> Check:
     """``node --test`` in frontend/ on the changed frontend test files and the test
-    files that import a changed frontend module, less run-tests.cjs's SEPARATE list."""
+    files that import or read a changed frontend module, and the guards that read a
+    folder the branch adds or renames a file in, less run-tests.cjs's SEPARATE list."""
     name = FRONTEND_TESTS
     not_run = [node, *FRONTEND_TEST_ARGS]
     try:
         files = changed_files(root, base)
+        guards = frontend_guards_scanning(root, changed_files(root, base, added=True))
     except (OSError, RuntimeError) as error:
         message = f"Couldn't list the files changed since {base}: {error}"
         return Check(name, not_run, FRONTEND, outcome=(False, message))
     sources = (f"{FRONTEND}/src/", f"{FRONTEND}/electron/")
     modules = {file for file in files if file.startswith(sources)}
-    if not modules:
+    if not modules and not guards:
         skipped = f"{SKIPPED}no frontend/src or frontend/electron file changed since {base}."
         return Check(name, not_run, FRONTEND, outcome=(True, skipped))
     if not (root / FRONTEND / "node_modules").is_dir():
@@ -391,7 +485,7 @@ def frontend_tests_check(root: Path, base: str, node: str = "node") -> Check:
     changed_tests = {
         file for file in modules if is_frontend_test_file(file) and (root / file).is_file()
     }
-    selected = changed_tests.union(frontend_tests_importing(root, modules))
+    selected = changed_tests.union(frontend_tests_importing(root, modules), guards)
     in_frontend = sorted(Path(file).relative_to(FRONTEND).as_posix() for file in selected)
     left_out = [file for file in in_frontend if file in separate]
     tests = [file for file in in_frontend if file not in separate]
@@ -402,7 +496,9 @@ def frontend_tests_check(root: Path, base: str, node: str = "node") -> Check:
             f"(SEPARATE in {FRONTEND_TEST_RUNNER.name}): run npm test in {FRONTEND} for them."
         )
     if not tests:
-        skipped = note or "no frontend test file changed or imports a changed frontend module."
+        skipped = note or (
+            "no frontend test file changed or imports or reads a changed frontend module."
+        )
         return Check(name, not_run, FRONTEND, outcome=(True, f"{SKIPPED}{skipped}"))
     command = [*not_run, *tests]
     if len(tests) > MAX_FRONTEND_TESTS:

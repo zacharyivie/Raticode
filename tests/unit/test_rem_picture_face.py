@@ -81,3 +81,44 @@ def test_rem_picture_fills_the_circle_at_any_size() -> None:
     assert picture.width == picture.height
     assert _zoom() == 1.0
     assert "object-position" not in _picture_rule()
+
+
+PHONE_MAIN = Path(__file__).resolve().parents[2] / "mobile" / "android" / "app" / "src" / "main"
+PHONE_PICTURE = PHONE_MAIN / "res" / "drawable-nodpi" / "rem_picture.png"
+PHONE_PEOPLE = PHONE_MAIN / "java" / "dev" / "raticode" / "mobile" / "ui" / "RemPeople.kt"
+
+
+def test_phone_shows_the_desktops_picture_with_its_background_keyed_out() -> None:
+    # The phone's RemPicture draws res/drawable-nodpi/rem_picture.png, not a stand-in icon: the
+    # desktop's own picture, the same crop, with the dark backdrop already see-through (Compose has
+    # no feColorMatrix), so the circle's colour shows behind the rat as on the desktop.
+    assert "R.drawable.rem_picture" in PHONE_PEOPLE.read_text(encoding="utf-8")
+    phone = Image.open(PHONE_PICTURE).convert("RGBA")
+    assert phone.width == phone.height >= 128
+    desktop = Image.open(_picture_path()).convert("RGB")
+    keyed = [[a > 127 for a in row] for row in _rows(phone.resize((128, 128)).getchannel("A"))]
+    # Resampling moves a few edge pixels; anything more is another crop or another key.
+    differ = sum(
+        phone_px != desktop_px
+        for phone_row, desktop_row in zip(keyed, _foreground(desktop), strict=True)
+        for phone_px, desktop_px in zip(phone_row, desktop_row, strict=True)
+    )
+    assert differ <= 0.03 * 128 * 128, f"{differ} pixels differ from the desktop's keyed picture"
+    # The head is centred in the phone's circle the same way as in the desktop's.
+    head_rows = keyed[: int(128 * 0.6)]
+    columns = [x for x in range(128) if sum(row[x] for row in head_rows) >= 4]
+    rows = [y for y, row in enumerate(keyed) if sum(row) >= 4]
+    middle = (columns[0] + columns[-1] + 1) / 2 / 128
+    assert abs(middle - 0.5) <= 0.05, f"the phone's head is off-centre at {middle:.2f}"
+    top = rows[0] / 128
+    assert 0.05 <= top <= 0.25, f"the phone's ears start {top:.2f} of the way down"
+    # Every corner, outside the rat, is see-through.
+    alpha = _rows(phone.getchannel("A"))
+    for x, y in ((0, 0), (phone.width - 1, 0)):
+        assert alpha[y][x] == 0, f"corner {x},{y} isn't keyed out"
+
+
+def _rows(channel: Image.Image) -> list[list[int]]:
+    pixels = channel.load()
+    assert pixels is not None
+    return [[int(pixels[x, y]) for x in range(channel.width)] for y in range(channel.height)]

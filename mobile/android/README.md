@@ -151,6 +151,21 @@ Each one opens Rem's chat with the project, the file's path inside it, the lines
 
 Line numbers appear when the phone can tell which lines you picked. A word that appears on several lines is settled by where you long-pressed it. Rendered Markdown shows only the words, because it has no line numbers of its own; switch to the source to include them. HTML and SVG previews have no Ask Rem. Files whose names look like they hold secrets, such as `.env` or a private key, offer no Ask Rem and their contents stay on the computer, as before. Needs no desktop update.
 
+### A tidier Rem header, For you in Conversations and times that read like the desktop, 0.40.0
+
+- The top of Rem's chat shows only your Rems and one **⋮** (**More options**) menu holding Tasks, Search chat, Conversations, Memory and Decisions. Each Rem shows its real rat picture in its own colour instead of a stand-in icon, and the row swipes sideways when the Rems don't fit, without running under the menu at any width or font size. A badge on the menu and on Decisions counts decisions waiting for you. Needs no desktop update.
+- Times on the Conversations screen and in Rem's task lines read as they do on the desktop: *1:51 PM*, *Yesterday, 4:30 PM*, *Dec 1, 11:08 AM*, *Next tomorrow 7:00 AM*. All of them follow the phone's 24-hour setting (*13:51*, *Next tomorrow 07:00*). Needs no desktop update.
+- Open replies in Rem's chat end with a second **Hide replies** under the last one, so a long conversation closes without scrolling back up; the chat goes back to its message when that is above the screen. Needs no desktop update.
+- Rem's own messages and the line while Rem replies show Rem's picture instead of a rat icon, as added Rems' messages show theirs. Needs no desktop update.
+- The phone no longer closes when you open an unread conversation thread or **Settings › Rems**.
+- Right after the phone reconnects, tapping a file link or button waits for the computer instead of saying to update a computer that is already current.
+- With Raticode 0.7.1 on the computer:
+  - **For you** in Conversations lists unread threads you started or replied in, above **Unread**. Tap **Pinned**, **For you**, **Unread** or **Read** to close or open that section.
+  - An opened thread shows its messages as Rem's chat does: formatted words, tappable links, file paths and ticket keys, file tiles and **Show more**. A task's line opens the task, and Back returns to the thread.
+  - An unread thread's **3 replies** in the chat has a blue dot, and the **⋮** menu shows how many threads are unread. Reading a thread's replies in the chat marks it read.
+  - Files under a group of Rem's replies open again instead of saying the message is gone.
+- Each feature appears only when the computer offers it, so an older computer keeps today's screens. Tested with unit tests, UI tests and screenshots on a headless emulator (including dark theme with 24-hour time), and protocol fixtures; not yet tried on a real phone.
+
 ### Several Rems, conversation threads and Edit before Rem reads, 0.39.0
 
 - With Raticode 0.7.0 on the computer:

@@ -50,7 +50,7 @@ internal fun RemsSettingsPage(client: LiveClient, onBack: () -> Unit) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         view.rems.forEach { row ->
                             FilterChip(selected = !adding && row.person.id == selected, onClick = { adding = false; selected = row.person.id },
-                                label = { Text(row.person.name) }, leadingIcon = { RemPicture(row.person, 20.dp, 13.dp) },
+                                label = { Text(row.person.name) }, leadingIcon = { RemPicture(row.person, 20.dp) },
                                 modifier = Modifier.testTag("remsTab-${row.person.id}"))
                         }
                         FilterChip(selected = adding, onClick = { adding = true }, label = { Text("Add a Rem") }, modifier = Modifier.testTag("remsAdd"))
@@ -77,7 +77,7 @@ private fun PicturePicker(pictures: List<String>, selected: String, enabled: Boo
                 Box(Modifier.border(2.dp, if (chosen) MaterialTheme.colorScheme.primary else Color.Transparent, CircleShape).padding(3.dp)
                     .clickable(enabled = enabled, role = Role.RadioButton) { onPick(picture) }
                     .semantics { contentDescription = picture; this.selected = chosen }.testTag("remsPicture-$picture")) {
-                    RemPicture(RemPerson("picture", picture, picture), 32.dp, 20.dp)
+                    RemPicture(RemPerson("picture", picture, picture), 32.dp)
                 }
             }
         }
@@ -164,7 +164,7 @@ private fun RemForm(client: LiveClient, view: RemsSettings, row: RemSettingsRow,
     var askingApproval by remember(person.id) { mutableStateOf(false) }
     Column(Modifier.testTag("remsForm-${person.id}"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            RemPicture(person, 44.dp, 28.dp)
+            RemPicture(person, 44.dp)
             Text(if (row.running > 0) "${row.running} running" else "Nothing running", style = MaterialTheme.typography.bodyMedium)
         }
         OutlinedTextField(name, { name = it.take(24) }, Modifier.fillMaxWidth().testTag("remsName"), label = { Text("Name") }, singleLine = true,

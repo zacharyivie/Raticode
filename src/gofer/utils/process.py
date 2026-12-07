@@ -141,7 +141,40 @@ def build_subprocess_env(
 
 # For git commands the backend runs itself in folders agents can edit: repository config
 # could otherwise name an fsmonitor program or hooks that run outside any sandbox.
-NO_REPOSITORY_PROGRAMS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# The submodule settings pin git's defaults against the user's global config: with
+# ``diff.submodule=diff`` a patch diff runs ``git diff`` inside a nested repository whose
+# commit changed, without --no-ext-diff or --no-textconv, so that repository's own diff
+# programs run outside any sandbox. ``submodule.recurse`` and ``status.submoduleSummary``
+# would likewise send checkout, reset and status into nested repositories. The env sets
+# GIT_GRAFT_FILE=/dev/null, and without ``advice.graftFileDeprecated=false`` git's notice
+# about it would lead every error message in place of git's real error.
+NO_REPOSITORY_PROGRAMS = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "status.submoduleSummary=false",
+    "-c",
+    "advice.graftFileDeprecated=false",
+)
+
+# For the git commands behind the user's own Commit button (commit_message.py and
+# generation_jobs.py). Those keep the repository's hooks and signing on purpose, so they
+# can't use NO_REPOSITORY_PROGRAMS, but they share its fsmonitor and diff.submodule pins:
+# a global ``diff.submodule=diff`` would run a nested repository's diff programs.
+# Every git argument list in those two files starts "git", then this, so no copy drops a
+# flag (tests/unit/test_git_repository_programs.py checks it).
+COMMIT_BUTTON_GIT_SETTINGS = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "diff.submodule=short",
+)
 
 # Repository-scoped settings that name commands git runs on file contents: clean, smudge
 # and process filters (``add``, ``status``, ``checkout``/``worktree add``), diff textconv
@@ -321,11 +354,27 @@ def run_repository_git(
     The exception is the user's own Commit button (ui/commit_message.py and
     ui/generation_jobs.py), which runs ``git commit`` with the repository's hooks and
     signing on purpose.
+
+    Nested repositories in the checkout (gitlinks) are never looked inside, since git
+    would run ``git status`` in each one with that repository's own filters
+    (``_nested_status_safe``): ``status``, ``diff``, ``diff-files`` and ``diff-index``
+    get ``--ignore-submodules=dirty``, so a nested repository's new commit still shows
+    but changes inside it don't, and ``add -A``, the only ``add`` it takes, stages
+    through ``_stage_all``.
     """
     where = [f"--git-dir={cwd}"] if git_dir else ["-C", str(cwd)]
     settings = [part for setting in config for part in ("-c", setting)]
     base = build_subprocess_env() if env is None else env
     sealed = untrusted_repository_git_env(cwd, {**base, "GIT_TERMINAL_PROMPT": "0"})
+    args, stage_all = _nested_status_safe(args, git_dir=git_dir)
+    if stage_all:
+        # ``args`` is what came before ``add -A``, such as ``-c`` settings.
+        return _stage_all(
+            ["git", *NO_REPOSITORY_PROGRAMS, *settings, *where, *args],
+            sealed,
+            timeout=timeout,
+            text=text,
+        )
     return subprocess.run(
         ["git", *NO_REPOSITORY_PROGRAMS, *settings, *where, *args],
         input=input,
@@ -336,6 +385,186 @@ def run_repository_git(
         check=False,
         env=sealed,
     )
+
+
+# Nested repositories ---------------------------------------------------------------------
+#
+# A gitlink (a nested repository the index records by commit, such as a submodule or a
+# repository a worker made with ``git init`` and staged) makes git run
+# ``git status --porcelain=2`` inside that repository to see whether its files changed.
+# That child reads the nested repository's own config and attributes, which a worker can
+# write, and runs any filter they name, outside every sandbox. None of the settings
+# untrusted_repository_git_env reads beforehand reach it, since the filter's name is
+# only in the nested config, and ``diff.ignoreSubmodules`` doesn't stop it either: a
+# ``.gitmodules`` entry's ``ignore = none`` overrides that setting.
+#
+# Two things stop it, both decided when git runs, so no earlier look at the folder can
+# go stale: ``--ignore-submodules=dirty`` on the command line, which nothing in a
+# repository overrides, for the commands that compare files with the index or a commit,
+# and for ``add -A``, which takes no such option, an index with no gitlinks in it
+# (``_stage_all``).
+
+# Options before the subcommand that take a value as the next argument.
+_GIT_OPTIONS_WITH_VALUE = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace"})
+# Commands that compare the checkout's files and so look inside every gitlink.
+_FILE_COMPARING_COMMANDS = frozenset({"status", "diff", "diff-files", "diff-index"})
+
+
+def _nested_status_safe(args: tuple[str, ...], *, git_dir: bool) -> tuple[tuple[str, ...], bool]:
+    """``args`` changed so git never looks inside a nested repository, and whether the
+    command is ``add -A``, returned as just the options before it for ``_stage_all``.
+
+    Raises ValueError for any other form of ``add``, which would look inside gitlinks
+    too, so a new caller can't quietly bring that back.
+    """
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        index += 2 if args[index] in _GIT_OPTIONS_WITH_VALUE else 1
+    if index >= len(args):
+        return args, False
+    command, rest = args[index], args[index + 1 :]
+    if command in _FILE_COMPARING_COMMANDS:
+        return (*args[: index + 1], "--ignore-submodules=dirty", *rest), False
+    if command == "add":
+        if rest not in (("-A",), ("--all",)) or git_dir:
+            raise ValueError(
+                "run_repository_git stages only with `add -A` in a checkout: other forms "
+                "of `git add` run `git status` inside nested repositories"
+            )
+        return args[:index], True
+    return args, False
+
+
+def _stage_all(
+    git: list[str], env: dict[str, str], *, timeout: float, text: bool
+) -> subprocess.CompletedProcess[Any]:
+    """``git add -A`` without git looking inside any nested repository.
+
+    ``git`` is the command up to the subcommand; ``env`` is already sealed. Git runs
+    ``git status`` inside each gitlink in the index during ``add -A`` (and
+    ``diff.ignoreSubmodules`` doesn't change that), so the work happens on a private copy
+    of the index, which nothing else can change while it runs:
+
+    1. git's own ``index.lock`` is taken, as ``git add`` takes it, and the index copied;
+    2. the gitlinks are read from the copy;
+    3. ``add -A`` stages everything else, with each gitlink's path left out;
+    4. ``update-index`` records each gitlink's current commit from its HEAD file, or
+       drops it when its folder is gone, which never runs git inside it;
+    5. the copy replaces the real index through the lock.
+
+    A nested repository that isn't in the copy is new to the index, and ``add -A`` adds
+    it as a gitlink by reading its HEAD, without running anything in it. Returns the
+    ``add`` step's process, or the first failing step's; the real index is left as it
+    was unless every step succeeded.
+    """
+    import shutil
+    import tempfile
+
+    def failed(args: list[str], message: str) -> subprocess.CompletedProcess[Any]:
+        result = subprocess.CompletedProcess(args, 128, b"", message.encode())
+        return finished(result)
+
+    def run(*args: str, input: bytes | None = None, index: Path | None = None) -> Any:
+        return subprocess.run(
+            [*git, *args],
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=env if index is None else {**env, "GIT_INDEX_FILE": str(index)},
+        )
+
+    def finished(result: Any) -> subprocess.CompletedProcess[Any]:
+        if not text:
+            return result  # type: ignore[no-any-return]
+        return subprocess.CompletedProcess(
+            result.args,
+            result.returncode,
+            os.fsdecode(result.stdout),
+            os.fsdecode(result.stderr),
+        )
+
+    found = run("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index")
+    lines = found.stdout.decode(errors="surrogateescape").splitlines()
+    if found.returncode or len(lines) != 2:
+        return finished(found)
+    # Paths from ls-files and for update-index are relative to the checkout's top.
+    git = [*git, "-C", lines[0]]
+    real = Path(lines[1])
+    lock = real.with_name(real.name + ".lock")
+    try:
+        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        return failed(
+            git,
+            f"fatal: Unable to create '{lock}': File exists.\n\n"
+            "Another git process seems to be running in this repository.\n",
+        )
+    except OSError as exc:
+        return failed(git, f"fatal: Unable to create '{lock}': {exc}\n")
+    folder = Path(tempfile.mkdtemp(prefix="raticode-index-"))
+    replaced = False
+    try:
+        private = folder / "index"
+        before = real.read_bytes() if real.is_file() else None
+        if before is not None:
+            private.write_bytes(before)
+        listed = run("ls-files", "--stage", "-z", index=private)
+        if listed.returncode:
+            return finished(listed)
+        gitlinks = list(
+            dict.fromkeys(
+                entry.split(b"\t", 1)[1]
+                for entry in listed.stdout.split(b"\0")
+                if entry.startswith(b"160000 ") and b"\t" in entry
+            )
+        )
+        if gitlinks:
+            pathspecs = b":/\0" + b"".join(b":(top,exclude,literal)" + p + b"\0" for p in gitlinks)
+            added = run(
+                "add",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+                input=pathspecs,
+                index=private,
+            )
+        else:
+            added = run("add", "-A", index=private)
+        if added.returncode:
+            return finished(added)
+        if gitlinks:
+            updated = run(
+                "update-index",
+                "--add",
+                "--remove",
+                "-z",
+                "--stdin",
+                input=b"".join(p + b"\0" for p in gitlinks),
+                index=private,
+            )
+            if updated.returncode:
+                return finished(updated)
+        staged = private.read_bytes() if private.is_file() else None
+        if staged is not None and staged != before:
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    descriptor = -1
+                    handle.write(staged)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(lock, real)
+                replaced = True
+            except OSError as exc:
+                return failed(added.args, f"fatal: couldn't write the index {real}: {exc}\n")
+        return finished(added)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if not replaced:
+            lock.unlink(missing_ok=True)
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def with_git_config(env: dict[str, str], settings: dict[str, str]) -> dict[str, str]:
@@ -918,6 +1147,73 @@ async def stream_subprocess(
                 if not completed or process.returncode is None:
                     await _terminate_process_tree(process)
                 await process.aclose()
+
+
+_TASKKILL_SECONDS = 10
+_LEADER_WAIT_SECONDS = 10
+
+
+def stop_process_tree(process: subprocess.Popen[Any], grace: float = 0.0) -> None:
+    """Stop a synchronous child and everything it started, then wait for the child.
+
+    On POSIX the child must lead its own process group (``start_new_session=True``):
+    the group gets SIGTERM, up to ``grace`` seconds to exit, then SIGKILL, which is
+    sent even when the leader has already exited because its helpers may not have.
+    On Windows ``taskkill /T`` stops the tree, forced after ``grace`` seconds.
+    """
+    if os.name == "nt":
+        _taskkill_tree(process, force=False)
+        _wait_for_leader(process, grace)
+        _taskkill_tree(process, force=True)
+    else:
+        _signal_group(process, signal.SIGTERM)
+        _wait_for_leader(process, grace)
+        _signal_group(process, signal.SIGKILL)
+    # A child that wasn't a group leader, or a taskkill that failed, leaves it running.
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    _wait_for_leader(process, _LEADER_WAIT_SECONDS)
+
+
+def _signal_group(process: subprocess.Popen[Any], sent: signal.Signals) -> None:
+    try:
+        os.killpg(process.pid, sent)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if process.poll() is None:
+            process.kill()
+
+
+def _taskkill_tree(process: subprocess.Popen[Any], *, force: bool) -> None:
+    command = ["taskkill", "/PID", str(process.pid), "/T"]
+    if force:
+        command.append("/F")
+    try:
+        subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=_TASKKILL_SECONDS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        if force and process.poll() is None:
+            process.kill()
+
+
+def _wait_for_leader(process: subprocess.Popen[Any], seconds: float) -> None:
+    if seconds <= 0:
+        return
+    try:
+        process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 async def _terminate_process_tree(process: Any) -> None:

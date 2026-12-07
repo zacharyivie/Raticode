@@ -21,6 +21,7 @@ const { remSiteAllowed, sanitizeBrowserPolicy } = require("../browser-policy.cjs
 const { checkSlowFramePage, createSlowFramePages } = require("./slow-frame-page.cjs");
 const { pageText } = require("./hidden-text-pages.cjs");
 const { chromiumForTesting, waitFor } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
 const WAIT = { timeout: 10_000, interval: 50 };
 
 const CHROME_PATH = process.env.RATICODE_SKIP_CHROME_TESTS === "1" ? "" : (findBrowser(CHROME) || (process.platform === "linux" ? chromiumForTesting() : ""));
@@ -114,7 +115,7 @@ const ref = (snapshot, role, name) => {
 for (const [name, spec] of Object.entries(ENGINES)) {
   const skip = { skip: spec.path ? false : `${name} is not installed` };
 
-  test(`every Rem browser action works in ${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab`, skip, async () => {
+  test(`every Rem browser action works in ${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab`, skip, skipWithoutChromeSandbox(async () => {
     const { server, base } = await startSite();
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-actions-test-`));
     const engine = spec.engine(dataDir);
@@ -197,9 +198,9 @@ for (const [name, spec] of Object.entries(ENGINES)) {
       server.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 
-  test(`Rem can work in ${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab the user shared, and the user's sign-ins stay theirs`, skip, async () => {
+  test(`Rem can work in ${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab the user shared, and the user's sign-ins stay theirs`, skip, skipWithoutChromeSandbox(async () => {
     const { server, base } = await startSite();
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-shared-test-`));
     const engine = spec.engine(dataDir);
@@ -220,11 +221,11 @@ for (const [name, spec] of Object.entries(ENGINES)) {
       server.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 
   // Open, a click, and a click to another page each return once the main
   // document is ready, while a frame on the page never finishes loading.
-  test(`a frame that never finishes doesn't hold up Rem in ${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab`, skip, async () => {
+  test(`a frame that never finishes doesn't hold up Rem in ${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab`, skip, skipWithoutChromeSandbox(async () => {
     const pages = createSlowFramePages();
     const server = http.createServer((request, response) => {
       if (!pages.serve(request, response)) response.writeHead(404).end();
@@ -246,7 +247,7 @@ for (const [name, spec] of Object.entries(ENGINES)) {
       server.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 }
 
 // Chrome's certificate warning has an in-page "Proceed to … (unsafe)" link,
@@ -257,7 +258,7 @@ for (const [name, spec] of Object.entries(ENGINES)) {
 // in tabs the user shared. The user can still decide in their own tab.
 const OPENSSL = require("node:child_process").spawnSync("openssl", ["version"]).status === 0;
 for (const [name, label] of [["chrome", "Chrome"], ["edge", "Edge"], ["firefox", "Firefox"]]) {
-  test(`Rem can't get past ${label}'s certificate warning, but can leave it`, { skip: ENGINES[name].path && OPENSSL ? false : `Needs ${label} and openssl` }, async () => {
+  test(`Rem can't get past ${label}'s certificate warning, but can leave it`, { skip: ENGINES[name].path && OPENSSL ? false : `Needs ${label} and openssl` }, skipWithoutChromeSandbox(async () => {
     const https = require("node:https");
     const { spawnSync } = require("node:child_process");
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-cert-test-`));
@@ -312,7 +313,7 @@ for (const [name, label] of [["chrome", "Chrome"], ["edge", "Edge"], ["firefox",
       secure.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 }
 
 test("a Firefox reload never sends the ignoreCache argument Firefox refuses, and a hard reload falls back", async () => {

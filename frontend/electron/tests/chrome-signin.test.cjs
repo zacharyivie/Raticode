@@ -1,7 +1,8 @@
 // Signing in from a normal Chrome window. Google refuses to sign in while
 // Chrome is under remote control, so Raticode opens its Chrome profile in a
 // window without the DevTools pipe. The real-Chrome test draws that window on
-// a private, hidden X display and is skipped without Chrome or Xvfb.
+// a private, hidden X display and is skipped without Chrome or Xvfb, or where Xvfb
+// can't open its Unix socket, as in an agent's sandbox.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
@@ -13,6 +14,9 @@ const path = require("node:path");
 const { CHROME, createChromiumEngine, findBrowser } = require("../chromium-engine.cjs");
 const { ChromiumContents } = require("../chromium-contents.cjs");
 const { chromiumForTesting } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
+const { startXvfb } = require("./background-display.cjs");
+const { skipWithoutUnixSockets } = require("./fake-desktop-bus.cjs");
 
 const CHROME_PATH = process.env.RATICODE_SKIP_CHROME_TESTS === "1" ? "" : (findBrowser(CHROME) || (process.platform === "linux" ? chromiumForTesting() : ""));
 const XVFB = process.platform === "linux" && spawnSync("which", ["Xvfb"]).status === 0;
@@ -68,9 +72,10 @@ test("opening the Chrome sign-in window pauses Raticode's Chrome until the windo
   assert.equal(launches.at(-1).args.at(-1), "chrome://settings/syncSetup");
 });
 
-test("a sign-in in the Chrome window carries over to Raticode's Chrome tabs, not Rem's", realWindow, async () => {
+test("a sign-in in the Chrome window carries over to Raticode's Chrome tabs, not Rem's", realWindow, skipWithoutChromeSandbox(async (t) => {
+  if (await skipWithoutUnixSockets(t)) return;
   const display = `:${90 + Math.floor(Math.random() * 20)}`;
-  const xvfb = spawnProcess("Xvfb", [display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"], { stdio: "ignore" });
+  const { xvfb, ready } = startXvfb(display);
   const reports = [];
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
@@ -97,10 +102,6 @@ test("a sign-in in the Chrome window carries over to Raticode's Chrome tabs, not
   const env = { ...process.env, DISPLAY: display, RATICODE_CHROME_PATH: CHROME_PATH, XDG_SESSION_TYPE: "x11" };
   delete env.WAYLAND_DISPLAY;
   delete env.DBUS_SESSION_BUS_ADDRESS;
-  const socket = `/tmp/.X11-unix/X${display.slice(1)}`;
-  const started = Date.now() + 5000;
-  while (!fs.existsSync(socket) && Date.now() < started) await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.ok(fs.existsSync(socket), `Xvfb did not start on ${display}; it needs free space in /tmp for its lock file`);
   const engine = createChromiumEngine({
     dataDir,
     env,
@@ -110,7 +111,10 @@ test("a sign-in in the Chrome window carries over to Raticode's Chrome tabs, not
       return child;
     },
   });
+  // Inside the try, so a display that never comes up still stops Xvfb and the
+  // site; left running, they kept the test file from ever exiting.
   try {
+    await ready;
     await new Promise((resolve) => setTimeout(resolve, 800));
     // Raticode's Chrome has been running and is controlled.
     const before = new ChromiumContents({ engine, kind: "user" });
@@ -150,4 +154,4 @@ test("a sign-in in the Chrome window carries over to Raticode's Chrome tabs, not
     xvfb.kill();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));

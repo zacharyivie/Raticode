@@ -259,7 +259,9 @@ for each provider in the chain. On a sandboxed step, `sandbox-widened` warns wit
 for `network: any`. `extra-paths-allowed` fails with `RATTISH_PREFLIGHT_CREDENTIAL_PATH` when an
 entry is, holds or sits in a credential folder (Raticode's account, device, browser-grant or
 secrets folders, or a home path such as `~/.ssh`), for every provider and sandbox setting; the
-runtime refuses the step again with `RATTISH_SANDBOX_CREDENTIAL_PATH`. `sandbox: off` also warns at compile time with
+runtime refuses the step again with `RATTISH_SANDBOX_CREDENTIAL_PATH`. A sandboxed Claude Code step
+whose `working-dir` holds a nested repository's `commondir` that git can follow but Raticode can't
+read (a path over 4,096 bytes, or a file over 1 MiB) is refused with `RATTISH_SANDBOX_NESTED_GIT`. `sandbox: off` also warns at compile time with
 `RATTISH_AGENT_SANDBOX_OFF`. `sandbox-available` fails when Claude Code's sandbox can't
 start or a profile passes its own `--settings`. `network-declared` fails with
 `RATTISH_PREFLIGHT_NETWORK_UNDECLARED` when a sandboxed step's tool rules allow a network
@@ -408,10 +410,14 @@ tab-separated. A `.csv` file is comma-separated unless its first line contains s
 or tabs and neither of the other two characters; then that character is the delimiter.
 The first CSV, TSV or `.xlsx` row is the header. Trailing blank header cells are
 dropped, and a blank or repeated header name fails. A row shorter than the header maps
-missing cells to `null`. A row with a non-empty value past the last header fails. Each
-JSONL line that is not blank must be a JSON object. These failures, invalid JSON and
-non-UTF-8 text fail with `RATTISH_RUNTIME_CONFIGURATION_ERROR`, and the message names the
-file and its line (or `.xlsx` row) number. A directory or trigger-events source with
+missing cells to `null`. A row with a non-empty value past the last header fails. CSV and
+TSV quoting is strict: a double-quoted value may hold delimiters, line breaks and `""`
+for one quote, but an unclosed quote or any text between a closing quote and the next
+delimiter or line end fails. Each JSONL line that is not blank must be a JSON object.
+These failures, invalid JSON and non-UTF-8 text fail with
+`RATTISH_RUNTIME_CONFIGURATION_ERROR` before any body activation, and the message names
+the file and its line (or `.xlsx` row) number; for CSV and TSV that is the first physical
+line of the bad record. A directory or trigger-events source with
 `include-content: true` fails the same way when a file is not UTF-8, naming the file.
 
 The `break` node requires `loop: NodeID` and has `message: String = ""`. It cannot have

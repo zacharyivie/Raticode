@@ -54,10 +54,12 @@
 .kb-card { display: grid; gap: 7px; padding: 10px; border: 1px solid var(--color-line, rgba(127, 127, 127, .35)); border-radius: 10px; min-width: 0; }
 .kb-card h3 { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0; font-size: 12.5px; font-weight: 650; }
 .kb-mode { font-size: 11px; font-weight: 600; opacity: .75; }
-.kb-mode[data-mode="working"] { color: #059669; opacity: 1; }
-.kb-mode[data-mode="paused"] { color: #d97706; opacity: 1; }
+/* Status and error text take the region's own tones: the light sidebar is navy, so fixed
+   greens, ambers and reds fell below 4.5:1 there and in Settings › Rem. */
+.kb-mode[data-mode="working"] { color: rgb(var(--color-success)); opacity: 1; }
+.kb-mode[data-mode="paused"] { color: rgb(var(--color-warning)); opacity: 1; }
 .kb-side-note { margin: 0; line-height: 1.4; overflow-wrap: anywhere; }
-.kb-side-error { margin: 0; color: #dc2626; }
+.kb-side-error { margin: 0; color: rgb(var(--color-danger)); }
 .kb-activity { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .kb-activity li { min-width: 0; padding-left: 8px; border-left: 2px solid #059669; line-height: 1.35; overflow-wrap: anywhere; }
 .kb-activity button { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }

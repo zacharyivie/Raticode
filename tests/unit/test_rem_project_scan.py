@@ -391,3 +391,83 @@ def test_keeping_the_current_answer_still_lets_a_rescan_refresh_its_evidence(tmp
         db, book_store, scan.scan(root), decides_alone=False, only_missing=False
     )
     assert {o["topic"]: o["outcome"] for o in outcomes}[scan.CHECK_TOPIC] == "rechecked"
+
+
+def with_origin(root: Path, tmp_path: Path) -> Path:
+    """Give ``root`` a bare clone as origin whose default branch is main."""
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "clone", "-q", "--bare", str(root), str(bare))
+    git(root, "remote", "add", "origin", str(bare))
+    git(root, "fetch", "-q", "origin")
+    git(root, "remote", "set-head", "origin", "main")
+    return bare
+
+
+def test_the_remote_default_branch_counts_as_a_landing_branch(tmp_path: Path):
+    root = make(tmp_path / "p", {"notes.txt": "hello\n"})
+    git(root, "branch", "topic")
+    with_origin(root, tmp_path)
+    assert git(root, "symbolic-ref", "refs/remotes/origin/HEAD") == "refs/remotes/origin/main"
+    result = scan.scan(root)
+    # The remote's default branch is the only signal, and it is enough on its own.
+    assert answers(result, scan.BRANCH_TOPIC) == ["main"]
+    best = top(result, scan.BRANCH_TOPIC)
+    assert best is not None and best["score"] == scan.BRANCH_REMOTE_HEAD
+    [source] = best["sources"]
+    assert source["kind"] == "commit"
+    assert source["ref"] == git(root, "rev-parse", "main")[:12]
+    assert source["excerpt"] == "origin's default branch is main"
+    assert source["label"] == "origin's default branch"
+
+
+def test_ci_run_blocks_count_only_their_check_lines(tmp_path: Path):
+    root = make(
+        tmp_path / "ci",
+        {
+            ".github/workflows/ci.yml": (
+                "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: |\n"
+                "          pip install -e .\n"
+                "          pytest -q\n"
+                "          echo ${{ secrets.TOKEN }} | npm test\n"
+                "      - run: npm run lint >> $GITHUB_STEP_SUMMARY\n"
+            ),
+        },
+    )
+    result = scan.scan(root)
+    assert ".github/workflows/ci.yml" in result["read"]
+    assert answers(result, scan.CHECK_TOPIC) == ["pytest -q"]
+    best = top(result, scan.CHECK_TOPIC)
+    assert best is not None and best["score"] == scan.CI_BLOCK_LINE
+    [source] = best["sources"]
+    assert source["ref"] == ".github/workflows/ci.yml:8"
+    assert source["weight"] == scan.CI_BLOCK_LINE
+
+
+def test_a_ci_branches_dash_list_supports_the_local_branches_it_names(tmp_path: Path):
+    text = (
+        "on:\n  push:\n    branches:\n      - dev\n      - 'release/*'\n      - gone\n"
+        "jobs:\n  test:\n    steps:\n      - run: pytest -q\n"
+    )
+    checks, branches = scan._Pool(), scan._Pool()
+    scan._ci_commands(".github/workflows/ci.yml", text, checks, branches, {"dev", "main"})
+    # Only a branch this repository has counts; "gone" and the pattern don't.
+    assert list(branches.items) == ["dev"]
+    [source] = branches.items["dev"].sources
+    assert source.weight == scan.BRANCH_CI
+    assert source.ref == ".github/workflows/ci.yml:4"
+    assert source.label == "CI runs on dev (.github/workflows/ci.yml)"
+
+
+def test_an_agent_doc_linked_from_outside_the_project_is_never_read(tmp_path: Path):
+    outside = tmp_path / "elsewhere" / "AGENTS.md"
+    outside.parent.mkdir()
+    outside.write_text(
+        "# Agents\n\nBefore merging, run `python3 scripts/check-all.py`.\n\n"
+        "Work lands on `main` via fast-forward.\n"
+    )
+    root = make(tmp_path / "p", {"notes.txt": "hello\n"})
+    (root / "AGENTS.md").symlink_to(outside)
+    result = scan.scan(root)
+    assert "AGENTS.md" not in result["read"]
+    assert all(not found for found in result["topics"].values())

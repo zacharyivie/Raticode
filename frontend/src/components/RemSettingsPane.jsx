@@ -30,7 +30,7 @@ export default function RemSettingsPane({ onBack, onAddRem = null }) {
   return <section className="rem-settings-pane settings-popover" aria-label={rem ? `${rem.name}'s settings` : "Rem settings"} data-testid="rem-settings-pane">
     <header className="rem-settings-pane-header">
       <button type="button" className="rem-home-search" aria-label="Back to threads" title="Back to threads" onClick={onBack}><ArrowLeft size={17} aria-hidden="true" /></button>
-      <span className="rem-settings-pane-face">{rem && !rem.default ? <RemPicture rem={rem} size={22} /> : <RatFaceIcon size={20} />}</span>
+      <span className="rem-settings-pane-face">{rem ? <RemPicture rem={rem} size={22} /> : <RatFaceIcon size={20} />}</span>
       <h2>{rem ? `${rem.name}'s settings` : "Rem settings"}</h2>
     </header>
     <RemStrip rems={store.rems} selected={filter} shows="settings" className="rem-settings-pane-strip" replying={replyingRems(store.conversation, store.rems)} working={working}

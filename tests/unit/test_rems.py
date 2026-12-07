@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import random
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -80,6 +82,46 @@ def test_add_edit_remove_keep_settings_per_rem(store: RemHomeStore, tmp_path: Pa
         assert store.setting(db, f"self_work@{identity}") == {}
 
 
+def test_a_new_rem_never_reuses_a_live_or_removed_rems_id(
+    store: RemHomeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # "Juno" and "Juno_" share the slug "juno". The suffix generator repeats itself here,
+    # the way a 4-hex suffix eventually does among many Rems.
+    suffixes = iter(["aaaa", "aaaa", "cccc", "bbbb", "bbbb", "dddd"])
+    asked: list[int] = []
+
+    def repeating(nbytes: int) -> str:
+        asked.append(nbytes)
+        return next(suffixes)
+
+    monkeypatch.setattr(rems.secrets, "token_hex", repeating)
+    with store.connect() as db:
+        juno = rems.add(
+            db,
+            store,
+            {"name": "Juno", "config": {"provider_accounts": {"codex": "juno-only"}}},
+        )
+        assert juno["id"] == "juno-aaaa"
+        assert store.setting(db, "config@juno-aaaa")["provider_accounts"] == {"codex": "juno-only"}
+        rems.remove(db, store, juno["id"], {})
+        # Removal keeps the old Rem's config and its name for old messages.
+        assert store.setting(db, "config@juno-aaaa")["provider_accounts"]
+        # A key left by some other Rem whose id was never recorded anywhere else.
+        store.set_setting(db, "conversation@juno-cccc", {"messages": [{"text": "old"}]})
+
+        again = rems.add(db, store, {"name": "Juno_"})
+        assert again["id"] == "juno-bbbb"
+        assert again["id"] != juno["id"]
+        assert "provider_accounts" not in store.setting(db, f"config@{again['id']}")
+        assert store.setting(db, f"conversation@{again['id']}") == {}
+
+        # A live Rem's id is skipped too.
+        third = rems.add(db, store, {"name": "Juno-"})
+        assert third["id"] == "juno-dddd"
+    # New ids take 4 random bytes.
+    assert set(asked) == {4}
+
+
 def test_scoped_keys_follow_the_acting_rem() -> None:
     assert rems.scoped("self_work") == "self_work"
     with rems.acting_as("juno-1a2b"):
@@ -99,6 +141,24 @@ def test_mentions_find_each_addressed_rem_in_order() -> None:
     ]
     assert rems.mentioned("email me@juno.dev about Pax's car", listed) == []
     assert rems.mentioned("ask @Hamtaro", listed) == []
+
+
+def test_a_long_run_of_blank_lines_never_stalls_the_mention_check() -> None:
+    # Each waiting message is checked on every send, typing ping and tick while Rem's
+    # store is locked. The "Pax, ..." pattern used to backtrack over every newline in a
+    # run: 40,000 of them took about 13 s for two Rems, and a 100,000-character message
+    # far longer.
+    listed = [{"id": "rem", "name": "Rem"}, {"id": "p", "name": "Pax"}]
+    blank = "x" + "\n" * 40_000
+    started = time.perf_counter()
+    assert rems.mentioned(blank, listed) == []
+    assert rems.mentioned(blank + "Pax, did the build pass?", listed) == ["p"]
+    assert time.perf_counter() - started < 1.0
+    # Space around a name still counts the way it did.
+    assert rems.mentioned("Juno is busy.\n\n\t  Pax, did the build pass?", listed) == ["p"]
+    assert rems.mentioned("done.   Pax, next", listed) == ["p"]
+    assert rems.mentioned("x \nPax, next", listed) == []
+    assert rems.mentioned("x\n\nPax , next", listed) == ["p"]
 
 
 def test_named_projects_and_candidates(tmp_path: Path) -> None:
@@ -175,6 +235,77 @@ def test_the_default_rems_shared_config_is_never_written_from_the_rems_path(
             assert store.setting(db, "config") == shared
         # Nothing else in a refused change was written either.
         assert "max_threads" not in store.setting(db, "self_work")
+
+
+@pytest.mark.parametrize(
+    ("config", "refusal"),
+    [
+        ({"provider": "bogus"}, "providers shown for its work"),
+        ({"chat_provider": "bogus"}, "providers shown for its chat"),
+        ({"provider": 5}, "providers shown for its work"),
+        ({"provider": ["x"]}, "providers shown for its work"),
+        ({"chat_provider": {}}, "providers shown for its chat"),
+        ({"model": 5}, "work model"),
+        ({"effort": ["x"]}, "work effort"),
+        ({"chat_model": "m" * 257}, "chat model"),
+        ({"chat_effort": None}, "chat effort"),
+        ({"provider_accounts": {"x": 3}}, "accounts only for the providers shown"),
+        ({"provider_accounts": {"codex": 3}}, "account for Codex"),
+        ({"provider_accounts": {"codex": "a" * 129}}, "account for Codex"),
+    ],
+)
+def test_a_rems_own_models_and_accounts_follow_settings_rems_rules(
+    store: RemHomeStore, config: dict[str, Any], refusal: str
+) -> None:
+    """Refused in plain words before anything is written, by add and by edit alike."""
+    with store.connect() as db:
+        pax = rems.add(db, store, {"name": "Pax", "config": {"provider": "codex"}})["id"]
+        before = rems.stored(db, store)
+        own = store.setting(db, f"config@{pax}")
+        with pytest.raises(rems.RemRefused, match=refusal):
+            rems.add(db, store, {"name": "Juno", "config": config})
+        with pytest.raises(rems.RemRefused, match=refusal):
+            rems.edit(db, store, pax, {"name": "Ham", "config": config, "revision": 1})
+        assert rems.stored(db, store) == before
+        assert store.setting(db, f"config@{pax}") == own
+        keys = db.execute("SELECT key FROM settings WHERE key LIKE '%@%'").fetchall()
+        assert sorted(key for (key,) in keys) == [f"config@{pax}", f"self_work@{pax}"]
+
+
+def test_a_rems_own_models_and_accounts_keep_what_both_apps_send(store: RemHomeStore) -> None:
+    """Empty providers are "Same as Rem"; an empty account is dropped as before."""
+    config = {
+        "provider": "",
+        "model": "",
+        "effort": "",
+        "chat_provider": "claude_code",
+        "chat_model": "claude-opus-5-5",
+        "chat_effort": "high",
+        "provider_accounts": {"claude_code": "main", "codex": ""},
+    }
+    with store.connect() as db:
+        pax = rems.add(db, store, {"name": "Pax", "config": config})["id"]
+        assert store.setting(db, f"config@{pax}") == {
+            **config,
+            "provider_accounts": {"claude_code": "main"},
+        }
+
+
+def test_a_revision_that_isnt_a_number_is_refused_in_words(store: RemHomeStore) -> None:
+    with store.connect() as db:
+        pax = rems.add(db, store, {"name": "Pax"})["id"]
+        revisions: list[Any] = ["abc", [1], {}, True, 1.5e400]
+        for revision in revisions:
+            for change in (
+                lambda: rems.add(db, store, {"name": "Juno", "revision": revision}),
+                lambda: rems.edit(db, store, pax, {"name": "Ham", "revision": revision}),
+                lambda: rems.remove(db, store, pax, {"revision": revision}),
+            ):
+                with pytest.raises(rems.RemRefused, match="revision is a whole number"):
+                    change()
+        # The CLI sends remove's revision as query text, which still counts.
+        rems.remove(db, store, pax, {"revision": "1"})
+        assert rems.added(db, store) == []
 
 
 def test_a_rems_self_work_switches_take_only_on_or_off(store: RemHomeStore) -> None:

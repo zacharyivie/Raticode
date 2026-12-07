@@ -705,13 +705,21 @@ def _landings(root: Path, local: dict[str, str], pool: _Pool) -> None:
 
 
 def _remote_heads(root: Path, local: dict[str, str], pool: _Pool) -> None:
-    out = _git(root, "for-each-ref", "--format=%(refname:short) %(symref:short)", "refs/remotes")
+    """Count each remote's default branch, from refs/remotes/<remote>/HEAD."""
+    # Full names: git shortens refs/remotes/origin/HEAD to just "origin".
+    out = _git(root, "for-each-ref", "--format=%(refname) %(symref)", "refs/remotes")
     for line in (out or "").splitlines():
         parts = line.split()
-        if len(parts) != 2 or not parts[0].endswith("/HEAD"):
+        if len(parts) != 2:
             continue
-        remote, target = parts[0].rsplit("/", 1)[0], parts[1]
-        name = target.split("/", 1)[1] if "/" in target else target
+        ref, target = parts
+        if not ref.startswith("refs/remotes/") or not ref.endswith("/HEAD"):
+            continue
+        remote = ref[len("refs/remotes/") : -len("/HEAD")]
+        prefix = f"refs/remotes/{remote}/"
+        if not remote or not target.startswith(prefix):
+            continue
+        name = target[len(prefix) :]
         if name in local:
             pool.add(
                 name,

@@ -67,6 +67,16 @@ def test_a_reply_its_answers_and_a_task_update_join_the_root_message(tmp_path: P
         "u3": "reply-ask",
         "reply-u3@cody": "reply-ask",
     }
+    # A phone opening the group's files reads its replies by its first message alone.
+    assert [m["id"] for m in store.group_replies("reply-ask", roles=("rem",))] == [
+        "reply-u2",
+        "queued-run-1",
+        "files-u2",
+        "finished-run-1-0",
+        "reply-u3@cody",
+    ]
+    assert [m["id"] for m in store.group_replies("reply-ask")][1] == "reply-u2"
+    assert store.group_replies("reply-u2") == []
 
 
 def test_a_prompt_rem_answers_becomes_a_conversation_thread(tmp_path: Path):
@@ -460,6 +470,67 @@ def test_conversation_threads_name_who_started_them_and_every_rem_that_wrote_in_
     assert (threads["p1"]["started_by"], threads["p1"]["rems"]) == ("rem", ["rem"])
 
 
+def test_unread_threads_you_started_or_replied_in_are_for_you_and_come_back_there_after_read(
+    tmp_path: Path,
+):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        # One you started, which Rem answered.
+        store.message(db, "Fix the login", identity="u1", role="user")
+        store.message(db, "On it.", identity="reply-u1")
+        # One Rem started that you replied in, and Rem answered you.
+        store.message(db, "Here's a release plan.", identity="p1")
+        store.message(db, "Move it a week", identity="u2", role="user", refers_to="p1")
+        store.message(db, "Moved.", identity="reply-u2")
+        # A self-work card no one answered, and a thread only Rems wrote in.
+        store.message(db, "Started REM-9.", identity="queued-9", work={"task_id": "t9"})
+        store.message(db, "Audit done.", identity="a1", rem_id="cody")
+        store.message(db, "Two flaky tests.", identity="a2", refers_to="a1")
+
+    def listed() -> dict[str, tuple[bool, bool, bool]]:
+        return {
+            t["id"]: (t["unread"], t["involved"], t["for_you"])
+            for t in store.conversation()["conversation_threads"]
+        }
+
+    assert listed() == {
+        "u1": (True, True, True),
+        "p1": (True, True, True),
+        "queued-9": (True, False, False),
+        "a1": (True, False, False),
+    }
+    # Read, it goes to Read like any other; so does Mark all read's mark on each.
+    for root in ("u1", "p1", "queued-9", "a1"):
+        changed = store.change_conversation_thread(root, {"read": True})
+        assert (changed["unread"], changed["for_you"]) == (False, False)
+    assert {key: value[2] for key, value in listed().items()} == dict.fromkeys(
+        ("u1", "p1", "queued-9", "a1"), False
+    )
+    # New activity in a thread you took part in brings it back to For you, not Unread; in
+    # one you never wrote in, to Unread.
+    with store.connect() as db:
+        store.message(db, "Fixed on Safari too.", identity="f1", refers_to="reply-u1")
+        store.message(db, "Moved again.", identity="f2", refers_to="p1", rem_id="cody")
+        store.message(db, "Fixed one.", identity="f3", refers_to="a1")
+    now = listed()
+    assert (now["u1"], now["p1"], now["a1"]) == (
+        (True, True, True),
+        (True, True, True),
+        (True, False, False),
+    )
+    # Your first reply in a thread makes it yours: Rem's answer to it lands in For you.
+    with store.connect() as db:
+        store.message(db, "Which ones?", identity="u3", role="user", refers_to="a1")
+    assert listed()["a1"] == (False, True, False)
+    with store.connect() as db:
+        store.message(db, "These two.", identity="f4", refers_to="a1")
+    assert listed()["a1"] == (True, True, True)
+    # Mark as unread puts a thread you took part in back in For you too.
+    store.change_conversation_thread("u1", {"read": True})
+    assert store.change_conversation_thread("u1", {"read": False})["for_you"] is True
+    assert store.change_conversation_thread("queued-9", {"read": False})["for_you"] is False
+
+
 def test_starting_an_old_task_again_from_a_new_prompt_posts_in_the_tasks_own_thread(
     home: RemHome,
 ):
@@ -485,6 +556,18 @@ def test_starting_an_old_task_again_from_a_new_prompt_posts_in_the_tasks_own_thr
     threads = {t["id"]: t for t in home.store.conversation()["conversation_threads"]}
     assert threads["ask-1"]["unread"] is True and threads["ask-1"]["running"] is True
     assert list(threads)[0] == "ask-1"
+    # You asked for that task, so its restart brings its thread back to For you, read or not.
+    assert threads["ask-1"]["for_you"] is True
+    home.store.change_conversation_thread("ask-1", {"read": True})
+    home.generate = lambda p, c, e: {
+        "reply": "Adding that too.",
+        "tasks": [],
+        "controls": [{"task_id": task_id, "action": "follow_up", "message": "And Firefox."}],
+    }
+    home.submit_message({"request_id": "ask-3", "body": "Firefox as well"})
+    home._reply()
+    threads = {t["id"]: t for t in home.store.conversation()["conversation_threads"]}
+    assert (threads["ask-1"]["unread"], threads["ask-1"]["for_you"]) == (True, True)
 
 
 def test_finding_a_tasks_thread_reads_an_index_not_the_whole_chat(tmp_path: Path):

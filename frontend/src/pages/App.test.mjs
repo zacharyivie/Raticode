@@ -1077,6 +1077,38 @@ test("Rem edit paths preserve the filename and open in the scoped code editor", 
   await dom.unmount();
 });
 
+test("App opens a Rem edit link to ./src/a.py in project /p as /p/src/a.py", async () => {
+  const chatStream = streamResponse([
+    '{"type":"thought","text":"Edit","trace":{"id":"edit-1","kind":"tool","title":"Edit","detail":"./src/a.py","input":"{\\"path\\":\\"./src/a.py\\",\\"kind\\":\\"update\\"}","status":"complete"}}\n',
+    '{"type":"final","message":{"body":"Done"}}\n',
+  ]);
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/workflows", { ...workflowsPayload([{ ...workflowFixture(), projectRoot: "/p" }]), dataDir: "/p" }),
+    jsonResponse("/api/provider/capabilities", { providers: [] }),
+    (url) => (url === "/api/chat/stream" ? chatStream(url) : null),
+  ]);
+  const inspected = [];
+  const dom = await mountReact(React.createElement(appModule.default), fetchMock, {
+    desktop: { workspace: { getPathInfo: async (target) => {
+      inspected.push(target);
+      return target === "/p" ? { exists: true, isDirectory: true } : { exists: false };
+    } } },
+    storage: { [appModule.STUDIO_SESSION_STORAGE_KEY]: JSON.stringify({ projectRoot: "/p", workflowId: "demo" }) },
+  });
+  try {
+    await dom.flush();
+    await dom.change(dom.first("textarea"), "Edit a.py");
+    await dom.click(dom.byTitle("Send message"));
+    await dom.flush();
+    await dom.click(dom.ancestor(dom.byText("Show thoughts"), "BUTTON"));
+    await dom.click(dom.ancestor(dom.byText("Editing files"), "BUTTON"));
+    await dom.click(dom.byLabel("Open ./src/a.py in code editor"));
+    for (let index = 0; index < 4; index += 1) await dom.flush();
+    assert.deepEqual(inspected.filter((target) => target.endsWith("a.py")), ["/p/src/a.py"]);
+    assert.match(dom.text(), /Path does not exist: \/p\/src\/a\.py/);
+  } finally { await dom.unmount(); }
+});
+
 test("workflow list shows the folder of workflows found outside .raticode", () => {
   const listStatus = { key: "idle", label: "Idle", tone: "muted" };
   const render = (workflow) => renderToStaticMarkup(React.createElement(workflowListItemModule.default, {
@@ -7565,6 +7597,181 @@ test("list and name/value node fields edit as rows, with Edit as JSON as the fal
   }
 });
 
+test("row editors keep empty script arguments, padded names and __proto__ keys exactly as saved", async () => {
+  const mutations = [];
+  const contract = (type) => {
+    const document = JSON.parse(fs.readFileSync(path.join(repoRoot, "rattish/contracts", `${type}.json`), "utf8"));
+    return { nodeType: type, configurationSchema: document.configuration_schema, defaults: document.defaults };
+  };
+  const node = (id, type, configuration) => ({
+    id,
+    label: id,
+    type,
+    configuration,
+    execution: { allow_fail: false, max_concurrency: 1, retry_count: 0, retry_delay_ms: 1000 },
+    authoredFields: { type: { value: type } },
+    bindings: [],
+    needs: [],
+    diagnostics: [],
+  });
+  const emptyArgs = ["--name", "", "   ", "\t", "x"];
+  // Saved values come from JSON, where __proto__ is an ordinary own key.
+  const literalHeaders = JSON.parse('{"__proto__":"p","constructor":"c","Accept":"a"}');
+  const rattishDocument = {
+    workflowId: "literal-rows",
+    source: "Rattish: 1\nWorkflow:\n  name: Literal rows\n",
+    workflow: { name: "Literal rows", fields: { name: { value: "Literal rows" } } },
+    nodeContracts: [contract("shell-script"), contract("http-request")],
+    graph: {
+      nodes: [
+        node("script", "shell-script", { script_path: "run.sh", args: emptyArgs, env: { " PAD": "1" } }),
+        node("tidy", "shell-script", { script_path: "tidy.sh", args: ["a", "b"], env: {} }),
+        node("fetch", "http-request", { url: "https://example.com", headers: literalHeaders }),
+      ],
+      edges: [],
+    },
+  };
+  const workflow = appModule.rattishGraphWorkflow(
+    { ...workflowFixture({ id: "literal-rows", name: "Literal rows" }), sourceFormat: "rattish", nodes: [], edges: [] },
+    rattishDocument,
+  );
+  let saved = rattishDocument;
+  const dom = await mountReact(
+    React.createElement(DagCanvasHarness, {
+      workflow,
+      rattishDocument,
+      onRattishMutation(next) {
+        // What the app sends to the backend is JSON, so keep the wire text too.
+        mutations.push(JSON.stringify(next));
+        const [{ target, field, value }] = JSON.parse(JSON.stringify(next));
+        saved = {
+          ...saved,
+          graph: {
+            ...saved.graph,
+            nodes: saved.graph.nodes.map((candidate) =>
+              candidate.id === target.node
+                ? { ...candidate, configuration: { ...candidate.configuration, [field]: value } }
+                : candidate,
+            ),
+          },
+        };
+        return Promise.resolve(saved);
+      },
+      onWorkflowChange() {},
+    }),
+    createFetchMock([]),
+  );
+  const fieldset = (kind, legend) =>
+    allElements(dom.container).find((element) =>
+      element.tagName === "FIELDSET" &&
+      element.getAttribute("data-rattish-rows") === kind &&
+      element.textContent.includes(legend),
+    );
+  const textareaIn = (element) => allElements(element).find((candidate) => candidate.tagName === "TEXTAREA");
+  const openAction = async (nodeId) => {
+    await dom.pointer(dom.ancestor(dom.byText(nodeId), "ARTICLE"), "onPointerDown");
+    await dom.flush();
+    await dom.click(dom.byText("Action"));
+    await dom.flush();
+  };
+  try {
+    // Args with empty and space-only items open in the JSON box, not rows that would drop them.
+    await openAction("script");
+    const argsSwitch = () => dom.byLabel("Edit Args as JSON");
+    assert.equal(argsSwitch().getAttribute("aria-checked"), "true");
+    assert.equal(argsSwitch().getAttribute("aria-disabled"), "true");
+    assert.match(fieldset("list", "Args").textContent, /such as an empty or space-only item, so it opens as JSON/);
+    const argsBox = () => textareaIn(fieldset("list", "Args"));
+    assert.equal(argsBox().value, JSON.stringify(emptyArgs, null, 2));
+    assert.equal(allElements(fieldset("list", "Args")).some((element) => element.getAttribute?.("aria-label") === "Argument 1"), false);
+    // Focus and blur, and the disabled switch, save nothing.
+    await dom.focus(argsBox());
+    await dom.blur(argsBox());
+    await dom.click(argsSwitch());
+    await dom.flush();
+    assert.equal(argsSwitch().getAttribute("aria-checked"), "true");
+    assert.deepEqual(mutations, []);
+    // Editing another argument keeps the empty ones byte for byte.
+    await dom.focus(argsBox());
+    await dom.change(argsBox(), argsBox().value.replace('"--name"', '"--title"'));
+    await dom.blur(argsBox());
+    await dom.flush();
+    assert.deepEqual(mutations, [
+      JSON.stringify([
+        { kind: "set_field", target: { node: "script" }, field: "args", value: ["--title", "", "   ", "\t", "x"] },
+      ]),
+    ]);
+    assert.equal(argsBox().value, JSON.stringify(["--title", "", "   ", "\t", "x"], null, 2));
+    assert.equal(argsSwitch().getAttribute("aria-disabled"), "true");
+    // A name with spaces around it would be trimmed by the rows, so env opens as JSON too.
+    assert.equal(dom.byLabel("Edit Env as JSON").getAttribute("aria-checked"), "true");
+    assert.match(fieldset("map", "Env").textContent, /such as a blank name or one with spaces around it/);
+    assert.equal(textareaIn(fieldset("map", "Env")).value, JSON.stringify({ " PAD": "1" }, null, 2));
+
+    // A list that fits rows: an empty argument typed in Edit as JSON is saved as typed,
+    // and the field then stays JSON instead of switching back to rows that would drop it.
+    mutations.length = 0;
+    await openAction("tidy");
+    assert.equal(dom.byLabel("Argument 1").value, "a");
+    await dom.focus(dom.byLabel("Argument 1"));
+    await dom.blur(dom.byLabel("Argument 1"));
+    await dom.flush();
+    assert.deepEqual(mutations, []);
+    await dom.click(argsSwitch());
+    await dom.flush();
+    assert.equal(argsSwitch().getAttribute("aria-checked"), "true");
+    await dom.focus(argsBox());
+    await dom.change(argsBox(), '["a", "", "b"]');
+    await dom.blur(argsBox());
+    await dom.flush();
+    assert.deepEqual(mutations, [
+      JSON.stringify([{ kind: "set_field", target: { node: "tidy" }, field: "args", value: ["a", "", "b"] }]),
+    ]);
+    await dom.click(argsSwitch());
+    await dom.flush();
+    assert.equal(argsSwitch().getAttribute("aria-checked"), "true");
+    assert.equal(argsSwitch().getAttribute("aria-disabled"), "true");
+    await dom.focus(argsBox());
+    await dom.blur(argsBox());
+    await dom.flush();
+    assert.equal(mutations.length, 1);
+
+    // __proto__ and constructor are rows like any name, and stay own keys when another row saves.
+    mutations.length = 0;
+    await openAction("fetch");
+    assert.equal(dom.byLabel("Header 1 name").value, "__proto__");
+    assert.equal(dom.byLabel("Header 1 value").value, "p");
+    assert.equal(dom.byLabel("Header 2 name").value, "constructor");
+    await dom.focus(dom.byLabel("Header 1 name"));
+    await dom.blur(dom.byLabel("Header 1 name"));
+    await dom.flush();
+    assert.deepEqual(mutations, []);
+    await dom.focus(dom.byLabel("Header 3 value"));
+    await dom.change(dom.byLabel("Header 3 value"), "application/json");
+    await dom.blur(dom.byLabel("Header 3 value"));
+    await dom.flush();
+    assert.deepEqual(mutations, [
+      '[{"kind":"set_field","target":{"node":"fetch"},"field":"headers","value":{"__proto__":"p","constructor":"c","Accept":"application/json"}}]',
+    ]);
+    const sent = JSON.parse(mutations[0])[0].value;
+    assert.equal(Object.hasOwn(sent, "__proto__"), true);
+    assert.equal(Object.hasOwn(sent, "constructor"), true);
+    // Switching to JSON and back changes nothing.
+    await dom.click(dom.byLabel("Edit Headers as JSON"));
+    await dom.flush();
+    assert.equal(
+      textareaIn(fieldset("map", "Headers")).value,
+      JSON.stringify(JSON.parse('{"__proto__":"p","constructor":"c","Accept":"application/json"}'), null, 2),
+    );
+    await dom.click(dom.byLabel("Edit Headers as JSON"));
+    await dom.flush();
+    assert.equal(dom.byLabel("Header 1 name").value, "__proto__");
+    assert.equal(mutations.length, 1);
+  } finally {
+    await dom.unmount();
+  }
+});
+
 test("each node field shows its contract description under the label, linked to the control", async () => {
   const contract = (type) => {
     const document = JSON.parse(fs.readFileSync(path.join(repoRoot, "rattish/contracts", `${type}.json`), "utf8"));
@@ -9714,6 +9921,139 @@ test("Rem's reply in its own chat shows one notification while Raticode is in th
     backgroundNotices.setBackgroundNotices(true);
     notices.restore();
     store.resetRemHomeStore();
+    await dom.unmount();
+  }
+});
+
+test("twenty runs one self-work round finished within one poll show one notification while Raticode is in the background", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const round = "a5eeeca2471d47a0a795433c19a798db";
+  const ids = Array.from({ length: 20 }, (_, index) => `round-run-${index}`);
+  const selfWork = { kind: "ticket", origin: "self_work", batch: round };
+  const task = (id, run, active) => ({ id: `task-${id}`, title: `REM-${id}`, active_run: active ? { id, ...run } : null, last_run: { id, ...run } });
+  let tasks = ids.map(id => task(id, { state: "executing", self_work: selfWork }, true));
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages: [] }),
+    (url) => (url === "/api/rem/tasks" ? { ok: true, status: 200, json: async () => ({ tasks }) } : null),
+  ]);
+  const dom = await mountReact(React.createElement("div"), fetchMock);
+  const notices = fakeNotifications();
+  document.hasFocus = () => false;
+  try {
+    backgroundNotices.setBackgroundNotices(true);
+    await store.refreshRemHome();
+    tasks = ids.map(id => task(id, { state: "succeeded", summary_short: "Fixed it.", self_work: selfWork }, false));
+    await store.refreshRemHome();
+    for (let attempt = 0; attempt < 100 && !notices.shown.length; attempt += 1) await dom.wait(10);
+    await dom.wait(20);
+    assert.deepEqual(notices.titles(), ["20 self-work tasks ended"]);
+    assert.equal(notices.shown[0].options.body, "Done: 20");
+  } finally {
+    notices.restore();
+    store.resetRemHomeStore();
+    await dom.unmount();
+  }
+});
+
+test("a self-work round notifies once as its cards arrive and once more when its runs end, so a run that needs you still shows", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const round = "b7d1c0de9f8e4a1b8c2d3e4f5a6b7c8d";
+  const ids = ["start-run-1", "start-run-2", "start-run-3"];
+  const selfWork = { kind: "ticket", origin: "self_work", batch: round };
+  const task = (id, run, active) => ({ id: `task-${id}`, title: `REM-${id}`, active_run: active ? { id, ...run } : null, last_run: { id, ...run } });
+  const at = new Date().toISOString();
+  let messages = [];
+  let tasks = [];
+  const fetchMock = createFetchMock([
+    (url) => (url === "/api/rem/conversation" ? { ok: true, status: 200, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages }) } : null),
+    (url) => (url === "/api/rem/tasks" ? { ok: true, status: 200, json: async () => ({ tasks }) } : null),
+  ]);
+  const dom = await mountReact(React.createElement("div"), fetchMock);
+  const notices = fakeNotifications();
+  document.hasFocus = () => false;
+  const settle = async (count) => {
+    for (let attempt = 0; attempt < 100 && notices.shown.length < count; attempt += 1) await dom.wait(10);
+    await dom.wait(20);
+  };
+  try {
+    backgroundNotices.setBackgroundNotices(true);
+    await store.refreshRemHome();
+    // The pass starts three runs: three cards in one round, one notice.
+    messages = ids.map(id => ({ id: `queued-${id}`, role: "rem", created_at: at, body: `Started REM-${id} from my To do while you were away.`, work: { run_id: id, task_id: `task-${id}` }, self_work: { kind: "ticket", batch: round } }));
+    tasks = ids.map(id => task(id, { state: "executing", self_work: selfWork }, true));
+    await store.refreshRemHome();
+    await settle(1);
+    assert.deepEqual(notices.titles(), ["Rem started work"]);
+    // A later poll: two are done and one needs the user. They get the round's other notice.
+    tasks = ids.map((id, index) => task(id, index === 2 ? { state: "blocked", needs_user: true, summary_short: "Which branch?", self_work: selfWork } : { state: "succeeded", summary_short: "Fixed it.", self_work: selfWork }, false));
+    await store.refreshRemHome();
+    await settle(2);
+    assert.deepEqual(notices.titles(), ["Rem started work", "3 self-work tasks ended"]);
+    assert.equal(notices.shown[1].options.body, "Done: 2 · Needs you: 1");
+    // More cards from the same round, after both notices, stay quiet.
+    messages = [...messages, { id: "resumed-late", role: "rem", created_at: at, body: "Picked REM-9 back up.", self_work: { kind: "ticket", batch: round } }];
+    await store.refreshRemHome();
+    await dom.wait(30);
+    assert.equal(notices.shown.length, 2);
+  } finally {
+    notices.restore();
+    store.resetRemHomeStore();
+    await dom.unmount();
+  }
+});
+
+test("on Linux a background notice passes no tag to the system, and a repeated tag still shows once", async () => {
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  const dom = await mountReact(React.createElement("div"), createFetchMock([]));
+  const notices = fakeNotifications();
+  document.hasFocus = () => false;
+  const tag = `linux-notice-${Date.now()}`;
+  try {
+    backgroundNotices.setBackgroundNotices(true);
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Raticode Electron/39" } });
+    backgroundNotices.showBackgroundNotice({ title: "Rem replied", tag, kind: "reply" });
+    backgroundNotices.showBackgroundNotice({ title: "Rem replied", tag, kind: "reply" });
+    assert.equal(notices.shown.length, 1);
+    assert.equal(notices.shown[0].options.tag, undefined, "libnotify never gets the tag as an ID to replace");
+    // Elsewhere the system still gets the tag.
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32" } });
+    backgroundNotices.showBackgroundNotice({ title: "Rem replied", tag: `${tag}-windows`, kind: "reply" });
+    assert.equal(notices.shown[1].options.tag, `${tag}-windows`);
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { userAgent: "node-test", platform: "Linux x86_64" } });
+    backgroundNotices.showBackgroundNotice({ title: "Rem replied", tag: `${tag}-platform`, kind: "reply" });
+    assert.equal(notices.shown[2].options.tag, undefined);
+  } finally {
+    notices.restore();
+    await dom.unmount();
+  }
+});
+
+test("each background notice shown writes one app-log line naming its kind, never its title or body", async () => {
+  const backgroundNotices = await viteServer.ssrLoadModule("/src/lib/backgroundNotices.js");
+  const logged = [];
+  const dom = await mountReact(React.createElement("div"), createFetchMock([]), { desktop: { developer: { log: async (message, level) => { logged.push({ message, level }); } } } });
+  const notices = fakeNotifications();
+  document.hasFocus = () => false;
+  const tag = `logged-notice-${Date.now()}`;
+  try {
+    backgroundNotices.setBackgroundNotices(true);
+    backgroundNotices.showBackgroundNotice({ title: "Done: Secret ticket", body: "Secret summary", tag: `${tag}-run`, kind: "run" });
+    backgroundNotices.showBackgroundNotice({ title: "Done: Secret ticket", body: "Secret summary", tag: `${tag}-run`, kind: "run" });
+    backgroundNotices.showBackgroundNotice({ title: "Rem replied", tag: `${tag}-reply`, kind: "reply" });
+    backgroundNotices.notifyThreadTurn({ threadId: `${tag}-thread`, title: "Secret thread", outcome: "done", turn: "1" });
+    backgroundNotices.showBackgroundNotice({ title: "Rem needs your approval in Secret tab", tag: `${tag}-approval`, kind: "approval" });
+    backgroundNotices.showBackgroundNotice({ title: "20 self-work tasks ended", body: "Done: 20", tag: `${tag}-round`, kind: "self-work round" });
+    assert.equal(notices.shown.length, 5);
+    assert.deepEqual(logged, ["run", "reply", "thread", "approval", "self-work round"].map(kind => ({ message: `Showed a background notice: ${kind}`, level: "info" })));
+    for (const { message } of logged) assert.doesNotMatch(message, /Secret|Done|replied|20/);
+  } finally {
+    notices.restore();
     await dom.unmount();
   }
 });
@@ -13100,6 +13440,7 @@ test("Electron preload exposes stable desktop and update bridge contracts", asyn
     "deletePath",
     "getPathInfo",
     "gitBranches",
+    "gitChangeAction",
     "gitFileAction",
     "gitFileBaseline",
     "gitHistory",
@@ -15000,6 +15341,102 @@ test("Second Brain's Index needs attention warning opens the error and offers Re
   } finally { await dom.unmount(); store.resetSecondBrainStore(); }
 });
 
+test("Second Brain's sidebar shows the newest 8 reports and the Reports page filters them", async () => {
+  const { default: SecondBrainWorkspace } = await viteServer.ssrLoadModule("/src/components/SecondBrainWorkspace.jsx");
+  const { default: SecondBrainSidebar } = await viteServer.ssrLoadModule("/src/components/SecondBrainSidebar.jsx");
+  const store = await viteServer.ssrLoadModule("/src/lib/secondBrainStore.js");
+  const brain = { id: "brain-1", name: "Notes", root: "/notes", state: "available", settings: {}, index: { state: "ready", documents: 0, asOf: "2026-11-20T00:00:00Z" } };
+  // 20 reports saved out of order: report N was generated on day N of November.
+  const days = [7, 19, 3, 12, 20, 1, 15, 9, 18, 5, 11, 2, 16, 14, 8, 4, 17, 6, 13, 10];
+  const reports = days.map(day => ({ id: `r${day}`, brainId: brain.id, title: day === 14 ? "Webhook retry audit" : `Fleet notes ${day}`, artifactPath: `Reports/r${day}.html`, generatedAt: `2026-11-${String(day).padStart(2, "0")}T09:00:00Z`, provider: "Codex", citations: [], claims: [], provenance: day === 3 ? { taskTitle: "Check the webhook signatures" } : {} }));
+  const snapshot = { brains: [brain], activeBrainId: brain.id, documents: [], collections: [], savedSearches: [], reports, citations: [], jobs: [], projects: [], topics: [], health: [], families: [], tasks: [], views: {}, revision: "1" };
+  const fetchMock = createFetchMock([
+    (url) => url.startsWith("/api/second-brains") ? { ok: true, status: 200, json: async () => ({ result: structuredClone(snapshot) }) } : null,
+  ]);
+  store.resetSecondBrainStore();
+  const dom = await mountReact(React.createElement(React.Fragment, null,
+    React.createElement(SecondBrainSidebar, { active: true, open: true, onOpen() {} }),
+    React.createElement(SecondBrainWorkspace, { onClose() {} })), fetchMock);
+  try {
+    for (let attempt = 0; attempt < 60 && !store.getState().loaded; attempt++) await dom.flush();
+    const group = allElements(dom.container).find(node => node.tagName === "SECTION" && node.getAttribute("aria-label") === "Reports");
+    const rows = allElements(group).filter(node => node.tagName === "BUTTON" && node.getAttribute("class") === "sb-side-row");
+    assert.deepEqual(rows.map(textOf), ["Fleet notes 20", "Fleet notes 19", "Fleet notes 18", "Fleet notes 17", "Fleet notes 16", "Fleet notes 15", "Webhook retry audit", "Fleet notes 13", "All 20 reports"]);
+    await dom.click(rows.at(-1));
+    assert.equal(store.viewFor(store.getState()).section, "reports");
+    const pageTitles = () => { const list = allElements(dom.container).find(node => node.getAttribute?.("class") === "sb-report-list"); return list ? allElements(list).filter(node => node.tagName === "STRONG").map(textOf) : []; };
+    assert.equal(pageTitles().length, 20);
+    assert.equal(pageTitles()[0], "Fleet notes 20", "the page lists newest first too");
+    const filter = dom.byLabel("Filter reports");
+    assert.equal(filter.tagName, "INPUT");
+    await dom.change(filter, "webhook");
+    assert.deepEqual(pageTitles(), ["Webhook retry audit", "Fleet notes 3"], "title and task title both match");
+    await dom.change(filter, "no such report");
+    assert.deepEqual(pageTitles(), []);
+    assert.match(dom.text(), /No reports match “no such report”\./);
+    await dom.click(dom.ancestor(dom.byExactText("Clear filter"), "BUTTON"));
+    assert.equal(pageTitles().length, 20);
+  } finally { await dom.unmount(); store.resetSecondBrainStore(); }
+});
+
+test("A report Rem saved shows its question first and none of the report generator's empty fields", async () => {
+  const { default: SecondBrainWorkspace } = await viteServer.ssrLoadModule("/src/components/SecondBrainWorkspace.jsx");
+  const store = await viteServer.ssrLoadModule("/src/lib/secondBrainStore.js");
+  const brain = { id: "brain-1", name: "Notes", root: "/notes", state: "available", settings: {}, index: { state: "ready", generation: 4, documents: 1, asOf: "2026-12-01T00:00:00Z" } };
+  const artifact = { id: "doc-saved", brainId: brain.id, path: "Reports/webhooks.html", title: "Webhook audit", type: "html", version: "v1", extraction: "ready", blocks: [], tags: [], size: 100, origin: "agent", dates: { modified: "2026-12-05T10:00:00Z", added: "2026-12-05T10:00:00Z" } };
+  // Shaped like brain_artifacts.artifact_record: no citations, no claims, no model and a bare hash.
+  const saved = { id: "report-saved", brainId: brain.id, title: "Webhook audit", question: "Which webhook retries lose events?", artifactPath: "Reports/webhooks.html", generatedAt: "2026-12-05T10:00:00Z", format: "html", provider: "Rem task", model: "Not reported", modelReported: "Not reported", theme: "Authored styling", template: "Saved artifact", scope: "Task resources", coverage: "Not reported", filters: "Not reported", retrievalGeneration: 4, sourceVersions: [], citations: [], claims: [], external: true, draft: false, outputHash: "sha256:", provenance: { savedVia: "rem_task", taskTitle: "Audit webhooks", at: "2026-12-05T10:00:00Z" } };
+  const untitled = { ...saved, id: "report-untitled", title: "Untitled save", question: "Saved by a Rem task", generatedAt: "2026-12-04T10:00:00Z" };
+  const generated = { id: "report-generated", brainId: brain.id, title: "Retry brief", question: "How should retries back off?", artifactPath: "Reports/retry.html", generatedAt: "2026-12-03T10:00:00Z", format: "html", provider: "Codex", model: "gpt-5", modelReported: "gpt-5", theme: "Plain", template: "Cited brief", scope: "selected", filters: "", retrievalGeneration: 4, sourceVersions: [{ docId: artifact.id, version: "v1" }], citations: [{ id: "c1", n: 1, docId: artifact.id, blockId: "b1", version: "v1", quote: "Back off", state: "found" }], claims: [{ id: "k1", section: "Findings", text: "Retries back off.", citations: ["c1"], support: "supported", reviewed: false }], outputHash: "sha256:abc123", provenance: {} };
+  const snapshot = { brains: [brain], activeBrainId: brain.id, documents: [artifact], collections: [], savedSearches: [], reports: [saved, untitled, generated], citations: [], jobs: [], projects: [], topics: [], health: [], families: [], tasks: [], views: {}, revision: "1" };
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      if (!url.startsWith("/api/second-brains")) return null;
+      if (options.method !== "POST") return { ok: true, status: 200, json: async () => ({ result: structuredClone(snapshot) }) };
+      const { action } = JSON.parse(options.body);
+      return { ok: true, status: 200, json: async () => ({ result: action === "original" ? { mime: "text/plain", content: "Body of the saved report" } : {} }) };
+    },
+  ]);
+  store.resetSecondBrainStore();
+  const dom = await mountReact(React.createElement(SecondBrainWorkspace, { onClose() {} }), fetchMock);
+  const panelTab = name => { const group = allElements(dom.container).find(node => node.getAttribute?.("aria-label") === "Report panel"); return allElements(group).find(node => node.tagName === "BUTTON" && textOf(node) === name); };
+  const facts = () => allElements(dom.container).filter(node => node.tagName === "DT").map(textOf);
+  try {
+    for (let attempt = 0; attempt < 60 && !store.getState().loaded; attempt++) await dom.flush();
+    await React.act(async () => { store.navigate("reports", { reportId: "" }); });
+    const listText = textOf(allElements(dom.container).find(node => node.getAttribute?.("class") === "sb-report-list"));
+    assert.doesNotMatch(listText, /0 citations/, "saved reports without citations don't count them");
+    assert.match(listText, /1 citations/, "generated reports still count theirs");
+
+    await React.act(async () => { store.navigate("reports", { reportId: saved.id }); });
+    await waitForNode(dom, () => dom.text().includes("Body of the saved report") || null);
+    const text = dom.text();
+    assert.match(text, /Saved .* by a Rem task · HTML/);
+    for (const wrong of [/Not reported/, /web research/, /0 of 0/, /Generated /]) assert.doesNotMatch(text, wrong);
+    assert.ok(text.indexOf("Which webhook retries lose events?") < text.indexOf("Body of the saved report"), "the question comes before the document");
+    assert.equal(panelTab("Claims"), undefined, "no Claims tab without claims");
+    assert.match(text, /Rem gave no citations when saving this report\./);
+    await dom.click(panelTab("Provenance"));
+    assert.deepEqual(facts().filter(term => ["Template", "Format and theme", "Filters", "Retrieval generation", "Output hash", "Source selection"].includes(term)), []);
+    const provenance = textOf(allElements(dom.container).find(node => node.getAttribute?.("class") === "sb-provenance"));
+    assert.match(provenance, /Source scopeTask resources/);
+    for (const wrong of [/Not reported/, /web research/, /sha256:/, /Saved artifact/, /#4/]) assert.doesNotMatch(provenance, wrong);
+
+    await React.act(async () => { store.navigate("reports", { reportId: untitled.id }); });
+    await waitForNode(dom, () => dom.text().includes("Body of the saved report") || null);
+    assert.doesNotMatch(dom.text(), /Saved by a Rem task/, "the default question is hidden");
+    assert.equal(allElements(dom.container).find(node => node.getAttribute?.("class") === "sb-report-question"), undefined);
+
+    await React.act(async () => { store.navigate("reports", { reportId: generated.id }); });
+    await dom.flush();
+    assert.match(dom.text(), /Generated .* · Codex · gpt-5 · HTML/);
+    assert.ok(panelTab("Claims"), "a generated report keeps its Claims tab");
+    await dom.click(panelTab("Provenance"));
+    assert.ok(facts().includes("Template") && facts().includes("Output hash"));
+    assert.match(textOf(allElements(dom.container).find(node => node.getAttribute?.("class") === "sb-provenance")), /Cited brief.*sha256:abc123/);
+  } finally { await dom.unmount(); store.resetSecondBrainStore(); }
+});
+
 test("Rem tools fall back to selection-only entries when the library is unavailable", async () => {
   const { default: RemResources } = await viteServer.ssrLoadModule("/src/components/RemResources.jsx");
   let saved;
@@ -15063,7 +15500,7 @@ test("source control displays the current unborn branch before and after the fir
 });
 
 test("Git file actions preserve staged edits, handle literal paths, and switch branches", async () => {
-  const { runGit, readGitStatus, changeGitFile, switchGitBranch } = require("../../electron/git-status.cjs");
+  const { runGit, readGitStatus, changeGitFiles, switchGitBranch } = require("../../electron/git-status.cjs");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rem-git-"));
   const git = (...args) => runGit(["-C", root, ...args]);
   try {
@@ -15074,22 +15511,22 @@ test("Git file actions preserve staged edits, handle literal paths, and switch b
     await git("add", "file.txt");
     await git("commit", "-m", "base");
     fs.writeFileSync(path.join(root, "file.txt"), "staged\n");
-    await changeGitFile(root, "file.txt", "stage");
+    await changeGitFiles(root, ["file.txt"], "stage");
     fs.writeFileSync(path.join(root, "file.txt"), "unstaged\n");
     let snapshot = await readGitStatus(root);
     assert.equal(snapshot.entries[0].staged, true);
     assert.equal(snapshot.entries[0].unstaged, true);
-    await assert.rejects(changeGitFile(root, "file.txt", "revert-staged"), /also has unstaged/);
-    await changeGitFile(root, "file.txt", "revert");
+    await assert.rejects(changeGitFiles(root, ["file.txt"], "revert-staged"), /also has unstaged/);
+    await changeGitFiles(root, ["file.txt"], "revert");
     assert.equal(fs.readFileSync(path.join(root, "file.txt"), "utf8"), "staged\n");
     assert.equal(await git("show", ":file.txt"), "staged\n");
-    await changeGitFile(root, "file.txt", "revert-staged");
+    await changeGitFiles(root, ["file.txt"], "revert-staged");
     fs.writeFileSync(path.join(root, "[literal].txt"), "new\n");
-    await changeGitFile(root, "[literal].txt", "stage");
-    await changeGitFile(root, "[literal].txt", "unstage");
+    await changeGitFiles(root, ["[literal].txt"], "stage");
+    await changeGitFiles(root, ["[literal].txt"], "unstage");
     snapshot = await readGitStatus(root);
     assert.equal(snapshot.entries.find((entry) => entry.path === "[literal].txt").staged, false);
-    await assert.rejects(changeGitFile(root, "../outside", "stage"), /no longer present/);
+    await assert.rejects(changeGitFiles(root, ["../outside"], "stage"), /no longer present/);
     await git("branch", "feature");
     snapshot = await switchGitBranch(root, "feature");
     assert.equal(snapshot.branch, "feature");
@@ -15394,7 +15831,8 @@ test("source control bulk actions stay within their group and confirm discards o
     gitWorktrees: async () => ({ active: true, worktrees: [] }),
     gitFileAction: async (root, file, action) => {
       actions.push([action, file]);
-      snapshot = { ...snapshot, entries: snapshot.entries.flatMap((entry) => entry.path !== file ? [entry]
+      const files = [].concat(file);
+      snapshot = { ...snapshot, entries: snapshot.entries.flatMap((entry) => !files.includes(entry.path) ? [entry]
         : action.startsWith("revert") ? []
           : [{ ...entry, staged: action === "stage", unstaged: action === "unstage" }]) };
       return snapshot;
@@ -15413,15 +15851,16 @@ test("source control bulk actions stay within their group and confirm discards o
     assert.deepEqual(actions, []);
     await dom.click(dom.byLabel("Stage all changes"));
     await dom.flush();
-    assert.deepEqual(actions.splice(0), [["stage", "one.txt"], ["stage", "two.txt"]]);
+    // One bridge call for the group, not one per file.
+    assert.deepEqual(actions.splice(0), [["stage", ["one.txt", "two.txt"]]]);
     assert.equal(allElements(dom.container).some((node) => node.getAttribute?.("aria-label") === "Unstaged"), false);
     await dom.click(dom.byLabel("Unstage all changes"));
     await dom.flush();
-    assert.deepEqual(actions.splice(0), [["unstage", "staged.txt"], ["unstage", "one.txt"], ["unstage", "two.txt"]]);
+    assert.deepEqual(actions.splice(0), [["unstage", ["staged.txt", "one.txt", "two.txt"]]]);
     await dom.click(dom.byLabel("Discard all unstaged changes"));
     confirmations.push((await answerConfirm(dom, true)).message);
     await dom.flush();
-    assert.deepEqual(actions.splice(0), [["revert", "staged.txt"], ["revert", "one.txt"], ["revert", "two.txt"]]);
+    assert.deepEqual(actions.splice(0), [["revert", ["staged.txt", "one.txt", "two.txt"]]]);
     assert.equal(confirmations.length, 2);
     assert.ok(dom.byText("Working tree clean"));
 
@@ -15431,7 +15870,7 @@ test("source control bulk actions stay within their group and confirm discards o
     await dom.click(dom.byLabel("Discard all staged changes"));
     confirmations.push((await answerConfirm(dom, true)).message);
     await dom.flush();
-    assert.deepEqual(actions.splice(0), [["revert-staged", "staged.txt"]]);
+    assert.deepEqual(actions.splice(0), [["revert-staged", ["staged.txt"]]]);
     assert.ok(dom.byLabel("Stage one.txt"));
     snapshot = { ...snapshot, entries: [{ ...initialEntries[0], unstaged: true }] };
     await dom.click(dom.byLabel("Refresh source control"));
@@ -15441,6 +15880,32 @@ test("source control bulk actions stay within their group and confirm discards o
     assert.equal(confirmDialogIn(dom), undefined);
     assert.equal(confirmations.length, 3);
     assert.ok(dom.byText("Technical details"));
+  } finally { await dom.unmount(); }
+});
+
+test("Stage all on three files sends one bridge call, not three", async () => {
+  let entries = ["a.txt", "b.txt", "c.txt"].map((name) => ({ path: name, status: "U", indexStatus: "?", worktreeStatus: "?", staged: false, unstaged: true }));
+  const calls = [];
+  const workspace = {
+    trustProjectRoot: async () => {},
+    listDirectory: async () => ({ entries: [] }),
+    gitStatus: async () => ({ active: true, branch: "main", branches: ["main"], entries }),
+    gitHistory: async () => ({ active: true, commits: [] }),
+    gitWorktrees: async () => ({ active: true, worktrees: [] }),
+    gitFileAction: async (root, files, action) => {
+      calls.push([root, files, action]);
+      entries = entries.map((entry) => ({ ...entry, status: "A", indexStatus: "A", worktreeStatus: " ", staged: true, unstaged: false }));
+      return { active: true, branch: "main", branches: ["main"], entries };
+    },
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/workspace/project" } }), createFetchMock([]), { desktop: { workspace } });
+  try {
+    await dom.click(dom.byLabel("Source control")); await showSourceChanges(dom);
+    await dom.flush();
+    await dom.click(dom.byLabel("Stage all changes"));
+    await dom.flush();
+    assert.deepEqual(calls, [["/workspace/project", ["a.txt", "b.txt", "c.txt"], "stage"]]);
+    for (const name of ["a.txt", "b.txt", "c.txt"]) assert.ok(dom.byLabel(`Unstage ${name}`));
   } finally { await dom.unmount(); }
 });
 
@@ -15721,10 +16186,11 @@ test("source control orders groups, omits tab counts, and scopes bulk actions", 
     gitStatus: async () => ({ active: true, entries }),
     gitHistory: async () => ({ active: true, commits: [{ hash: "abc", subject: "Initial" }] }),
     gitWorktrees: async () => ({ active: true, worktrees: [{ path: "/workspace/project" }, { path: "/missing", missing: true }] }),
-    gitFileAction: async (_root, filePath, action) => {
-      calls.push([filePath, action]);
-      if (filePath === failPath) throw new Error("File changed during bulk action");
-      entries = entries.map((entry) => entry.path !== filePath ? entry : action === "stage" ? { ...entry, staged: true, unstaged: false } : action === "unstage" ? { ...entry, staged: false, unstaged: true } : { ...entry, [action === "revert-staged" ? "staged" : "unstaged"]: false }).filter((entry) => entry.staged || entry.unstaged);
+    gitFileAction: async (_root, filePaths, action) => {
+      calls.push([filePaths, action]);
+      // The desktop app checks every path first and refuses the whole group.
+      if (filePaths.includes(failPath)) throw new Error("File changed during bulk action");
+      entries = entries.map((entry) => !filePaths.includes(entry.path) ? entry : action === "stage" ? { ...entry, staged: true, unstaged: false } : action === "unstage" ? { ...entry, staged: false, unstaged: true } : { ...entry, [action === "revert-staged" ? "staged" : "unstaged"]: false }).filter((entry) => entry.staged || entry.unstaged);
       return { active: true, entries };
     },
   };
@@ -15741,11 +16207,11 @@ test("source control orders groups, omits tab counts, and scopes bulk actions", 
     assert.ok(dom.byLabel("Discard unstaged changes to first.txt"));
     await dom.click(dom.byLabel("Stage all changes"));
     await dom.flush();
-    assert.deepEqual(calls, [["first.txt", "stage"], ["second.txt", "stage"]]);
+    assert.deepEqual(calls, [[["first.txt", "second.txt"], "stage"]]);
     assert.equal(allElements(dom.container).some((node) => node.getAttribute?.("aria-label") === "Unstaged"), false);
     await dom.click(dom.byLabel("Unstage all changes"));
     await dom.flush();
-    assert.deepEqual(calls.slice(2), [["staged.txt", "unstage"], ["first.txt", "unstage"], ["second.txt", "unstage"]]);
+    assert.deepEqual(calls.slice(1), [[["staged.txt", "first.txt", "second.txt"], "unstage"]]);
     calls.length = 0;
     await dom.click(dom.byLabel("Discard all unstaged changes"));
     confirmations.push((await answerConfirm(dom, false)).message);
@@ -15755,7 +16221,7 @@ test("source control orders groups, omits tab counts, and scopes bulk actions", 
     await dom.flush();
     assert.equal(confirmations.length, 2);
     assert.match(confirmations[1], /all 3 unstaged files/);
-    assert.deepEqual(calls, [["staged.txt", "revert"], ["first.txt", "revert"], ["second.txt", "revert"]]);
+    assert.deepEqual(calls, [[["staged.txt", "first.txt", "second.txt"], "revert"]]);
     assert.match(dom.text(), /Working tree clean/);
 
     entries = [{ path: "mixed.txt", staged: true, unstaged: true, status: "MM" }];
@@ -15773,14 +16239,14 @@ test("source control orders groups, omits tab counts, and scopes bulk actions", 
     await dom.click(dom.byLabel("Discard all staged changes"));
     await answerConfirm(dom, true);
     await dom.flush();
-    assert.deepEqual(calls, [["one.txt", "revert-staged"], ["two.txt", "revert-staged"]]);
-    assert.match(dom.text(), /Staged · 1/);
+    assert.deepEqual(calls, [[["one.txt", "two.txt"], "revert-staged"]]);
+    assert.match(dom.text(), /Staged · 2/);
     assert.match(dom.text(), /File changed during bulk action/);
   } finally { window.dispatchEvent = originalDispatch; await dom.unmount(); }
 });
 
 for (const fail of [false, true]) {
-  test(`source control stages immediately and ${fail ? "cancels a waiting commit on failure" : "waits for every add before committing"}`, async () => {
+  test(`source control stages immediately and ${fail ? "cancels a waiting commit on failure" : "waits for the group's add before committing"}`, async () => {
     let snapshot = { active: true, branch: "main", branches: ["main"], entries: [
       { path: "one.txt", status: "M", staged: false, unstaged: true },
       { path: "two.txt", status: "M", staged: false, unstaged: true },
@@ -15793,11 +16259,11 @@ for (const fail of [false, true]) {
       gitStatus: async () => snapshot,
       gitHistory: async () => ({ active: true, commits: [] }),
       gitWorktrees: async () => ({ active: true, worktrees: [] }),
-      gitFileAction: async (root, file, action) => {
-        actions.push([action, file]);
+      gitFileAction: async (root, files, action) => {
+        actions.push([action, files]);
         await new Promise((resolve) => releases.push(resolve));
-        if (fail && file === "two.txt") throw new Error("Unable to stage two.txt");
-        snapshot = { ...snapshot, entries: snapshot.entries.map((entry) => entry.path === file ? { ...entry, staged: true, unstaged: false } : entry) };
+        if (fail) throw new Error("Unable to stage two.txt");
+        snapshot = { ...snapshot, entries: snapshot.entries.map((entry) => files.includes(entry.path) ? { ...entry, staged: true, unstaged: false } : entry) };
         return snapshot;
       },
       gitRepoAction: async (root, action, message) => {
@@ -15815,24 +16281,22 @@ for (const fail of [false, true]) {
       assert.ok(dom.byLabel("Unstage one.txt"));
       assert.ok(dom.byLabel("Unstage two.txt"));
       assert.equal(reactProps(dom.byText("Commit 2 staged files")).disabled, false);
-      assert.deepEqual(actions, [["stage", "one.txt"]]);
+      assert.deepEqual(actions, [["stage", ["one.txt", "two.txt"]]]);
       const form = dom.ancestor(dom.byLabel("Commit message"), "FORM");
       await React.act(async () => { reactProps(form).onSubmit(testEvent(form)); });
-      assert.deepEqual(actions, [["stage", "one.txt"]]);
-      await React.act(async () => releases.shift()());
-      await dom.flush();
-      assert.deepEqual(actions, [["stage", "one.txt"], ["stage", "two.txt"]]);
+      assert.deepEqual(actions, [["stage", ["one.txt", "two.txt"]]]);
       assert.ok(dom.byLabel("Unstage two.txt"));
       await React.act(async () => releases.shift()());
       await dom.flush();
       if (fail) {
-        assert.equal(actions.length, 2);
-        assert.ok(dom.byLabel("Unstage one.txt"));
+        // The group was refused whole, so neither file is staged and nothing commits.
+        assert.equal(actions.length, 1);
+        assert.ok(dom.byLabel("Stage one.txt"));
         assert.ok(dom.byLabel("Stage two.txt"));
         assert.equal(reactProps(dom.byLabel("Commit message")).value, "Save changes");
         assert.ok(dom.byText("Technical details"));
       } else {
-        assert.deepEqual(actions[2], ["commit", "Save changes"]);
+        assert.deepEqual(actions[1], ["commit", "Save changes"]);
         assert.ok(dom.byText("Working tree clean"));
       }
     } finally { await dom.unmount(); }
@@ -16109,7 +16573,7 @@ test("project search inclusion globs narrow search and replacement with exclusio
 });
 
 test("Git integration previews preserve worktrees, detect conflicts, and support resolution and abort", async () => {
-  const { runGit, gitRepositoryAction, readGitStatus, changeGitFile, readGitFileBaseline } = require("../../electron/git-status.cjs");
+  const { runGit, gitRepositoryAction, readGitStatus, changeGitFiles, readGitFileBaseline } = require("../../electron/git-status.cjs");
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-integration-"));
   const root = path.join(base, "main"); const feature = path.join(base, "feature");
   fs.mkdirSync(root);
@@ -16133,7 +16597,7 @@ test("Git integration previews preserve worktrees, detect conflicts, and support
     assert.equal(result.destinationStatus.entries[0].status, "!"); assert.equal(result.destinationStatus.entries[0].staged, false);
     const baseline = await readGitFileBaseline(path.join(root, "note.txt"), { group: "unstaged" });
     assert.equal(baseline.conflict, true); assert.equal(baseline.content, "main\n"); assert.equal(baseline.incomingContent, "feature\n");
-    await assert.rejects(changeGitFile(root, "note.txt", "stage"), /conflict markers/);
+    await assert.rejects(changeGitFiles(root, ["note.txt"], "stage"), /conflict markers/);
     await assert.rejects(gitRepositoryAction(root, "merge-continue"), /Resolve and stage/);
     await gitRepositoryAction(root, "merge-abort"); assert.equal((await readGitStatus(root)).operation, undefined);
     const failed = await gitRepositoryAction(feature, "merge-branch", { source: "feature", target: "main", ...preview }, {
@@ -16152,7 +16616,7 @@ test("Git integration previews preserve worktrees, detect conflicts, and support
     assert.equal(result.destinationStatus.operation, "rebase");
     await gitRepositoryAction(feature, "rebase-abort");
     await gitRepositoryAction(feature, "merge-branch", { source: "feature", target: "main", ...preview });
-    fs.writeFileSync(path.join(root, "note.txt"), "resolved\n"); await changeGitFile(root, "note.txt", "stage");
+    fs.writeFileSync(path.join(root, "note.txt"), "resolved\n"); await changeGitFiles(root, ["note.txt"], "stage");
     await gitRepositoryAction(root, "merge-continue"); assert.equal((await readGitStatus(root)).operation, undefined);
     assert.equal((await readGitStatus(root)).entries.length, 0);
     await assert.rejects(gitRepositoryAction(root, "merge-branch", { source: "feature", target: "main", ...preview }), /branch changed/);
@@ -17213,6 +17677,48 @@ test("worktree list removes externally deleted entries on focus", async () => {
   } finally { await dom.unmount(); }
 });
 
+test("Source control's Fetch button fetches and the status line shows when the branch was last fetched", async () => {
+  const actions = [];
+  let snapshot = { active: true, entries: [], branch: "main", branches: ["main"], remotes: ["origin"], ahead: 0, behind: 0, fetchedAt: null };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, {
+    workflow: { projectRoot: "/main" }, onOpenFile() {},
+  }), createFetchMock([]), { desktop: { workspace: {
+    listDirectory: async () => ({ entries: [] }),
+    gitStatus: async () => snapshot,
+    gitHistory: async () => ({ active: true, commits: [] }),
+    gitWorktrees: async () => ({ active: true, worktrees: [{ path: "/main", branch: "main", main: true }] }),
+    gitRepoAction: async (root, action, value) => {
+      actions.push([root, action, value]);
+      snapshot = { ...snapshot, behind: 1, fetchedAt: Date.now() };
+      return snapshot;
+    },
+  } } });
+  try {
+    await dom.click(dom.byLabel("Source control")); await dom.flush();
+    assert.match(dom.text(), /0 ahead · 0 behind · never fetched/);
+    await dom.click(dom.byLabel("Fetch")); await dom.flush();
+    assert.deepEqual(actions.map(([root, action]) => [root, action]), [["/main", "fetch"]]);
+    assert.match(dom.text(), /0 ahead · 1 behind · fetched just now/);
+  } finally { await dom.unmount(); }
+});
+
+test("Source control has no Fetch button for a repository without a remote", async () => {
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, {
+    workflow: { projectRoot: "/main" }, onOpenFile() {},
+  }), createFetchMock([]), { desktop: { workspace: {
+    listDirectory: async () => ({ entries: [] }),
+    gitStatus: async () => ({ active: true, entries: [], branch: "main", branches: ["main"], remotes: [], ahead: null, behind: null, fetchedAt: null }),
+    gitHistory: async () => ({ active: true, commits: [] }),
+    gitWorktrees: async () => ({ active: true, worktrees: [] }),
+  } } });
+  try {
+    await dom.click(dom.byLabel("Source control")); await dom.flush();
+    assert.throws(() => dom.byLabel("Fetch"));
+    assert.match(dom.text(), /Local branch/);
+    assert.doesNotMatch(dom.text(), /fetched/);
+  } finally { await dom.unmount(); }
+});
+
 test("source control updates on its own when worktrees are created or deleted outside the panel", async () => {
   let items = [{ path: "/main", branch: "main", main: true }];
   let commits = [{ hash: "a".repeat(40), shortHash: "aaaaaaa", subject: "Initial", parents: [] }];
@@ -17456,6 +17962,58 @@ test("right-clicking a branch and choosing Rebase can target origin/main", async
     await dom.click(dom.byLabel("Rebase")); await dom.flush();
     assert.deepEqual(calls.at(-1), ["rebase-branch", { source: "feature", target: "origin/main", targetType: "remote", sourceHash: "s", targetHash: "t" }]);
   } finally { await dom.unmount(); }
+});
+
+// A diverged Pull and a rejected Push name the upstream and offer its rebase control.
+async function failedSyncOffersRebase(action, gitText, headline) {
+  const calls = [];
+  const snapshot = { active: true, root: "/repo", branch: "main", branches: ["main"], remotes: ["origin"], upstream: "origin/main", ahead: 1, behind: 1, fetchedAt: null, entries: [] };
+  const workspace = {
+    trustProjectRoot: async () => {}, listDirectory: async () => ({ entries: [] }),
+    gitStatus: async () => snapshot, gitHistory: async () => ({ commits: [] }),
+    gitWorktrees: async () => ({ active: true, worktrees: [{ path: "/repo", branch: "main" }] }),
+    gitRepoAction: async (_root, kind, value) => {
+      if (kind === "stash-list") return { stashes: [] };
+      calls.push([kind, value]);
+      if (kind === action) return { error: gitText };
+      if (kind === "integration-targets") return { source: value.source, local: [], remote: ["origin/main"], recommended: [{ name: "origin/main", type: "remote" }] };
+      if (kind === "rebase-preview") return { conflicts: [], sourceHash: "s", targetHash: "t" };
+      return snapshot;
+    },
+  };
+  const dom = await mountReact(React.createElement(codeFileExplorerModule.default, { workflow: { projectRoot: "/repo" } }), createFetchMock([]), { desktop: { workspace } });
+  window.dispatchEvent = () => true;
+  try {
+    await dom.click(dom.byLabel("Source control")); await dom.flush();
+    await dom.click(dom.byLabel(action === "pull" ? "Pull" : "Push")); await dom.flush();
+    const alert = allElements(dom.container).find(el => el.getAttribute("role") === "alert");
+    assert.match(alert.textContent, headline);
+    assert.doesNotMatch(alert.textContent, /Git could not complete this action/);
+    const rebaseButton = allElements(alert).find(el => el.tagName === "BUTTON" && el.textContent === "Rebase onto origin/main");
+    assert.ok(rebaseButton, "the alert offers Rebase onto origin/main");
+    calls.length = 0;
+    await dom.click(rebaseButton); await dom.flush();
+    assert.equal(reactProps(dom.byLabel("Integration operation")).value, "rebase");
+    assert.ok(dom.byLabel("Integrate branch"));
+    assert.match(dom.text(), /Uses origin\/main as of the last fetch/);
+    assert.equal(allElements(dom.container).some(el => el.getAttribute("role") === "alert" && /origin\/main/.test(el.textContent)), false, "the alert is dismissed");
+    // Nothing rebases, merges or pushes on its own: only the conflict check runs.
+    assert.equal(calls.some(([kind]) => /push|merge|rebase-branch/.test(kind)), false);
+    return calls;
+  } finally { await dom.unmount(); }
+}
+
+test("a diverged Pull names origin/main and Rebase onto origin/main opens the rebase control on it", async () => {
+  const calls = await failedSyncOffersRebase("pull", "Command failed: git pull --ff-only\nhint: Diverging branches can't be fast-forwarded, you need to either:\nfatal: Not possible to fast-forward, aborting.", /Your branch and origin\/main have both moved\. Rebase your commits onto origin\/main, or merge\./);
+  assert.equal(calls.some(([kind]) => kind === "fetch"), false, "a Pull already fetched");
+  assert.deepEqual(calls.find(([kind]) => kind === "rebase-preview"), ["rebase-preview", { source: "main", target: "origin/main", targetType: "remote" }]);
+});
+
+test("a rejected Push fetches before Rebase onto origin/main opens the rebase control", async () => {
+  const calls = await failedSyncOffersRebase("push", "Command failed: git push\nTo github.com:example/project.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs", /origin\/main has commits you don't have\. Fetch and rebase before pushing\./);
+  assert.deepEqual(calls[0], ["fetch", undefined], "fetch runs first");
+  assert.deepEqual(calls.find(([kind]) => kind === "rebase-preview"), ["rebase-preview", { source: "main", target: "origin/main", targetType: "remote" }]);
+  assert.ok(calls.findIndex(([kind]) => kind === "fetch") < calls.findIndex(([kind]) => kind === "rebase-preview"));
 });
 
 test("Branches lists inactive branches without checkout and offers deletion and worktree picking", async () => {
@@ -25310,6 +25868,107 @@ test("new deleted-file comparisons skip disk inspection until the comparison is 
   } finally { await dom.unmount(); }
 });
 
+test("an Unstaged diff offers Stage this change, a Staged diff Unstage this change, and a conflict says why it can't", async () => {
+  const path = "/repo/src/app.js";
+  const hunks = [{ startLine: 2, endLine: 2 }, { startLine: 40, endLine: 41 }];
+  for (const [gitGroup, label, baseline] of [
+    ["unstaged", "Stage this change", { changeBlocker: "" }],
+    ["staged", "Unstage this change", { changeBlocker: "" }],
+    ["unstaged", "Stage this change", { changeBlocker: "Resolve the conflict, then stage the whole file.", conflict: true }],
+  ]) {
+    const reads = [];
+    const dom = await mountReact(React.createElement(codeWorkspaceModule.default, {
+      active: true, activePath: path, openPaths: [path], navigationRequest: { path, diff: true, gitGroup },
+    }), createFetchMock([]), { desktop: {
+      textFiles: { read: async () => ({ content: "working\n" }) },
+      workspace: {
+        getPathInfo: async () => ({ exists: true, isFile: true }),
+        gitFileBaseline: async (file, group) => { reads.push([file, group]); return { tracked: true, changed: true, content: "index\n", modifiedContent: "working\n", hunks, ...baseline }; },
+        gitChangeAction: async () => assert.fail("nothing is staged before a change is chosen"),
+      },
+    } });
+    try {
+      await dom.flush();
+      assert.deepEqual(reads[0], [path, gitGroup]);
+      const button = dom.byLabel(label);
+      assert.equal(button.tagName, "BUTTON");
+      assert.equal(reactProps(button).disabled, true, "outside every changed block, or in a conflict, the button waits");
+      assert.equal(button.getAttribute("title"), baseline.changeBlocker || `Click in a changed block, then ${gitGroup === "staged" ? "unstage" : "stage"} it`);
+      assert.ok(dom.byLabel("Hide file diff"), "the change action sits beside the Diff button");
+    } finally { await dom.unmount(); }
+  }
+  // A comparison with HEAD, or an older desktop that doesn't say, has no such action.
+  const dom = await mountReact(React.createElement(codeWorkspaceModule.default, {
+    active: true, activePath: path, openPaths: [path], navigationRequest: { path, diff: true },
+  }), createFetchMock([]), { desktop: { textFiles: { read: async () => ({ content: "working\n" }) }, workspace: {
+    getPathInfo: async () => ({ exists: true, isFile: true }),
+    gitFileBaseline: async () => ({ tracked: true, changed: true, content: "head\n", hunks }),
+  } } });
+  try {
+    await dom.flush();
+    assert.ok(dom.byLabel("Hide file diff"));
+    assert.equal(dom.container.querySelector('[aria-label="Stage this change"]'), null);
+    assert.equal(dom.container.querySelector('[aria-label="Unstage this change"]'), null);
+  } finally { await dom.unmount(); }
+});
+
+test("each changed block of a diff gets a Stage this change glyph and context menu item that send its first line", async () => {
+  const { installGitChangeActions, gitChangeAtLine } = await viteServer.ssrLoadModule("/src/lib/gitChangeActions.js");
+  const listeners = {}, actions = [], ran = [], cursorChanges = [];
+  let decorations = [], position = { lineNumber: 1 }, contextValue = null;
+  const monaco = {
+    Range: class { constructor(a, b, c, d) { Object.assign(this, { startLineNumber: a, startColumn: b, endLineNumber: c, endColumn: d }); } },
+    editor: { MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, CONTENT_TEXT: 6 } },
+  };
+  const editor = {
+    addAction(action) { actions.push(action); return { dispose() { actions.splice(actions.indexOf(action), 1); } }; },
+    createContextKey: (name, value) => { contextValue = value; return { set(next) { contextValue = next; }, reset() { contextValue = null; } }; },
+    deltaDecorations: (_old, next) => { decorations = next; return next.map((_item, index) => `d${index}`); },
+    getPosition: () => position,
+    onDidChangeCursorPosition(listener) { listeners.cursor = listener; return { dispose() { delete listeners.cursor; } }; },
+    onMouseDown(listener) { listeners.mouse = listener; return { dispose() { delete listeners.mouse; } }; },
+  };
+  const controls = installGitChangeActions(monaco, editor, { action: "stage", run: line => ran.push(line), onCursorChange: hunk => cursorChanges.push(hunk?.startLine ?? 0) });
+  controls.update([{ startLine: 2, endLine: 2 }, { startLine: 40, endLine: 42 }]);
+  assert.deepEqual(decorations.map(item => [item.range.startLineNumber, item.options.glyphMarginClassName, item.options.glyphMarginHoverMessage.value]), [
+    [2, "git-change-glyph git-change-glyph-stage", "Stage this change (line 2)"],
+    [40, "git-change-glyph git-change-glyph-stage", "Stage this change (lines 40–42)"],
+  ]);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].label, "Stage this change");
+  assert.equal(actions[0].contextMenuGroupId, "1_modification");
+  assert.equal(actions[0].precondition, "raticodeGitChangeAtCursor");
+  assert.equal(contextValue, false, "the menu item hides outside every block");
+
+  position = { lineNumber: 41 };
+  listeners.cursor();
+  assert.equal(contextValue, true);
+  assert.deepEqual(cursorChanges.at(-1), 40);
+  actions[0].run(editor);
+  let prevented = false;
+  listeners.mouse({ target: { type: 2, position: { lineNumber: 2 } }, event: { preventDefault() { prevented = true; } } });
+  listeners.mouse({ target: { type: 2, position: { lineNumber: 3 } } });
+  listeners.mouse({ target: { type: 6, position: { lineNumber: 40 } } });
+  assert.deepEqual(ran, [40, 2], "the menu sends the cursor's block, a glyph its own; other clicks send nothing");
+  assert.equal(prevented, true);
+
+  controls.update([]);
+  assert.deepEqual(decorations, []);
+  assert.equal(contextValue, false);
+  controls.dispose();
+  assert.equal(actions.length, 0);
+  assert.equal(listeners.mouse, undefined);
+
+  assert.deepEqual(gitChangeAtLine([{ startLine: 5, endLine: 5 }], 5), { startLine: 5, endLine: 5 });
+  assert.equal(gitChangeAtLine([{ startLine: 5, endLine: 5 }], 6), null);
+  assert.equal(gitChangeAtLine([{ startLine: 5, endLine: 5 }], undefined), null);
+  const unstage = installGitChangeActions(monaco, editor, { action: "unstage", run() {} });
+  unstage.update([{ startLine: 7, endLine: 7 }]);
+  assert.equal(actions.at(-1).label, "Unstage this change");
+  assert.equal(decorations[0].options.glyphMarginClassName, "git-change-glyph git-change-glyph-unstage");
+  unstage.dispose();
+});
+
 test("an initially missing file shows the missing message while inspection errors keep the editor", async () => {
   for (const missing of [true, false]) {
     const dom = await mountReact(React.createElement(codeWorkspaceModule.default, {
@@ -26886,6 +27545,11 @@ test("the Rem plugin shows one Rem at a time: the side pane's, the chat's and th
     assert.deepEqual(pressed(side()), ["rem"]);
     assert.deepEqual(pressed(chat()), ["rem"]);
     assert.match(textOf(pane()), /Rem's settings/);
+    // Rem picked, the side pane's heading and the settings pane's header show Rem's own picture, as Cody's showed Cody's.
+    const headPicture = (root, className) => allElements(allElements(root).find(node => node.getAttribute?.("class") === className))
+      .find(node => (node.getAttribute?.("class") || "").split(" ").includes("rem-picture"))?.getAttribute("data-picture");
+    assert.equal(headPicture(side(), "rem-side-avatar"), "rem");
+    assert.equal(headPicture(pane(), "rem-settings-pane-face"), "rem");
     // The back arrow brings the threads back.
     await dom.click(dom.byLabel("Back to threads"));
     await until(() => !pane());
@@ -28818,6 +29482,338 @@ test("The Conversations pane lists conversation threads like Rem threads, and it
   }
 });
 
+test("The Conversations pane lists your unread threads in For you, Mark all read clears it, and each section's header closes and opens it", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  window.localStorage.removeItem("raticode.remConversations.collapsed");
+  const at = new Date().toISOString();
+  const thread = (id, title, seq, flags = {}) => ({ id, title, renamed: false, pinned: false, unread: false, running: false, replies: 1, updated_at: at, seq, started_by: "rem", rems: ["rem"], ...flags });
+  const threads = [
+    thread("mine", "Fix the login", 9, { unread: true, for_you: true, started_by: "user", running: true }),
+    thread("replied", "Release plan", 8, { unread: true, for_you: true }),
+    thread("rems", "Self-work audit", 7, { unread: true }),
+    thread("pin", "Pinned plan", 6, { pinned: true, unread: true, for_you: true }),
+    thread("old", "Old question", 5),
+  ];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [], conversation_threads: threads.map(item => ({ ...item })),
+      rems: [{ id: "rem", name: "Rem", picture: "rem", default: true }] }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
+    // Read clears unread and For you, as rem_chat_replies.change_thread does.
+    (url, options) => {
+      if (!url.startsWith("/api/rem/conversation-threads/")) return null;
+      const changed = threads.find(item => item.id === decodeURIComponent(url.split("/").at(-1)));
+      const change = JSON.parse(options.body);
+      if ("read" in change) Object.assign(changed, { unread: !change.read, for_you: !change.read && changed.for_you });
+      return { ok: true, json: async () => ({ thread: changed }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const section = label => dom.byLabel(`${label} conversation threads`);
+    const order = () => allElements(dom.container).map(node => node.getAttribute?.("data-thread-group")).filter(Boolean);
+    // For you sits between Pinned and Unread, with your unread threads; a pinned one stays in Pinned.
+    assert.deepEqual(order(), ["pinned", "for-you", "unread", "read"]);
+    assert.match(textOf(section("For you")), /For you2 threads.*Fix the login.*Tasks running.*Release plan/);
+    assert.doesNotMatch(textOf(section("For you")), /Self-work audit|Pinned plan/);
+    assert.match(textOf(section("Unread")), /Self-work audit/);
+    assert.doesNotMatch(textOf(section("Unread")), /Mark all read/);
+    // Clicking a section's header closes it and keeps its count; clicking again opens it.
+    const header = label => allElements(section(label)).find(node => node.getAttribute?.("class") === "rem-thread-group-toggle");
+    for (const label of ["Pinned", "For you", "Unread", "Read"]) {
+      assert.equal(header(label).getAttribute("aria-expanded"), "true");
+      await dom.click(header(label));
+      assert.equal(header(label).getAttribute("aria-expanded"), "false");
+      assert.equal(section(label).getAttribute("data-collapsed"), "true");
+      assert.equal(allElements(section(label)).filter(node => node.getAttribute?.("data-thread-id")).length, 0);
+    }
+    assert.match(textOf(section("For you")), /For you2 threads/);
+    assert.deepEqual(JSON.parse(window.localStorage.getItem("raticode.remConversations.collapsed")), ["pinned", "for-you", "unread", "read"]);
+    await dom.click(header("For you"));
+    assert.equal(header("For you").getAttribute("aria-expanded"), "true");
+    assert.match(textOf(section("For you")), /Fix the login/);
+    await dom.click(header("Read"));
+    // Mark all read, on For you's header, clears For you and Unread together; Pinned keeps its own.
+    await dom.click(dom.byLabel("Mark all 3 unread conversation threads as read"));
+    await dom.flush();
+    const marked = fetchMock.calls.filter(call => call.url.startsWith("/api/rem/conversation-threads/")).map(call => call.url.split("/").at(-1));
+    assert.deepEqual(marked.sort(), ["mine", "rems", "replied"]);
+    assert.deepEqual(order(), ["pinned", "read"]);
+    assert.match(textOf(section("Read")), /Fix the login.*Release plan.*Self-work audit.*Old question/);
+  } finally {
+    await dom.unmount();
+    window.localStorage.removeItem("raticode.remConversations.collapsed");
+    store.resetRemHomeStore();
+  }
+});
+
+test("A Conversations pane message shows Markdown, linked files, a task button and Show more as Rem's chat does", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const report = { id: "/home/me/reports/plan.html", name: "plan.html", path: "/home/me/reports/plan.html", href: "/home/me/reports/plan.html", size: 900, type: "text/html" };
+  const long = Array.from({ length: 40 }, (_, line) => `Line ${line + 1} of the long answer.`).join("\n\n");
+  const threads = [{ id: "u-plan", title: "Write the plan", renamed: false, pinned: false, unread: false, running: false, replies: 2, updated_at: at, seq: 4, started_by: "user", rems: ["rem"] }];
+  const messages = [
+    { id: "u-plan", role: "user", body: "Write the plan, **please**", created_at: at, read_at: at, replies: { count: 2, ids: ["plan-1", "plan-2"], tasks: [], files: [report] } },
+    { id: "plan-1", role: "rem", body: "**Bold** findings are in [the report](</home/me/reports/plan.html>).", created_at: at, reply_root: "u-plan", linked_files: [report] },
+    { id: "plan-2", role: "rem", body: long, created_at: at, reply_root: "u-plan", work: { task_id: "t-fix", run_id: "run-fix", title: "Fix the login", type: "develop", state: "succeeded" } },
+  ];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages, conversation_threads: threads }),
+    jsonResponse("/api/rem/tasks", { tasks: [{ id: "t-fix", title: "Fix the login", type: "develop", created_at: at, last_run: { id: "run-fix", state: "succeeded" } }] }),
+  ]);
+  // The test page has no layout: a message's text is as tall as its length suggests.
+  const height = Object.getOwnPropertyDescriptor(TestElement.prototype, "offsetHeight");
+  Object.defineProperty(TestElement.prototype, "offsetHeight", { configurable: true, get() { return textOf(this).length > 400 ? 1400 : 40; } });
+  const opened = [];
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {}, onOpenLink: href => opened.push(href) }), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    await dom.click(allElements(dom.container).find(node => node.tagName === "BUTTON" && node.getAttribute("title") === "Write the plan"));
+    await dom.flush();
+    const message = id => allElements(dom.container).find(node => node.getAttribute?.("data-message-id") === id);
+    // Rem's words are Markdown: bold is bold and the link is a link, with no Markdown marks left in the text.
+    const reply = message("plan-1");
+    const words = allElements(reply).find(node => node.getAttribute?.("class") === "rem-conversation-body");
+    assert.equal(allElements(words).filter(node => node.tagName === "STRONG").map(textOf).join(), "Bold");
+    assert.doesNotMatch(textOf(reply), /\*\*|\]\(</);
+    const link = allElements(reply).find(node => node.tagName === "A" && textOf(node) === "the report");
+    assert.ok(link, "the report is a link");
+    await dom.click(link);
+    assert.deepEqual(opened.map(href => decodeURIComponent(href)), ["/home/me/reports/plan.html"]);
+    // The file it links shows as a tile under it.
+    const tiles = allElements(reply).find(node => node.getAttribute?.("aria-label") === "Linked files");
+    assert.match(textOf(tiles), /plan\.html/);
+    // Your own message stays as you wrote it.
+    assert.match(textOf(message("u-plan")), /Write the plan, \*\*please\*\*/);
+    // A long message folds to a preview with Show more; Show more opens it to its last line.
+    const fold = allElements(message("plan-2")).find(node => node.getAttribute?.("class") === "rem-fold");
+    const toggle = allElements(message("plan-2")).find(node => node.getAttribute?.("class") === "rem-fold-toggle");
+    assert.equal(fold.getAttribute("data-folded"), "true");
+    assert.deepEqual([textOf(toggle), toggle.getAttribute("aria-expanded")], ["Show more", "false"]);
+    await dom.click(toggle);
+    assert.deepEqual([textOf(toggle), toggle.getAttribute("aria-expanded")], ["Show less", "true"]);
+    assert.equal(fold.getAttribute("data-folded"), null);
+    assert.match(textOf(fold), /Line 40 of the long answer\./);
+    // The short ones never fold.
+    assert.equal(allElements(reply).filter(node => node.getAttribute?.("class") === "rem-fold-toggle").length, 0);
+    // The task line is a button that opens the task's details.
+    const task = allElements(message("plan-2")).find(node => node.tagName === "BUTTON" && node.getAttribute("class") === "rem-conversation-task");
+    assert.match(textOf(task), /^Fix the login · /);
+    assert.equal(task.getAttribute("title"), "Task details");
+    await dom.click(task);
+    assert.deepEqual(store.getState().sheet, { mode: "task", taskId: "t-fix" });
+  } finally {
+    await dom.unmount();
+    if (height) Object.defineProperty(TestElement.prototype, "offsetHeight", height); else delete TestElement.prototype.offsetHeight;
+    store.resetRemHomeStore();
+  }
+});
+
+test("Reading a conversation thread's replies in Rem's chat marks it read while the window is visible and focused", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const threads = [
+    { id: "u-login", title: "Fix the login", renamed: false, pinned: false, unread: true, running: false, replies: 2, updated_at: at, seq: 9, started_by: "user", rems: ["rem"] },
+    { id: "u-docs", title: "Update the docs", renamed: false, pinned: false, unread: true, running: false, replies: 1, updated_at: at, seq: 6, started_by: "user", rems: ["rem"] },
+  ];
+  const messages = [
+    { id: "u-docs", role: "user", body: "Update the docs", created_at: at, read_at: at, replies: { count: 1, ids: ["docs-1"], tasks: [], files: [] } },
+    { id: "docs-1", role: "rem", body: "Updated them.", created_at: at, reply_root: "u-docs" },
+    { id: "u-login", role: "user", body: "Fix the login", created_at: at, read_at: at, replies: { count: 2, ids: ["login-1", "login-2"], tasks: [], files: [] } },
+    { id: "login-1", role: "rem", body: "Looking at it.", created_at: at, reply_root: "u-login" },
+    { id: "login-2", role: "rem", body: "Fixed the login.", created_at: at, reply_root: "u-login" },
+  ];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [...messages], conversation_threads: threads.map(thread => ({ ...thread })) }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
+    // The desktop keeps each change, as rem_chat_replies.change_thread does.
+    (url, options) => {
+      if (!url.startsWith("/api/rem/conversation-threads/")) return null;
+      const thread = threads.find(item => item.id === decodeURIComponent(url.split("/").at(-1)));
+      const change = JSON.parse(options.body);
+      if ("read" in change) thread.unread = !change.read;
+      return { ok: true, json: async () => ({ thread }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(React.Fragment, null, React.createElement(pane.default, { onShowThreads: () => {} }), React.createElement(workspace.default)), fetchMock);
+  const previousFocus = document.hasFocus;
+  const previousVisibility = document.visibilityState;
+  document.visibilityState = "visible";
+  document.hasFocus = () => true;
+  const reads = id => fetchMock.calls.filter(call => call.url === `/api/rem/conversation-threads/${id}`).map(call => JSON.parse(call.options.body));
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const log = () => dom.byLabel("Conversation with Rem");
+    const button = text => allElements(log()).find(node => node.tagName === "BUTTON" && textOf(node) === text);
+    const section = label => dom.byLabel(`${label} conversation threads`);
+    assert.match(textOf(section("Unread")), /Fix the login.*Update the docs/);
+    assert.deepEqual(reads("u-login"), []);
+    // "2 replies" opens them on screen in a visible, focused window: the thread is marked read,
+    // as the Conversations pane does, and moves to Read there.
+    await dom.click(button("2 replies"));
+    await dom.flush();
+    assert.deepEqual(reads("u-login"), [{ read: true }]);
+    assert.match(textOf(section("Read")), /Fix the login/);
+    // With the window hidden, opening replies sends nothing; showing the window again marks it.
+    document.visibilityState = "hidden";
+    await dom.click(button("1 reply"));
+    await dom.flush();
+    assert.deepEqual(reads("u-docs"), []);
+    assert.match(textOf(section("Unread")), /Update the docs/);
+    document.visibilityState = "visible";
+    await dom.dispatchWindow("visibilitychange");
+    await dom.flush();
+    assert.deepEqual(reads("u-docs"), [{ read: true }]);
+    // Mark as unread from the pane sticks while the replies stay open, until a new reply comes.
+    await dom.click(dom.byLabel("Options for Fix the login"));
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("role") === "menuitem" && textOf(node) === "Mark as unread"));
+    await dom.flush();
+    assert.deepEqual(reads("u-login"), [{ read: true }, { read: false }]);
+    assert.match(textOf(section("Unread")), /Fix the login/);
+    messages.push({ id: "login-3", role: "rem", body: "And added a test.", created_at: at, reply_root: "u-login" });
+    Object.assign(threads[0], { seq: 10, replies: 3, unread: true });
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    assert.deepEqual(reads("u-login"), [{ read: true }, { read: false }, { read: true }]);
+  } finally {
+    document.hasFocus = previousFocus;
+    document.visibilityState = previousVisibility;
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+test("A reply group's \"N replies\" has a dot and says new while its conversation thread is unread", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const threads = [{ id: "u-login", title: "Fix the login", renamed: false, pinned: false, unread: true, running: false, replies: 3, updated_at: at, seq: 9, started_by: "user", rems: ["rem"] }];
+  const messages = [
+    { id: "u-login", role: "user", body: "Fix the login", created_at: at, read_at: at, replies: { count: 3, ids: ["login-1", "login-2", "login-3"], tasks: [], files: [] } },
+    { id: "login-1", role: "rem", body: "Looking at it.", created_at: at, reply_root: "u-login" },
+    { id: "login-2", role: "rem", body: "Fixed the login.", created_at: at, reply_root: "u-login" },
+    { id: "login-3", role: "rem", body: "And added a test.", created_at: at, reply_root: "u-login" },
+  ];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [...messages], conversation_threads: threads.map(thread => ({ ...thread })) }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
+    (url, options) => {
+      if (!url.startsWith("/api/rem/conversation-threads/")) return null;
+      const change = JSON.parse(options.body);
+      if ("read" in change) threads[0].unread = !change.read;
+      return { ok: true, json: async () => ({ thread: { ...threads[0] } }) };
+    },
+  ]);
+  const dom = await mountReact(React.createElement(React.Fragment, null, React.createElement(pane.default, { onShowThreads: () => {} }), React.createElement(workspace.default)), fetchMock);
+  // A hidden window, so the chat itself marks nothing read here.
+  const previousVisibility = document.visibilityState;
+  document.visibilityState = "hidden";
+  const toggle = () => allElements(dom.byLabel("Conversation with Rem")).find(node => node.tagName === "BUTTON" && node.getAttribute?.("class") === "rem-reply-toggle");
+  const dot = node => allElements(node).some(child => child.getAttribute?.("class") === "rem-reply-new");
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    // Unread: "3 replies" with a dot, named "3 replies, new".
+    assert.equal(toggle().getAttribute("aria-label"), "3 replies, new");
+    assert.equal(textOf(toggle()), "3 replies");
+    assert.ok(dot(toggle()));
+    // Open, it says "Hide replies" without the mark.
+    await dom.click(toggle());
+    assert.equal(textOf(toggle()), "Hide replies");
+    assert.equal(toggle().getAttribute("aria-label"), null);
+    assert.ok(!dot(toggle()));
+    await dom.click(toggle());
+    // Marked read in the Conversations pane: plain "3 replies", no dot.
+    await dom.click(dom.byLabel("Options for Fix the login"));
+    await dom.click(allElements(dom.container).find(node => node.getAttribute?.("role") === "menuitem" && textOf(node) === "Mark as read"));
+    await dom.flush();
+    assert.equal(textOf(toggle()), "3 replies");
+    assert.equal(toggle().getAttribute("aria-label"), null);
+    assert.ok(!dot(toggle()));
+  } finally {
+    document.visibilityState = previousVisibility;
+    await dom.unmount();
+    store.resetRemHomeStore();
+  }
+});
+
+test("Open replies also end with Hide replies, which closes them and brings back the replies toggle above", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const at = new Date().toISOString();
+  const messages = [
+    { id: "u-login", role: "user", body: "Fix the login", created_at: at, read_at: at, replies: { count: 3, ids: ["login-1", "login-2", "login-3"], tasks: [], files: [] } },
+    { id: "login-1", role: "rem", body: "Looking at it.", created_at: at, reply_root: "u-login" },
+    { id: "login-2", role: "rem", body: "Fixed the login.", created_at: at, reply_root: "u-login" },
+    { id: "login-3", role: "rem", body: "And added a test.", created_at: at, reply_root: "u-login" },
+  ];
+  const fetchMock = createFetchMock([
+    jsonResponse("/api/rem/conversation", { conversation: { id: "rem", turn_state: "idle" }, messages }),
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const scrolled = [];
+  const restore = withChatJumps(scrolled);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const log = () => dom.byLabel("Conversation with Rem");
+    const ids = () => allElements(log()).map(node => node.getAttribute?.("data-message-id")).filter(Boolean);
+    const hides = () => allElements(log()).filter(node => node.tagName === "BUTTON" && textOf(node) === "Hide replies");
+    const top = () => allElements(log()).find(node => node.tagName === "BUTTON" && node.getAttribute?.("class") === "rem-reply-toggle");
+    // Folded, there is only "3 replies".
+    assert.equal(hides().length, 0);
+    await dom.click(top());
+    await dom.flush();
+    assert.deepEqual(ids(), ["u-login", "login-1", "login-2", "login-3"]);
+    // Open, Hide replies is above the replies and again after the last one.
+    assert.equal(hides().length, 2);
+    const replies = dom.byLabel("3 replies");
+    const end = hides()[1];
+    assert.equal(end.parentNode, replies);
+    assert.equal(replies.childNodes.at(-1), end);
+    assert.equal(end.getAttribute("aria-expanded"), "true");
+    // The one at the end closes them, and the focus goes to the toggle above, scrolled into view.
+    await dom.click(end);
+    await dom.flush();
+    assert.deepEqual(ids(), ["u-login"]);
+    assert.equal(hides().length, 0);
+    assert.equal(textOf(top()), "3 replies");
+    assert.equal(document.activeElement, top());
+    assert.deepEqual(scrolled.at(-1), [null, "nearest"]);
+    // The toggle above still opens and closes them as before, without moving the chat.
+    const jumps = scrolled.length;
+    await dom.click(top());
+    await dom.click(hides()[0]);
+    await dom.flush();
+    assert.deepEqual(ids(), ["u-login"]);
+    assert.equal(scrolled.length, jumps);
+  } finally {
+    await dom.unmount();
+    store.resetRemHomeStore();
+    restore();
+  }
+});
+
 test("Rem's new-messages button reaches the very end of the chat however far up you are", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
@@ -29136,6 +30132,43 @@ test("Rem messages show their date and time, and back-to-back Rem replies are di
     await dom.unmount();
     store.resetRemHomeStore();
   }
+});
+
+test("Rem's messages and its replying line show Rem's own picture, as an added Rem's show theirs", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  const at = new Date().toISOString();
+  const ask = { id: "ask", role: "user", body: "Retry this after the overhaul", created_at: at, read_at: at };
+  const answer = { id: "answer", role: "rem", body: "Done on both.", created_at: at, refers_to: "ask", referenced: { id: "ask", role: "user", body: "Retry this after the overhaul" } };
+  const cody = { id: "cody-answer", role: "rem", rem_id: "cody-f70f", body: "Cody's take.", created_at: at };
+  const faces = async (rems, conversation, messages) => {
+    store.resetRemHomeStore();
+    store.setRemHomeContext(null);
+    const fetchMock = createFetchMock([
+      jsonResponse("/api/rem/conversation", { conversation: { id: "rem", ...conversation }, rems, messages }),
+      jsonResponse("/api/rem/tasks", { tasks: [] }),
+    ]);
+    const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+    try {
+      for (let attempt = 0; attempt < 40 && !textOf(dom.container).includes(messages.at(-1).body); attempt += 1) { await dom.wait(10); await dom.flush(); }
+      const log = dom.byLabel("Conversation with Rem");
+      const classes = node => (node.getAttribute?.("class") || "").split(" ");
+      // Each face beside a message, or the replying line, as [whose face, which picture].
+      return allElements(log).filter(node => classes(node).includes("rem-face")).map(face => {
+        const picture = allElements(face).find(node => classes(node).includes("rem-picture"));
+        return [face.getAttribute("data-rem"), picture?.getAttribute("data-picture") ?? "no picture"];
+      });
+    } finally {
+      await dom.unmount();
+      store.resetRemHomeStore();
+    }
+  };
+  // With Cody added, Rem's message and the replying line carry Rem's picture like Cody's carries Cody's.
+  const both = [{ id: "rem", name: "Rem", picture: "rem", default: true }, { id: "cody-f70f", name: "Cody", picture: "teal" }];
+  assert.deepEqual(await faces(both, { turn_state: "replying" }, [ask, answer, cody]), [["rem", "rem"], ["cody-f70f", "teal"], ["rem", "rem"]]);
+  // Alone, Rem keeps its picture, and the colour the desktop sends for it.
+  const alone = [{ id: "rem", name: "Rem", picture: "violet", default: true }];
+  assert.deepEqual(await faces(alone, { turn_state: "replying" }, [ask, answer]), [["rem", "violet"], ["rem", "violet"]]);
 });
 
 async function waitForNode(dom, find, attempts = 40) {

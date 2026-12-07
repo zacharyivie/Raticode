@@ -8,6 +8,8 @@ approved before it moves, and a running ticket can't be edited.
 from __future__ import annotations
 
 import json
+import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -853,12 +855,37 @@ def selfwork_off(
     _switch(False, (endpoint, token_file, data_dir), output)
 
 
+CLOCK_TIME = re.compile(r"([01]?\d|2[0-3]):[0-5]\d")
+DAY_WORDS = ("today", "tonight", "tomorrow")
+
+
+def _check_time(flag: str, value: str | None) -> None:
+    """Refuse a time that isn't 24-hour HH:MM, naming the flag and the value."""
+    if value is not None and not CLOCK_TIME.fullmatch(value):
+        raise backend.invalid(f"{flag} takes HH:MM, such as 18:30, not '{value}'.")
+
+
+def _check_day(flag: str, value: str | None) -> None:
+    """Refuse a day that isn't today, tonight, tomorrow or a real YYYY-MM-DD date."""
+    if value is None or value in DAY_WORDS:
+        return
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            date.fromisoformat(value)
+            return
+    except ValueError:
+        pass
+    raise backend.invalid(
+        f"{flag} takes today, tonight, tomorrow or YYYY-MM-DD, such as 2026-12-24, not '{value}'."
+    )
+
+
 def _clock(value: str | None, when: str | None, timezone: str | None) -> dict[str, Any] | None:
     """A time for a window: HH:MM with an optional date or today/tonight/tomorrow."""
     if not value:
         return None
     moment: dict[str, Any] = {"time": value}
-    if when in {"today", "tonight", "tomorrow"}:
+    if when in DAY_WORDS:
         moment["day"] = when
     elif when:
         moment["date"] = when
@@ -902,6 +929,10 @@ def selfwork_window(
 
     def body(client: ApiClient, out: Output) -> CommandResult:
         backend.require_user("change Rem's self-work")
+        for flag, value in (("--until", until), ("--from", start)):
+            _check_time(flag, value)
+        for flag, value in (("--until-day", until_day), ("--from-day", start_day)):
+            _check_day(flag, value)
         payload: dict[str, Any]
         if cancel:
             payload = {"action": "cancel", "window_id": cancel}
@@ -960,6 +991,8 @@ def selfwork_stop_when(
 
     def body(client: ApiClient, out: Output) -> CommandResult:
         backend.require_user("change when Rem's self-work stops")
+        _check_time("--no-later-than", no_later_than)
+        _check_day("--day", day)
         payload: dict[str, Any] = {}
         if clear is not None:
             names = {"condition": "condition", "no-later-than": "no_later_than", "both": "both"}

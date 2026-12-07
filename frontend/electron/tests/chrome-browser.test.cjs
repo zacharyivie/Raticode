@@ -37,6 +37,7 @@ const { createAgentBrowserController } = require("../agent-browser.cjs");
 const { remSiteAllowed, sanitizeBrowserPolicy } = require("../browser-policy.cjs");
 const { checkHiddenTextPages, pageText, serveHiddenTextPages } = require("./hidden-text-pages.cjs");
 const { chromiumForTesting, waitFor } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
 const WAIT = { timeout: 10_000, interval: 50 };
 
 const CHROME_PATH = process.env.RATICODE_SKIP_CHROME_TESTS === "1" ? "" : (findBrowser(CHROME) || (process.platform === "linux" ? chromiumForTesting() : ""));
@@ -199,7 +200,7 @@ async function startSite() {
 
 const fakeImage = { createFromBuffer: (buffer) => ({ isEmpty: () => !buffer.length, getSize: () => ({ width: 1280, height: 800 }), resize() { return this; }, toPNG: () => buffer }) };
 
-test("Rem drives Chrome with real input, keeps its site rules and asks for approval", realChrome, async () => {
+test("Rem drives Chrome with real input, keeps its site rules and asks for approval", realChrome, skipWithoutChromeSandbox(async () => {
   const { server, base } = await startSite();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chrome-rem-test-"));
   const engine = createChromiumEngine(engineOptions(dataDir, { idleShutdownMs: 1000 }));
@@ -284,9 +285,9 @@ test("Rem drives Chrome with real input, keeps its site rules and asks for appro
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));
 
-test("Rem's Chrome snapshot leaves out text each hiding trick keeps off screen, and labels what it reads as page content", realChrome, async () => {
+test("Rem's Chrome snapshot leaves out text each hiding trick keeps off screen, and labels what it reads as page content", realChrome, skipWithoutChromeSandbox(async () => {
   const server = http.createServer((request, response) => {
     if (!serveHiddenTextPages(request, response)) { response.statusCode = 404; response.end(); }
   });
@@ -316,9 +317,9 @@ test("Rem's Chrome snapshot leaves out text each hiding trick keeps off screen, 
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));
 
-test("a streamed Chrome tab sends frames and takes the user's mouse, wheel and keys", realChrome, async () => {
+test("a streamed Chrome tab sends frames and takes the user's mouse, wheel and keys", realChrome, skipWithoutChromeSandbox(async () => {
   const { server, base } = await startSite();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chrome-stream-test-"));
   const engine = createChromiumEngine(engineOptions(dataDir));
@@ -422,9 +423,9 @@ test("a streamed Chrome tab sends frames and takes the user's mouse, wheel and k
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));
 
-test("Rem's Chrome tabs start signed out and get only the sign-ins the user shares; downloads land in staging", realChrome, async () => {
+test("Rem's Chrome tabs start signed out and get only the sign-ins the user shares; downloads land in staging", realChrome, skipWithoutChromeSandbox(async () => {
   const { server, base } = await startSite();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chrome-signin-test-"));
   const engine = createChromiumEngine(engineOptions(dataDir));
@@ -492,11 +493,12 @@ test("Rem's Chrome tabs start signed out and get only the sign-ins the user shar
     server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
-});
+}));
 
-test("a dead Chrome tab restarts on reload, and Chrome does not outlive a Raticode process that dies", realChrome, async () => {
+test("a dead Chrome tab restarts on reload, and Chrome does not outlive a Raticode process that dies", realChrome, skipWithoutChromeSandbox(async (t) => {
   const { server, base } = await startSite();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chrome-life-test-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const engine = createChromiumEngine(engineOptions(dataDir));
   const contents = new ChromiumContents({ engine, kind: "user" });
   try {
@@ -519,10 +521,13 @@ test("a dead Chrome tab restarts on reload, and Chrome does not outlive a Ratico
     const engine = createChromiumEngine({ dataDir: process.argv[1], env: { ...process.env, RATICODE_CHROME_PATH: process.argv[2] } });
     engine.ensure().then(() => { console.log("ready"); setInterval(() => {}, 1000); }, (error) => { console.error(error); process.exit(2); });
   `;
-  const child = spawn(process.execPath, ["-e", script, dataDir, CHROME_PATH], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+  const child = spawn(process.execPath, ["-e", script, dataDir, CHROME_PATH], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+  // The helper's errors go into the test's error, so a browser that can't start shows why.
+  let helperErrors = "";
+  child.stderr.on("data", (data) => { helperErrors += data; });
   await new Promise((resolve, reject) => {
     child.stdout.on("data", (data) => { if (String(data).includes("ready")) resolve(); });
-    child.once("exit", (code) => reject(new Error(`helper exited ${code}`)));
+    child.once("exit", (code) => reject(new Error(`helper exited ${code}: ${helperErrors.trim()}`)));
   });
   const running = () => process.platform !== "linux" ? [] : fs.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).filter((pid) => {
     try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(`--user-data-dir=${path.join(dataDir, "chrome-profile")}`); } catch { return false; }
@@ -530,5 +535,4 @@ test("a dead Chrome tab restarts on reload, and Chrome does not outlive a Ratico
   if (process.platform === "linux") assert.ok(running().length > 0, "Chrome should be running");
   child.kill("SIGKILL");
   await waitFor(() => running().length === 0, "Chrome kept running after its Raticode process died", { ...WAIT, timeout: 15000 });
-  fs.rmSync(dataDir, { recursive: true, force: true });
-});
+}));

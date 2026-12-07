@@ -156,3 +156,107 @@ Node expected-folder:
         "RATTISH_PREFLIGHT_RESOURCE_MISSING",
         "RATTISH_PREFLIGHT_RESOURCE_MISSING",
     ]
+
+
+def open_resource_source(target: str, resource_type: str) -> str:
+    return f"""Rattish: 1
+Workflow:
+  name: Open resource
+Node open:
+  type: open-resource
+  target: {target}
+  resource-type: {resource_type}
+"""
+
+
+@pytest.fixture
+def opener_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    async def fake_run_command_capture(command, **kwargs):
+        _ = kwargs
+        calls.append(command)
+        return CapturedOutput(0, "", "")
+
+    monkeypatch.setattr("gofer.rattish.runtime.run_command_capture", fake_run_command_capture)
+    monkeypatch.setattr("gofer.rattish.runtime.sys.platform", "linux")
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("target", "resource_type"),
+    [
+        ("file:///etc/hostname", "url"),
+        ("file:///etc/hostname", "auto"),
+        ("ftp://example.com/file.txt", "url"),
+    ],
+    ids=["file-as-url", "file-as-auto", "ftp"],
+)
+def test_open_resource_preflight_refuses_schemes_the_run_refuses(
+    tmp_path: Path, target: str, resource_type: str
+) -> None:
+    result = run_preflight(
+        compile_source(open_resource_source(target, resource_type), tmp_path),
+        data_dir=tmp_path / "data",
+    )
+
+    assert not result.ready
+    refused = [
+        item
+        for item in result.diagnostics
+        if item.code == "RATTISH_PREFLIGHT_CONFIGURATION_INVALID"
+    ]
+    assert refused
+    assert "Only http, https and mailto addresses open as URLs" in refused[0].message
+
+
+@pytest.mark.parametrize(
+    ("target", "resource_type", "opened_type"),
+    [
+        ("docs/readme.txt", "file", "file"),
+        ("docs", "folder", "folder"),
+        ("docs/readme.txt", "auto", "file"),
+        ("docs", "auto", "folder"),
+    ],
+    ids=["file", "folder", "auto-file", "auto-folder"],
+)
+@pytest.mark.anyio
+async def test_open_resource_opens_the_absolute_project_path(
+    tmp_path: Path,
+    opener_calls: list[list[str]],
+    target: str,
+    resource_type: str,
+    opened_type: str,
+) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "readme.txt").write_text("hi", encoding="utf-8")
+    expected = str(tmp_path / target)
+
+    result = await execute_node(
+        compile_source(open_resource_source(target, resource_type), tmp_path), "open"
+    )
+
+    assert result.outcome == "success"
+    assert result.output == {"target": expected, "resource_type": opened_type}
+    assert opener_calls == [["xdg-open", expected]]
+
+
+@pytest.mark.parametrize(
+    ("target", "resource_type"),
+    [("missing.txt", "file"), ("notes.txt", "folder")],
+    ids=["missing-file", "file-as-folder"],
+)
+@pytest.mark.anyio
+async def test_open_resource_fails_when_the_path_is_not_the_declared_kind(
+    tmp_path: Path, opener_calls: list[list[str]], target: str, resource_type: str
+) -> None:
+    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
+
+    result = await execute_node(
+        compile_source(open_resource_source(target, resource_type), tmp_path), "open"
+    )
+
+    assert result.outcome == "failure"
+    assert result.error is not None
+    assert result.error.code == "RATTISH_RUNTIME_FILESYSTEM_ERROR"
+    assert opener_calls == []

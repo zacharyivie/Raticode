@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic_core import to_json
 
 from gofer.core.antigravity_models import ANTIGRAVITY_EFFORTS
 from gofer.core.cursor_models import cursor_model_id
@@ -67,8 +68,9 @@ SENSITIVE_ENV_NAME_PATTERN = re.compile(
 )
 
 
-class ProviderProfile(BaseModel):
-    name: str
+class ProviderSettingsBase(BaseModel):
+    """The settings a saved profile and the settings a run resolves to both carry."""
+
     subscription: ProfileSubscription
     model: str | None = None
     timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -93,6 +95,10 @@ class ProviderProfile(BaseModel):
     # An account of a CLI provider (provider_accounts.py): the ID names its own folder.
     account_id: str | None = None
 
+
+class ProviderProfile(ProviderSettingsBase):
+    name: str
+
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
@@ -100,29 +106,8 @@ class ProviderProfile(BaseModel):
         return value
 
 
-class ResolvedProviderSettings(BaseModel):
+class ResolvedProviderSettings(ProviderSettingsBase):
     profile_name: str | None = None
-    subscription: ProfileSubscription
-    model: str | None = None
-    timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    effort: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("effort", "reasoning"),
-    )
-    approval_mode: ApprovalMode | None = None
-    sandbox_mode: SandboxMode | None = None
-    extra_args: list[str] = Field(default_factory=list)
-    tools: list[str] = Field(default_factory=list)
-    mcp_servers: list[str] = Field(default_factory=list)
-    env: dict[str, str] = Field(default_factory=dict)
-    secret_refs: dict[str, str] = Field(default_factory=dict)
-    api_base_url: str | None = None
-    api_key_env: str | None = None
-    api_key_secret: str | None = None
-    organization: str | None = None
-    provider_options: dict[str, Any] = Field(default_factory=dict)
-    local: bool = False
-    account_id: str | None = None
     # Folders a sandboxed workflow step's commands can't read or write, such as private
     # Second Brains (agent_sandbox.private_brains_to_hide). Set only by prepare_step,
     # never by a profile.
@@ -172,8 +157,20 @@ def save_provider_profiles(
         output.write(content)
 
 
+def _profile_dump(profile: ProviderProfile, **options: Any) -> dict[str, Any]:
+    """The profile's fields with its name first, where it was before the shared base."""
+    return {"name": profile.name, **profile.model_dump(exclude={"name"}, **options)}
+
+
+def provider_profile_json(profile: ProviderProfile) -> str:
+    """The profile as compact JSON with its name first, as Pydantic wrote it before the
+    shared base. Usage fingerprints hash this text, so it must never change."""
+    rest = profile.model_dump_json(exclude={"name"})
+    return '{"name":' + to_json(profile.name).decode() + "," + rest[1:]
+
+
 def _stored_profile(profile: ProviderProfile) -> dict[str, Any]:
-    stored = profile.model_dump(exclude_none=True)
+    stored = _profile_dump(profile, exclude_none=True)
     # Profiles from before local model servers keep their exact stored form.
     if not profile.local:
         stored.pop("local", None)
@@ -286,7 +283,7 @@ def validate_safe_provider_env(
 
 
 def provider_profile_ui_payload(profile: ProviderProfile) -> dict[str, Any]:
-    payload = profile.model_dump(mode="json", exclude_none=True)
+    payload = _profile_dump(profile, mode="json", exclude_none=True)
     if profile.env:
         payload["env"] = {
             name: MASKED_SECRET_VALUE if is_sensitive_env_name(name) else value
@@ -378,42 +375,29 @@ def resolve_provider_settings(
             f"Provider profile '{profile.name}' uses subscription '{profile.subscription}', "
             f"but agent is configured for '{agent_subscription}'"
         )
-    env = dict(profile.env) if profile else {}
+    fields: dict[str, Any] = (
+        profile.model_dump(exclude={"name"}) if profile else {"subscription": subscription}
+    )
     if profile is not None and profile.account_id:
         from gofer.core.provider_accounts import account_config_dir, require_adapter
 
         # The account's own folder: the CLI keeps and renews its sign-in there. Its
         # other sign-in variables (OPENAI_API_KEY for Codex) are dropped from the child.
         adapter = require_adapter(profile.subscription)
-        env.update(adapter.folder_overrides(account_config_dir(profile, data_dir)))
+        fields["env"].update(adapter.folder_overrides(account_config_dir(profile, data_dir)))
     return ResolvedProviderSettings(
-        profile_name=profile.name if profile else selected_profile_name,
-        subscription=subscription,
-        model=operation_model or agent_model or (profile.model if profile else None),
-        timeout=(
-            operation_timeout
-            if operation_timeout is not None
-            else (profile.timeout if profile else None)
-        ),
-        effort=operation_effort or agent_effort or (profile.effort if profile else None),
-        approval_mode=profile.approval_mode if profile else None,
-        sandbox_mode=profile.sandbox_mode if profile else None,
-        extra_args=list(profile.extra_args) if profile else [],
-        tools=list(profile.tools) if profile else [],
-        mcp_servers=list(profile.mcp_servers) if profile else [],
-        env=env,
-        secret_refs=dict(profile.secret_refs) if profile else {},
-        api_base_url=(
-            profile.api_base_url
-            if profile and profile.api_base_url
-            else DEFAULT_DIRECT_API_BASE_URLS.get(subscription)
-        ),
-        api_key_env=_resolved_direct_api_key_env(profile, subscription),
-        api_key_secret=profile.api_key_secret if profile else None,
-        organization=profile.organization if profile else None,
-        provider_options=dict(profile.provider_options) if profile else {},
-        local=bool(profile and profile.local),
-        account_id=profile.account_id if profile else None,
+        **{
+            **fields,
+            "profile_name": profile.name if profile else selected_profile_name,
+            "model": operation_model or agent_model or fields.get("model"),
+            "timeout": (
+                operation_timeout if operation_timeout is not None else fields.get("timeout")
+            ),
+            "effort": operation_effort or agent_effort or fields.get("effort"),
+            "api_base_url": fields.get("api_base_url")
+            or DEFAULT_DIRECT_API_BASE_URLS.get(subscription),
+            "api_key_env": _resolved_direct_api_key_env(profile, subscription),
+        }
     )
 
 
@@ -529,27 +513,7 @@ def validate_provider_profile(profile: ProviderProfile) -> None:
                 f"remove {adapter.folder_env}"
             )
     validate_provider_settings(
-        ResolvedProviderSettings(
-            profile_name=profile.name,
-            subscription=profile.subscription,
-            model=profile.model,
-            timeout=profile.timeout,
-            effort=profile.effort,
-            approval_mode=profile.approval_mode,
-            sandbox_mode=profile.sandbox_mode,
-            extra_args=list(profile.extra_args),
-            tools=list(profile.tools),
-            mcp_servers=list(profile.mcp_servers),
-            env=dict(profile.env),
-            secret_refs=dict(profile.secret_refs),
-            api_base_url=profile.api_base_url,
-            api_key_env=profile.api_key_env,
-            api_key_secret=profile.api_key_secret,
-            organization=profile.organization,
-            provider_options=dict(profile.provider_options),
-            local=profile.local,
-            account_id=profile.account_id,
-        )
+        ResolvedProviderSettings(profile_name=profile.name, **profile.model_dump(exclude={"name"}))
     )
 
 

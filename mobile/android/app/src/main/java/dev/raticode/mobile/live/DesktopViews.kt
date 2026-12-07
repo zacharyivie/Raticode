@@ -9,9 +9,9 @@ import org.json.JSONObject
  */
 object DesktopViews {
     const val MAX_PARTS = 48
-    val READS = setOf("overview", "media.image", "media.preview", "rem.home", "rem.draft", "rem.memories", RemDecisions.READ, "rem.notices", "rem.task", "rem.thread", RemSearch.SEARCH, RemSearch.HISTORY, "settings.get", "usage.overview", DeveloperLog.OP, DesktopBrowser.TABS, ThreadAccounts.OP, Computers.READ, Computers.PLACEMENT) + Kanban.READS + Workflows.READS + SourceControl.READS + FileExplorer.READS + Posts.READS
+    val READS = setOf("overview", "media.image", "media.preview", "rem.home", "rem.draft", "rem.memories", RemDecisions.READ, "rem.notices", "rem.task", "rem.thread", RemSearch.SEARCH, RemSearch.HISTORY, "settings.get", "usage.overview", DeveloperLog.OP, DesktopBrowser.TABS, ThreadAccounts.OP, Computers.READ, Computers.PLACEMENT, Rems.READ) + Kanban.READS + Workflows.READS + SourceControl.READS + FileExplorer.READS + Posts.READS
     val ACTIONS = setOf("rem.message", "rem.instruct", "rem.task.create", "rem.task.run", "rem.task.pause", "rem.task.resume",
-        "rem.task.delete", "rem.run.cancel", "rem.run.acknowledge", RemHome.DISMISS_ALL, RemHome.CANCEL_REPLY, RemHome.READ_NOW, RemHome.TAKE_BACK, RemTyping.OP, "rem.run.retry_review", RunPause.PAUSE, RunPause.RESUME, RemSleep.WAKE,
+        "rem.task.delete", "rem.run.cancel", "rem.run.acknowledge", RemHome.DISMISS_ALL, RemHome.CANCEL_REPLY, RemHome.READ_NOW, RemHome.TAKE_BACK, RemConversations.CHANGE, Rems.CHANGE, RemTyping.OP, "rem.run.retry_review", RunPause.PAUSE, RunPause.RESUME, RemSleep.WAKE,
         "rem.memory.add", "rem.memory.edit", "rem.memory.forget", "rem.memory.mode", "rem.memory.undo", RemDecisions.CHANGE, VoiceTidy.KEY, "settings.update", "files.link", FileExplorer.OPEN, RemAttachments.OP, DesktopBrowser.OPEN, ThreadAccounts.SIGN_IN, Computers.SET, Computers.PLACE, RunThere.OP) + Kanban.ACTIONS + Workflows.ACTIONS + Workflows.TEST_ACTIONS + Posts.ACTIONS
     val OPERATIONS = READS + ACTIONS
 

@@ -95,7 +95,7 @@ class TicketPillsUiTest {
         compose.onNodeWithTag("remMessages").performScrollToNode(hasText("REM-404", substring = true))
         compose.onNodeWithContentDescription("Ticket REM-5: Fix the sync conflict on reconnect (In progress)", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.OnClick)
-        assertEquals(listOf("/t12", "/t5"), opened)
+        assertEquals(listOf("t12", "t5"), opened)
 
         // A renamed ticket shows its new title; one no longer on the board turns back into text.
         state = home().copy(tickets = mapOf("REM-5" to fix.copy(title = "Fix sync after reconnect")))

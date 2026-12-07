@@ -1,7 +1,8 @@
 // Signing in from a normal Firefox window. Google refuses to sign in while
 // Firefox is under remote control, so Raticode opens its Firefox profile in
 // a window without a control port. The real-Firefox test draws that window on
-// a private, hidden X display and is skipped without Firefox or Xvfb.
+// a private, hidden X display and is skipped without Firefox or Xvfb, or where Xvfb
+// can't open its Unix socket, as in an agent's sandbox.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
@@ -12,6 +13,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { createFirefoxEngine, findFirefox, signInEnvironment } = require("../firefox-engine.cjs");
 const { FirefoxContents } = require("../firefox-contents.cjs");
+const { startXvfb } = require("./background-display.cjs");
+const { skipWithoutUnixSockets } = require("./fake-desktop-bus.cjs");
 
 const FIREFOX = process.env.RATICODE_SKIP_FIREFOX_TESTS === "1" ? "" : findFirefox();
 const XVFB = process.platform === "linux" && spawnSync("which", ["Xvfb"]).status === 0;
@@ -75,9 +78,10 @@ test("opening the sign-in window pauses Raticode's Firefox until the window clos
   assert.equal(launches.at(-1).args.at(-1), "about:preferences#sync");
 });
 
-test("a sign-in in the Firefox window carries over to Raticode's Firefox tabs", realWindow, async () => {
+test("a sign-in in the Firefox window carries over to Raticode's Firefox tabs", realWindow, async (t) => {
+  if (await skipWithoutUnixSockets(t)) return;
   const display = `:${70 + Math.floor(Math.random() * 20)}`;
-  const xvfb = spawnProcess("Xvfb", [display, "-screen", "0", "1280x900x24", "-nolisten", "tcp"], { stdio: "ignore" });
+  const { xvfb, ready } = startXvfb(display);
   const reports = [];
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
@@ -111,7 +115,9 @@ test("a sign-in in the Firefox window carries over to Raticode's Firefox tabs", 
       return child;
     },
   });
+  // Inside the try, so a display that never comes up still stops Xvfb and the site.
   try {
+    await ready;
     await new Promise((resolve) => setTimeout(resolve, 800));
     // Raticode's Firefox has been running and is controlled.
     const before = new FirefoxContents({ engine, kind: "user" });

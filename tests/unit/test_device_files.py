@@ -356,3 +356,265 @@ def test_rolled_back_chunk_does_not_break_the_retry(files):
         status = files.receive("peer", "thread", chunk(value, b"ef", offset=4))
     assert status["state"] == "available"
     assert files.content("peer", "thread", value["file_id"])[1] == b"abcdef"
+
+
+# Refusals ------------------------------------------------------------------------
+
+
+def stored(files: DeviceFiles, data: bytes, thread: str = "thread") -> dict[str, Any]:
+    """A complete file received from ``peer`` on ``thread``."""
+    value = offer(files, data)
+    with files.registry.transaction():
+        files.offer("peer", thread, value)
+        files.receive("peer", thread, chunk(value, data))
+    return value
+
+
+def assert_save_refused(files: DeviceFiles, value: dict[str, Any], tmp_path, code: str) -> None:
+    destination = tmp_path / f"saved-{value['file_id']}.txt"
+    with pytest.raises(PairingError, match=f"^{code}$"):
+        files.save("peer", "thread", value["file_id"], destination, limit=LARGE_LIMIT)
+    assert not destination.exists()
+
+
+def test_a_tampered_record_is_refused_and_save_leaves_no_file(files, tmp_path):
+    value = stored(files, b"private content")
+    record = files._path("peer", value["file_id"])
+    sealed = bytearray(record.read_bytes())
+    sealed[files_module._NONCE + 3] ^= 0x01
+    record.write_bytes(bytes(sealed))
+    with pytest.raises(PairingError, match="^file_integrity$"):
+        files.content("peer", "thread", value["file_id"])
+    assert_save_refused(files, value, tmp_path, "file_integrity")
+
+
+def test_a_record_copied_from_another_file_is_refused(files, tmp_path):
+    first = stored(files, b"first content")
+    second = stored(files, b"other content")
+    files._path("peer", second["file_id"]).write_bytes(
+        files._path("peer", first["file_id"]).read_bytes()
+    )
+    # The record decrypts only under its own peer, file ID and index.
+    with pytest.raises(PairingError, match="^file_integrity$"):
+        files.content("peer", "thread", second["file_id"])
+    assert_save_refused(files, second, tmp_path, "file_integrity")
+    assert files.content("peer", "thread", first["file_id"])[1] == b"first content"
+
+
+def test_records_that_do_not_match_the_offer_digest_are_refused(files, tmp_path):
+    value = stored(files, b"private content")
+    changed = json.dumps({**value, "sha256": "0" * 64}, sort_keys=True).encode()
+    with files.registry.transaction():
+        files.registry.db.execute(
+            "UPDATE device_files SET offer=? WHERE peer=? AND id=?",
+            (files._seal("peer", value["file_id"], changed), "peer", value["file_id"]),
+        )
+    with pytest.raises(PairingError, match="^file_integrity$"):
+        files.content("peer", "thread", value["file_id"])
+    assert_save_refused(files, value, tmp_path, "file_integrity")
+
+
+def test_a_chunk_for_an_unknown_file_is_refused(files):
+    value = offer(files, b"abc")
+    with pytest.raises(PairingError, match="^file_unavailable$"), files.registry.transaction():
+        files.receive("peer", "thread", chunk(value, b"abc"))
+    with files.registry.transaction():
+        files.offer("peer", "thread", value)
+    with pytest.raises(PairingError, match="^file_unavailable$"), files.registry.transaction():
+        files.receive("peer", "other", chunk(value, b"abc"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("YWI=", id="padded"),
+        pytest.param("+/8", id="standard-alphabet"),
+        pytest.param("!!!!", id="not-base64"),
+        pytest.param("YWJ", id="non-canonical"),
+        pytest.param(
+            base64.urlsafe_b64encode(bytes(files_module.CHUNK + 1)).rstrip(b"=").decode(),
+            id="over-one-chunk",
+        ),
+    ],
+)
+def test_badly_encoded_chunks_are_refused(files, text):
+    value = offer(files, bytes(files_module.CHUNK + 1))
+    with files.registry.transaction():
+        files.offer("peer", "thread", value)
+    with pytest.raises(PairingError, match="^file_chunk_encoding$"), files.registry.transaction():
+        files.receive("peer", "thread", {**chunk(value, b""), "data": text, "eof": False})
+    assert files.registry.db.execute("SELECT received FROM device_files").fetchone()[0] == 0
+
+
+def test_the_url_safe_form_of_those_chunks_is_accepted(files):
+    # The same bytes as the refused standard-alphabet and padded chunks above.
+    value = offer(files, b"\xfb\xffab")
+    with files.registry.transaction():
+        files.offer("peer", "thread", value)
+        files.receive("peer", "thread", {**chunk(value, b""), "data": "-_8", "eof": False})
+        status = files.receive("peer", "thread", {**chunk(value, b"", 2), "data": "YWI"})
+    assert status["state"] == "available"
+
+
+def test_a_retransmission_past_the_committed_bytes_is_refused(files):
+    value = offer(files, b"abcdef")
+    with files.registry.transaction():
+        files.offer("peer", "thread", value)
+        files.receive("peer", "thread", chunk(value, b"abc", eof=False))
+    with pytest.raises(PairingError, match="^file_chunk_conflict$"), files.registry.transaction():
+        files.receive("peer", "thread", chunk(value, b"abcd", eof=False))
+    with files.registry.transaction():
+        files.receive("peer", "thread", chunk(value, b"def", offset=3))
+    with pytest.raises(PairingError, match="^file_chunk_conflict$"), files.registry.transaction():
+        files.receive("peer", "thread", chunk(value, b"efg", offset=4))
+    assert files.content("peer", "thread", value["file_id"])[1] == b"abcdef"
+
+
+def test_a_retransmission_into_a_record_not_yet_written_is_a_conflict(files):
+    data = bytes(range(256)) * (2 * files_module.CHUNK // 256)
+    value = offer(files, data)
+    first = files_module.CHUNK
+    with files.registry.transaction():
+        files.offer("peer", "thread", value)
+        files.receive("peer", "thread", chunk(value, data[:first], eof=False))
+    # Matching committed bytes, then one byte of the second record, which has no record yet.
+    with pytest.raises(PairingError, match="^file_chunk_conflict$"), files.registry.transaction():
+        files.receive("peer", "thread", chunk(value, data[first - 1 : first + 1], first - 1, False))
+    with files.registry.transaction():
+        files.receive("peer", "thread", chunk(value, data[first:], offset=first))
+    assert files.content("peer", "thread", value["file_id"])[1] == data
+
+
+def test_a_repeated_offer_is_accepted_and_a_changed_one_is_refused(files):
+    value = offer(files, b"abcdef")
+    with files.registry.transaction():
+        files.offer("peer", "thread", value)
+    with files.registry.transaction():
+        files.offer("peer", "thread", dict(value))
+    for peer_thread, changed in (
+        ("thread", {**value, "size": 7}),
+        ("thread", {**value, "name": "renamed.txt"}),
+        ("other", value),
+    ):
+        with (
+            pytest.raises(PairingError, match="^file_offer_conflict$"),
+            files.registry.transaction(),
+        ):
+            files.offer("peer", peer_thread, changed)
+    rows = files.registry.db.execute("SELECT thread,size FROM device_files").fetchall()
+    assert [tuple(row) for row in rows] == [("thread", 6)]
+
+
+def test_chunk_offsets_outside_the_file_are_refused(files):
+    value = stored(files, b"abcdef")
+    for offset in (-1, 7):
+        with pytest.raises(PairingError, match="^file_chunk_offset$"):
+            files.chunk("peer", "thread", value["file_id"], offset)
+    assert files.chunk("peer", "thread", value["file_id"], 6)[1] == b""
+    assert files.chunk("peer", "thread", value["file_id"], 4)[1] == b"ef"
+
+
+def test_content_and_save_above_their_limit_are_refused(files, tmp_path):
+    value = stored(files, b"abcdef")
+    with pytest.raises(PairingError, match="^file_too_large$"):
+        files.content("peer", "thread", value["file_id"], limit=5)
+    destination = tmp_path / "saved.txt"
+    with pytest.raises(PairingError, match="^file_too_large$"):
+        files.save("peer", "thread", value["file_id"], destination, limit=5)
+    assert not destination.exists()
+    assert files.content("peer", "thread", value["file_id"], limit=6)[1] == b"abcdef"
+    files.save("peer", "thread", value["file_id"], destination, limit=6)
+    assert destination.read_bytes() == b"abcdef"
+
+
+@pytest.fixture
+def scope(tmp_path: Path) -> Path:
+    root = (tmp_path / "project").resolve()
+    (root / "sub").mkdir(parents=True)
+    (root / "inside.txt").write_bytes(b"0123456789")
+    return root
+
+
+def test_snapshot_refuses_paths_outside_one_file_in_scope(files, scope):
+    for path in (scope, scope / "sub" / ".." / "inside.txt", scope / "sub"):
+        with pytest.raises(PairingError, match="^scoped_file_unavailable$"):
+            with files.registry.transaction():
+                files.snapshot("peer", "thread", scope, path)
+    assert list(files.directory.iterdir()) == []
+    assert files.registry.db.execute("SELECT COUNT(*) FROM device_files").fetchone()[0] == 0
+
+
+def test_snapshot_refuses_a_root_that_is_not_the_expected_one(files, scope):
+    info = scope.stat()
+    for identity in ([info.st_dev, info.st_ino + 1], [info.st_dev + 1, info.st_ino]):
+        with pytest.raises(PairingError, match="^scoped_file_unavailable$"):
+            with files.registry.transaction():
+                files.snapshot("peer", "thread", scope, scope / "inside.txt", identity)
+    assert list(files.directory.iterdir()) == []
+    with files.registry.transaction():
+        value = files.snapshot(
+            "peer", "thread", scope, scope / "inside.txt", [info.st_dev, info.st_ino]
+        )
+    assert files.content("peer", "thread", value["file_id"])[1] == b"0123456789"
+
+
+def change_while_copied(monkeypatch, change) -> list[int]:
+    """Run ``change`` once, just before the module's first read of the source.
+
+    Returns the list that collects the length of every read.
+    """
+    read = files_module.os.read
+    lengths: list[int] = []
+
+    def reading(fd: int, length: int) -> bytes:
+        if not lengths:
+            change()
+        piece: bytes = read(fd, length)
+        lengths.append(len(piece))
+        return piece
+
+    monkeypatch.setattr(files_module.os, "read", reading)
+    return lengths
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda path: path.write_bytes(b"0123456789+more"), id="grows"),
+        pytest.param(lambda path: os.truncate(path, 4), id="shrinks"),
+    ],
+)
+def test_snapshot_of_a_source_changed_while_copied_is_refused(files, scope, monkeypatch, change):
+    source = scope / "inside.txt"
+    change_while_copied(monkeypatch, lambda: change(source))
+    with pytest.raises(PairingError, match="^scoped_file_unavailable$"):
+        with files.registry.transaction():
+            files.snapshot("peer", "thread", scope, source)
+    monkeypatch.undo()
+    assert list(files.directory.iterdir()) == []
+    assert files.registry.db.execute("SELECT COUNT(*) FROM device_files").fetchone()[0] == 0
+
+
+def test_snapshot_stops_copying_once_the_source_passes_its_size(files, scope, monkeypatch):
+    source = scope / "inside.txt"
+    lengths = change_while_copied(
+        monkeypatch, lambda: source.write_bytes(bytes(4 * files_module.CHUNK))
+    )
+    with pytest.raises(PairingError, match="^scoped_file_unavailable$"):
+        with files.registry.transaction():
+            files.snapshot("peer", "thread", scope, source)
+    monkeypatch.undo()
+    # The first record already holds more than the 10 bytes the file had when opened.
+    assert sum(lengths) == files_module.CHUNK
+    assert list(files.directory.iterdir()) == []
+
+
+def test_snapshot_interrupted_while_copied_removes_its_record_file(files, scope, monkeypatch):
+    def interrupt() -> None:
+        raise RuntimeError("interrupted")
+
+    change_while_copied(monkeypatch, interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"), files.registry.transaction():
+        files.snapshot("peer", "thread", scope, scope / "inside.txt")
+    monkeypatch.undo()
+    assert list(files.directory.iterdir()) == []

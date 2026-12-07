@@ -92,6 +92,7 @@ class LiveTaskRetentionTest {
 
             // The task list in the desktop's groups: Coming up, then Done (folded until opened) with the newest run first,
             // and the finished one-time task left out. Rem's status opens it.
+            compose.onNodeWithTag("remMenu").performClick()
             compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("3 tasks", substring = true).assertIsDisplayed()
             compose.onNodeWithTag("remTasks").assertIsDisplayed()

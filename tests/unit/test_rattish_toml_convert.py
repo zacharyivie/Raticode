@@ -794,3 +794,473 @@ def test_cli_convert_prints_writes_and_refuses_partial_results(tmp_path: Path) -
     assert registered.exit_code == 0, registered.output
     workflow = json.loads(registered.stdout)["workflow"]
     assert Path(workflow["sourcePath"]).is_file()
+
+
+# An agent whose structured output steers the next steps, plus the agent settings,
+# schema lookups and retry tables that old workflows set.
+GRADED_REVIEW = """
+[workflow]
+id = "graded-review"
+name = "Graded Review"
+
+[workflow.output_schemas.verdict]
+type = "object"
+required = ["status", "score"]
+
+[workflow.output_schemas.verdict.properties.status]
+type = "string"
+
+[workflow.output_schemas.verdict.properties.score]
+type = "number"
+
+[agents.judge]
+subscription = "claude_code"
+working_dir = "."
+prompt_path = "prompts/analyst.md"
+profile = "reviewer"
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[agents.helper]
+subscription = "codex"
+working_dir = "."
+
+[[nodes]]
+id = "judge"
+type = "agent"
+agent_id = "judge"
+memory = "run"
+output_schema = "verdict"
+repair_attempts = 2
+timeout = 90
+
+[[nodes]]
+id = "approve"
+type = "bash_command"
+command = "echo approve"
+
+[[nodes]]
+id = "review"
+type = "bash_command"
+command = "echo review"
+
+[[nodes]]
+id = "reject"
+type = "bash_command"
+command = "echo reject"
+
+[[nodes]]
+id = "high-score"
+type = "bash_command"
+command = "echo high"
+
+[[nodes]]
+id = "low-score"
+type = "bash_command"
+command = "echo low"
+
+[[nodes]]
+id = "not-perfect"
+type = "bash_command"
+command = "echo not perfect"
+
+[[nodes]]
+id = "scored"
+type = "bash_command"
+command = "echo scored"
+
+[[nodes]]
+id = "summary"
+type = "common_llm_task"
+agent_id = "helper"
+task = "summarize"
+target = "notes.md"
+instructions = "Keep it short."
+model = "gpt-5.5"
+memory = "all"
+
+[[nodes]]
+id = "ping"
+type = "http_request"
+url = "https://example.com/health"
+
+[nodes.retry]
+attempts = 3
+backoff_seconds = 1.5
+retry_on_statuses = [502, 503]
+
+[[edges]]
+from = "judge"
+to = "approve"
+condition = "output_field"
+field = "status"
+operator = "equals"
+value = "pass"
+
+[[edges]]
+from = "judge"
+to = "review"
+condition = "output_field"
+field = "status"
+operator = "in"
+value = ["warn", "unsure"]
+
+[[edges]]
+from = "judge"
+to = "reject"
+condition = "output_field"
+field = "status"
+operator = "not_in"
+value = ["pass", "warn", "unsure"]
+
+[[edges]]
+from = "judge"
+to = "high-score"
+condition = "output_field"
+field = "score"
+operator = "greater_than_or_equal"
+value = 0.8
+
+[[edges]]
+from = "judge"
+to = "low-score"
+condition = "output_field"
+field = "score"
+operator = "less_than"
+value = 0.2
+
+[[edges]]
+from = "judge"
+to = "not-perfect"
+condition = "output_field"
+field = "score"
+operator = "not_equals"
+value = 1
+
+[[edges]]
+from = "judge"
+to = "scored"
+condition = "output_field"
+field = "score"
+operator = "exists"
+"""
+
+
+def _lines(source: str, node_id: str) -> list[str]:
+    """The lines of one converted node block, without the blank line after it."""
+    block = source.split(f"node {node_id}:\n", 1)[1].split("\n\n", 1)[0]
+    return [f"node {node_id}:", *block.splitlines()]
+
+
+def test_output_field_edges_become_exact_route_predicates(tmp_path: Path) -> None:
+    conversion = convert_toml_workflow(_toml(tmp_path, "graded", GRADED_REVIEW))
+
+    assert conversion.unsupported == ()
+    judge = _lines(conversion.source, "judge")
+    routes = judge[judge.index("  to:") + 1 :]
+    assert routes == [
+        '    - approve when node.judge.output.status == "pass"',
+        '    - review when (node.judge.output.status == "warn" or '
+        'node.judge.output.status == "unsure")',
+        '    - reject when not (node.judge.output.status == "pass" or '
+        'node.judge.output.status == "warn" or node.judge.output.status == "unsure")',
+        "    - high-score when node.judge.output.score >= 0.8",
+        "    - low-score when node.judge.output.score < 0.2",
+        "    - not-perfect when node.judge.output.score != 1",
+        "    - scored when exists node.judge.output.score",
+    ]
+    # Each routed step waits for the judge rather than running at the start.
+    assert "  needs: judge" in _lines(conversion.source, "review")
+    assert _check(tmp_path, conversion.source) == []
+
+
+def test_agent_settings_schemas_and_retry_tables_carry_over(tmp_path: Path) -> None:
+    conversion = convert_toml_workflow(_toml(tmp_path, "graded", GRADED_REVIEW))
+    source = conversion.source
+
+    judge = _lines(source, "judge")
+    assert "  provider: claude-code" in judge
+    assert '  profile: "reviewer"' in judge
+    assert '  model: "claude-sonnet-5-5"' in judge
+    assert '  effort: "high"' in judge
+    assert "  memory: run" in judge
+    assert "  repair-attempts: 2" in judge
+    assert "  timeout: 90s" in judge
+    # The named schema from [workflow.output_schemas] is copied in whole.
+    schema_line = next(line for line in judge if line.startswith("  output-schema: "))
+    assert json.loads(schema_line.removeprefix("  output-schema: ")) == {
+        "type": "object",
+        "required": ["status", "score"],
+        "properties": {"status": {"type": "string"}, "score": {"type": "number"}},
+    }
+    # The prompt file is inlined, so no prompt path is left behind.
+    assert "Summarize the incident results and the brief." in source
+
+    summary = _lines(source, "summary")
+    assert "  type: common-llm-task" in summary
+    assert "  provider: codex" in summary
+    assert '  model: "gpt-5.5"' in summary
+    assert '  task: "summarize"' in summary
+    assert '  target: "notes.md"' in summary
+    assert '  instructions: "Keep it short."' in summary
+    assert "  memory: all" in summary
+
+    ping = _lines(source, "ping")
+    assert '  retry: {"attempts": 3, "backoff": "1500ms", "retry_on_statuses": [502, 503]}' in (
+        ping
+    )
+    assert _check(tmp_path, source) == []
+
+
+def test_a_missing_schema_and_agent_fan_out_are_listed_not_dropped(tmp_path: Path) -> None:
+    toml = """
+[workflow]
+id = "fanned"
+name = "Fanned"
+
+[agents.helper]
+subscription = "codex"
+working_dir = "."
+prompt_path = "prompts/analyst.md"
+
+[[nodes]]
+id = "summary"
+type = "common_llm_task"
+agent_id = "helper"
+task = "summarize"
+target = "notes.md"
+output_schema = "missing-shape"
+
+[[nodes]]
+id = "fan"
+type = "agent"
+agent_id = "helper"
+dynamic_count = 3
+
+[[nodes]]
+id = "fan-source"
+type = "agent"
+agent_id = "helper"
+fan_source = "summary.output.items"
+"""
+    conversion = convert_toml_workflow(_toml(tmp_path, "fanned", toml))
+
+    assert conversion.unsupported == (
+        "node summary: output schema 'missing-shape' is missing",
+        "node fan: agent fan-out isn't converted; use a loop node",
+        "node fan-source: agent fan-out isn't converted; use a loop node",
+    )
+    assert "output-schema" not in "\n".join(_lines(conversion.source, "summary"))
+    assert _check(tmp_path, conversion.source) == []
+
+
+def test_edges_without_a_rattish_condition_are_listed_not_dropped(tmp_path: Path) -> None:
+    toml = """
+[workflow]
+id = "routes"
+name = "Routes"
+
+[[nodes]]
+id = "check"
+type = "bash_command"
+command = "echo ok"
+
+[[nodes]]
+id = "fallback"
+type = "bash_command"
+command = "echo fallback"
+
+[[nodes]]
+id = "odd"
+type = "bash_command"
+command = "echo odd"
+
+[[nodes]]
+id = "nested"
+type = "bash_command"
+command = "echo nested"
+
+[[nodes]]
+id = "listed"
+type = "bash_command"
+command = "echo listed"
+
+[[nodes]]
+id = "copy"
+type = "copy_file"
+source_path = "a.txt"
+destination_path = "b.txt"
+
+[[nodes]]
+id = "after-copy"
+type = "bash_command"
+command = "echo after"
+
+[[edges]]
+from = "check"
+to = "fallback"
+condition = "output_no_match"
+
+[[edges]]
+from = "check"
+to = "odd"
+condition = "on_timeout"
+
+[[edges]]
+from = "check"
+to = "nested"
+condition = "output_field"
+field = "a..b"
+operator = "equals"
+value = 1
+
+[[edges]]
+from = "check"
+to = "listed"
+condition = "output_field"
+field = "items"
+operator = "equals"
+value = [1, 2]
+
+[[edges]]
+from = "copy"
+to = "after-copy"
+condition = "output_no_match"
+output_pattern = "DONE"
+"""
+    conversion = convert_toml_workflow(_toml(tmp_path, "routes", toml))
+
+    # Without a pattern, "no match" is the step's fallback route.
+    assert "  to: fallback otherwise" in _lines(conversion.source, "check")
+    assert '  to: after-copy when not (node.copy.output.destination_path matches "DONE")' in _lines(
+        conversion.source, "copy"
+    )
+    assert conversion.unsupported == (
+        "edge check -> odd: condition on_timeout isn't converted",
+        "edge check -> nested: its output_field condition isn't converted",
+        "edge check -> listed: its output_field condition isn't converted",
+    )
+
+
+def test_parameters_variables_and_finish_steps_carry_over(tmp_path: Path) -> None:
+    toml = """
+[workflow]
+id = "release"
+name = "Release"
+
+[workflow.parameters.release_tag]
+type = "string"
+label = "Release tag"
+required = true
+pattern = "^v[0-9]+"
+min_length = 2
+max_length = 20
+
+[workflow.parameters.channel]
+type = "string"
+choices = ["beta", "stable"]
+default = "beta"
+
+[workflow.inputs.dry_run]
+type = "boolean"
+
+[workflow.inputs.batch]
+type = "integer"
+min = 1
+max = 10
+
+[workflow.inputs.api_token]
+type = "string"
+secret = true
+
+[workflow.variables.attempt]
+type = "number"
+initial = 0
+
+[workflow.variables.greeting]
+initial = "hi {{inputs.channel}}"
+
+[[nodes]]
+id = "begin"
+type = "start"
+
+[[nodes]]
+id = "publish"
+type = "bash_command"
+command = "echo $RELEASE_TAG"
+
+[nodes.inputs]
+RELEASE_TAG = "{{inputs.release_tag}}"
+stdin = "inputs.channel"
+mode = "fast"
+stdin2 = "inputs.channel"
+
+[[nodes]]
+id = "done"
+type = "pass"
+message = "All published."
+
+[[nodes]]
+id = "stop"
+type = "fail"
+
+[[edges]]
+from = "begin"
+to = "publish"
+
+[[edges]]
+from = "publish"
+to = "done"
+
+[[edges]]
+from = "publish"
+to = "stop"
+condition = "on_failure"
+"""
+    conversion = convert_toml_workflow(_toml(tmp_path, "release", toml))
+    source = conversion.source
+
+    inputs = source.split("  inputs:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert inputs == [
+        "    release-tag:",
+        '      schema: {"description": "Release tag", "maxLength": 20, "minLength": 2, '
+        '"pattern": "^v[0-9]+", "type": "string"}',
+        "    channel:",
+        '      schema: {"enum": ["beta", "stable"], "type": "string"}',
+        '      default: "beta"',
+        "    dry-run:",
+        '      schema: {"type": "boolean"}',
+        "      default: false",
+        "    batch:",
+        '      schema: {"maximum": 10, "minimum": 1, "type": "integer"}',
+        "    api-token:",
+        '      schema: {"format": "password", "type": "string"}',
+        '      default: ""',
+        "    attempt:",
+        '      schema: {"type": "number"}',
+        "      default: 0",
+        "    greeting:",
+        '      schema: {"type": "string"}',
+        '      default: ""',
+    ]
+    # A step's own inputs become bindings, standard input or environment variables.
+    publish = _lines(source, "publish")
+    assert '  env: {"MODE": "fast"}' in publish
+    assert "    release-tag: input.release-tag" in publish
+    assert "    stdin: input.channel" in publish
+    assert "    - stop when failed" in publish
+    assert "Node publish's input mode now arrives as the environment variable MODE." in (
+        conversion.notes
+    )
+    # Start, pass and fail steps become commands that end the run the same way.
+    assert _lines(source, "begin")[1:3] == ["  type: bash-command", '  command: "exit 0"']
+    assert "# All published.\nnode done:" in source
+    assert _lines(source, "done")[-1] == "  finish: pass"
+    assert '  command: "exit 1"' in _lines(source, "stop")
+    assert _lines(source, "stop")[-1] == "  finish: fail"
+    assert conversion.unsupported == (
+        "workflow variable greeting: its starting value 'hi {{inputs.channel}}' uses other "
+        "values; set the input by hand",
+        "node publish: positional input stdin2 isn't converted",
+    )
+    assert _check(tmp_path, source) == []

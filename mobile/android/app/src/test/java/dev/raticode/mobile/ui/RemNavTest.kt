@@ -45,6 +45,13 @@ class RemNavTest {
         assertEquals(RemNav(), nav.back().back().back())
     }
 
+    @Test fun aTaskOpenedFromAConversationThreadReturnsToIt() {
+        val nav = RemNav(conversations = true, conversationId = "c1", taskId = "t1", threadId = "th1")
+        assertEquals(RemNav(conversations = true, conversationId = "c1", taskId = "t1"), nav.back())
+        assertEquals(RemNav(conversations = true, conversationId = "c1"), nav.back().back())
+        assertEquals(RemNav(conversations = true), nav.back().back().back())
+    }
+
     @Test fun backAtTheChatStaysOnTheChat() {
         assertEquals(RemNav(), RemNav().back())
     }

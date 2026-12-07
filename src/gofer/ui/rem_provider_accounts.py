@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,14 @@ DEFAULT_SIGN_IN = "@default"
 REM_SETTING = ""
 _THREAD_CHOICE = re.compile(r"@default|auto|[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _PROVIDER_ID = re.compile(r"[a-z][a-z0-9_]{0,39}")
+# The longest model or effort name Rem or a Rem keeps.
+SELECTION_MAX = 256
+_SELECTION_WORDS = {
+    "model": "work model",
+    "effort": "work effort",
+    "chat_model": "chat model",
+    "chat_effort": "chat effort",
+}
 
 
 def configured_account(config: dict[str, Any], provider: str) -> str:
@@ -42,21 +50,44 @@ def configured_account(config: dict[str, Any], provider: str) -> str:
     return ""
 
 
-def validate_provider_accounts(config: dict[str, Any]) -> None:
-    """Raise ValueError unless Rem's account settings are well formed."""
-    from gofer.core.provider_capabilities import PROVIDER_BINARIES
+def check_rem_selection(config: Mapping[str, Any], *, blank_provider: str) -> None:
+    """Raise ValueError in plain words unless the providers, models and accounts are valid.
 
+    Settings › Rem (``RemHome.configure``) and each added Rem (``rems``) share these
+    rules. ``blank_provider`` is what a missing work provider means: "codex" for
+    Settings › Rem, which refuses an empty one, and "" for a Rem, where empty is
+    "Same as Rem". An empty chat provider follows the work provider for both. Each
+    value's type is checked before it is looked up, so a list or object is refused
+    rather than failing the lookup.
+    """
+    from gofer.core.provider_capabilities import PROVIDER_BINARIES
+    from gofer.core.provider_usage import PROVIDER_LABELS
+
+    work = set(PROVIDER_BINARIES) | ({""} if blank_provider == "" else set())
+    for key, use, allowed in (
+        ("provider", "work", work),
+        ("chat_provider", "chat", {"", *PROVIDER_BINARIES}),
+    ):
+        chosen = config.get(key, blank_provider if key == "provider" else "")
+        if not isinstance(chosen, str) or chosen not in allowed:
+            raise ValueError(f"Pick one of the providers shown for its {use}.")
+    for key, words in _SELECTION_WORDS.items():
+        chosen = config.get(key, "")
+        if not isinstance(chosen, str) or len(chosen) > SELECTION_MAX:
+            raise ValueError(f"The {words} is a name of at most {SELECTION_MAX} characters.")
+    named = "An account for {} is a name of at most " + f"{MAX_ACCOUNT_NAME} characters."
+    # The first, Claude-only account setting; see configured_account.
     legacy = config.get("claude_account", "")
     if not isinstance(legacy, str) or len(legacy) > MAX_ACCOUNT_NAME:
-        raise ValueError("Invalid Claude Code account")
+        raise ValueError(named.format(PROVIDER_LABELS["claude_code"]))
     accounts = config.get("provider_accounts", {})
-    if not isinstance(accounts, dict) or len(accounts) > len(PROVIDER_BINARIES):
-        raise ValueError("Invalid provider accounts")
-    for provider, value in accounts.items():
-        if provider not in PROVIDER_BINARIES:
-            raise ValueError("Unknown provider in provider accounts")
-        if not isinstance(value, str) or len(value) > MAX_ACCOUNT_NAME:
-            raise ValueError(f"Invalid account for {provider}")
+    if not isinstance(accounts, Mapping):
+        raise ValueError("Pick one account for each provider shown.")
+    for provider, account in accounts.items():
+        if not isinstance(provider, str) or provider not in PROVIDER_BINARIES:
+            raise ValueError("Pick accounts only for the providers shown.")
+        if not isinstance(account, str) or len(account) > MAX_ACCOUNT_NAME:
+            raise ValueError(named.format(PROVIDER_LABELS.get(provider, provider)))
 
 
 def validate_self_work_accounts(value: Any) -> dict[str, str]:

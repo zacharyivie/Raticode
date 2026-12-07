@@ -15,7 +15,6 @@ import contextlib
 import os
 import selectors
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -30,6 +29,7 @@ from urllib.parse import urlsplit
 
 from gofer.core.command_slots import scoped_command, slice_environment
 from gofer.ui.link_previews import PreviewError, PrivateAddressError, public_address
+from gofer.utils.process import stop_process_tree
 
 Resolver = Callable[..., Any]
 
@@ -434,25 +434,6 @@ def _read_capped(stream: IO[bytes], limit: int, sink: list[bytes], tail: bool = 
     sink.append(kept)
 
 
-def _kill_tree(process: subprocess.Popen[bytes]) -> None:
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(process.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    try:
-        process.kill()
-    except OSError:
-        pass
-
-
 def _last_problem(stderr: bytes) -> str:
     lines = [line.strip() for line in stderr.decode("utf-8", "replace").splitlines()]
     for marker in ("FATAL", "ERROR"):
@@ -559,8 +540,7 @@ def render_page(
                         continue
             finally:
                 # Helper processes can outlive the main one; none may keep the profile open.
-                _kill_tree(process)
-                process.wait()
+                stop_process_tree(process)
                 for reader in readers:
                     reader.join(timeout=5)
                 # Each reader closed its pipe at the end. One still reading means a

@@ -19,6 +19,7 @@ const { createFirefoxEngine, findFirefox } = require("../firefox-engine.cjs");
 const { FirefoxContents } = require("../firefox-contents.cjs");
 const { soundExpression } = require("../stream-sound.cjs");
 const { chromiumForTesting, waitFor } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
 const WAIT = { timeout: 12_000, interval: 100 };
 
 const CHROME_PATH = process.env.RATICODE_SKIP_CHROME_TESTS === "1" ? "" : (findBrowser(CHROME) || (process.platform === "linux" ? chromiumForTesting() : ""));
@@ -82,7 +83,7 @@ test("a playing element with its volume up counts, and a tab's own mute doesn't 
 for (const [name, spec] of Object.entries(ENGINES)) {
   const skip = { skip: spec.path ? false : `${name} is not installed` };
 
-  test(`${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab says when it plays sound, also in the background and when muted`, skip, async () => {
+  test(`${/^[aeiou]/.test(name) ? "an" : "a"} ${name} tab says when it plays sound, also in the background and when muted`, skip, skipWithoutChromeSandbox(async () => {
     const { server, base } = await startSite();
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-sound-test-`));
     const engine = spec.engine(dataDir);
@@ -121,5 +122,5 @@ for (const [name, spec] of Object.entries(ENGINES)) {
       server.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 }

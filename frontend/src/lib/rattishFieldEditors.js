@@ -65,19 +65,28 @@ export function isExactReference(value) {
   return typeof value === "string" && EXACT_REFERENCE.test(value);
 }
 
-// Whether a saved value can be shown as rows. A value that can't, such as a nested object
-// someone wrote in Code, opens as JSON so nothing is lost.
+// Whether one saved list item comes back unchanged from its row. Blank rows are left out
+// and a whole {{...}} reference is trimmed, so "", "  " and " {{x}} " would not.
+function listItemKeepsRow(item, itemType) {
+  if (itemType === "integer" ? !Number.isInteger(item) && !isExactReference(item) : typeof item !== "string") {
+    return false;
+  }
+  const parsed = parseListRows([String(item)], { itemType });
+  return parsed.ok && parsed.value.length === 1 && parsed.value[0] === item;
+}
+
+// Whether a saved value can be shown as rows without changing it. A value that can't,
+// such as a nested object someone wrote in Code, an empty argument, or a name with spaces
+// around it, opens as JSON so nothing is lost.
 export function fitsRows(kind, value, itemType = "string") {
   if (value === null || value === undefined) return true;
   if (kind === "list") {
-    return Array.isArray(value) && value.every((item) =>
-      itemType === "integer"
-        ? Number.isInteger(item) || isExactReference(item)
-        : typeof item === "string",
-    );
+    return Array.isArray(value) && value.every((item) => listItemKeepsRow(item, itemType));
   }
   if (kind === "map") {
-    return isPlainObject(value) && Object.values(value).every((item) => typeof item === "string");
+    return isPlainObject(value) && Object.entries(value).every(
+      ([name, item]) => typeof item === "string" && name !== "" && name === name.trim(),
+    );
   }
   return false;
 }
@@ -138,8 +147,10 @@ export function parseListRows(rows, { itemType = "string", minimum, maximum, nul
 
 // rows: [name, value] pairs. A row with neither is left out; a value with no name, or a
 // name used twice, is flagged on its row.
+// The value is built from entries so a name such as __proto__ stays the object's own
+// key, the way JSON.parse keeps it, instead of setting its prototype.
 export function parseMapRows(rows) {
-  const value = {};
+  const entries = [];
   const rowErrors = rows.map(() => "");
   const seen = new Map();
   rows.forEach(([rawName, rawValue], index) => {
@@ -155,13 +166,13 @@ export function parseMapRows(rows) {
       return;
     }
     seen.set(name, index);
-    value[name] = item;
+    entries.push([name, item]);
   });
   const failed = rowErrors.findIndex(Boolean);
   if (failed >= 0) {
     return { ok: false, error: `Row ${failed + 1}: ${rowErrors[failed]}`, rowErrors };
   }
-  return { ok: true, value, rowErrors };
+  return { ok: true, value: Object.fromEntries(entries), rowErrors };
 }
 
 // Row edits that keep the rest of the list in order.

@@ -462,6 +462,8 @@ html[data-reduced-motion="true"] .sb-doc section[data-flash] { animation: none; 
 @container second-brain (max-width: 900px) { .sb-notebook { grid-template-columns: minmax(0, 1fr); } .sb-notebook-side { position: static; } }
 
 /* Reports */
+.sb-report-filter { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; color: rgb(var(--color-muted)); }
+.sb-report-filter input { width: min(340px, 100%); }
 .sb-report-list { display: grid; gap: 8px; }
 .sb-report-list li > button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; border: 1px solid var(--sb-hairline); border-radius: 10px; background: var(--sb-raised); text-align: left; flex-wrap: wrap; }
 .sb-report-list li > button:hover { border-color: rgb(var(--color-brand) / .5); }

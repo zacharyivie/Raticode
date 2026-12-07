@@ -183,12 +183,14 @@ class RemMemoryUiTest {
         busy.value = true
         compose.waitForIdle()
         for (tag in listOf("remMemoryMode-on", "remMemoryMode-paused", "remMemoryMode-off", "remMemorySave",
-            "remMemoryForget-${dark.id}", "remMemoryKeep-${trip.id}", "remMemoryForget-${trip.id}", "remMemoryAdd")) {
+            "remMemoryKeep-${trip.id}", "remMemoryForget-${trip.id}", "remMemoryAdd")) {
             node(tag).assertIsNotEnabled()
         }
+        // The memory being edited shows only Save and Cancel; its own buttons come back, still disabled, after Cancel.
         compose.onNodeWithTag("remMemoryCancel").performClick()
         node("remMemoryEdit-${dark.id}").assertIsNotEnabled()
         node("remMemoryEndDate-${dark.id}").assertIsNotEnabled()
+        node("remMemoryForget-${dark.id}").assertIsNotEnabled()
         compose.waitForIdle()
         assertTrue(sent.isEmpty())
     }

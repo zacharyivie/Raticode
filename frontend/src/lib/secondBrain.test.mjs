@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { beforeEach, test } from "node:test";
-import { EMPTY_FILTERS, describeQuery, formatCitation, isHeadingPassage, sectionName, sectionStarts, matchesFilters, parseDateBound, parseQuery, queryText, searchLibrary, webSourceUrl, wordDiff, demoteReplaced, newerReports, checkByDue, HEALTH_KINDS, deadLinkSummary, linkReason, reportSeriesRows, reportSummary, summaryPatch, SUMMARY_MAX, folderRuleFor, withFolderRule, leftOutBy, loweredBy, folderTree, activeFilterCount } from "./secondBrain.js";
+import { EMPTY_FILTERS, describeQuery, formatCitation, isHeadingPassage, sectionName, sectionStarts, matchesFilters, parseDateBound, parseQuery, queryText, searchLibrary, webSourceUrl, wordDiff, demoteReplaced, newerReports, checkByDue, HEALTH_KINDS, deadLinkSummary, linkReason, reportSeriesRows, reportListRows, filterReportRows, reportSummary, summaryPatch, SUMMARY_MAX, folderRuleFor, withFolderRule, leftOutBy, loweredBy, folderTree, activeFilterCount } from "./secondBrain.js";
 import * as store from "./secondBrainStore.js";
 
 const doc = (fields) => ({ id: fields.id, brainId: "b", title: "Untitled", path: `${fields.id}.md`, folder: "", type: "note", tags: [], origin: "authored", extraction: "ready", reading: { read: true }, dates: { added: "2026-01-01", modified: "2026-01-01", published: "" }, blocks: [], concepts: [], ...fields });
@@ -272,6 +272,53 @@ test("reports that are editions of one dated series show as one row, newest firs
   assert.deepEqual(reportSeriesRows(reports, documents, [{ ...series[0], notSeries: true }]).map(row => row.report.id), ["r06", "rx", "r20", "r13"]);
   const single = reportSeriesRows([reports[0], reports[1]], documents, series);
   assert.deepEqual(single.map(row => [row.report.id, row.editions.length, Boolean(row.series)]), [["r06", 0, false], ["rx", 0, false]]);
+});
+
+test("report rows list newest first, a series by its newest edition, and replaced reports last", () => {
+  const report = (id, path, generatedAt) => ({ id, brainId: "b", title: id, artifactPath: path, generatedAt, citations: [], claims: [] });
+  const documents = [
+    doc({ id: "d-old", path: "Reports/old.html" }),
+    doc({ id: "d-mid", path: "Reports/mid.html" }),
+    doc({ id: "d-replaced", path: "Reports/replaced.html", replacedBy: { docId: "d-mid" } }),
+    doc({ id: "d-s1", path: "Reports/fleet-review-2026-11-06.html" }),
+    doc({ id: "d-s2", path: "Reports/fleet-review-2026-11-20.html" }),
+  ];
+  const series = [{ id: "series-1", brainId: "b", stem: "fleet-review", newestId: "d-s2", notSeries: false, editions: [{ docId: "d-s2", date: "2026-11-20" }, { docId: "d-s1", date: "2026-11-06" }] }];
+  // Out of order, with the replaced report newest of all and the older edition generated before everything.
+  const reports = [
+    report("old", "Reports/old.html", "2026-11-02T09:00:00Z"),
+    report("s2", "Reports/fleet-review-2026-11-20.html", "2026-11-20T09:00:00Z"),
+    report("replaced", "Reports/replaced.html", "2026-12-01T09:00:00Z"),
+    report("s1", "Reports/fleet-review-2026-11-06.html", "2026-11-01T09:00:00Z"),
+    report("mid", "Reports/mid.html", "2026-11-10T09:00:00Z"),
+  ];
+  const rows = reportListRows(reports, documents, series);
+  // The series row takes its newest edition's date (Nov 20), not its oldest (Nov 1).
+  assert.deepEqual(rows.map(row => row.report.id), ["s2", "mid", "old", "replaced"]);
+  assert.deepEqual(rows[0].editions.map(edition => edition.report.id), ["s1"]);
+  assert.deepEqual(rows.map(row => row.replacedBy), ["", "", "", "d-mid"]);
+  // A report with no generation time sorts after dated ones but still before replaced ones.
+  const undated = reportListRows([...reports, report("undated", "Reports/undated.html", "")], documents, series);
+  assert.deepEqual(undated.map(row => row.report.id), ["s2", "mid", "old", "undated", "replaced"]);
+});
+
+test("the Reports filter matches a report's title, task or thread title and summary", () => {
+  const report = (id, fields = {}) => ({ id, brainId: "b", title: `Report ${id}`, artifactPath: `Reports/${id}.html`, generatedAt: "", citations: [], claims: [], ...fields });
+  const documents = [doc({ id: "d-c", path: "Reports/c.html", summary: "Battery wear across the delivery fleet." })];
+  const reports = [
+    report("a", { title: "Quarterly Pricing review" }),
+    report("b", { provenance: { taskTitle: "Audit the webhook retries" } }),
+    report("c"),
+    report("d", { provenance: { threadTitle: "Pricing chat" } }),
+  ];
+  const rows = reportListRows(reports, documents, []);
+  const ids = text => filterReportRows(rows, text, documents).map(row => row.report.id).sort();
+  assert.deepEqual(ids("pricing"), ["a", "d"], "title and thread title, any case");
+  assert.deepEqual(ids("WEBHOOK"), ["b"], "task title");
+  assert.deepEqual(ids("battery"), ["c"], "summary of the saved file");
+  assert.deepEqual(ids("pricing review"), ["a"], "every word must match");
+  assert.deepEqual(ids("nothing-like-this"), []);
+  assert.equal(filterReportRows(rows, "   ", documents), rows, "a blank filter keeps every row");
 });
 
 test("marking a series records it locally", () => {

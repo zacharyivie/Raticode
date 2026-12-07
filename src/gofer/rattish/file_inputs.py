@@ -384,9 +384,13 @@ def _link_or_copy(source: Path, destination: Path, spec: FileInputSpec) -> str:
 
 
 def _inside(path: Path, folder: Path) -> bool:
+    """Whether ``path`` is in ``folder``, a resolved path, once '..' parts and links resolve.
+
+    ``Path.is_relative_to`` alone compares text, so ``<folder>/../x`` would count.
+    """
     try:
-        return path.is_relative_to(folder)
-    except ValueError:
+        return path.resolve().is_relative_to(folder)
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -471,6 +475,7 @@ def stage_file_inputs(
             target_dir = folder / safe_file_name(name, "input")
             _private_dir(target_dir)
             if earlier is not None and _inside(value, earlier):
+                value = value.resolve()
                 if not value.is_file():
                     raise FileInputError(missing_copies_message([name]))
                 destination = target_dir / safe_file_name(value.name)

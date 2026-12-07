@@ -214,10 +214,13 @@ def test_a_named_assignee_wins_and_tickets_naming_none_stay_with_their_rem(
     two_rems: dict[str, Any],
 ) -> None:
     """Hamtaro's instructions name nobody, so its tickets stay its own; Cody's research may
-    still give one proposal to Hamtaro by its id."""
+    still give one proposal to Hamtaro by its id, since Hamtaro works in Cody's project too."""
     with rems.acting_as(two_rems["ham"]):
         mine = home.kanban.act("rem", {"action": "create", "title": "Audit the API keys"}, "h1")
     assert owner(home, (mine or {})["ticket"]["id"]) == two_rems["ham"]
+    both = [str(two_rems["project"]), cody["project"]]
+    home.configure({"projects": [{"root": root} for root in both]})
+    home.change_rems("edit", {"projects": both}, two_rems["ham"])
 
     proposals = [
         {"title": "Rotate trading keys", "assignee_id": two_rems["ham"]},

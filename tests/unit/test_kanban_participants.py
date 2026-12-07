@@ -6,8 +6,9 @@ from typing import Any
 
 import pytest
 
+from gofer.ui import rems
 from gofer.ui.rem_home import RemHome
-from gofer.ui.rem_kanban import KanbanRefused
+from gofer.ui.rem_kanban import KanbanRefused, read_tickets
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_desktop_control import phone as phone
 from tests.unit.test_rem_kanban import (
@@ -273,6 +274,47 @@ def test_taking_a_project_away_stops_self_started_work_only(board):
     stopped = ticket(home, "On its own")
     assert stopped["status"] == "blocked" and "no longer assigned" in stopped["block_reason"]
     assert ticket(home, "Asked for")["status"] == "done"
+
+
+def test_another_rems_tick_leaves_self_work_in_a_project_it_lacks(board):
+    home, fake, project = board
+    fake.hold.clear()
+    other = second_project(home, project)
+    assign(home, project, other)
+    with home.store.connect() as db:
+        cody = rems.add(db, home.store, {"name": "Cody", "projects": [str(project)]})["id"]
+    add(home, "Only Rem's", project_dir=str(other))
+    at(home, 15)
+    tick(home)
+    started = ticket(home, "Only Rem's")
+    assert started["running"]
+    with home.store.read() as db:
+        stored = next(t for t in read_tickets(db) if t["title"] == "Only Rem's")
+    run_id = stored["claim"]["run_id"]
+    with home.store.read() as db:
+        before = home.store.get(db, "runs", run_id)
+
+    def unchanged() -> None:
+        with home.store.read() as db:
+            run = home.store.get(db, "runs", run_id)
+        assert run["state"] == before["state"] and run["epoch"] == before["epoch"]
+        assert "no longer assigned" not in str(run.get("stop_reason") or "")
+
+    # Cody has only the first project; its pass must not end the default Rem's work.
+    home.self_work_for(cody).tick()
+    unchanged()
+    # Nor can Cody stop the default Rem's run by naming it.
+    home.self_work_for(cody)._stop_run(run_id)
+    unchanged()
+    tick(home)
+    kept = ticket(home, "Only Rem's")
+    assert kept["status"] == "in_progress" and kept["running"]
+    # Taking the project away from the default Rem still ends it.
+    assign(home, project)
+    fake.hold.set()
+    settle_tickets(home, "Only Rem's")
+    stopped = ticket(home, "Only Rem's")
+    assert stopped["status"] == "blocked" and "no longer assigned" in stopped["block_reason"]
 
 
 def test_a_project_taken_away_just_before_the_claim_is_refused(board):

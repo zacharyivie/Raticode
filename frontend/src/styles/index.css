@@ -1065,6 +1065,15 @@ already carries an authored dark: variant for the same property.
 .monaco-editor .merge-current-change { background: rgb(22 163 74 / 14%); }
 .monaco-editor .merge-incoming-change { background: rgb(37 99 235 / 14%); }
 .monaco-editor .merge-conflict-glyph::after { content: "!"; color: rgb(var(--color-signal)); font-weight: 700; }
+/* "Stage this change" / "Unstage this change" on the first line of each changed block in a Source Control diff. */
+.monaco-editor .git-change-glyph { cursor: pointer; display: grid; place-items: center; }
+.monaco-editor .git-change-glyph::after {
+  content: "+"; display: grid; place-items: center; width: 14px; height: 14px; border-radius: 3px;
+  border: 1px solid rgb(var(--color-line)); background: rgb(var(--color-raised)); color: rgb(var(--color-brand));
+  font-size: 12px; font-weight: 700; line-height: 1;
+}
+.monaco-editor .git-change-glyph-unstage::after { content: "\2212"; }
+.monaco-editor .git-change-glyph:hover::after { background: rgb(var(--color-brand-solid)); border-color: rgb(var(--color-brand-solid)); color: rgb(var(--color-on-brand)); }
 
 /* Search unfolds within Rem's pane; history stays anchored while rows arrive. */
 .rem-thread-search { animation: rem-search-open 180ms cubic-bezier(0.16, 1, 0.3, 1); }

@@ -699,6 +699,81 @@ def test_tabular_loop_picks_delimiter_from_header(tmp_path, name, content):
     assert _tabular_items(tmp_path, name, content) == [{"name": "Bo", "email": "bo@example.com"}]
 
 
+@pytest.mark.parametrize("separator", [";", "\t"])
+def test_tabular_loop_ignores_separators_inside_quoted_headers(tmp_path, separator):
+    # Commas, the other separator, "" and a line break inside quoted headers are all data.
+    other = "\t" if separator == ";" else ";"
+    content = (
+        f'"id"{separator}"Last, first"{separator}"Say ""hi""{other}now"{separator}'
+        '"Notes\r\n(multi, line)"\r\n'
+        f'1{separator}"Doe, Jo"{separator}"a, b"{separator}"x ""y""\nz"\r\n'
+        f"2{separator}Bo{separator}c,d{separator}e{other}f\r\n"
+    )
+    assert _tabular_items(tmp_path, "rows.csv", content) == [
+        {
+            "id": "1",
+            "Last, first": "Doe, Jo",
+            f'Say "hi"{other}now': "a, b",
+            "Notes\r\n(multi, line)": 'x "y"\nz',
+        },
+        {
+            "id": "2",
+            "Last, first": "Bo",
+            f'Say "hi"{other}now': "c,d",
+            "Notes\r\n(multi, line)": f"e{other}f",
+        },
+    ]
+
+
+def test_tabular_loop_semicolon_excel_export_with_byte_order_mark(tmp_path):
+    content = '﻿name;"city, country"\r\nBo;"Lyon, France"\r\n'
+    assert _tabular_items(tmp_path, "rows.csv", content) == [
+        {"name": "Bo", "city, country": "Lyon, France"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        # Only one kind of separator outside quotes.
+        ('a;"b,c"', ";"),
+        ('"a,b"\t"c;d"', "\t"),
+        ('a,"b;c"', ","),
+        # A quote in the middle of a value is literal and opens nothing.
+        ('size 5";b', ";"),
+        ('a;b"c,d"', ","),
+        # Genuinely mixed unquoted separators, or none, fall back to a comma.
+        ("a;b,c", ","),
+        ("a\tb;c", ","),
+        ('"a;b"', ","),
+        ("name", ","),
+        ("", ","),
+        # Separators on later lines don't count; an unclosed quote stops the scan.
+        ('a;b\nc,d"e,f', ";"),
+        ('a;"b,c', ";"),
+        ('"a;b""', ","),
+    ],
+)
+def test_csv_delimiter_counts_separators_outside_quotes(header, expected):
+    assert runtime._csv_delimiter(Path("rows.csv"), header) == expected
+
+
+def test_csv_delimiter_keeps_tab_for_tsv():
+    assert runtime._csv_delimiter(Path("rows.TSV"), 'a;"b,c"') == "\t"
+
+
+def test_tabular_loop_mixed_unquoted_header_keeps_comma(tmp_path):
+    assert _tabular_items(tmp_path, "rows.csv", "name;nick,email\nBo;b,bo@example.com\n") == [
+        {"name;nick": "Bo;b", "email": "bo@example.com"}
+    ]
+
+
+def test_tabular_loop_semicolon_header_still_enforces_item_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "DEFAULT_RESOURCE_LIMITS", ResourceLimits(max_fanout_items=1))
+    with pytest.raises(ValueError, match="fan-out item limit"):
+        _tabular_items(tmp_path, "rows.csv", '"a,b";c\n1;2\n3;4\n')
+
+
 def test_tabular_loop_comma_header_keeps_semicolons_in_values(tmp_path):
     assert _tabular_items(tmp_path, "rows.csv", "name,note\nBo,a;b\n") == [
         {"name": "Bo", "note": "a;b"}
@@ -729,6 +804,78 @@ def test_tabular_loop_short_rows_get_null_and_trailing_empty_columns_are_ignored
 def test_tabular_loop_errors_name_the_file_and_line(tmp_path, name, content, message):
     with pytest.raises(ValueError, match=re.escape(message)):
         _tabular_items(tmp_path, name, content)
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".tsv"])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        # Unclosed quote in the header row.
+        ('name,"email\nBo,bo@example.com\n', "line 1: a quoted value starts here"),
+        # Unclosed quote in a data row swallows the rest of the file.
+        ('name,email\nBo,"bo@example.com\nAl,al@example.com\n', "line 2: a quoted value starts"),
+        # Text after a closing quote in the header and in a data row.
+        ('name,"email"x\nBo,bo@example.com\n', "line 1: text follows a closing quote."),
+        ('name,email\nBo,"bo"@example.com\n', "line 2: text follows a closing quote."),
+        ('name,email\r\nBo,b\r\nAl,"al" \r\n', "line 3: text follows a closing quote."),
+        # A quote left open on line 2 is only caught on line 3: name where it started.
+        (
+            'name,email\nBo,"bo@example.com\nAl,"al@example.com"\n',
+            "line 2: text follows a closing quote (found on line 3).",
+        ),
+    ],
+)
+def test_tabular_loop_rejects_malformed_quotes(tmp_path, suffix, content, message):
+    if suffix == ".tsv":
+        content = content.replace(",", "\t")
+    with pytest.raises(ValueError, match=re.escape(f"rows{suffix} {message}")):
+        _tabular_items(tmp_path, "rows" + suffix, content)
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".tsv"])
+def test_tabular_loop_keeps_valid_quoting_with_strict_quotes(tmp_path, suffix):
+    content = (
+        "﻿name,note,email\r\n"
+        '"Bo","said ""hi""\r\nthen left",bo@example.com\r\n'
+        '"",\r\n'
+        "Al\r\n"
+        'Cy,"a,b",cy""@example.com\r\n'
+    )
+    if suffix == ".tsv":
+        content = content.replace(",", "\t")
+    separator = "\t" if suffix == ".tsv" else ","
+    assert _tabular_items(tmp_path, "rows" + suffix, content) == [
+        {"name": "Bo", "note": 'said "hi"\r\nthen left', "email": "bo@example.com"},
+        {"name": "", "note": "", "email": None},
+        {"name": "Al", "note": None, "email": None},
+        {"name": "Cy", "note": f"a{separator}b", "email": 'cy""@example.com'},
+    ]
+
+
+@pytest.mark.anyio
+async def test_tabular_loop_malformed_quote_fails_before_any_body_run(tmp_path: Path) -> None:
+    (tmp_path / "rows.csv").write_text('name,email\nBo,bo@example.com\nAl,"al"x\n')
+    source = """Rattish: 1
+Workflow:
+  name: Rows
+Node repeat:
+  type: loop
+  source: {"type": "tabular", "path": "rows.csv"}
+  to: body
+Node body:
+  type: bash-command
+  command: touch ran
+  needs: repeat
+"""
+    ir = compile_source(source, tmp_path)
+    result = await execute_workflow(ir)
+    assert result.outcome == "failure"
+    assert [run.node_id for run in result.runs] == ["repeat"]
+    error = result.runs[0].result.error
+    assert error is not None
+    assert error.code == "RATTISH_RUNTIME_CONFIGURATION_ERROR"
+    assert "rows.csv line 3: text follows a closing quote." in error.message
+    assert not (tmp_path / "ran").exists()
 
 
 @pytest.mark.anyio

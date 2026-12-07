@@ -234,18 +234,16 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
         : entry) }));
       const pending = (async () => {
         try {
-          let result;
-          for (const filePath of paths) {
-            result = await window.goferDesktop?.workspace?.gitFileAction?.(rootPath, filePath, action);
-            if (!result) throw new Error("Restart the desktop app to enable Git actions.");
-            if (result.error) throw new Error(result.error);
-          }
+          // A group goes in one call, which checks every path and runs one git command.
+          const result = await window.goferDesktop?.workspace?.gitFileAction?.(rootPath, value, action);
+          if (!result) throw new Error("Restart the desktop app to enable Git actions.");
+          if (result.error) throw new Error(result.error);
           if (currentRootRef.current === rootPath) setSourceControl(result);
           return true;
         } catch (cause) {
           if (currentRootRef.current === rootPath) {
             setGitError(cause instanceof Error ? cause.message : String(cause));
-            // A bulk operation may have partially succeeded. Read the actual index.
+            // Show what the index holds now, whatever the failure left.
             try {
               const actual = await shareInFlight(`git-status:${rootPath}`, () => window.goferDesktop?.workspace?.gitStatus?.(rootPath));
               if (currentRootRef.current === rootPath) setSourceControl(actual ?? { active: false, entries: [] });
@@ -281,16 +279,9 @@ export function useSourceControl({ rootPath, sidebarView, confirm, refreshTree, 
         if (!value.trim()) throw new Error("The message had only Co-authored-by lines. Write a message before committing.");
       }
       const bridge = window.goferDesktop?.workspace;
-      let result;
-      if (bulk) {
-        for (const filePath of value) {
-          result = await bridge?.gitFileAction?.(rootPath, filePath, action);
-          if (!result) throw new Error("Restart the desktop app to enable Git actions.");
-          if (result.error) throw new Error(result.error);
-        }
-      } else result = action === "switch"
+      let result = action === "switch"
         ? await bridge?.gitSwitchBranch?.(rootPath, value)
-        : (["commit", "push", "pull", "publish", "stash-switch", "stash-apply", "reset-soft", "reset-hard", "detach-commit", "branch-commit", "branch-delete"].includes(action) || /^(merge|rebase)-/.test(action))
+        : (["commit", "fetch", "push", "pull", "publish", "stash-switch", "stash-apply", "reset-soft", "reset-hard", "detach-commit", "branch-commit", "branch-delete"].includes(action) || /^(merge|rebase)-/.test(action))
           ? await bridge?.gitRepoAction?.(rootPath, action, value)
           : await bridge?.gitFileAction?.(rootPath, value, action);
       if (!result) throw new Error("Restart the desktop app to enable Git actions.");

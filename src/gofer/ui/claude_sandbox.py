@@ -33,6 +33,12 @@ from gofer.core.agent_credentials import (
     data_credential_names,
 )
 from gofer.core.agent_credentials import secrets_folders as _secrets_folders
+from gofer.utils.git_pointer import (
+    NestedRepositoryScanTooLarge,
+    gitfile_folder,
+    pointer_path,
+    read_pointer,
+)
 from gofer.utils.process import run_repository_git
 
 log = logging.getLogger(__name__)
@@ -228,6 +234,377 @@ def checkout_git_folder(root: Path) -> Path | None:
 # Files that send git to another folder: ``commondir`` names the folder whose config,
 # hooks and objects git uses, and ``gitdir`` a worktree's checkout.
 _GIT_LINK_NAMES = ("commondir", "gitdir")
+# Folders looked through for nested repositories when a turn starts, and folders that
+# hold installed packages rather than the project's own repositories.
+_NESTED_REPOSITORY_FOLDER_LIMIT = 20_000
+_PACKAGE_FOLDERS = frozenset({"node_modules", "__pycache__", ".venv", "venv"})
+# A git folder's folders that hold its data rather than other git folders.
+_GIT_BULK_FOLDERS = frozenset({"objects", "refs", "logs", "lfs", "modules"})
+
+
+def _own_admin_folder(root: Path) -> Path | None:
+    """The admin folder of the linked worktree ``root``, which a turn there may write."""
+    common = git_common_dir(root)
+    if common is None:
+        return None
+    from gofer.rattish.agent_sandbox import _worktree_admin_dir
+
+    admin = _worktree_admin_dir(common, root)
+    return admin.resolve() if admin is not None else None
+
+
+def nested_git_limits(root: Path) -> CheckoutGitLimits:
+    """What a turn writing ``root`` can't change in each nested repository under it.
+
+    A nested repository (a submodule's checkout, a vendored clone, or one an earlier turn
+    made) keeps its own ``.git`` inside the folder a turn writes. For a ``.git`` folder,
+    ``read_only`` holds its ``hooks``, ``config``, ``config.worktree`` and ``info``, its
+    ``commondir`` and, when there, its ``gitdir``; a ``.git`` file is itself, since it
+    names the git folder git reads. ``writable`` holds each ``.git`` folder, bound onto
+    itself in a write-limited turn so it becomes a mount point, which rename(2) refuses:
+    a turn can't move it away, taking the read-only mounts along, and make a copy of
+    its own in its place. Objects, refs and the index stay writable, so commits work.
+
+    A missing control file would be the turn's to make: a ``commondir`` naming another
+    folder sends git to that folder's config and hooks. An empty placeholder can't stand
+    in for one (git stops at an empty ``commondir``), so each missing one is made first
+    as git itself would have it (``_complete_nested_git``), and left in place since git
+    reads it the same way every time. A ``.git`` folder where that fails is read-only as
+    a whole, so commits in it fail with git's own error. ``root``'s own ``.git`` is
+    left to ``checkout_git_limits`` and ``worktree_git_access``, and a nested
+    repository's own nested ones, package folders and links aren't looked through.
+
+    A ``.git`` file, or a ``commondir`` naming another folder, sends git to a folder of
+    its own, which may sit in ``root`` too: a submodule's ``.git/modules/<name>``, or a
+    bare repository's folder holding a linked worktree. Those are followed the way git
+    follows them, by reading the files without running git (``_NestedGitPointers``),
+    and the folders they lead to inside ``root`` are kept like a nested ``.git``
+    folder, with each folder on the way there bound onto itself too. A ``commondir``
+    git can follow but this can't read within its limits raises
+    ``NestedGitPointerUnreadable``, so the turn is refused rather than run with the
+    folder it names unprotected.
+
+    This covers the repositories there when the turn starts. One the turn makes later is
+    the turn's to change, so Raticode's own git never runs anything inside a nested
+    repository either (``gofer.utils.process.run_repository_git``). A ``root`` with
+    more than ``_NESTED_REPOSITORY_FOLDER_LIMIT`` folders outside package folders raises
+    ``NestedRepositoryScanTooLarge``, a ``NestedGitPointerUnreadable``, so the turn is
+    refused rather than run with the repositories past the limit unprotected.
+    """
+    admin = _own_admin_folder(root)
+    pointers = _NestedGitPointers(root.resolve(), admin)
+    for path in _nested_git_entries(root):
+        if path.is_dir() and not path.is_symlink():
+            pointers.git_folder(path, ())
+        else:
+            pointers.read_only.append(path)
+            pointers.git_file(path)
+    # Submodules' git folders the checkout's own git folder holds, found whether or not a
+    # .git file still names them: ``git submodule update`` reuses one a .git file doesn't.
+    if admin is not None:
+        pointers.submodules(admin, ())
+    own = root.resolve() / ".git"
+    if own.is_dir() and not own.is_symlink():
+        pointers.submodules(own, ())
+        # Each linked worktree's admin folder, which a turn in the main checkout may write
+        # (checkout_git_limits), holds that worktree's submodules' git folders in its own
+        # ``modules``; the user's git in that worktree reads their config.
+        worktrees = own / "worktrees"
+        if worktrees.is_dir() and not worktrees.is_symlink():
+            try:
+                with os.scandir(worktrees) as entries:
+                    admins = sorted(
+                        Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)
+                    )
+            except OSError:
+                admins = []
+            for each in admins:
+                pointers.submodules(each, ())
+    return CheckoutGitLimits(
+        tuple(dict.fromkeys(pointers.writable)), tuple(dict.fromkeys(pointers.read_only))
+    )
+
+
+class _NestedGitPointers:
+    """The git folders that nested repositories' ``.git`` files and ``commondir`` files
+    lead to inside ``top``, and what a turn can't change in them.
+
+    Each pointer is read as git reads it (``read_pointer``): a ``.git`` file is
+    ``gitdir: <path>``, relative to the file's folder, and a ``commondir`` names the
+    folder whose ``config``, ``hooks`` and ``info`` git uses, relative to the git folder
+    holding it. Either may be padded with line ends, or end its path with a NUL and go
+    on with anything. Git follows a ``commondir`` once, so this does too.
+
+    A folder it leads to inside ``top`` keeps its controls read-only and is bound onto
+    itself, with each folder between ``top`` and it, so none can be renamed away and
+    replaced. A ``.git`` folder whose ``commondir`` names another folder is a linked
+    worktree's own folder: its ``commondir``, ``gitdir`` and ``config.worktree`` stay
+    read-only, and the folder named gets the controls. A pointer that can't be followed
+    is left so it can't start working for the turn: a missing folder on the way is
+    covered by a read-only placeholder, a file where a folder should be is bound
+    read-only, and a folder named without a ``HEAD``, which git doesn't take for a
+    repository, gets a read-only placeholder for one. A link on the way inside ``top``
+    could be pointed elsewhere by the turn, so where it leads now is read-only as a
+    whole; where the turn points it is a repository of its own, like one it makes
+    later. A loop of links or a pointer git can't parse adds nothing: git can't use it
+    either, and the pointer itself is already read-only. A ``commondir`` git can use but
+    this can't read raises ``NestedGitPointerUnreadable``. ``top``'s own ``.git`` is left
+    to ``checkout_git_limits``.
+    """
+
+    def __init__(self, top: Path, admin: Path | None = None) -> None:
+        self.top = top
+        # A linked worktree's admin folder, which the turn may write too: a submodule of
+        # the worktree keeps its git folder there, in ``modules/<name>``.
+        self.admin = admin
+        self.writable: list[Path] = []
+        self.read_only: list[Path] = []
+        self._seen: set[tuple[Path, bool]] = set()
+        self._looked = 0
+
+    def _inside(self, path: Path) -> bool:
+        return any(
+            path != folder and path.is_relative_to(folder)
+            for folder in (self.top, self.admin)
+            if folder is not None
+        )
+
+    def _within(self, path: Path) -> bool:
+        return any(path.is_relative_to(folder) for folder in (self.top, self.admin) if folder)
+
+    def submodules(self, git_dir: Path, way: Iterable[Path]) -> None:
+        """Keep the git folders under ``git_dir/modules`` like a nested ``.git`` folder.
+
+        A submodule's git folder is ``modules/<name>`` of its parent's git folder, and a
+        submodule of a submodule is in that one's ``modules``. A name may hold slashes,
+        so every folder under ``modules`` is looked through. One with a ``HEAD`` and an
+        ``objects`` folder or a ``commondir`` is a git folder; its folders other than
+        objects, refs, logs and LFS files are still looked through, so a ``HEAD`` a turn
+        planted above a real one can't hide it. Past ``_NESTED_REPOSITORY_FOLDER_LIMIT``
+        folders this raises ``NestedRepositoryScanTooLarge``.
+        """
+        modules = git_dir / "modules"
+        if modules.is_symlink() or not modules.is_dir():
+            return
+        pending = [(modules, [*way, modules])]
+        while pending:
+            folder, on_way = pending.pop()
+            if any(folder.is_relative_to(path) for path in self.read_only):
+                # Already read-only as a whole, so nothing in it is the turn's to change.
+                continue
+            self._looked += 1
+            if self._looked > _NESTED_REPOSITORY_FOLDER_LIMIT:
+                raise NestedRepositoryScanTooLarge(
+                    f"{modules} holds more than {_NESTED_REPOSITORY_FOLDER_LIMIT:,} folders, "
+                    "so Raticode can't find every submodule's git folder in it to keep its "
+                    "git settings read-only."
+                )
+            try:
+                with os.scandir(folder) as entries:
+                    children = sorted(entries, key=lambda entry: entry.name)
+            except OSError:
+                continue
+            names = {entry.name: entry for entry in children}
+            head, objects = names.get("HEAD"), names.get("objects")
+            skip: frozenset[str] = frozenset()
+            if (
+                folder != modules
+                and head is not None
+                and head.is_file(follow_symlinks=False)
+                and (
+                    (objects is not None and objects.is_dir(follow_symlinks=False))
+                    or "commondir" in names
+                )
+            ):
+                # git_folder looks through this one's own modules folder.
+                self.git_folder(folder, on_way[:-1])
+                skip = _GIT_BULK_FOLDERS
+            pending += [
+                (Path(entry.path), [*on_way, Path(entry.path)])
+                for entry in reversed(children)
+                if entry.name not in skip and entry.is_dir(follow_symlinks=False)
+            ]
+
+    def git_file(self, dot_git: Path) -> None:
+        """Follow a nested ``.git`` file to the git folder it names."""
+        named = gitfile_folder(dot_git)
+        if named is None:
+            return
+        found = self._target(named)
+        if found is None:
+            return
+        folder, way = found
+        head = folder / "HEAD"
+        if folder == self.top or not os.path.lexists(head):
+            # Not a repository to git, so the turn mustn't make it one.
+            self.read_only.append(head)
+            return
+        self.git_folder(folder, way, follow=True)
+
+    def git_folder(self, folder: Path, way: Iterable[Path], *, follow: bool = True) -> None:
+        """Keep the controls of the git folder ``folder`` read-only, made first if missing.
+
+        ``way`` are the folders between ``top`` and ``folder``. ``follow`` is False for a
+        folder a ``commondir`` named, since git doesn't follow that one's ``commondir``.
+        """
+        # A folder may be both a checkout's git folder and another's common folder.
+        if folder == self.top / ".git" or (folder, follow) in self._seen:
+            return
+        self._seen.add((folder, follow))
+        if folder == self.top:
+            # Never made in the project folder itself: covered for the turn instead.
+            self.read_only += [folder / name for name in _GIT_CONTROL_NAMES]
+            return
+        named = _commondir_target(folder) if follow else None
+        if named is None:
+            if not _complete_nested_git(folder):
+                self.read_only.append(folder)
+                return
+            names = (*_GIT_CONTROL_NAMES, *_GIT_LINK_NAMES)
+            self.writable += [*way, folder]
+            self.read_only += [folder / name for name in names if os.path.lexists(folder / name)]
+            self.submodules(folder, [*way, folder])
+            return
+        from gofer.rattish.agent_sandbox import ADMIN_PROTECTED_FILES
+
+        # A linked worktree's own folder: git reads its config, hooks and info from the
+        # folder commondir names, and only these here.
+        self.writable += [*way, folder]
+        self.read_only += [folder / name for name in ADMIN_PROTECTED_FILES]
+        found = self._target(named)
+        if found is not None:
+            self.git_folder(found[0], found[1], follow=False)
+
+    def _target(self, named: Path) -> tuple[Path, list[Path]] | None:
+        """The folder inside ``top`` that ``named`` leads to, and the folders on the way.
+
+        None when there is none to protect; what keeps a pointer that can't be followed
+        from working is added to ``read_only`` first.
+        """
+        from gofer.core.credential_mask import WriteLimitUnavailable, _lookup_steps
+
+        try:
+            steps = _lookup_steps(named)
+        except (WriteLimitUnavailable, OSError) as exc:
+            log.info("A nested repository's git pointer can't be followed: %s", exc)
+            return None
+        links: list[Path] = []
+        for entry, linked in steps:
+            if not self._within(entry.parent):
+                continue
+            if not os.path.lexists(entry):
+                # The turn could make the folder git is sent to.
+                self.read_only.append(entry)
+                return None
+            if linked:
+                links.append(entry)
+        # Resolved a folder at a time, as git resolves a commondir: in one lookup the
+        # system refuses a path longer than PATH_MAX, which a pointer's folder and the
+        # path it names together can be.
+        real = Path(os.path.realpath(named))
+        if not os.path.exists(real):
+            return None
+        if real in (self.top, self.admin):
+            return real, []
+        if not self._inside(real):
+            return None
+        if links:
+            log.warning(
+                "%s is reached through %s, which a turn could point elsewhere, so it is "
+                "read-only to the turn.",
+                real,
+                ", ".join(map(str, links)),
+            )
+            self.read_only.append(real)
+            return None
+        if not real.is_dir():
+            self.read_only.append(real)
+            return None
+        # Renaming any folder holding it would take it, and its read-only mounts, along.
+        return real, sorted(parent for parent in real.parents if self._inside(parent))
+
+
+def _commondir_target(dot_git: Path) -> Path | None:
+    """The folder ``dot_git``'s ``commondir`` names, or None when it names ``dot_git``.
+
+    A ``commondir`` that isn't a regular file reads as none here, and
+    ``_complete_nested_git`` then refuses the folder. One git can follow but Raticode
+    can't raises ``NestedGitPointerUnreadable`` (``read_pointer``).
+    """
+    named = pointer_path(read_pointer(dot_git / "commondir", gitfile=False))
+    if named is None:
+        return None
+    path = dot_git / named
+    return None if os.path.realpath(path) == os.path.realpath(dot_git) else path
+
+
+def _complete_nested_git(dot_git: Path) -> bool:
+    """Make the control files a nested ``.git`` folder is missing, as git would have them.
+
+    ``commondir`` names the folder itself (``_own_commondir``), ``hooks`` and ``info``
+    are empty folders, as ``git init`` makes them with an empty template, and a missing
+    ``config`` or ``config.worktree`` is an empty file, which git reads as no settings.
+    ``gitdir`` matters only in a worktree's admin folder, which a ``commondir`` of ``.``
+    rules out, so it isn't made. Each is made exclusively, never through a link; False
+    when one is still missing or isn't what git expects there.
+    """
+    if not _own_commondir(dot_git):
+        return False
+    for name in _GIT_CONTROL_NAMES:
+        path = dot_git / name
+        folder = name in {"hooks", "info"}
+        try:
+            if folder:
+                path.mkdir(mode=0o755)
+            else:
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            log.warning("Couldn't make %s: %s", path, exc)
+            return False
+        if path.is_symlink() or not (path.is_dir() if folder else path.is_file()):
+            return False
+    return True
+
+
+def _nested_git_entries(root: Path) -> list[Path]:
+    """The ``.git`` folder or file of each nested repository under ``root``."""
+    top = root.resolve()
+    found: list[Path] = []
+    pending = [top]
+    looked = 0
+    while pending:
+        folder = pending.pop()
+        looked += 1
+        if looked > _NESTED_REPOSITORY_FOLDER_LIMIT:
+            # Stopping here would leave the repositories past the limit writable, and an
+            # earlier turn could plant empty folders that sort first to get there.
+            raise NestedRepositoryScanTooLarge(
+                f"{top} holds more than {_NESTED_REPOSITORY_FOLDER_LIMIT:,} folders outside "
+                "package folders, so Raticode can't find every nested repository in it to "
+                "keep its git settings read-only."
+            )
+        try:
+            with os.scandir(folder) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        dot_git = next((entry for entry in children if entry.name == ".git"), None)
+        if folder != top and dot_git is not None:
+            if dot_git.is_dir(follow_symlinks=False) or dot_git.is_file(follow_symlinks=False):
+                found.append(Path(dot_git.path))
+            continue
+        pending += [
+            Path(entry.path)
+            for entry in reversed(children)
+            if entry.name != ".git"
+            and entry.name not in _PACKAGE_FOLDERS
+            and entry.is_dir(follow_symlinks=False)
+        ]
+    return found
+
+
 # Linked worktrees of a plain checkout looked at one by one; past this, the whole
 # ``worktrees`` folder is read-only to the turn instead.
 _ADMIN_FOLDER_LIMIT = 500
@@ -726,11 +1103,16 @@ def sandbox_settings(
     # Raticode's own code in a folder the turn may write (a source checkout as the
     # project) stays read-only: the hook and the backend run it outside the sandbox.
     code = trusted_code.protected_code([*([] if read_only else [root]), *writes, *still_open])
+    # The git settings of nested repositories already in the project stay read-only.
+    # Claude Code's sandbox pins the folders above each denyWrite path in a writable
+    # folder itself; a write-limited turn binds the nested .git folders (chat.py).
+    nested = [] if read_only else list(nested_git_limits(root).read_only)
     deny_write = [
         *([root] if read_only else []),
         *(path for path in kept if path not in still_open),
         *code,
         *(Path(path) for path in private),
+        *nested,
     ]
     # Writable folders must be readable too. A folder re-opened for reading is
     # mounted read-only over everything inside it, so a parent of a writable
@@ -781,6 +1163,7 @@ def sandbox_settings(
                 ),
                 *hidden_deny_rules(private),
                 *code_deny_rules(code),
+                *git_control_deny_rules(nested),
             ]
         },
     }

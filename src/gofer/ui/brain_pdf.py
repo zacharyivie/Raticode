@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -163,38 +162,6 @@ def _environment() -> dict[str, str]:
     return env
 
 
-def _kill(process: subprocess.Popen[bytes]) -> None:
-    """Stop the child and anything it started (a packaged app runs as two processes)."""
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
-        process.kill()
-    else:
-        # SIGTERM first lets a packaged app's launcher remove its unpacked files. The
-        # whole group gets SIGKILL afterwards even when the leader has already exited.
-        for sent in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(process.pid, sent)
-            except OSError:
-                if process.returncode is None:
-                    process.kill()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-
-
 def _wait(
     event: threading.Event, until: float, cancel: threading.Event | None, done: threading.Event
 ) -> bool:
@@ -281,7 +248,12 @@ def read_pdf(
         except subprocess.TimeoutExpired:
             raise PdfReadStopped from None
     except BaseException:
-        _kill(process)
+        # Imported here: the child imports this module and needn't load the process helpers.
+        from gofer.utils.process import stop_process_tree
+
+        # SIGTERM first lets a packaged app's launcher remove its unpacked files; the
+        # whole group gets SIGKILL afterwards (a packaged app runs as two processes).
+        stop_process_tree(process, grace=2)
         raise
     finally:
         reader.join(timeout=5)

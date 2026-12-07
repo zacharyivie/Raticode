@@ -40,7 +40,11 @@ from gofer.ui.chat import (
     _json_payloads,
     _provider_final_message,
 )
-from gofer.utils.process import env_with_executable_on_path, run_subprocess
+from gofer.utils.process import (
+    COMMIT_BUTTON_GIT_SETTINGS,
+    env_with_executable_on_path,
+    run_subprocess,
+)
 
 
 def commit_message_command(
@@ -635,8 +639,7 @@ async def _read_staged_diff(project_root: Path) -> str:
     code, diff, stderr = await run_subprocess(
         [
             "git",
-            "-c",
-            "core.fsmonitor=false",
+            *COMMIT_BUTTON_GIT_SETTINGS,
             "diff",
             "--cached",
             "--no-ext-diff",

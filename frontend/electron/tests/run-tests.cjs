@@ -15,6 +15,15 @@
 // Every process shares one temp folder for the run (test-tmp.cjs), removed when the run
 // ends, even after a failure. The totals end with how many entries the tests left in it
 // (ℹ temp_left_behind), so a test that stops cleaning up shows.
+//
+// A run nobody watches still ends with a clear result:
+// - A Node older than package.json's engines.node is refused before anything starts.
+//   Node 20 rejects --experimental-test-isolation=none, so every file used to fail at once
+//   while the totals read "fail 0".
+// - A file whose process ends without the reporter's summary, so before or while running
+//   its tests, is named under the totals.
+// - A process that prints nothing for RATICODE_TEST_SILENCE_MINUTES (default 10) is stopped
+//   with everything it started, and named as stopped after that long with no output.
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -48,6 +57,7 @@ const SEPARATE = [
   "electron/tests/main-window-place.test.cjs", // real main.js on Xvfb, started three times
 ];
 
+const SILENCE_MINUTES = 10;
 const NODE_TEST_ARGS = ["--require", "./electron/tests/test-tmp.cjs", "--test", "--experimental-test-isolation=none", "--test-reporter=spec"];
 const COUNTS = ["tests", "suites", "pass", "fail", "cancelled", "skipped", "todo"];
 
@@ -77,6 +87,132 @@ function defaultJobs(env = process.env) {
   return Math.max(1, Math.min(2, os.availableParallelism() - 1));
 }
 
+// The version package.json's engines.node asks for, such as "22.23.4" from ">=22.23.4".
+function wantedNode() {
+  const range = JSON.parse(fs.readFileSync(path.join(FRONTEND, "package.json"), "utf8")).engines.node;
+  const match = /^>=\s*(\d+\.\d+\.\d+)$/.exec(range.trim());
+  if (!match) throw new Error(`run-tests.cjs only reads an engines.node of the form ">=x.y.z", not "${range}"`);
+  return match[1];
+}
+
+// One line saying why this Node can't run the tests, or null when it can.
+function nodeVersionProblem(current = process.versions.node, wanted = wantedNode()) {
+  const parts = (version) => version.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const have = parts(current);
+  const need = parts(wanted);
+  for (let index = 0; index < 3; index += 1) {
+    if (have[index] > need[index]) return null;
+    if (have[index] < need[index]) {
+      return `npm test needs Node ${wanted} or newer (package.json engines.node) but this is Node ${current}: run nvm use in the repo root (.nvmrc).`;
+    }
+  }
+  return null;
+}
+
+// How long a test process may print nothing before it is stopped.
+function silenceLimitMs(env = process.env) {
+  const minutes = Number.parseFloat(env.RATICODE_TEST_SILENCE_MINUTES || "");
+  return (minutes > 0 ? minutes : SILENCE_MINUTES) * 60_000;
+}
+
+function formatSilence(ms) {
+  return ms >= 60_000 ? `${Number((ms / 60_000).toFixed(1))} min` : `${Number((ms / 1000).toFixed(1))} s`;
+}
+
+// A process and everything it started that is still running, on Linux from /proc's
+// parent links. Elsewhere only the process itself.
+function processTree(pid) {
+  if (process.platform !== "linux" || !pid) return pid ? [pid] : [];
+  const children = new Map();
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${entry}/stat`, "utf8");
+      // The fields after the command name, which may hold spaces: state, then parent.
+      const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(Number(entry));
+    } catch {
+      // Ended while being read.
+    }
+  }
+  const tree = [pid];
+  for (let index = 0; index < tree.length; index += 1) tree.push(...(children.get(tree[index]) || []));
+  return tree;
+}
+
+// Stops a silent test process and what it started, such as a browser or an X server a
+// stuck test never stopped. They stay in the run's process group, so whatever stops the
+// whole run still reaches them.
+function stopTree(pids, signal) {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+// Runs `node <args>` as one lane of the run. lane.done resolves when it has closed.
+function runLane(name, args, { env = process.env, silenceMs = silenceLimitMs(env), cwd = FRONTEND } = {}) {
+  const child = spawn(process.execPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  const lane = { name, child, output: "", started: Date.now(), code: null, signal: null, silentFor: null };
+  let quiet = null;
+  let force = null;
+  let tree = [];
+  const heard = () => {
+    clearTimeout(quiet);
+    quiet = setTimeout(() => {
+      lane.silentFor = silenceMs;
+      lane.output += `\nStopped after ${formatSilence(silenceMs)} with no output.\n`;
+      tree = processTree(child.pid);
+      stopTree(tree, "SIGTERM");
+      force = setTimeout(() => stopTree(tree, "SIGKILL"), 5000);
+    }, silenceMs);
+  };
+  heard();
+  child.stdout.on("data", (chunk) => { lane.output += chunk; heard(); });
+  child.stderr.on("data", (chunk) => { lane.output += chunk; heard(); });
+  child.on("error", (error) => { lane.output += `\n${error.stack || error}\n`; });
+  lane.done = new Promise((resolve) => {
+    child.on("close", (code, signal) => {
+      clearTimeout(quiet);
+      clearTimeout(force);
+      Object.assign(lane, { code, signal, ended: Date.now() });
+      // Whatever ignored the polite stop, so the run can end now.
+      if (lane.silentFor) stopTree(tree.slice(1), "SIGKILL");
+      resolve(lane);
+    });
+  });
+  return lane;
+}
+
+// How a lane ended, for its heading and the closing lines.
+function laneEnd(lane) {
+  if (lane.silentFor) return `stopped after ${formatSilence(lane.silentFor)} with no output`;
+  return `exit ${lane.code ?? lane.signal}`;
+}
+
+// The closing lines that name what failed: files stopped for silence, files that ended
+// without the reporter's summary, then every file that failed.
+function failureLines(lanes) {
+  const failed = lanes.filter((lane) => lane.code !== 0 || lane.silentFor);
+  const lines = [];
+  const silent = failed.filter((lane) => lane.silentFor);
+  if (silent.length) lines.push(`✖ Stopped with no output: ${silent.map((lane) => `${lane.name} (${laneEnd(lane)})`).join(", ")}`);
+  const unfinished = failed.filter((lane) => !lane.silentFor && !Object.keys(summaryOf(lane.output)).length);
+  if (unfinished.length) {
+    const said = (lane) => {
+      const last = lane.output.trim().split("\n").pop().trim();
+      return last ? `: ${last.length > 120 ? `${last.slice(0, 119)}…` : last}` : "";
+    };
+    lines.push(`✖ Ended before any test summary: ${unfinished.map((lane) => `${lane.name} (${laneEnd(lane)}${said(lane)})`).join(", ")}`);
+  }
+  if (failed.length) lines.push(`✖ Failed: ${failed.map((lane) => lane.name).join(", ")}`);
+  return lines.map((line) => `${line}\n`);
+}
+
 // Totals from the spec reporter's closing lines, such as "ℹ pass 1669".
 function summaryOf(output) {
   // eslint-disable-next-line no-control-regex
@@ -104,6 +240,12 @@ function cgroupMemory() {
 }
 
 function main() {
+  const problem = nodeVersionProblem();
+  if (problem) {
+    process.stderr.write(`${problem}\n`);
+    process.exitCode = 1;
+    return undefined;
+  }
   const started = Date.now();
   const { unit, separate } = plan();
   const jobs = defaultJobs();
@@ -133,26 +275,18 @@ function main() {
 
   const report = (lane) => {
     const seconds = ((lane.ended - lane.started) / 1000).toFixed(1);
-    process.stdout.write(`\n── ${lane.name} (${seconds} s, exit ${lane.code ?? lane.signal}) ──\n${lane.output}`);
+    process.stdout.write(`\n── ${lane.name} (${seconds} s, ${laneEnd(lane)}) ──\n${lane.output}`);
   };
 
-  const run = (name, files) => new Promise((resolve) => {
-    const lane = { name, output: "", started: Date.now(), code: null, signal: null };
-    const child = spawn(process.execPath, [...NODE_TEST_ARGS, ...files], { cwd: FRONTEND, env, stdio: ["ignore", "pipe", "pipe"] });
-    lane.child = child;
+  const run = async (name, files) => {
+    const lane = runLane(name, [...NODE_TEST_ARGS, ...files], { env });
     running.add(lane);
-    child.stdout.on("data", (chunk) => { lane.output += chunk; });
-    child.stderr.on("data", (chunk) => { lane.output += chunk; });
-    child.on("error", (error) => { lane.output += `\n${error.stack || error}\n`; });
-    child.on("close", (code, signal) => {
-      Object.assign(lane, { code, signal, ended: Date.now() });
-      running.delete(lane);
-      results.push(lane);
-      if (!stopping) report(lane);
-      resolve(lane);
-    });
-  });
-
+    await lane.done;
+    running.delete(lane);
+    results.push(lane);
+    if (!stopping) report(lane);
+    return lane;
+  };
 
   const queue = [...separate];
   const worker = async () => {
@@ -164,12 +298,11 @@ function main() {
   process.stdout.write(`Running ${unit.length} unit test files in one process and ${separate.length} slow files in their own processes, ${jobs} at a time.\n`);
   return Promise.all([run("unit tests", unit), ...Array.from({ length: jobs }, worker)]).then(() => {
     const totals = Object.fromEntries(COUNTS.map((name) => [name, 0]));
-    const failed = [];
     for (const lane of results) {
       const counts = summaryOf(lane.output);
       for (const name of COUNTS) totals[name] += counts[name] || 0;
-      if (lane.code !== 0) failed.push(lane.name);
     }
+    const failed = failureLines(results);
     process.stdout.write("\n── All frontend tests ──\n");
     for (const name of COUNTS) process.stdout.write(`ℹ ${name} ${totals[name]}\n`);
     process.stdout.write(`ℹ duration_ms ${Date.now() - started}\n`);
@@ -177,11 +310,11 @@ function main() {
     if (memory) process.stdout.write(`ℹ memory_peak_mib ${Math.round(memory.peak / 2 ** 20)} of ${Math.round(memory.max / 2 ** 20)}\n`);
     // What the tests left in the run's temp folder, which is removed right after.
     reportLeftBehind((line) => process.stdout.write(line));
-    if (failed.length) process.stdout.write(`✖ Failed: ${failed.join(", ")}\n`);
+    for (const line of failed) process.stdout.write(line);
     if (failed.length || stopping) process.exitCode = 1;
   });
 }
 
 if (require.main === module) main();
 
-module.exports = { SEPARATE, allTestFiles, plan, defaultJobs, summaryOf };
+module.exports = { SEPARATE, allTestFiles, plan, defaultJobs, summaryOf, nodeVersionProblem, silenceLimitMs, runLane, failureLines, main };

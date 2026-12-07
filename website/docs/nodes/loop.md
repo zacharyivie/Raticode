@@ -72,11 +72,12 @@ Node work:
 - Directory and tabular files are opened when the loop starts, after upstream nodes finish.
 - Tabular files are `.csv`, `.tsv`, `.jsonl` or `.xlsx`. Each row becomes one item.
 - CSV and JSONL files must be UTF-8. A leading byte-order mark, which Excel's "CSV UTF-8" export writes, is dropped.
-- `.tsv` files are tab-separated. A `.csv` file uses commas, unless its header line has only semicolons or only tabs; then that character separates values.
+- `.tsv` files are tab-separated. A `.csv` file uses commas, unless its header row has only semicolons or only tabs outside quoted names; then that character separates values. Commas, semicolons, tabs and line breaks inside a quoted header such as `"Last, first"` don't count, so a semicolon-separated export with quoted headers works. A header that mixes separators outside quotes, such as `name;nick,email`, uses commas.
 - The first row of a CSV, TSV or `.xlsx` file is the header, and its names become the item's keys. Every column needs its own name: a blank or repeated header fails the loop. Empty columns after the last header are ignored.
 - A row shorter than the header gets `null` for its missing cells. A row with more values than the header fails the loop, usually because a value contains the separator and isn't quoted.
+- In CSV and TSV files, a value in double quotes can hold the separator and line breaks, and `""` inside it stands for one quote. A quote that never closes fails the loop instead of taking in the rest of the file, and so does text after a closing quote, such as `"Bo"x`, or a space between the closing quote and the separator. The error names the line where that row starts.
 - Each JSONL line must be a JSON object. Blank lines are skipped.
-- Errors name the file and the line (the row in `.xlsx`), such as `people.csv line 4 has 3 values but the header row names 2 columns`.
+- Errors name the file and the line (the row in `.xlsx`), such as `people.csv line 4 has 3 values but the header row names 2 columns`. A bad file fails the loop before any body run starts.
 - With `include-content: true`, a directory file that isn't UTF-8 text fails the loop and is named in the error. Narrow `glob` to text files, such as `*.md`.
 - Zero matching files succeeds with zero body runs.
 

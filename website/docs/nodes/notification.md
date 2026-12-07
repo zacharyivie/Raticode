@@ -39,6 +39,7 @@ Node step:
 - Ports can bind the title, body, channel, destination, headers, payload or credentials.
 - Use named secret references. Don't put webhook secrets or SMTP passwords in the source.
 - Network channels have a request timeout and an HTTP retry and status policy. Retries can send the same notification twice.
+- Email retries after a connection or SMTP error, but not after the server refuses the username or password: that fails at once, so the password isn't sent again.
 - `sent: true` means the channel accepted it, not that anyone read it.
 
 ### Phone notices

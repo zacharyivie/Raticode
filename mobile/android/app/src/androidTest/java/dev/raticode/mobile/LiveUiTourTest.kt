@@ -65,6 +65,7 @@ class LiveUiTourTest {
 
             // Rem's status at the top opens the task list: which tasks work, wait, need you, stopped or finished.
             screenshot("rem-header")
+            compose.onNodeWithTag("remMenu").performClick()
             compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("Audit the phone UI against the desktop").assertIsDisplayed()
             if (parity) {

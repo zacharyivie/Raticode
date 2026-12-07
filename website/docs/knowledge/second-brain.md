@@ -82,7 +82,7 @@ Each PDF's text is read in a separate process that gets 60 seconds and, on Linux
 
 Every row says which of these it used. You can rename a project, give it other names, or merge two; the old name stays as another name, so files and folders using it still count. Documents with no project wait in **Not in a project**.
 
-**Reports** lists reports Rem tasks saved into the brain, with the task, project folder and requested model. A research task's report keeps the title, question and citations Rem gave when saving it, so they show in **Reports**, in the cited documents' **Connections** and in **Library health**. Citations only count from brains the task may read. A report saved in a project folder has no citations to record, and Rem's reply says so. **Brain settings > Find report history** looks up older ones from Rem's task receipts and archived conversations. Only Raticode's records change; your files are never edited.
+**Reports** lists reports Rem tasks saved into the brain, with the task, project folder and requested model. Reports are listed newest first by when they were generated, and reports [marked as replaced](#report-families-and-replaced-reports) come after current ones with a **Replaced by** label. **Filter reports** at the top of the page narrows the list to reports with every word you type in the title, the task or thread that saved them, or the [summary](#document-summaries). *Newest first and **Filter reports** are new in Raticode 0.7.1.* The sidebar's **Reports** group shows the newest 8; when there are more, **All N reports** opens the Reports page. A research task's report keeps the title, question and citations Rem gave when saving it, so they show in **Reports**, in the cited documents' **Connections** and in **Library health**. Citations only count from brains the task may read. Opening a report Rem saved shows its question above the document and only what Raticode recorded about the save; the **Claims** tab appears only when the report has claims, and **Sources** says when Rem gave no citations. A report saved in a project folder has no citations to record, and Rem's reply says so. **Brain settings > Find report history** looks up older ones from Rem's task receipts and archived conversations. Only Raticode's records change; your files are never edited.
 
 **Connections**, under a document's Details, shows:
 
@@ -184,7 +184,7 @@ Reports record source versions, generation details and checkable citations. Revi
 - Regenerating creates a new file.
 - HTML and Markdown output are ordinary files; PDF needs the desktop renderer.
 - Files Rem wrote also appear in Reports, with their own styling.
-- Editions of a [dated report series](#dated-report-series) show as one row: the newest edition, with the earlier ones listed under it by date.
+- Editions of a [dated report series](#dated-report-series) show as one row: the newest edition, with the earlier ones listed under it by date. The row sits in the newest-first list where its newest edition falls.
 
 ## Manage the library
 
@@ -337,7 +337,7 @@ For each family, **Library health > Replaced reports** suggests one change: mark
 3. If the family has more members, the next suggestion appears.
 
 - The mark is stored in the brain's library metadata (`.raticode/brain.json` when the brain keeps metadata in its folder), so it travels with the folder and with brain packages. Report files are never edited.
-- Search lists replaced reports after current ones, and shows **Replaced by** with the newer report's name. Rem's `search` and `read_note` return the same status.
+- Search and the Reports page list replaced reports after current ones, and show **Replaced by** with the newer report's name. Rem's `search` and `read_note` return the same status.
 - The reader's details panel lists the family and the replacement. **Undo** makes the report current again.
 
 ### Dated report series

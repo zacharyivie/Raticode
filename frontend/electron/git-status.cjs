@@ -19,12 +19,12 @@ function runnerMap(collection, runner) {
 function isGitRead(args) {
   const offset = args[0] === "-C" ? 2 : 0;
   const [command, subcommand] = args.slice(offset);
-  return ["status", "rev-parse", "for-each-ref", "rev-list", "show", "diff", "log", "check-ref-format", "cat-file"].includes(command)
+  return ["status", "rev-parse", "for-each-ref", "rev-list", "show", "diff", "log", "check-ref-format", "cat-file", "ls-files"].includes(command)
     || (command === "branch" && subcommand === "--show-current")
     || (command === "remote" && !subcommand)
     || (command === "stash" && ["list", "show"].includes(subcommand))
     || (command === "worktree" && subcommand === "list")
-    || (command === "config" && args.slice(offset).includes("--get-all"));
+    || (command === "config" && args.slice(offset).some(arg => arg === "--get-all" || arg === "--get-regexp"));
 }
 
 async function readSlowMetadata(projectRoot, branch, runner, options) {
@@ -168,6 +168,145 @@ function repositoryCommandOverrides(args, options, execFileImpl) {
   return pending;
 }
 
+// A nested repository the index records by commit (a gitlink, such as a submodule or
+// a repository an agent made with `git init` and staged) makes `git status` and
+// `git diff` run `git status` inside it. That child reads the nested repository's own
+// config and attributes, which the overrides above never saw, and runs any filter they
+// name. `--ignore-submodules=dirty` on the command line keeps git out of every nested
+// repository, including one made after the overrides were read; no repository setting
+// overrides it (a `.gitmodules` entry's `ignore = none` beats `diff.ignoreSubmodules`).
+// A nested repository's new commit still shows; changes inside it don't.
+const FILE_COMPARING_COMMANDS = new Set(["status", "diff", "diff-files", "diff-index"]);
+
+function withoutNestedStatus(args) {
+  const offset = args[0] === "-C" ? 2 : 0;
+  if (!FILE_COMPARING_COMMANDS.has(args[offset])) return args;
+  return [...args.slice(0, offset + 1), "--ignore-submodules=dirty", ...args.slice(offset + 1)];
+}
+
+// Source Control's own changes (stage, restore, stash, switch, reset, merge, rebase)
+// need the same care, and have no `--ignore-submodules` option. Every one of them
+// carries these settings: no filesystem monitor, a nested repository's change shown
+// as its old and new commit, and no command reaching into nested repositories. Then:
+// - `git add` runs `git status` inside a gitlink its paths name, so staging works on a
+//   private copy of the index with every gitlink left out (stagePaths);
+// - `git stash push` runs it inside every gitlink, so stash leaves them out by path;
+// - `switch` and `stash apply` print a status report, so they run with `-q`;
+// - `git stash`, and `git merge`, which saves a stash first, follow the ignore setting,
+//   so they get nestedRepositorySettings, and merges and rebases skip the autostash and
+//   the status a commit message template carries.
+// `reset` and `restore` don't look inside nested repositories. The Commit button keeps
+// the repository's hooks and signing, since the user runs it on purpose.
+// `submodule.recurse=false` on the command line beats `submodule.recurse`,
+// `fetch.recurseSubmodules` and `push.recurseSubmodules` in any config file. Commands
+// that take NO_RECURSE also pass it, so recursion stays off without relying on that.
+const MUTATING_SETTINGS = ["-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "-c", "submodule.recurse=false", "-c", "status.submoduleSummary=false"];
+const NO_RECURSE = "--no-recurse-submodules";
+const SUBMODULE_IGNORE_ENV = "RATICODE_SUBMODULE_IGNORE";
+
+async function submoduleNames(root, runner) {
+  const read = source => Promise.resolve(runner(["-C", root, "config", ...source, "-z", "--name-only", "--get-regexp", "^submodule\\."]))
+    .then(output => String(output).split("\0").filter(Boolean), () => []);
+  // Git reads .gitmodules from the checkout, or else the index, or else HEAD. Take all three.
+  const keys = (await Promise.all([["--file", path.join(root, ".gitmodules")], ["--blob", ":.gitmodules"], ["--blob", "HEAD:.gitmodules"]].map(read))).flat();
+  return [...new Set(keys.map(key => key.slice("submodule.".length, key.lastIndexOf("."))).filter(Boolean))];
+}
+
+// `diff.ignoreSubmodules=dirty` keeps `git stash` and `git merge` out of nested
+// repositories without a .gitmodules entry, and a .gitmodules entry's own `ignore`
+// beats it, so each named submodule gets `submodule.<name>.ignore=dirty`, which
+// beats .gitmodules. Through --config-env, a name holding `=` stays one key.
+async function nestedRepositorySettings(root, runner) {
+  const names = await submoduleNames(root, runner);
+  return {
+    args: ["-c", "diff.ignoreSubmodules=dirty", ...names.map(name => `--config-env=submodule.${name}.ignore=${SUBMODULE_IGNORE_ENV}`)],
+    env: { [SUBMODULE_IGNORE_ENV]: "dirty" },
+  };
+}
+
+// Paths of every gitlink in an index, relative to the repository's top.
+async function indexGitlinks(root, runner, env) {
+  const listed = String(await runner(["-C", root, "ls-files", "--stage", "-z", "--full-name", "--", ":/"], env ? { env } : {}));
+  return [...new Set(listed.split("\0").filter(entry => entry.startsWith("160000 ") && entry.includes("\t")).map(entry => entry.slice(entry.indexOf("\t") + 1)))];
+}
+
+// `git add` for the given paths, without git looking inside any nested repository,
+// as the backend's _stage_all does: under git's own index.lock, on a private copy of
+// the index, add the paths with every gitlink left out, record each named gitlink's
+// commit from its HEAD file with update-index, then move the copy into place. A
+// nested repository not in the index yet is added by reading its HEAD.
+async function stagePaths(projectRoot, relativePaths, runner) {
+  const [top, indexPath] = String(await runner(["-C", projectRoot, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"])).split("\n");
+  if (!top || !indexPath) throw new Error("Not a Git repository");
+  const lock = `${indexPath}.lock`;
+  let handle;
+  try { handle = await fs.promises.open(lock, "wx"); }
+  catch (error) {
+    if (error.code === "EEXIST") throw new Error(`Another git process seems to be running in this repository (${lock} exists).`, { cause: error });
+    throw error;
+  }
+  // From here on the lock is this attempt's own: every step, the temporary folder's
+  // creation included, runs inside the try so a failure closes the handle and removes it.
+  let folder = null;
+  let replaced = false;
+  let failed = false;
+  let failure;
+  try {
+    folder = await fs.promises.mkdtemp(path.join(require("node:os").tmpdir(), "raticode-index-"));
+    const privateIndex = path.join(folder, "index");
+    const env = { GIT_INDEX_FILE: privateIndex };
+    let before = null;
+    try { before = await fs.promises.readFile(indexPath); await fs.promises.writeFile(privateIndex, before); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    const gitlinks = await indexGitlinks(top, runner, env);
+    const fromTop = name => path.relative(top, path.resolve(projectRoot, name)).replaceAll("\\", "/");
+    const named = relativePaths.filter(name => gitlinks.includes(fromTop(name)));
+    const files = relativePaths.filter(name => !named.includes(name));
+    if (files.length) {
+      const pathspecs = [...files.map(name => `:(literal)${name}`), ...gitlinks.map(link => `:(top,exclude,literal)${link}`)];
+      await runner(["-C", projectRoot, "add", "--pathspec-from-file=-", "--pathspec-file-nul"], { env, input: pathspecs.map(spec => `${spec}\0`).join("") });
+    }
+    if (named.length) {
+      await runner(["-C", top, "update-index", "--add", "--remove", "-z", "--stdin"], { env, input: named.map(name => `${fromTop(name)}\0`).join("") });
+    }
+    const staged = await fs.promises.readFile(privateIndex).catch(() => null);
+    if (staged && !(before && staged.equals(before))) {
+      await handle.writeFile(staged);
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await fs.promises.rename(lock, indexPath);
+      replaced = true;
+      gitReadGeneration += 1;
+    }
+  } catch (error) {
+    failed = true;
+    failure = error;
+  }
+  // Every cleanup step runs, and a cleanup failure never hides the error that stopped
+  // staging. The handle closes before the lock goes, for Windows.
+  const problems = [];
+  const settle = async step => { try { await step(); } catch (error) { problems.push(error); } };
+  if (handle) await settle(() => handle.close());
+  if (!replaced) await settle(() => fs.promises.rm(lock, { force: true }));
+  if (folder) await settle(() => fs.promises.rm(folder, { recursive: true, force: true }));
+  if (failed) throw failure;
+  if (problems.length) throw problems[0];
+}
+
+// `git stash push` for the whole repository with every gitlink left out by path, so
+// git never looks inside one; a gitlink's staged commit stays where it is.
+async function stashWithoutNestedRepositories(root, runner, options) {
+  const [gitlinks, nested] = await Promise.all([indexGitlinks(root, runner), nestedRepositorySettings(root, runner)]);
+  const pathspecs = gitlinks.length ? ["--", ":/", ...gitlinks.map(link => `:(top,exclude,literal)${link}`)] : [];
+  return runner(["-C", root, ...nested.args, "stash", "push", "--quiet", ...options, ...pathspecs], { env: nested.env });
+}
+
+async function applyStash(root, runner, stash) {
+  const nested = await nestedRepositorySettings(root, runner);
+  return runner(["-C", root, ...nested.args, "stash", "apply", "--quiet", "--index", stash], { env: nested.env });
+}
+
 async function runGit(args, options = {}) {
   const execFileImpl = options.execFileImpl || execFile;
   const mutates = !isGitRead(args);
@@ -175,12 +314,16 @@ async function runGit(args, options = {}) {
   if (mutates) commandOverrideReads.clear();
   const overrides = mutates ? [] : await repositoryCommandOverrides(args, options, execFileImpl);
   if (mutates) gitReadGeneration += 1;
+  const command = withoutNestedStatus(args);
   return new Promise((resolve, reject) => {
     const child = execFileImpl(
       "git",
       // Status/index reads can execute core.fsmonitor even with optional locks
       // disabled. Automatic refreshes must inspect files without running it.
-      mutates ? args : ["-c", "core.fsmonitor=false", ...overrides, ...args],
+      // `diff.submodule=short` pins git's default against a global `diff.submodule=diff`,
+      // which makes a patch diff run `git diff` inside a nested repository whose commit
+      // changed, where that repository's own diff programs run.
+      mutates ? [...MUTATING_SETTINGS, ...command] : ["-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false", ...overrides, ...command],
       {
         cwd: options.cwd,
         encoding: options.encoding || "utf8",
@@ -259,25 +402,47 @@ function noteGitFailure(what, projectRoot, error, log = console.warn) {
   log(`Git ${what} failed in ${projectRoot}: ${reason}`);
 }
 
+// When this repository last fetched, in milliseconds, or null if it never has. Git
+// writes FETCH_HEAD in the git folder of the worktree that fetched, while the
+// remote-tracking refs it updates are shared, so the newer of this worktree's and the
+// main checkout's FETCH_HEAD counts.
+async function lastFetchTime(projectRoot, gitDir, runner) {
+  try {
+    const folders = gitDir
+      ? [gitDir, await commonGitDir(gitDir)]
+      : String(await runner(["-C", projectRoot, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])).trim().split("\n");
+    const times = await Promise.all([...new Set(folders.filter(Boolean))].map(folder =>
+      fs.promises.stat(path.join(folder, "FETCH_HEAD")).then(info => info.mtimeMs, () => 0)));
+    const newest = Math.max(0, ...times);
+    return newest ? Math.round(newest) : null;
+  } catch { return null; }
+}
+
+// Status entries inside the project, with paths relative to it.
+function projectEntries(output, root, projectRoot) {
+  const projectPrefix = path.relative(root, projectRoot).replaceAll("\\", "/");
+  return parseGitStatus(output).flatMap((entry) => {
+    if (!projectPrefix) return [entry];
+    const prefix = `${projectPrefix}/`;
+    return entry.path.startsWith(prefix)
+      ? [{ ...entry, path: entry.path.slice(prefix.length), ...(entry.originalPath ? { originalPath: path.relative(projectRoot, path.join(root, entry.originalPath)) } : {}) }]
+      : [];
+  });
+}
+
 async function readGitStatus(projectRoot, options = {}) {
   const runner = options.runGit || runGit;
   try {
     const { root, gitDir } = await repositoryLocation(projectRoot, runner);
     const output = await readPorcelain(projectRoot, runner, true);
-    const projectPrefix = path.relative(root, projectRoot).replaceAll("\\", "/");
-    const entries = parseGitStatus(output).flatMap((entry) => {
-      if (!projectPrefix) return [entry];
-      const prefix = `${projectPrefix}/`;
-      return entry.path.startsWith(prefix)
-        ? [{ ...entry, path: entry.path.slice(prefix.length), ...(entry.originalPath ? { originalPath: path.relative(projectRoot, path.join(root, entry.originalPath)) } : {}) }]
-        : [];
-    });
-    let branch = "", ahead = null, behind = null;
+    const entries = projectEntries(output, root, projectRoot);
+    let branch = "", upstream = "", ahead = null, behind = null;
     for (const record of String(output).split("\0")) {
       if (record.startsWith("# branch.head ")) {
         branch = record.slice(14);
         if (branch === "(detached)") branch = "";
       }
+      if (record.startsWith("# branch.upstream ")) upstream = record.slice(18);
       const counts = /^# branch\.ab \+(\d+) -(\d+)$/.exec(record);
       if (counts) { ahead = Number(counts[1]); behind = Number(counts[2]); }
     }
@@ -289,54 +454,141 @@ async function readGitStatus(projectRoot, options = {}) {
         if (markerPath && fs.existsSync(path.resolve(projectRoot, markerPath))) { operation = kind; break; }
       } catch { /* Optional operation metadata. */ }
     }
-    return { active: true, entries, root, branch, branches, ahead, behind, remotes, stashCount, ...(branchesUnavailable ? { branchesUnavailable } : {}), ...(operation ? { operation } : {}) };
+    // Only a repository with a remote has a fetch time, null when it never fetched.
+    const fetched = remotes.length ? { fetchedAt: await lastFetchTime(projectRoot, gitDir, runner) } : {};
+    return { active: true, entries, root, branch, branches, ahead, behind, ...(upstream ? { upstream } : {}), remotes, ...fetched, stashCount, ...(branchesUnavailable ? { branchesUnavailable } : {}), ...(operation ? { operation } : {}) };
   } catch (error) {
     noteGitFailure("status", projectRoot, error, options.log);
     return { active: false, entries: [], root: "" };
   }
 }
 
-// Only literal paths from a fresh status snapshot may be mutated.
-async function changeGitFile(projectRoot, relativePath, action, options = {}) {
+// Only literal paths from a fresh status snapshot may be mutated. One file or a group
+// (Stage all, Unstage all, Discard all): one status read checks every path before
+// anything changes, then one git command changes the whole group.
+// New files being discarded still go to the OS trash one at a time.
+async function changeGitFiles(projectRoot, relativePaths, action, options = {}) {
   const runner = options.runGit || runGit;
   if (!["stage", "unstage", "revert", "revert-staged"].includes(action)) throw new Error("Unknown Git action.");
-  const snapshot = await readGitStatus(projectRoot, { ...options, forceMetadata: true });
-  const entry = snapshot.entries.find((item) => item.path === relativePath);
-  if (!entry) throw new Error("This change is no longer present. Refresh source control.");
-  const paths = [entry.path, ...(entry.originalPath && action !== "revert" ? [entry.originalPath] : [])];
-  if (paths.some((name) => { const target = path.resolve(projectRoot, name); return !target.startsWith(path.resolve(projectRoot) + path.sep); })) throw new Error("This rename crosses the project boundary. Open the repository root to change it.");
-  const literalPaths = paths.map((name) => `:(literal)${name}`);
-  const git = (...args) => runner(["-C", projectRoot, ...args]);
-  if (entry.status === "!" && action !== "stage") throw new Error("Resolve this conflict and stage the result, or abort the merge or rebase.");
-  if (action === "stage") {
-    if (entry.status === "!" && fs.existsSync(path.resolve(projectRoot, entry.path))) {
+  if (!Array.isArray(relativePaths) || !relativePaths.length || relativePaths.some(name => typeof name !== "string")) throw new Error("Choose the files to change.");
+  const names = [...new Set(relativePaths)];
+  // The checks need only the file list, not branches, remotes or stashes.
+  const { root } = await repositoryLocation(projectRoot, runner);
+  const byPath = new Map(projectEntries(await readPorcelain(projectRoot, runner), root, projectRoot).map(entry => [entry.path, entry]));
+  const project = path.resolve(projectRoot);
+  const inside = name => path.resolve(projectRoot, name).startsWith(project + path.sep);
+  // Every check runs before the first change, so a group is refused whole.
+  const entries = names.map((name) => {
+    const entry = byPath.get(name);
+    if (!entry) throw new Error(`${names.length > 1 ? `${name} is` : "This change is"} no longer present. Refresh source control.`);
+    return entry;
+  });
+  const pathsOf = entry => [entry.path, ...(entry.originalPath && action !== "revert" ? [entry.originalPath] : [])];
+  for (const entry of entries) {
+    if (!pathsOf(entry).every(inside)) throw new Error("This rename crosses the project boundary. Open the repository root to change it.");
+    if (entry.status === "!" && action !== "stage") throw new Error("Resolve this conflict and stage the result, or abort the merge or rebase.");
+    if (action === "revert-staged" && entry.unstaged) throw new Error("This file also has unstaged edits. Unstage it first to preserve those edits, or discard the unstaged edits before reverting the staged change.");
+    if (action === "stage" && entry.status === "!" && fs.existsSync(path.resolve(projectRoot, entry.path))) {
       const content = (await safeFiles.readFile(path.resolve(projectRoot, entry.path), { maxBytes: GIT_OUTPUT_LIMIT })).toString("utf8");
       if (/^(<{7}|={7}|>{7})(?: |$)/m.test(content)) throw new Error("Remove the conflict markers before marking this file resolved.");
     }
-    await git("add", "--", ...literalPaths);
   }
+  const pathsFor = group => [...new Set(group.flatMap(pathsOf))];
+  // Paths go to git on standard input, so a large group never hits the argument limit.
+  const git = (paths, ...args) => runner(["-C", projectRoot, ...args, "--pathspec-from-file=-", "--pathspec-file-nul"], { input: paths.map(name => `:(literal)${name}\0`).join("") });
+  if (action === "stage") await stagePaths(projectRoot, pathsFor(entries), runner);
   if (action === "unstage") {
     let hasHead = true;
-    try { await git("rev-parse", "--verify", "HEAD"); } catch { hasHead = false; }
-    if (hasHead) await git("restore", "--staged", "--", ...literalPaths);
-    else await git("rm", "--cached", "--", ...literalPaths);
+    try { await runner(["-C", projectRoot, "rev-parse", "--verify", "HEAD"]); } catch { hasHead = false; }
+    if (hasHead) await git(pathsFor(entries), "restore", NO_RECURSE, "--staged");
+    else await git(pathsFor(entries), "rm", "--cached", "--quiet");
   }
   if (action === "revert" || action === "revert-staged") {
-    if (action === "revert-staged" && entry.unstaged) throw new Error("This file also has unstaged edits. Unstage it first to preserve those edits, or discard the unstaged edits before reverting the staged change.");
-    if (entry.indexStatus === "?" || (action === "revert-staged" && entry.indexStatus === "A")) {
-      if (!options.trashItem) throw new Error("Trash is unavailable for this file.");
-      // New files have no HEAD version. Unstage first, then use recoverable OS trash.
-      if (entry.staged) await git("rm", "--cached", "--", ...literalPaths);
-      const target = path.resolve(projectRoot, entry.path);
-      if (!target.startsWith(path.resolve(projectRoot) + path.sep)) throw new Error("Invalid Git path.");
-      await options.trashItem(target);
-    } else if (action === "revert") {
-      await git("restore", "--worktree", "--", ...literalPaths);
-    } else {
-      await git("restore", "--source=HEAD", "--staged", "--worktree", "--", ...literalPaths);
+    // New files have no HEAD version: unstage them, then use recoverable OS trash.
+    const isNew = entry => entry.indexStatus === "?" || (action === "revert-staged" && entry.indexStatus === "A");
+    const created = entries.filter(isNew);
+    const tracked = entries.filter(entry => !isNew(entry));
+    if (created.length && !options.trashItem) throw new Error("Trash is unavailable for this file.");
+    if (tracked.length) {
+      if (action === "revert") await git(pathsFor(tracked), "restore", NO_RECURSE, "--worktree");
+      else await git(pathsFor(tracked), "restore", NO_RECURSE, "--source=HEAD", "--staged", "--worktree");
     }
+    const stagedNew = created.filter(entry => entry.staged);
+    if (stagedNew.length) await git(pathsFor(stagedNew), "rm", "--cached", "--quiet");
+    for (const entry of created) await options.trashItem(path.resolve(projectRoot, entry.path));
   }
   return readGitStatus(projectRoot, options);
+}
+
+// Why one change of a file's diff can't be staged on its own (group "unstaged") or
+// unstaged on its own (group "staged"), or "" when it can. Only an edit to a file Git
+// already tracks splits into changes; a new, deleted, renamed or conflicted file moves whole.
+function singleChangeBlocker(entry, group) {
+  if (!entry) return "This change is no longer present. Refresh source control.";
+  if (entry.status === "!") return "Resolve the conflict, then stage the whole file.";
+  if (entry.indexStatus === "?") return "Stage the whole file to start tracking it.";
+  const side = group === "staged" ? entry.indexStatus : entry.worktreeStatus;
+  if (side === " ") return "This change is no longer present. Refresh source control.";
+  if (side !== "M") return `${group === "staged" ? "Unstage" : "Stage"} the whole file: it was added, deleted or renamed.`;
+  return "";
+}
+
+// A patch with the file's header and only the hunk of a `git diff -U0` covering `line`
+// on the newer side. Lines stay Git's bytes, "\ No newline at end of file" included.
+function singleHunkPatch(diff, line, action) {
+  const verb = action === "unstage" ? "Unstage" : "Stage";
+  const lines = [];
+  for (let start = 0; start < diff.length;) {
+    const end = diff.indexOf(0x0a, start);
+    lines.push(diff.subarray(start, end < 0 ? diff.length : end + 1));
+    start = end < 0 ? diff.length : end + 1;
+  }
+  const text = item => item.toString("latin1");
+  const first = lines.findIndex(item => text(item).startsWith("@@ "));
+  const header = first < 0 ? lines : lines.slice(0, first);
+  if (header.filter(item => text(item).startsWith("diff --git ")).length > 1) throw new Error("Git compared more than one file. Refresh source control.");
+  if (header.some(item => /^(index \S+ 160000|(old|new) mode 160000|new file mode 160000)/.test(text(item)))) throw new Error(`A nested repository can't be split into changes. ${verb} it whole.`);
+  if (header.some(item => /^(Binary files |GIT binary patch)/.test(text(item)))) throw new Error(`A binary file can't be split into changes. ${verb} the whole file.`);
+  if (first < 0) throw new Error("This change is no longer present. Refresh source control.");
+  const hunks = [];
+  for (let index = first; index < lines.length; index++) {
+    const match = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(text(lines[index]));
+    if (match) hunks.push({ start: Number(match[1]), count: match[2] == null ? 1 : Number(match[2]), lines: [] });
+    hunks.at(-1)?.lines.push(lines[index]);
+  }
+  // A hunk that only deletes lines sits after line `start`; the editor marks it on that line.
+  const hunk = hunks.find(item => item.count > 0 && line >= item.start && line < item.start + item.count)
+    || hunks.find(item => item.count === 0 && line === Math.max(1, item.start));
+  if (!hunk) throw new Error("This change is no longer present. Refresh the diff.");
+  const kept = header.filter(item => /^(diff --git |--- |\+\+\+ )/.test(text(item)));
+  return Buffer.concat([...kept, ...hunk.lines]);
+}
+
+// Stage (or, with "unstage", unstage) the one change of a file's diff that covers
+// `line`, counted in the newer side the diff editor shows: the working file for an
+// Unstaged diff, the staged file for a Staged one. The patch is cut from Git's own
+// `git diff -U0` output for that file and applied to the index alone, so CRLF line
+// endings and a missing final newline reach the index byte for byte; the editor's text
+// is never used. `git apply` carries the same no-recursion settings as every other
+// Source Control change (MUTATING_SETTINGS through runGit).
+async function changeGitHunk(targetPath, action, line, options = {}) {
+  const runner = options.runGit || runGit;
+  if (!["stage", "unstage"].includes(action)) throw new Error("Unknown Git action.");
+  if (!Number.isInteger(line) || line < 1) throw new Error("Choose a change first.");
+  let directory = path.dirname(targetPath);
+  while (!fs.existsSync(directory) && path.dirname(directory) !== directory) directory = path.dirname(directory);
+  const { root } = await repositoryLocation(directory, runner);
+  const relativePath = path.relative(root, targetPath).replaceAll("\\", "/");
+  if (!relativePath || relativePath.startsWith("../") || path.isAbsolute(relativePath)) throw new Error("This file is outside the repository.");
+  const group = action === "stage" ? "unstaged" : "staged";
+  const entry = parseGitStatus(await readPorcelain(root, runner)).find(item => item.path === relativePath);
+  const blocker = singleChangeBlocker(entry, group);
+  if (blocker) throw new Error(blocker);
+  const diff = await runner(["-C", root, "diff", ...(group === "staged" ? ["--cached"] : []), "--no-color", "--no-ext-diff", "--no-textconv",
+    "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--", `:(literal)${relativePath}`], { encoding: "buffer" });
+  const patch = singleHunkPatch(Buffer.isBuffer(diff) ? diff : Buffer.from(String(diff)), line, action);
+  await runner(["-C", root, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", ...(action === "unstage" ? ["--reverse"] : []), "-"], { input: patch });
+  return { root };
 }
 
 async function switchGitBranch(projectRoot, branch, options = {}) {
@@ -344,7 +596,7 @@ async function switchGitBranch(projectRoot, branch, options = {}) {
   const snapshot = await readGitStatus(projectRoot, { ...options, forceMetadata: true });
   if (!snapshot.branches?.includes(branch) || branch.startsWith("-")) throw new Error("Choose an existing local branch.");
   try {
-    await runner(["-C", projectRoot, "switch", "--no-guess", branch]);
+    await runner(["-C", projectRoot, "switch", "--quiet", NO_RECURSE, "--no-guess", branch]);
   } catch (error) {
     if (/overwritten|local changes|untracked working tree/i.test(error.message)) {
       return { ...snapshot, switchBlocked: true, requestedBranch: branch,
@@ -423,12 +675,12 @@ async function gitRepositoryAction(projectRoot, action, value = "", options = {}
     await git("rev-parse", "--verify", `${value.hash}^{commit}`);
     const snapshot = await readGitStatus(projectRoot, { ...options, forceMetadata: true });
     if (snapshot.operation || snapshot.entries.some(entry => entry.status === "!")) throw new Error("Finish or abort the current operation first.");
-    if (action.startsWith("reset-")) await git("reset", action === "reset-soft" ? "--soft" : "--hard", value.hash);
-    else if (action === "detach-commit") await git("switch", "--detach", value.hash);
+    if (action.startsWith("reset-")) await git("reset", NO_RECURSE, action === "reset-soft" ? "--soft" : "--hard", value.hash);
+    else if (action === "detach-commit") await git("switch", "--quiet", NO_RECURSE, "--detach", value.hash);
     else {
       if (typeof value.branch !== "string" || value.branch.startsWith("-")) throw new Error("Enter a valid branch name.");
       await git("check-ref-format", "--branch", value.branch);
-      await git("switch", "-c", value.branch, value.hash);
+      await git("switch", "--quiet", NO_RECURSE, "-c", value.branch, value.hash);
     }
   } else if (action === "branch-delete" || action === "branch-delete-force") {
     if (typeof value !== "string" || !value || value.startsWith("-")) throw new Error("Choose an existing local branch.");
@@ -452,24 +704,32 @@ async function gitRepositoryAction(projectRoot, action, value = "", options = {}
     if (!staged.trim()) throw new Error("Stage changes before committing.");
     await git("commit", "-m", value);
   } else if (action === "pull") {
-    await git("pull", "--ff-only");
+    const nested = await nestedRepositorySettings(projectRoot, runner);
+    await runner(["-C", projectRoot, ...nested.args, "pull", "--ff-only", NO_RECURSE], { env: nested.env });
+  } else if (action === "fetch") {
+    // The branch's upstream remote, or every remote for a detached HEAD, a branch with
+    // no upstream, or one that tracks another local branch (remote ".").
+    const { branch } = await readGitStatus(projectRoot, options);
+    const upstream = branch ? String(await git("for-each-ref", "--format=%(upstream:remotename)", `refs/heads/${branch}`)).trim() : "";
+    const nested = await nestedRepositorySettings(projectRoot, runner);
+    await runner(["-C", projectRoot, ...nested.args, "fetch", "--prune", NO_RECURSE, ...(upstream && upstream !== "." ? ["--", upstream] : ["--all"])], { env: nested.env });
   } else if (action === "push") {
-    await git("push");
+    await git("push", NO_RECURSE);
   } else if (action === "publish") {
     const snapshot = await readGitStatus(projectRoot, { ...options, forceMetadata: true });
     if (!snapshot.branch) throw new Error("Switch to a branch before publishing.");
     const remotes = String(await git("remote")).trim().split("\n").filter(Boolean);
     if (!remotes.includes(value)) throw new Error("Choose an existing remote.");
-    await git("push", "--set-upstream", "--", value, `refs/heads/${snapshot.branch}:refs/heads/${snapshot.branch}`);
+    await git("push", NO_RECURSE, "--set-upstream", "--", value, `refs/heads/${snapshot.branch}:refs/heads/${snapshot.branch}`);
   } else if (action === "stash-switch") {
     const snapshot = await readGitStatus(projectRoot, { ...options, forceMetadata: true });
     if (!snapshot.branches?.includes(value) || value.startsWith("-")) throw new Error("Choose an existing local branch.");
     // Leave the stash intact even if switching fails. Never pop onto another branch automatically.
-    await git("stash", "push", "--include-untracked", "-m", `Raticode: before switching from ${snapshot.branch} to ${value}`);
+    await stashWithoutNestedRepositories(projectRoot, runner, ["--include-untracked", "-m", `Raticode: before switching from ${snapshot.branch} to ${value}`]);
     const result = await switchGitBranch(projectRoot, value, options);
     return { ...result, notice: result.switchBlocked ? result.notice : "Branch switched. Your changes are saved in the stash." };
   } else if (action === "stash-apply") {
-    await git("stash", "apply", "--index", "stash@{0}");
+    await applyStash(projectRoot, runner, "stash@{0}");
   } else throw new Error("Unknown repository action.");
   return readGitStatus(projectRoot, options);
 }
@@ -761,7 +1021,10 @@ async function readGitFileBaseline(targetPath, options = {}) {
     const content = originalBytes.toString("utf8");
     const modifiedContent = modifiedBytes.toString("utf8");
     const binary = originalBytes.includes(0) || modifiedBytes.includes(0) || /\.(avif|png|jpe?g|gif|webp|ico|bmp|pdf)$/i.test(relativePath);
-    const result = { ...(entry?.status === "!" ? { conflict: true, incomingContent: incomingBytes.toString("utf8") } : {}), changed: Boolean(entry && (group ? entry[group] : true)) || !originalBytes.equals(modifiedBytes), content: binary ? "" : content, modifiedContent: binary ? "" : modifiedContent, deleted, hunks: parseGitDiffHunks(diff), tracked: Boolean(entry) || content.length > 0,
+    // An Unstaged or Staged diff says whether "Stage this change" or "Unstage this change" applies, and if not, why.
+    const changeBlocker = group === "unstaged" || group === "staged"
+      ? { changeBlocker: binary ? `A binary file can't be split into changes. ${group === "staged" ? "Unstage" : "Stage"} the whole file.` : singleChangeBlocker(entry, group) } : {};
+    const result = { ...changeBlocker, ...(entry?.status === "!" ? { conflict: true, incomingContent: incomingBytes.toString("utf8") } : {}), changed: Boolean(entry && (group ? entry[group] : true)) || !originalBytes.equals(modifiedBytes), content: binary ? "" : content, modifiedContent: binary ? "" : modifiedContent, deleted, hunks: parseGitDiffHunks(diff), tracked: Boolean(entry) || content.length > 0,
       ...(binary ? { binary: true, originalBytes: originalBytes.length, modifiedBytes: modifiedBytes.length,
         originalData: originalBytes.toString("base64"), modifiedData: modifiedBytes.toString("base64") } : {}) };
     if (revision && revision === `${await baselineRevision(gitDir, targetPath)}:${JSON.stringify(entry)}`) {
@@ -786,7 +1049,8 @@ async function readGitFileBaseline(targetPath, options = {}) {
 
 module.exports = {
   gitRepositoryAction,
-  changeGitFile,
+  changeGitFiles,
+  changeGitHunk,
   switchGitBranch,
   parseGitStatus,
   parseGitDiffHunks,
@@ -804,4 +1068,7 @@ module.exports = {
   parseRepositoryCommandConfig,
   runGit,
   sourceControlStatus,
+  applyStash,
+  nestedRepositorySettings,
+  NO_RECURSE,
 };

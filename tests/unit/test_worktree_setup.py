@@ -688,6 +688,211 @@ def test_an_approved_setup_file_links_what_it_lists_even_with_the_projects_code(
     assert (checkout / ".venv").is_symlink()
 
 
+# Installed packages checked against their pins --------------------------------------
+
+
+def pinned_project(
+    tmp_path: Path, files: dict[str, str], setup: dict[str, Any] | None = None
+) -> Path:
+    """A project committing ``files`` (manifests and pin files), with ``.venv`` and
+    ``node_modules`` ignored and nothing installed yet."""
+    root = tmp_path / "pinned"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    (root / ".gitignore").write_text(".venv\nnode_modules\n")
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    if setup is not None:
+        (root / ".raticode").mkdir()
+        (root / ".raticode" / "worktree-setup.json").write_text(json.dumps(setup))
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "init")
+    return root
+
+
+def install_python(venv: Path, *packages: str) -> None:
+    """``Django-5.0.1`` and the like, as the ``.dist-info`` folders pip and uv leave."""
+    site = venv / "lib" / "python3.12" / "site-packages"
+    for package in packages:
+        (site / f"{package}.dist-info").mkdir(parents=True)
+
+
+def install_npm(modules: Path, **packages: str) -> None:
+    for name, version in packages.items():
+        folder = modules / name.replace("__", "/")
+        folder.mkdir(parents=True)
+        (folder / "package.json").write_text(json.dumps({"name": name, "version": version}))
+
+
+def test_a_venv_at_other_versions_than_requirements_pins_is_not_linked(tmp_path: Path) -> None:
+    root = pinned_project(
+        tmp_path,
+        {
+            "requirements.txt": "# web\nDjango==5.2.19  # the site\nrequests>=2\n"
+            "pywin32==306 ; sys_platform == 'win32'\n"
+            "asgiref==3.8.1 \\\n    --hash=sha256:abc\n-r more.txt\n",
+        },
+    )
+    install_python(root / ".venv", "Django-5.0.1", "asgiref-3.8.1")
+    checkout = worktree(root, tmp_path)
+    step = derived_steps(root, checkout)[".venv"]
+    assert step["skipped"] is True, step
+    assert step["detail"] == (
+        "Not linked: the project folder's .venv has Django 5.0.1, requirements.txt pins 5.2.19"
+    )
+    assert not (checkout / ".venv").exists() and not (checkout / ".venv").is_symlink()
+    summary = worktree_setup.derived_summary(list(derived_steps(root, checkout).values()))
+    assert "has Django 5.0.1, requirements.txt pins 5.2.19" in summary
+    # Missing is a mismatch too, unless the pin has a marker (another platform's).
+    (root / ".venv" / "lib" / "python3.12" / "site-packages" / "Django-5.0.1.dist-info").rmdir()
+    second = worktree(root, tmp_path, "second")
+    detail = derived_steps(root, second)[".venv"]["detail"]
+    assert detail == (
+        "Not linked: the project folder's .venv has no Django, requirements.txt pins 5.2.19"
+    )
+    # Once it matches, the folder links; pywin32 and requests>=2 never counted.
+    install_python(root / ".venv", "django-5.2.19")
+    third = worktree(root, tmp_path, "third")
+    step = derived_steps(root, third)[".venv"]
+    assert not step.get("skipped"), step
+    assert (third / ".venv").is_symlink()
+
+
+UV_LOCK = """version = 1
+requires-python = ">=3.10"
+resolution-markers = ["python_full_version >= '3.11'", "python_full_version < '3.11'"]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { virtual = "." }
+
+[[package]]
+name = "numpy"
+version = "2.2.6"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["python_full_version < '3.11'"]
+
+[[package]]
+name = "numpy"
+version = "2.3.5"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["python_full_version >= '3.11'"]
+
+[[package]]
+name = "typing-extensions"
+version = "4.15.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "colorama"
+version = "0.4.6"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+PACKAGE_LOCK = {
+    "lockfileVersion": 3,
+    "packages": {
+        "": {"name": "app"},
+        "node_modules/react": {"version": "18.3.1"},
+        "node_modules/@scope/kit": {"version": "1.2.0", "dev": True},
+        "node_modules/fsevents": {"version": "2.3.3", "optional": True},
+        "node_modules/react-dom": {"version": "18.3.1", "peer": True},
+        "node_modules/lib": {"resolved": "packages/lib", "link": True},
+        "node_modules/react/node_modules/loose-envify": {"version": "1.4.0"},
+        "packages/lib": {"version": "0.0.1"},
+    },
+}
+
+
+def test_installed_packages_matching_uv_lock_and_package_lock_still_link(tmp_path: Path) -> None:
+    root = pinned_project(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'app'\n",
+            "uv.lock": UV_LOCK,
+            "package.json": '{"name": "app"}\n',
+            "package-lock.json": json.dumps(PACKAGE_LOCK),
+        },
+    )
+    # One of uv.lock's two numpy versions, typing_extensions spelled as pip writes it, and
+    # colorama (another platform's) and the virtual project itself not installed.
+    install_python(root / ".venv", "numpy-2.3.5", "typing_extensions-4.15.0")
+    # The optional fsevents and the peer react-dom absent; the workspace link isn't read.
+    install_npm(root / "node_modules", react="18.3.1", **{"@scope__kit": "1.2.0"})
+    checkout = worktree(root, tmp_path)
+    steps = derived_steps(root, checkout)
+    assert not steps[".venv"].get("skipped"), steps[".venv"]
+    assert not steps["node_modules"].get("skipped"), steps["node_modules"]
+    assert steps[".venv"]["detail"] == "Found from uv.lock"
+    assert (checkout / ".venv").is_symlink() and (checkout / "node_modules").is_symlink()
+    # A version neither numpy entry locks, and a top-level package at another version.
+    (root / ".venv" / "lib" / "python3.12" / "site-packages" / "numpy-2.3.5.dist-info").rmdir()
+    install_python(root / ".venv", "numpy-1.26.4")
+    install_npm(root / "node_modules", **{"react-dom": "18.2.0"})
+    second = worktree(root, tmp_path, "second")
+    steps = derived_steps(root, second)
+    assert steps[".venv"]["detail"] == (
+        "Not linked: the project folder's .venv has numpy 1.26.4, uv.lock pins 2.2.6 or 2.3.5"
+    )
+    assert steps["node_modules"]["detail"] == (
+        "Not linked: the project folder's node_modules has react-dom 18.2.0, "
+        "package-lock.json pins 18.3.1"
+    )
+    assert not (second / ".venv").exists() and not (second / "node_modules").exists()
+
+
+def test_pin_files_without_exact_versions_link_as_before(tmp_path: Path) -> None:
+    root = pinned_project(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'app'\ndependencies = ['django>=5']\n",
+            "requirements.txt": "django>=5\nrequests~=2.32\n",
+            "package.json": '{"dependencies": {"react": "^18"}}\n',
+            "yarn.lock": 'react@^18:\n  version "18.3.1"\n',
+        },
+    )
+    install_python(root / ".venv", "Django-4.2.0")
+    install_npm(root / "node_modules", react="17.0.2")
+    checkout = worktree(root, tmp_path)
+    steps = derived_steps(root, checkout)
+    assert not steps[".venv"].get("skipped") and not steps["node_modules"].get("skipped")
+    assert (checkout / ".venv").is_symlink() and (checkout / "node_modules").is_symlink()
+
+
+def test_an_approved_link_to_mismatched_packages_links_and_says_so(tmp_path: Path) -> None:
+    root = pinned_project(
+        tmp_path,
+        {"requirements.txt": "Django==5.2.19\n"},
+        setup={"link": [".venv"]},
+    )
+    install_python(root / ".venv", "Django-5.0.1")
+    data = tmp_path / "data"
+    approve_current(data, root)
+    checkout = worktree(root, tmp_path)
+    result = prepare(data, source=root, worktree=checkout, surface="check", commands=False)
+    assert result is not None and result["status"] == "passed", result
+    assert (checkout / ".venv").is_symlink()
+    (step,) = result["steps"]
+    assert step["ok"] is True and not step.get("skipped")
+    assert "has Django 5.0.1, requirements.txt pins 5.2.19" in step["detail"]
+    assert step["detail"].startswith("Linked as approved, but the project folder's .venv")
+    # The summary the worker's prompt and the project check show says it too.
+    assert result["summary"].startswith("Project setup finished in")
+    assert (
+        ".venv: Linked as approved, but the project folder's .venv has Django 5.0.1"
+        in (result["summary"])
+    )
+    # Matching packages: the approved link says nothing extra.
+    site = root / ".venv" / "lib" / "python3.12" / "site-packages"
+    (site / "Django-5.0.1.dist-info").rename(site / "Django-5.2.19.dist-info")
+    second = worktree(root, tmp_path, "second")
+    again = prepare(data, source=root, worktree=second, surface="check", commands=False)
+    assert again is not None and again["status"] == "passed", again
+    assert "detail" not in again["steps"][0] and "Linked as approved" not in again["summary"]
+
+
 # Approving in the user's own chat message ---------------------------------------------
 
 
@@ -951,6 +1156,72 @@ def test_the_approval_card_and_chat_say_what_setup_commands_may_change(
     assert (
         limited["limited"] is False and "sandbox for setup commands is off" in (limited["summary"])
     )
+
+
+def without_bwrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *a, **k: None if name == "bwrap" else real_which(name)
+    )
+
+
+@linux_only
+@pytest.mark.usefixtures("credential_guards")
+def test_a_setup_approved_write_limited_never_runs_with_full_access_unseen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bwrap(tmp_path, monkeypatch)
+    root = project(tmp_path, SETUP)
+    data = tmp_path / "data"
+    approve_current(data, root)
+    key = worktree_setup.project_key(root)
+    assert (worktree_setup.Approvals(data).get(key) or {}).get("writeLimited") is True
+
+    # bubblewrap goes away: the links and copies are made, the commands wait.
+    without_bwrap(monkeypatch)
+    checkout = worktree(root, tmp_path)
+    result = prepare(data, source=root, worktree=checkout, surface="rem")
+    assert result is not None and result["status"] == "needs_approval", result
+    assert "bubblewrap" in result["summary"] and "approve it again" in result["summary"]
+    assert [step["kind"] for step in result["steps"]] == ["link", "copy"]
+    assert not (checkout / "setup-ran.txt").exists()
+    assert (checkout / "deps").is_symlink() and (checkout / ".env").exists()
+    state = worktree_setup.status(data, root)
+    assert state["state"] == "access_changed"
+    assert "bubblewrap (bwrap) isn't installed" in state["writeLimitLost"]
+    # Rem's chat lists the same version again, saying it now runs with full access.
+    (listed,) = worktree_setup.waiting(data, [str(root)])
+    assert listed["state"] == "access_changed" and listed["sha256"] == state["file"]["sha256"]
+    assert "full access" in listed["access"]
+
+    # Approving again, with the card saying full access, runs the commands.
+    approve_current(data, root)
+    assert (worktree_setup.Approvals(data).get(key) or {}).get("writeLimited") is False
+    assert worktree_setup.status(data, root)["state"] == "approved"
+    second = worktree(root, tmp_path, "second")
+    ran = prepare(data, source=root, worktree=second, surface="rem")
+    assert ran is not None and ran["status"] == "passed", ran
+    assert (second / "setup-ran.txt").read_text() == f"{root}|1"
+
+
+@linux_only
+@pytest.mark.usefixtures("credential_guards")
+def test_an_older_approval_counts_as_write_limited_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    without_bwrap(monkeypatch)
+    commands = {"text": json.dumps({"setup": "make"})}
+    # Approved before Raticode stored the flag: on Linux the card said write-limited.
+    assert "bubblewrap" in str(worktree_setup.lost_write_limit(commands))
+    assert worktree_setup.lost_write_limit({**commands, "writeLimited": False}) is None
+    # Links and copies don't depend on the limit, so a setup without commands keeps it.
+    assert worktree_setup.lost_write_limit({"text": json.dumps({"link": ["deps"]})}) is None
+    assert worktree_setup.lost_write_limit(None) is None
+    # Elsewhere the card never said write-limited.
+    monkeypatch.setattr(worktree_setup.sys, "platform", "darwin")
+    assert worktree_setup.lost_write_limit(commands) is None
 
 
 def test_a_failed_write_through_a_link_names_the_link(tmp_path: Path) -> None:

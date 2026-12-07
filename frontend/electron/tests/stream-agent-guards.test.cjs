@@ -22,6 +22,7 @@ const { FirefoxContents } = require("../firefox-contents.cjs");
 const { createAgentBrowserController } = require("../agent-browser.cjs");
 const { remSiteAllowed, sanitizeBrowserPolicy } = require("../browser-policy.cjs");
 const { chromiumForTesting, waitFor } = require("./test-wait.cjs");
+const { skipWithoutChromeSandbox } = require("./chrome-sandbox.cjs");
 const WAIT = { timeout: 10_000, interval: 50 };
 
 const EDGE_PATH = process.env.RATICODE_SKIP_EDGE_TESTS === "1" ? "" : (findBrowser(EDGE) || (process.platform === "linux" ? chromiumForTesting() : ""));
@@ -97,7 +98,7 @@ async function startSite() {
 }
 
 for (const browser of BROWSERS) {
-  test(`Rem's tools keep Raticode's rules and reach frames, dialogs and hidden tabs in ${/^[AEIOU]/.test(browser.name) ? "an" : "a"} ${browser.name} tab`, { skip: browser.skip, timeout: 180000 }, async () => {
+  test(`Rem's tools keep Raticode's rules and reach frames, dialogs and hidden tabs in ${/^[AEIOU]/.test(browser.name) ? "an" : "a"} ${browser.name} tab`, { skip: browser.skip, timeout: 180000 }, skipWithoutChromeSandbox(async () => {
     const { server, base } = await startSite();
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `parity-${browser.name.toLowerCase()}-`));
     const engine = browser.engine(dataDir);
@@ -207,5 +208,5 @@ for (const browser of BROWSERS) {
       server.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }));
 }

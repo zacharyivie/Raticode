@@ -6,7 +6,7 @@
 require("./test-tmp.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 
 const MARKER = "RATICODE_TEST_BACKGROUND_DISPLAY";
 const MISSING_XVFB = "Real-Electron tests run on a hidden Xvfb display so they don't take focus. Install Xvfb (xvfb-run), or set RATICODE_TEST_VISIBLE=1 to show the test windows.";
@@ -72,4 +72,32 @@ function runInBackgroundDisplay() {
   process.exit(result.status ?? 1);
 }
 
-module.exports = { BUS_CONFIG, NO_SESSION_BUS, backgroundLaunch, findExecutable, needsBackgroundDisplay, runInBackgroundDisplay };
+/**
+ * Starts Xvfb on `display` (such as ":93") for a test that draws real windows. `ready`
+ * resolves once Xvfb listens on its socket in /tmp/.X11-unix, and otherwise rejects with
+ * how Xvfb exited and the last line it printed, or the socket it never opened. Kill
+ * `xvfb` in the test's cleanup either way.
+ */
+function startXvfb(display, { screen = "1280x900x24", timeoutMs = 5000, command = "Xvfb" } = {}) {
+  const socket = `/tmp/.X11-unix/X${display.slice(1)}`;
+  const xvfb = spawn(command, [display, "-screen", "0", screen, "-nolisten", "tcp"], { stdio: ["ignore", "ignore", "pipe"] });
+  let said = "";
+  let ended = null;
+  xvfb.stderr.on("data", (chunk) => { said = (said + chunk).slice(-4000); });
+  // After its output, so the last line it printed is in `said`.
+  xvfb.once("close", (code, signal) => { ended = `exit ${code ?? signal}`; });
+  xvfb.once("error", (error) => { ended = error.code || error.message; });
+  const lastLine = () => {
+    const line = said.trim().split("\n").pop()?.trim();
+    return line ? `: ${line}` : "";
+  };
+  const ready = (async () => {
+    const deadline = Date.now() + timeoutMs;
+    while (!ended && !fs.existsSync(socket) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    if (ended) throw new Error(`Xvfb ended (${ended}) before opening its socket ${socket}${lastLine()}`);
+    if (!fs.existsSync(socket)) throw new Error(`Xvfb did not open its socket ${socket} within ${timeoutMs / 1000} s${lastLine()}`);
+  })();
+  return { xvfb, ready };
+}
+
+module.exports = { BUS_CONFIG, NO_SESSION_BUS, backgroundLaunch, findExecutable, needsBackgroundDisplay, runInBackgroundDisplay, startXvfb };

@@ -23,6 +23,7 @@ from pathlib import Path, PurePath
 
 from gofer.utils.brand_compat import LEGACY_WORKSPACE_DIRECTORIES
 from gofer.utils.data_folders import is_managed_data_folder
+from gofer.utils.git_pointer import gitfile_folder
 
 logger = logging.getLogger(__name__)
 
@@ -205,15 +206,7 @@ def _walk(
 
 
 def _is_linked_worktree(git_file: Path) -> bool:
-    """Whether a .git file points at a linked worktree's private git folder."""
-    try:
-        if git_file.is_symlink() or not git_file.is_file() or git_file.stat().st_size > 4096:
-            return False
-        content = git_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    first = content.strip().splitlines()[0] if content.strip() else ""
-    if not first.lower().startswith("gitdir:"):
-        return False
-    target = first.split(":", 1)[1].strip().replace("\\", "/")
-    return "/worktrees/" in target
+    """Whether a .git file names a linked worktree's own git folder, ``<git>/worktrees/<id>``,
+    rather than a submodule's."""
+    folder = gitfile_folder(git_file)
+    return folder is not None and folder.parent.name == "worktrees"

@@ -136,6 +136,8 @@ async def test_large_commit_uses_captured_diff_outside_project(
                 "git",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "diff.submodule=short",
                 "diff",
                 "--cached",
                 "--no-ext-diff",

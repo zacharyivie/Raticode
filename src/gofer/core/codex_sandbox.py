@@ -25,6 +25,10 @@ Codex uses its older sandbox settings, ignoring a profile, whenever a loaded con
 ``sandbox_mode``. Such commands are left as they were and ``legacy_reason`` says why.
 Native Windows keeps the older settings too: its sandbox refuses split read/write rules.
 Full access (``danger-full-access`` or the bypass flag) has no sandbox to change.
+
+A profile can't stop a connection to a socket a command can read, so on Linux an
+unattended Codex run also starts with ``socket_filter``'s system call filter
+(``credential_mask.host_sockets_closed``), or not at all (``unattended_unavailable_reason``).
 """
 
 from __future__ import annotations
@@ -181,7 +185,8 @@ def step_denied_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
     them. On Linux Codex's sandbox mounts an empty folder over each denied folder, so a
     command can't connect to a socket that was in it, and an empty file over a denied
     socket (or, past the profile's one file, over it for the whole Codex process:
-    ``split_denied``).
+    ``split_denied``). Every other Unix socket is out of reach through the socket filter
+    such a run starts with (``credential_mask.host_sockets_closed``).
     """
     from gofer.core.agent_credentials import HOME_SECRET_PATHS, data_secret_files
     from gofer.core.credential_mask import session_socket_files, session_socket_folders, x_cookie
@@ -199,19 +204,6 @@ def step_denied_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
     ]
 
 
-def session_bus_file(environ: Mapping[str, str] | None = None) -> Path | None:
-    """The session bus socket ``step_denied_paths`` denies as a file, if it does."""
-    from gofer.core.credential_mask import bus_socket_paths, session_socket_files
-
-    environ = os.environ if environ is None else environ
-    named = {
-        Path(os.path.realpath(path))
-        for path in bus_socket_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", ""))
-        if os.path.isabs(path)
-    }
-    return next((path for path in session_socket_files(environ) if path in named), None)
-
-
 # cli_auth_credentials_store values with which Codex may read its own sign-in from the
 # keyring, through the session bus.
 _KEYRING_STORES = frozenset({"keyring", "auto"})
@@ -226,37 +218,71 @@ def _config_value(value: str) -> Any:
         return raw.strip()
 
 
-def keyring_sign_in(
+def _sign_in_store(
     command: list[str],
     *,
     codex_home: Path | None = None,
     environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Whether Codex may keep its own sign-in in the keyring (``cli_auth_credentials_store``)."""
+) -> str | None:
+    """Where Codex keeps its own sign-in (``cli_auth_credentials_store``), if it says."""
     for value in reversed(_config_values(command)):
         if _config_key(value) == "cli_auth_credentials_store":
-            return _config_value(value) in _KEYRING_STORES
+            return str(_config_value(value))
     if "--ignore-user-config" in command:
-        return False
+        return None
     environ = os.environ if environ is None else environ
     home = codex_home or Path(environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
         data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return False
-    return data.get("cli_auth_credentials_store") in _KEYRING_STORES
+        return None
+    store = data.get("cli_auth_credentials_store")
+    return store if isinstance(store, str) else None
 
 
-def session_environment(
-    command: list[str], env: Mapping[str, str], *, codex_home: Path | None = None
-) -> dict[str, str]:
+def unattended_unavailable_reason(
+    command: Iterable[str] = (),
+    *,
+    codex_home: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> str | None:
+    """Why an unattended Codex run can't start here, or None.
+
+    On Linux it starts with the socket filter (``credential_mask.host_sockets_closed``),
+    which needs bubblewrap. The filter keeps Codex itself from the session bus too, so
+    a sign-in Codex can only read from the keyring is out of reach:
+    ``cli_auth_credentials_store = "keyring"``, or ``"auto"`` with no ``auth.json`` to
+    fall back to.
+    """
+    from gofer.core.credential_mask import ENABLED, host_sockets_unavailable_reason
+
+    platform = platform or sys.platform
+    if not ENABLED or not platform.startswith("linux"):
+        return None
+    reason = host_sockets_unavailable_reason(platform)
+    if reason:
+        return reason
+    environ = os.environ if environ is None else environ
+    home = codex_home or Path(environ.get("CODEX_HOME") or Path.home() / ".codex")
+    store = _sign_in_store(list(command), codex_home=home, environ=environ)
+    if store in _KEYRING_STORES and (store == "keyring" or not (home / "auth.json").is_file()):
+        return (
+            f'Codex reads its sign-in from the keyring (cli_auth_credentials_store = "{store}" '
+            f"in {home / 'config.toml'}), which an unattended run can't reach: Raticode keeps "
+            "it away from your computer's Unix sockets, the session bus among them. Set "
+            'cli_auth_credentials_store = "file" and sign in to Codex again, or do this work '
+            "in a thread you watch."
+        )
+    return None
+
+
+def session_environment(command: list[str], env: Mapping[str, str]) -> dict[str, str]:
     """``env`` for a Codex command whose commands lose the session sockets (``step_denied_paths``).
 
     The variables naming those sockets (``credential_mask.SESSION_SOCKET_ENV``) are left
-    out (``UNSET_ENV``), so tools don't go looking for them. When Codex may keep its own
-    sign-in in the keyring, the Codex process keeps the session bus address it reads it
-    through; its commands still can't reach the bus, whose folder the profile denies. A
-    command Raticode's profile doesn't guard (full access, older settings) is left as it is.
+    out (``UNSET_ENV``), so tools don't go looking for them. A command Raticode's profile
+    doesn't guard (full access, older settings) is left as it is.
     """
     from gofer.core.credential_mask import SESSION_SOCKET_ENV, inner_command
     from gofer.utils.process import UNSET_ENV
@@ -264,13 +290,7 @@ def session_environment(
     result = dict(env)
     if not is_guarded(inner_command(command)):
         return result
-    keyring = keyring_sign_in(
-        inner_command(command), codex_home=codex_home, environ={**os.environ, **env}
-    )
-    names = [
-        name for name in SESSION_SOCKET_ENV if not (keyring and name == "DBUS_SESSION_BUS_ADDRESS")
-    ]
-    unset = [*result.get(UNSET_ENV, "").split(), *names]
+    unset = [*result.get(UNSET_ENV, "").split(), *SESSION_SOCKET_ENV]
     result[UNSET_ENV] = " ".join(dict.fromkeys(unset))
     return result
 
@@ -313,16 +333,14 @@ def split_denied(
     codex_home: Path | None = None,
     environ: Mapping[str, str] | None = None,
     platform: str | None = None,
-    needed: Path | None = None,
 ) -> tuple[list[Path], list[Path]]:
     """The denied paths Codex's profile can hold, and the files left for credential_mask.
 
     The profile keeps every folder and one file. Codex reads its own sign-in
     (``auth.json`` in its home) itself, so only the profile can keep it from Codex's
     commands while Codex still signs in; that file stays in the profile when it's
-    denied. Otherwise ``needed``, a denied file Codex itself uses (the session bus
-    socket when it keeps its sign-in in the keyring), stays in the profile. The other
-    files are covered for the whole Codex process instead, which doesn't read them.
+    denied. The other files are covered for the whole Codex process instead, which
+    doesn't read them.
     """
     paths = list(denied)
     if not (platform or sys.platform).startswith("linux"):
@@ -331,11 +349,7 @@ def split_denied(
     home = codex_home or Path(environ.get("CODEX_HOME") or Path.home() / ".codex")
     own = Path(os.path.abspath(home / "auth.json"))
     files = [path for path in paths if not path.is_dir()]
-    kept = (
-        [path for path in files if Path(os.path.abspath(path)) == own]
-        or [path for path in files if needed is not None and path == needed]
-        or files[:1]
-    )
+    kept = [path for path in files if Path(os.path.abspath(path)) == own] or files[:1]
     kept = kept[:PROFILE_FILE_LIMIT]
     return [path for path in paths if path.is_dir() or path in kept], [
         path for path in files if path not in kept
@@ -524,15 +538,11 @@ def credential_guard(
     if reason:
         logger.warning("Codex keeps its own sandbox settings: %s", reason)
         return command
-    # Codex reads a keyring sign-in through the session bus, so a bus socket denied as a
-    # file stays in the profile: covering it for the whole process would cut Codex off.
-    keyring = keyring_sign_in(command, codex_home=codex_home, environ=environ)
     denied, outside = split_denied(
         existing_denied([*credential_folders(data_dir), *(Path(p) for p in extra_denied)]),
         codex_home=codex_home,
         environ=environ,
         platform=platform,
-        needed=session_bus_file(environ) if keyring else None,
     )
     read_only: Path | None = None
     read_only_writable: list[Path] = []

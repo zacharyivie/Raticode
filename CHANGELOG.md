@@ -3,6 +3,124 @@
 This file records the major user-facing changes in Raticode. Releases through
 version 0.1.3 used an earlier product name.
 
+## 0.7.1 - 2026-12-06
+
+Changes since the `v0.7.0` tag. Raticode Mobile 0.40.0 ships alongside it from
+its own `mobile-v0.40.0` tag; its changes are marked (phone) and listed in full
+in `mobile/android/README.md`.
+
+### Added
+
+- Conversations: a **For you** section above **Unread** lists unread threads
+  you started or replied in, and the computer decides which those are, so the
+  phone lists the same ones. Click **Pinned**, **For you**, **Unread** or
+  **Read** to close or open that section; closed sections stay closed on this
+  computer (phone).
+- Conversations show each message as Rem's chat does: formatted words,
+  clickable links, file paths and ticket keys, file tiles, **Show more**, and a
+  task line that opens the task (phone).
+- An unread thread's **3 replies** in Rem's chat has a blue dot, and reading a
+  thread's replies in the chat marks it read. The phone's **⋮** menu counts
+  unread threads (phone).
+- Source Control: **Fetch** downloads new commits without changing your branch,
+  and the line under the branch says when it was last fetched. A Pull that
+  can't fast-forward, or a Push the remote refuses, says why and offers
+  **Rebase onto** the upstream. Stage or unstage one change of a file from its
+  diff with the **+** button in the margin or **Stage this change**.
+- Rem's reviewer checks work that changes a screen from headless screenshots
+  before accepting it, and sends the work back with each problem it saw. The
+  final screenshot of an accepted pass is kept with the run's evidence and
+  linked from the thread, ticket and chat update.
+- Second Brain's **Reports** page and sidebar list reports newest first, with
+  **Filter reports**, and a report Rem saved shows its question first.
+- Open replies in Rem's chat end with a second **Hide replies** under the
+  last one, so a long conversation closes without scrolling back up (phone).
+
+### Changed
+
+- The phone's Rem page header shows only your Rems, each with its real picture
+  in its own colour, and one **⋮** menu for Tasks, Search chat, Conversations,
+  Memory and Decisions. The row swipes sideways when the Rems don't fit (phone).
+- Times on the phone's Conversations screen and in Rem's task lines read as on
+  the desktop (*Yesterday, 4:30 PM*, *Next tomorrow 7:00 AM*) and follow the
+  phone's 24-hour setting (phone).
+- **Working**, **Paused** and error text in Settings › Rem and the board's
+  sidebar read at 4.5:1 or more in both themes.
+- Stage all, Unstage all and Discard all change the whole group with one git
+  command.
+- Installed packages that don't match the lockfile are no longer linked into
+  new worktrees, and the setup result names the package.
+- Rem's own messages and the line while Rem replies show Rem's picture instead
+  of a rat icon, as added Rems' messages show theirs; so do the side pane and
+  settings pane headings with Rem picked (phone).
+- A self-work window that would end before it starts says so instead of saying
+  its end has passed, and `Raticode selfwork window` and `stop-when` name a bad
+  time or day instead of a vague refusal.
+
+### Fixed
+
+- The phone no longer closes when you open an unread conversation thread or
+  Settings › Rems (phone).
+- Right after the phone reconnects, a tapped file link or button waits for the
+  computer instead of saying to update a computer that is already current
+  (phone).
+- Files under a group of Rem's chat replies open on the phone again instead of
+  saying the message is gone (phone).
+- Typing in Rem's message box no longer waits behind a slow save, so phone
+  requests stop queuing behind it, and a long run of blank lines no longer
+  stalls Rem's chat.
+- One Rem's self-work no longer stops another Rem's self-work in a project only
+  the other Rem has. A research proposal hands its ticket only to a Rem that
+  works in that project, and a new Rem never reuses a live or removed Rem's id.
+- Self-work's start and end notices no longer hide each other, and background
+  notices say self-work once per round.
+- A Rem's provider, models or accounts sent as a list or object get a plain
+  refusal instead of a server error.
+- Cancelling an account sign-in, setup command, page render or PDF read stops
+  every helper program it started.
+- Summaries on Cursor, Copilot and OpenCode reach the provider when Raticode's
+  temporary folder is inside a home folder.
+- Source Control no longer leaves git's index lock behind when staging can't
+  make its temporary folder.
+- Workflows: CSV loops pick a semicolon or tab separator even when quoted
+  headers contain commas, and stop at the file and line of a badly quoted row
+  instead of merging data. Row editors keep empty script arguments and a
+  `__proto__` name. Open-resource checks refuse `file:` addresses before a run.
+  An email notification stops at a refused sign-in instead of resending the
+  password.
+- Trigger webhooks answer a malformed or very long `Content-Length` with 400
+  instead of dropping the connection.
+- Rem CLI usage mistakes get the normal error reply and exit 2 instead of a
+  crash.
+- Project scans count the remote's default branch as a landing branch.
+
+### Security
+
+- A repository nested inside a worker's checkout can no longer run its own
+  programs (filters, diff tools, hooks) when Raticode reads status, stages,
+  commits leftovers, shows diffs, or when Source Control stages, stashes,
+  switches, merges or rebases.
+- A sandboxed turn can no longer change or create the git settings of a nested
+  repository, a worktree's submodules or a submodule inside a submodule,
+  including through a `.git` or `commondir` file padded past 4,096 bytes.
+  Every part of Raticode reads a `.git` file the way git does.
+- Unattended runs can no longer reach other programs' Unix sockets on this
+  computer, or redirect a provider's linked folder by renaming a folder above
+  it.
+- A worktree setup approved to run write-limited asks again instead of running
+  with full access when bubblewrap goes away.
+- Summaries of long threads on Cursor, Copilot and OpenCode no longer load the
+  project's hooks, plugins or MCP servers.
+- A web page step, Second Brain web capture, link preview or chat image can no
+  longer be held open by a site that sends its headers slowly.
+- Agent and common LLM task steps never save a password input to their memory,
+  and password inputs are redacted like secrets.
+- The backend ships filelock 4.3.3, which fixes the lock advisories published
+  on 4 December.
+- Resume, Run again and Run from here check a saved file path that climbs out
+  of an earlier run's files folder with `..` like any other file, instead of
+  reusing it as that run's copy.
+
 ## 0.7.0 - 2026-12-05
 
 Changes since the `v0.6.2` tag. Raticode Mobile 0.39.0 ships alongside it from
