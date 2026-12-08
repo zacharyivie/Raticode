@@ -166,6 +166,7 @@ def _exec_item(item: dict[str, Any]) -> dict[str, Any]:
         "fileChange": "file_change",
         "mcpToolCall": "mcp_tool_call",
         "webSearch": "web_search",
+        "imageView": "image_view",
     }.get(str(item.get("type")), item.get("type"))
     if "aggregatedOutput" in item:
         converted["aggregated_output"] = item["aggregatedOutput"]

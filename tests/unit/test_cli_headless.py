@@ -366,6 +366,12 @@ def test_private_files_and_token_file_checks(tmp_path) -> None:
 
 class _Captured:
     server: Any = None
+    # Every server started, so each one is shut down: a test that starts a second
+    # backend left the first one running until its thread's 10 s join gave up.
+    servers: list[Any]
+
+    def __init__(self) -> None:
+        self.servers = []
 
 
 @pytest.fixture
@@ -383,6 +389,7 @@ def headless_serve(tmp_path, monkeypatch):
 
     def create(**kwargs: Any) -> Any:
         captured.server = real_create(**kwargs)
+        captured.servers.append(captured.server)
         return captured.server
 
     monkeypatch.setattr(ui, "create_server", create)
@@ -420,8 +427,8 @@ def headless_serve(tmp_path, monkeypatch):
         return captured.server
 
     yield start
-    if captured.server is not None:
-        captured.server.shutdown()
+    for server in captured.servers:
+        server.shutdown()
     for thread in threads:
         thread.join(timeout=10)
 

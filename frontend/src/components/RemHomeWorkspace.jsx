@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, Brain, Check, CheckCheck, ChevronUp, MessageSquare, MoreHorizontal, Paperclip, Pencil, Search, Settings, Settings2, ShieldCheck, Sparkles, Trash2, Undo2, X } from "lucide-react";
 import ChatComposer, { MessageAttachments } from "./ChatComposer.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
@@ -6,7 +6,7 @@ import RatFaceIcon from "./RatFaceIcon.jsx";
 import RemAvatar from "./RemAvatar.jsx";
 import RemPicture from "./RemPicture.jsx";
 import RemStrip from "./RemStrip.jsx";
-import { belongsTo, completeMention, hasAddedRems, mentionAt, mentionKey, mentionMatches, remById, remOf, replyingLanes, replyingRems, routedNote, routedTo, showsRemNames, startsRun, waitingRems } from "../lib/rems.js";
+import { belongsTo, completeMention, hasAddedRems, mentionAt, mentionKey, mentionMatches, otherReplies, remById, remOf, replyingLanes, replyingRems, routedNote, routedTo, showsRemNames, startsRun, waitingRems } from "../lib/rems.js";
 import RemMemoryPanel, { MemoryNote } from "./RemMemoryPanel.jsx";
 import RemChatSearch from "./RemChatSearch.jsx";
 // Files on a reply; a paired phone that asked receives them too.
@@ -223,6 +223,14 @@ function Conversation({ store, filter = null, added = false, now, replying, wait
   // A group whose conversation thread is unread marks its "N replies" as new.
   const unreadThreads = useMemo(() => unreadThreadIds(store.conversationThreads), [store.conversationThreads]);
   const lanes = useMemo(() => replyingLanes(store.conversation, store.rems, store.remsFormer).filter(entry => !filter || entry.rem.id === filter), [store.conversation, store.rems, store.remsFormer, filter]);
+  // Each Rem's replies beside its first, each to messages read while that one ran.
+  const others = useMemo(() => otherReplies(store.conversation).filter(reply => !filter || reply.rem_id === filter), [store.conversation, filter]);
+  const othersOf = id => others.filter(reply => reply.rem_id === id);
+  // While several replies run, each names the message it answers so they can be told apart.
+  const answering = request => {
+    const message = request ? store.messages.find(item => item.id === request) : null;
+    return message ? <ReplyQuote reference={message} onShow={canShow(message) ? () => onShowMessage(message.id) : null} /> : null;
+  };
   // Names and pictures show while there are added Rems, and for a removed Rem's messages.
   const named = useMemo(() => showsRemNames(store.rems, store.messages), [store.rems, store.messages]);
   const authorOf = message => (named ? remById(store.rems, remOf(message), store.remsFormer) : null);
@@ -264,7 +272,7 @@ function Conversation({ store, filter = null, added = false, now, replying, wait
     if (pinnedRef.current) { setUnseen(0); return; }
     const index = store.messages.findLastIndex(message => message.id === seenId.current);
     if (index >= 0) setUnseen(store.messages.length - 1 - index);
-  }, [store.messages, replying, waiting]);
+  }, [store.messages, replying, waiting, others.length]);
   // Earlier messages go in above what you are reading without moving it. The message at
   // the top stays put: the chat scrolls by however far adding the page moved it. Keeping
   // the distance from the end instead let the new rows' real heights, known only once they
@@ -418,19 +426,29 @@ function Conversation({ store, filter = null, added = false, now, replying, wait
         {/* Waiting for "@Cody …", the line shows Cody's picture and its label names Cody. */}
         {(replying || waiting) && (!filter || filter === "rem" || waitingFor.some(rem => rem.id === filter)) ? <div className="rem-msg" data-role="rem" data-turn={waiting ? "waiting" : "replying"} data-rem={waiting && waitingFor.length ? waitingFor[0].id : undefined}><Face rem={waiting && waitingFor.length ? waitingFor[0] : defaultRem} /><div className="rem-msg-body">
           {added && !(waiting && waitingFor.length) ? <span className="rem-msg-author">Rem</span> : null}
+          {replying && othersOf(defaultRem.id).length ? answering(store.conversation?.pending) : null}
           {/* The reply as it is written. Screen readers hear the finished message instead. */}
           {replying && store.conversation?.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={store.conversation.draft_reply} /></div> : null}
           <TurnLine conversation={store.conversation} />
         </div></div> : null}
-        {/* Each added Rem answering its own messages at the same time, in its own lane. */}
-        {lanes.map(({ rem, lane }) => <div key={rem.id} className="rem-msg" data-role="rem" data-turn="replying" data-rem={rem.id}>
-          <span className="rem-face rem-face-picture"><RemPicture rem={rem} size={26} /></span>
-          <div className="rem-msg-body">
-            <span className="rem-msg-author">{rem.name}</span>
-            {lane.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={lane.draft_reply} /></div> : null}
-            <TurnLine conversation={lane} remId={rem.id} name={rem.name} />
-          </div>
-        </div>)}
+        {/* Rem answering messages it read while its first reply ran, at the same time. */}
+        {othersOf(defaultRem.id).map(reply => <div key={reply.id} className="rem-msg" data-role="rem" data-turn="replying" data-reply={reply.id}><Face rem={defaultRem} /><div className="rem-msg-body">
+          {added ? <span className="rem-msg-author">Rem</span> : null}
+          {answering(reply.pending)}
+          {reply.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={reply.draft_reply} /></div> : null}
+          <TurnLine conversation={reply} />
+        </div></div>)}
+        {/* Each added Rem answering its own messages at the same time, in its own lane, then
+            its replies beside that one, each naming the message it answers. */}
+        {lanes.map(({ rem, lane }) => <Fragment key={rem.id}>
+          <LaneRow rem={rem} lane={lane} quote={othersOf(rem.id).length ? answering(lane.pending) : null} />
+          {othersOf(rem.id).map(reply => <LaneRow key={reply.id} rem={rem} lane={reply} reply={reply.id} quote={answering(reply.pending)} />)}
+        </Fragment>)}
+        {/* An added Rem whose first reply finished while others it wrote beside it still run. */}
+        {others.filter(reply => reply.rem_id !== defaultRem.id && !lanes.some(({ rem }) => rem.id === reply.rem_id)).map(reply => {
+          const rem = remById(store.rems, reply.rem_id, store.remsFormer);
+          return <LaneRow key={reply.id} rem={rem} lane={reply} reply={reply.id} quote={answering(reply.pending)} />;
+        })}
       </div>
     </div>
     {/* A line with no height at the composer's top edge: the button sits just above it,
@@ -822,6 +840,20 @@ function useRemDropZone() {
 // the unread messages it says so, with the seconds left and Read now instead of Cancel:
 // nothing is being answered yet. The seconds are shown, not announced, so a screen reader
 // doesn't read out every tick. While the user types there is no countdown.
+// An added Rem's reply as it is written: its picture, name, the message it answers when it
+// writes more than one reply, the draft and its progress line with Cancel.
+function LaneRow({ rem, lane, reply = "", quote = null }) {
+  return <div className="rem-msg" data-role="rem" data-turn="replying" data-rem={rem.id} data-reply={reply || undefined}>
+    <span className="rem-face rem-face-picture"><RemPicture rem={rem} size={26} /></span>
+    <div className="rem-msg-body">
+      <span className="rem-msg-author">{rem.name}</span>
+      {quote}
+      {lane.draft_reply ? <div className="rem-draft" aria-hidden="true"><MarkdownContent compact className="rem-markdown" value={lane.draft_reply} /></div> : null}
+      <TurnLine conversation={lane} remId={rem.id} name={rem.name} />
+    </div>
+  </div>;
+}
+
 function TurnLine({ conversation, remId = "", name = "" }) {
   const label = conversation?.turn_label || (conversation?.turn_state === "waiting" ? WAITING_LABEL : "");
   const cancellable = cancellableReply(conversation);

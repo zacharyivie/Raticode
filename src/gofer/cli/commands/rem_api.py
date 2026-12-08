@@ -54,6 +54,10 @@ landing_app = typer.Typer(
     help="Where Rem tasks' finished work lands, and whether Raticode lands it.",
     no_args_is_help=True,
 )
+screenshot_review_app = typer.Typer(
+    help="Whether reviews check changed UI from screenshots. Off by default.",
+    no_args_is_help=True,
+)
 
 
 def register(app: typer.Typer) -> None:
@@ -76,6 +80,7 @@ def register(app: typer.Typer) -> None:
     app.add_typer(memories_app, name="memories")
     app.add_typer(decisions_app, name="decisions")
     app.add_typer(landing_app, name="landing")
+    app.add_typer(screenshot_review_app, name="screenshot-review")
     app.add_typer(tasks_app, name="tasks")
     app.add_typer(runs_app, name="runs")
     app.add_typer(thread_app, name="thread")
@@ -95,11 +100,14 @@ def _answered(page: dict[str, Any], identity: str, seen: bool) -> bool:
     state = page["conversation"]
     if identity in state.get("waiting", []) or not seen:
         return False
-    batch = state.get("batch") or []
-    if identity in batch:
+    # Rem's first reply, and each it writes beside it to messages read meanwhile.
+    for reply in [state, *(state.get("other_replies") or [])]:
+        batch = reply.get("batch") or []
         # Read together with other messages: answered once the newest of them is.
-        identity = batch[-1]
-    return bool(state.get("processed") == identity or state.get("pending") != identity)
+        newest = batch[-1] if identity in batch else identity
+        if reply.get("pending") == newest and reply.get("processed") != newest:
+            return False
+    return True
 
 
 def _position(client: ApiClient) -> int:
@@ -147,6 +155,11 @@ def say(
             return CommandResult(data=accepted, text=f"Sent {identity}.")
         replies: list[dict[str, Any]] = []
         seen = False
+        # The conversation threads Rem's answer to this message joins: its own, the one it
+        # replies into, and those of messages sent after it, which Rem may read with it.
+        # Rem answers earlier messages at the same time (rem_reply_slots), so their replies
+        # can land after this one; they stay in their own threads and are left out.
+        mine: set[str] = {identity}
 
         def fetch() -> dict[str, Any]:
             nonlocal cursor, seen
@@ -154,9 +167,16 @@ def say(
                 "/rem/messages", query={"after": cursor, "limit": 300}
             )
             for item in page["messages"]:
+                root = item.get("reply_root")
                 if item.get("id") == identity:
                     seen = True
-                elif seen and item.get("role") != "user":
+                    if root:
+                        mine.add(str(root))
+                elif not seen:
+                    continue
+                elif item.get("role") == "user":
+                    mine.add(str(item.get("id")))
+                elif not root or root in mine:
                     replies.append(item)
             cursor = page["last"]
             return page
@@ -211,7 +231,8 @@ def read_now(
     """Have Rem read your unread messages now, as Read now in the chat does.
 
     Rem usually waits 10 seconds after your last message or keystroke. Every waiting message
-    is still read together. While Rem is replying nothing changes: it reads them next.
+    is still read together. While Rem is replying, it answers them in a reply of their own
+    beside that one.
     """
 
     def body(client: ApiClient, out: Output) -> CommandResult:
@@ -220,7 +241,8 @@ def read_now(
         text = (
             f"Rem is reading {len(read)} message{'s' if len(read) != 1 else ''} now."
             if read
-            else "No messages are waiting for Rem to read, or Rem reads them after its reply."
+            else "No messages are waiting for Rem to read, or Rem already writes all the "
+            "replies it can at once."
         )
         return CommandResult(data=result, text=text)
 
@@ -871,6 +893,58 @@ def landing_set(
         output,
         (endpoint, token_file, data_dir),
         lambda client, out: _landing(client.put("/rem/landing", body)),
+    )
+
+
+def _screenshot_review(data: dict[str, Any]) -> CommandResult:
+    on = data.get("enabled") is True
+    return CommandResult(
+        data=data,
+        text="Screenshot review: "
+        + (
+            "on. Reviews of develop and maintain work that changes UI take and look at "
+            "screenshots, and send back work whose screens look wrong."
+            if on
+            else "off. Reviews don't ask for screenshots of changed UI."
+        ),
+    )
+
+
+@screenshot_review_app.command("show")
+def screenshot_review_show(
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Show whether reviews check changed UI from screenshots."""
+    backend.run(
+        "rem screenshot-review show",
+        output,
+        (endpoint, token_file, data_dir),
+        lambda client, out: _screenshot_review(client.get("/rem/screenshot-review")),
+    )
+
+
+@screenshot_review_app.command("set")
+def screenshot_review_set(
+    state: str = typer.Argument(..., help="on or off"),
+    output: opts.Output = opts.OutputFormat.json,
+    endpoint: opts.EndpointUrl = None,
+    token_file: opts.TokenFile = None,
+    data_dir: opts.DataDir = None,
+) -> None:
+    """Turn the screenshot review of changed UI on or off, from the next review."""
+    with backend.refusals("rem screenshot-review set", output):
+        if state not in {"on", "off"}:
+            raise CliError("Give on or off", code="usage", exit_code=ExitCode.USAGE)
+    backend.run(
+        "rem screenshot-review set",
+        output,
+        (endpoint, token_file, data_dir),
+        lambda client, out: _screenshot_review(
+            client.put("/rem/screenshot-review", {"enabled": state == "on"})
+        ),
     )
 
 

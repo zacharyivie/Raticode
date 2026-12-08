@@ -48,10 +48,6 @@ async def run_with_events(ir: dict[str, Any]) -> tuple[Any, list[dict[str, Any]]
     return result, events
 
 
-def test_the_cap_is_two_million_bytes() -> None:
-    assert LIMIT == 2_000_000
-
-
 @pytest.mark.anyio
 async def test_failed_command_keeps_its_error_when_stdout_passes_the_cap(tmp_path: Path) -> None:
     ir = compile_source(

@@ -17,6 +17,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from urllib.parse import quote
@@ -67,6 +68,7 @@ from gofer.ui import rem_plans as plans
 from gofer.ui import rem_project_checks as project_checks
 from gofer.ui import rem_project_scan as project_scan
 from gofer.ui import rem_proving_test as proving_tests
+from gofer.ui import rem_reply_slots as reply_slots
 from gofer.ui import rem_review_findings as review_findings
 from gofer.ui import rem_routing as routing
 from gofer.ui import rem_run_prompts as run_prompts
@@ -100,9 +102,11 @@ from gofer.ui.rem_home_landing import (
     landing_opted_out,
     move_onto,
     moving_feedback,
+    recheck_known,
     tip_of,
     uncommitted,
     unlanded_branches,
+    write_evidence,
     written_branches,
 )
 from gofer.ui.rem_home_lookups import RULES as LOOKUP_RULES
@@ -1097,6 +1101,7 @@ def reply_turn_rules(
         SCREEN_WITHHELD if "screen_withheld" in request else "",
         REPLYING_RULES if "replying_to" in request else "",
         unread_chat.READ_TOGETHER_RULES if "messages" in request else "",
+        reply_slots.ANSWERED_ELSEWHERE_RULES if "answered_in_other_replies" in request else "",
         IMAGE_RULES if any("image" in a for a in request.get("attachments", [])) else "",
         plans.HANDBACK_RULES if "plan" in request else "",
         WORKFLOW_RULES if from_workflow else "",
@@ -2166,6 +2171,9 @@ class Gate:
     should_fix: bool = False
     # The screenshot an accepted screenshot review keeps as evidence (rem_ui_review).
     screenshot: str = ""
+    # A recheck for the worker's screenshots the review didn't open, after the first
+    # recheck (rem_ui_review.Judgment block): the run's one more review for them.
+    ui_again: bool = False
 
 
 @dataclass
@@ -2402,6 +2410,9 @@ class RemHome:
         self._conversation_cancel = threading.Event()
         # Each added Rem's own reply thread and Cancel (rem_routing).
         self.lane_workers = routing.LaneWorkers()
+        # The thread and Cancel of each reply the default Rem writes beside its first one,
+        # by the reply's ID (rem_reply_slots).
+        self.reply_workers = routing.LaneWorkers()
         # Held while the reply checks for a cancel and starts acting on its decision, so a
         # cancel either stops the reply first or finds it already acting (cancel_reply).
         self.reply_gate = threading.Lock()
@@ -2442,6 +2453,9 @@ class RemHome:
     @property
     def conversation_cancel(self) -> threading.Event:
         """The Cancel of the reply this thread writes: an added Rem's lane, else Rem's."""
+        slot = getattr(self._drafting, "slot", None)
+        if slot is not None and slot in self.reply_workers.cancels:
+            return self.reply_workers.cancels[slot]
         lane = getattr(self._drafting, "lane", rems.DEFAULT_ID)
         if lane != rems.DEFAULT_ID and lane in self.lane_workers.cancels:
             return self.lane_workers.cancels[lane]
@@ -2511,6 +2525,12 @@ class RemHome:
             elif action == "remove" and rem_id:
                 rems.remove(db, self.store, rem_id, payload)
                 self.store.set_setting(db, routing.lane_key(rem_id), {})
+                # Its replies beside its first go with it, and their threads stop.
+                for slot in reply_slots.every(db, rem_id):
+                    reply_slots.drop(db, slot, rem_id)
+                    cancel = self.reply_workers.cancels.get(slot)
+                    if cancel is not None:
+                        cancel.set()
             else:
                 raise rems.RemRefused("Unknown change")
         listing = self.rems_listing()
@@ -2523,8 +2543,21 @@ class RemHome:
             self.self_work_for(rem_id).note_prompt(db)
 
     def _lane_key(self) -> str:
-        """The settings key of the conversation this thread's reply belongs to."""
-        return routing.lane_key(getattr(self._drafting, "lane", rems.DEFAULT_ID))
+        """The settings key of the conversation this thread's reply belongs to.
+
+        A Rem's reply beside its first has a key of its own (rem_reply_slots).
+        """
+        lane = getattr(self._drafting, "lane", rems.DEFAULT_ID)
+        slot = getattr(self._drafting, "slot", None)
+        if slot is not None:
+            return reply_slots.key(slot, lane)
+        return routing.lane_key(lane)
+
+    def _cancel_all_replies(self) -> None:
+        """Stop every chat reply the default Rem is writing: its first and the others."""
+        self._conversation_cancel.set()
+        for cancel in list(self.reply_workers.cancels.values()):
+            cancel.set()
 
     def _carry_over_landing(self) -> list[str]:
         """Projects that already landed Rem's work on dev keep doing so, as a decision.
@@ -2639,7 +2672,7 @@ class RemHome:
         """
         log.warning("Another Raticode backend took over Rem's tasks; this one is standing by")
         self.owned = False
-        self.conversation_cancel.set()
+        self._cancel_all_replies()
         with self.lock:
             for _, cancel in self.workers.values():
                 cancel.set()
@@ -2756,6 +2789,21 @@ class RemHome:
                     # only the tool-free decision, with idempotent task controls.
                     conversation.update(reply_owner=self.owner)
                 self.store.set_setting(db, "conversation", conversation)
+            # The same for each reply a Rem wrote beside its first one.
+            for slot, state in reply_slots.every(db, None).items():
+                if state.get("reply_owner") == self.owner:
+                    continue
+                pending = state.get("pending")
+                answered = db.execute(
+                    "SELECT 1 FROM messages WHERE id=? OR id IN (SELECT 'queued-' || id "
+                    "FROM runs WHERE occurrence LIKE ?)",
+                    (f"reply-{pending}", f"message:{pending}:%"),
+                ).fetchone()
+                if answered or not reply_slots.unsettled(state):
+                    reply_slots.drop(db, slot, state["rem_id"])
+                else:
+                    state["reply_owner"] = self.owner
+                    self.store.set_setting(db, reply_slots.key(slot, state["rem_id"]), state)
 
     def tick(self) -> None:
         if self.stop.is_set() or self.resetting:
@@ -2885,6 +2933,7 @@ class RemHome:
                 )
                 self.conversation_worker.start()
             self._start_lanes()
+            self._start_other_replies()
             if time.monotonic() >= self.next_self_work:
                 self.next_self_work = time.monotonic() + SELF_WORK_INTERVAL
                 try:
@@ -3579,15 +3628,17 @@ class RemHome:
     def _promote_waiting(
         self, clock: float | None = None, *, now: bool = False, others_only: bool = False
     ) -> list[str]:
-        """Read the unread messages once the user has gone quiet, all together, while Rem is free.
+        """Read the unread messages once the user has gone quiet, all together.
 
         Until then the chat says Rem is waiting, why, and when it reads them (rem_unread).
         No model is asked anything before the messages are read: the reply starts from
         what this sets. A message plain code gives to an added Rem, such as "@Cody …",
-        goes straight to that Rem's lane (rem_routing.direct), even while the default Rem
-        replies, so it never costs the default Rem a turn. ``others_only`` (the tick, while
-        the default Rem's reply thread runs) reads only such messages, as while it replies.
-        ``now`` skips the wait (Read now). Returns the messages read.
+        goes straight to that Rem's lane (rem_routing.direct), so it never costs the
+        default Rem a turn. While the default Rem's first reply runs (``others_only``: the
+        tick, while its reply thread runs), the rest of a ready batch gets a reply of its
+        own beside it (rem_reply_slots) instead of waiting for it, up to
+        reply_slots.MAX_REPLIES at once. ``now`` skips the wait (Read now). Returns the
+        messages read.
         """
         clock = time.time() if clock is None else clock
         with self.lock:
@@ -3624,9 +3675,13 @@ class RemHome:
                 return []
             projects = list(self.store.setting(db, "config").get("projects") or [])
             direct = routing.direct(db, self.store, batch, projects)
-            if busy:
-                # The default Rem reads the rest once it's free; only what goes straight
-                # to other Rems alone is read now.
+            extra = reply_slots.every(db) if busy else {}
+            # Busy, the default Rem answers this batch in a reply of its own, unless it
+            # already writes as many replies as it may at once.
+            beside = busy and reply_slots.replying(conversation, extra) < reply_slots.MAX_REPLIES
+            if busy and not beside:
+                # The default Rem reads the rest once a reply is done; only what goes
+                # straight to other Rems alone is read now.
                 batch = [
                     entry
                     for entry in batch
@@ -3656,6 +3711,13 @@ class RemHome:
                     begin_reading(conversation, mine, self.owner)
                 else:
                     # Every message went straight to other Rems: the default Rem is free.
+                    conversation.update(turn_state="idle", turn_label=None)
+            elif beside:
+                if mine:
+                    slot = reply_slots.start(db, self.store, [e["id"] for e in mine], self.owner)
+                    log.info("Rem answers %d message(s) beside another reply (%s)", len(mine), slot)
+                if state == "waiting" and not conversation["waiting"]:
+                    # Its first reply just ended and nothing is left to wait for.
                     conversation.update(turn_state="idle", turn_label=None)
             self.store.set_setting(db, "conversation", conversation)
             if direct:
@@ -3790,6 +3852,47 @@ class RemHome:
         with self._in_lane(lane):
             self._reply_in_lane(lane)
 
+    def _start_other_replies(self) -> None:
+        """Start the thread of each reply a Rem writes beside its first one.
+
+        A reply whose thread ended (finished, cancelled or failed) leaves; one another
+        backend left unanswered is taken over by _recover first, so only this backend's
+        are started.
+        """
+        with self.store.read() as db:
+            extra = reply_slots.every(db, None)
+        for gone in [s for s in self.reply_workers.threads if s not in extra]:
+            if not self.reply_workers.busy(gone):
+                self.reply_workers.threads.pop(gone, None)
+                self.reply_workers.cancels.pop(gone, None)
+        for slot, state in extra.items():
+            if self.reply_workers.busy(slot) or self.resetting:
+                continue
+            rem_id = str(state["rem_id"])
+            if not reply_slots.unsettled(state):
+                with self.store.connect() as db:
+                    stored = self.store.setting(db, reply_slots.key(slot, rem_id))
+                    if not reply_slots.unsettled(stored):
+                        reply_slots.drop(db, slot, rem_id)
+                self.reply_workers.threads.pop(slot, None)
+                self.reply_workers.cancels.pop(slot, None)
+            elif state.get("reply_owner") == self.owner:
+                self.reply_workers.start(slot, partial(self._reply_beside, rem_id=rem_id))
+
+    def _reply_beside(self, slot: str, rem_id: str = rems.DEFAULT_ID) -> None:
+        """Answer the request of ``rem_id``'s reply ``slot``, beside its other replies."""
+        with self._in_lane(rem_id):
+            self._drafting.slot = slot
+            try:
+                self._reply_in_lane(rem_id)
+            finally:
+                del self._drafting.slot
+                if not self.stop.is_set() and not self.resetting:
+                    with self.store.connect() as db:
+                        state = self.store.setting(db, reply_slots.key(slot, rem_id))
+                        if state and not reply_slots.unsettled(state):
+                            reply_slots.drop(db, slot, rem_id)
+
     def _start_lanes(self) -> None:
         """Start each added Rem's reply thread that has a request to answer."""
         with self.store.read() as db:
@@ -3845,7 +3948,8 @@ class RemHome:
         # Only the end of the chat: the model sees the last REPLY_HISTORY messages, and
         # the request it answers is looked up by ID, so a long chat costs a reply nothing.
         snapshot = self.store.conversation(REPLY_HISTORY + 10)
-        if lane != rems.DEFAULT_ID:
+        if self._lane_key() != routing.lane_key(rems.DEFAULT_ID):
+            # An added Rem's lane, or a reply the default Rem writes beside its first one.
             with self.store.read() as db:
                 snapshot = {**snapshot, "conversation": self.store.setting(db, self._lane_key())}
         pending = snapshot["conversation"].get("pending")
@@ -3891,11 +3995,11 @@ class RemHome:
                 if not kept:
                     # Every message went to another Rem: Rem's part is done.
                     with self.store.connect() as db:
-                        conversation = self.store.setting(db, "conversation")
+                        conversation = self.store.setting(db, self._lane_key())
                         conversation.update(
                             turn_state="idle", processed=pending, turn_label=None, draft_reply=None
                         )
-                        self.store.set_setting(db, "conversation", conversation)
+                        self.store.set_setting(db, self._lane_key(), conversation)
                     return
                 if len(kept) != len(read):
                     read = kept
@@ -3977,6 +4081,16 @@ class RemHome:
             if len(everyone) > 1:
                 # Several Rems: the reply knows which it is and who else there is.
                 current_request["you_are"] = rems.persona(lane, everyone, enabled)
+            # Messages another of this Rem's replies answers right now are context only, so
+            # two replies never answer, start or change the same thing twice.
+            with self.store.read() as db:
+                elsewhere = reply_slots.being_answered(
+                    self.store.setting(db, reply_slots.first_key(lane)),
+                    reply_slots.every(db, lane),
+                    str(pending),
+                )
+            if elsewhere:
+                current_request["answered_in_other_replies"] = {"message_ids": elsewhere}
             reply = ReplyPrompt(
                 self,
                 config,
@@ -4122,6 +4236,7 @@ class RemHome:
                 timed,
                 dropped_actions,
                 by_user=incoming.get("source") in {None, "phone"},
+                conversation_key=self._lane_key(),
             )
             # A workflow that may only ask never continues work by saying "continue".
             continuation = CONTINUATION.fullmatch(query)
@@ -4276,8 +4391,9 @@ class RemHome:
                     note["decision_edits"] = edit_cards
                     # An older card for the same decision now says a newer one replaced it.
                     self._refresh_edit_cards(db)
-                if len(read) > 1:
-                    # Several messages read together: the reply shows a banner for each it answers.
+                if len(read) > 1 or reply_slots.overtaken(db, str(pending)):
+                    # Several messages read together, or Rem read later ones while it wrote
+                    # this reply: it shows a banner for each message it answers.
                     note.update(unread_chat.reply_links(targets.reply))
                 for asked_landing in decision.landing_changes:
                     # Applied with the user's own quoted words, and the reply says what the
@@ -4355,13 +4471,29 @@ class RemHome:
                 self._drafting.lane = before
 
     def cancel_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Stop a Rem's reply at the user's Cancel; ``rem_id`` names an added Rem's lane."""
+        """Stop a Rem's reply at the user's Cancel; ``rem_id`` names an added Rem's lane.
+
+        ``message_id`` naming the request of a reply that Rem writes beside its first one
+        stops that reply alone (rem_reply_slots); the others go on.
+        """
         lane = str(payload.get("rem_id") or rems.DEFAULT_ID)
+        wanted = payload.get("message_id")
         with self.store.read() as db:
             if lane not in rems.ids(db, self.store):
                 raise ValueError("That Rem was removed")
+            slot = (
+                reply_slots.holding(db, wanted, lane)
+                if isinstance(wanted, str) and wanted
+                else None
+            )
         with self._in_lane(lane):
-            return self._cancel_reply(payload)
+            if slot is None:
+                return self._cancel_reply(payload)
+            self._drafting.slot = slot
+            try:
+                return self._cancel_reply(payload)
+            finally:
+                del self._drafting.slot
 
     def _cancel_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Stop the reply Rem is reading or thinking about, at the user's Cancel.
@@ -5289,6 +5421,7 @@ class RemHome:
                     # How to wait for CI and other outside jobs, and the sleep tool.
                     sleeping_guidance=sleeping.guidance(run, "execute"),
                     auto=self.auto_mode(run),
+                    ui_review=self.ui_review_on(),
                 )
                 # Messages the user typed in the thread are this turn's prompt;
                 # Rem adds no message of its own then (see _turn).
@@ -5346,6 +5479,7 @@ class RemHome:
                         "review_receipt_retry": False,
                         "review_format_retry": False,
                         "reset_review_session": True,
+                        "ui_review_again": False,
                     }
                     if fresh_result
                     else {}
@@ -5480,12 +5614,15 @@ class RemHome:
                     ):
                         return
                     continue
-                # The changed files that alter what a user sees: their screenshots are
-                # reviewed (rem_ui_review). Read before the review, like the check.
-                ui_changes = self._ui_changes(run, traces)
+                # With the screenshot review on, the changed files that alter what a
+                # user sees: their screenshots are reviewed (rem_ui_review). Read before
+                # the review, like the check. The review keeps the setting it started with.
+                screens = self.ui_review_on() and proving_test_asked(run["recipe"])
+                ui_changes = self._ui_changes(run, traces) if screens else []
                 with self.store.connect() as db:
                     current = self.store.get(db, "runs", identity)
                     current["verification_thread_id"] = current["thread_id"]
+                    current["ui_review"] = screens
                     current["ui_changes"] = ui_changes
                     if current["epoch"] != epoch or current["state"] == "cancelling":
                         raise Superseded("The task was updated or stopped")
@@ -5503,6 +5640,10 @@ class RemHome:
                     artifacts=current.get("artifacts", []),
                     before=before,
                     ui_changes=ui_changes,
+                    ui_review=screens,
+                    ui_screenshots=(
+                        ui_review.worker_screenshots(answer, self.data_dir) if screens else []
+                    ),
                 )
                 if run.get("recovery_inspection"):
                     review_prompt += "\nSaved worker conversation:\n" + encode(
@@ -5556,6 +5697,7 @@ class RemHome:
                         phase_label="Rechecking the work",
                         review_verdict=verdict,
                         review_traces=review_traces,
+                        **({"ui_review_again": True} if gate.ui_again else {}),
                     )
                     continue
                 self._update(
@@ -5779,6 +5921,22 @@ class RemHome:
                 "blocked",
                 "The thread repeated the same unresolved result after my follow-up. "
                 "I stopped the repeated attempts. " + gate.feedback,
+                epoch,
+            )
+            return "return"
+        again = (
+            review_findings.repeated(str(run.get("review_feedback") or ""), gate.feedback)
+            if run["repair_count"]
+            else []
+        )
+        if again:
+            # The worker's repair left a send-back exactly as it was. Another round
+            # would send the same words to the same worker, so stop here and say which.
+            self._finish(
+                identity,
+                "blocked",
+                "The review sent back the same finding after the worker's repair, word for "
+                "word, so I stopped instead of sending it again: " + " ".join(again),
                 epoch,
             )
             return "return"
@@ -6152,6 +6310,30 @@ class RemHome:
             return False
         with self.store.read() as db:
             return auto_mode.on(self.store.setting(db, "self_work"))
+
+    def ui_review_on(self) -> bool:
+        """Whether the screenshot review setting is on (rem_ui_review), read now.
+
+        Off by default. A run's review stores the value it started with (``ui_review``),
+        so turning it off or on mid-review doesn't change that review's result.
+        """
+        with self.store.read() as db:
+            return ui_review.is_on(self.store.setting(db, ui_review.SETTING))
+
+    def screenshot_review(self) -> dict[str, Any]:
+        """The screenshot review setting for Settings > Rem and the CLI."""
+        return {"enabled": self.ui_review_on()}
+
+    def change_screenshot_review(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The user's change from Settings > Rem or the CLI; returns the setting after it.
+
+        It applies from the next worker turn and review: one already running keeps the
+        value it started with.
+        """
+        stored = ui_review.setting_change(payload)
+        with self.store.connect() as db:
+            self.store.set_setting(db, ui_review.SETTING, stored)
+        return self.screenshot_review()
 
     def _assigned_projects(self) -> list[str]:
         """The projects Rem may work in on its own, for moving a misrooted ticket."""
@@ -7201,6 +7383,13 @@ class RemHome:
                     if part
                 ),
             )
+        elif ui.action == "block" and not run.get("ui_review_again"):
+            # The worker's linked screenshots exist, but neither the review nor its fresh
+            # recheck opened them. That is the review's miss, not the work's: review once
+            # more, with the screenshots named in its instructions, before stopping.
+            gate = Gate("recheck", self._unaccepted(criteria, ui.why), ui_again=True)
+        elif ui.action == "block":
+            gate = Gate("block", self._unaccepted(criteria, ui.why), reason=ui.feedback)
         else:
             gate = self._completion_gate(run, latest, verdict, traces, review_traces, cancel)
             gate.screenshot = ui.final
@@ -7215,21 +7404,36 @@ class RemHome:
     ) -> ui_review.Judgment:
         """The screenshot review's step for this verdict (rem_ui_review.judge).
 
-        Only develop and maintain work that changes code has one. The reviewer's own
-        screenshot folders and the run's evidence folder hold the screenshots it may name.
+        Only develop and maintain work that changes code has one, and only when the
+        screenshot review setting was on as its review started (``ui_review`` on the run).
+        The reviewer's own screenshot folders and the run's evidence folder hold the
+        screenshots it may name, with the images the worker's result links.
         """
-        if not proving_test_asked(run["recipe"]):
+        if latest.get("ui_review") is not True or not proving_test_asked(run["recipe"]):
             return ui_review.Judgment("skip")
         folders = [
             *self.review_shots.get(run["id"], []),
             evidence_folder(self.data_dir, run["id"]),
         ]
+        # A worker without an evidence folder saves its screenshots where it ran them;
+        # its result's links are what tie them to this work.
+        answer = str(latest.get("worker_result") or run.get("worker_result") or "")
+        # A reviewer that can't take its own screenshots may judge the worker's, but only
+        # ones made during this run, not left from earlier work.
+        try:
+            since: float | None = datetime.fromisoformat(
+                str(run.get("started_at") or run.get("created_at"))
+            ).timestamp()
+        except (TypeError, ValueError):
+            since = None
         return ui_review.judge(
             verdict.get("ui_review"),
             changed=[str(p) for p in latest.get("ui_changes") or []],
             folders=folders,
             traces=review_traces,
             rechecked=bool(run.get("review_receipt_retry")),
+            linked=ui_review.worker_screenshots(answer, self.data_dir),
+            since=since,
         )
 
     def _ui_changes(self, run: dict[str, Any], traces: list[dict[str, Any]]) -> list[str]:
@@ -7445,7 +7649,7 @@ class RemHome:
                 for t in traces
                 if t.get("category") == "shell" and t.get("input")
             ]
-            known = list(run.get("landing_branches") or [])
+            known = self._known_branches(run)
             # Every branch this run wrote to, landed or not, so its ticket can show the patch.
             written = written_branches(
                 run["recipe"]["project_dir"],
@@ -7465,8 +7669,7 @@ class RemHome:
             )
             if unlanded:
                 # Later turns may not touch git at all; the branch stays this run's.
-                owned = sorted({*known, *(item["branch"] for item in unlanded)})
-                self._update(run["id"], landing_branches=owned)
+                self._own_branches(run, known, unlanded, commands)
                 return Gate(
                     "repair",
                     self._unaccepted(criteria, f"the work hasn't landed on {integration}"),
@@ -7625,7 +7828,7 @@ class RemHome:
             for t in traces
             if t.get("category") == "shell" and t.get("input")
         ]
-        known = [b for b in run.get("landing_branches") or [] if b != own]
+        known = [b for b in self._known_branches(run) if b != own]
         found = [
             item
             for item in unlanded_branches(
@@ -7642,10 +7845,64 @@ class RemHome:
             )
         ]
         if found:
-            # Later turns may not touch git at all; the branch stays this run's.
-            owned = sorted({*known, *(item["branch"] for item in found)})
-            self._update(run["id"], landing_branches=owned)
+            self._own_branches(run, known, found, commands)
         return found
+
+    def _known_branches(self, run: dict[str, Any]) -> list[str]:
+        """The branches an earlier turn found this run wrote, read again now
+        (``rem_home_landing.recheck_known``). A wrongly saved branch is dropped from the
+        run, so a blocked run held for another task's branch can land on a retry."""
+        saved = list(run.get("landing_branches") or [])
+        if not saved:
+            return []
+        evidence = dict(run.get("landing_evidence") or {})
+        others: set[str] = set()
+        if any(branch not in evidence for branch in saved):
+            ticket = _run_ticket(run)
+            with self.store.read() as db:
+                rows = db.execute(
+                    "SELECT json_extract(body, '$.worktree.branch'), task, "
+                    "json_extract(body, '$.self_work.ticket_id') FROM runs WHERE id != ? "
+                    "AND json_extract(body, '$.worktree.lands') IS NOT NULL",
+                    (run["id"],),
+                ).fetchall()
+            # Another task's own change worktree, never an earlier attempt of this one.
+            others = {
+                str(branch)
+                for branch, task, other_ticket in rows
+                if branch and task != run.get("task_id") and not (ticket and other_ticket == ticket)
+            }
+        kept = recheck_known(run["recipe"]["project_dir"], saved, evidence, others)
+        if kept != saved:
+            log.info(
+                "Rem run %s no longer counts %s as its own",
+                run["id"],
+                ", ".join(b for b in saved if b not in kept),
+            )
+            self._update(
+                run["id"],
+                landing_branches=kept,
+                landing_evidence={b: v for b, v in evidence.items() if b in kept},
+            )
+            run["landing_branches"] = kept
+        return kept
+
+    def _own_branches(
+        self,
+        run: dict[str, Any],
+        known: list[str],
+        found: list[dict[str, Any]],
+        commands: list[str],
+    ) -> None:
+        """Save the branches this run wrote and didn't land, with the commands that wrote
+        them: later turns may not touch git at all, and the branch stays this run's."""
+        owned = sorted({*known, *(item["branch"] for item in found)})
+        evidence = dict(run.get("landing_evidence") or {})
+        new = [b for b in owned if b not in evidence]
+        evidence.update(write_evidence(run["recipe"]["project_dir"], new, commands))
+        evidence = {b: v for b, v in evidence.items() if b in owned}
+        self._update(run["id"], landing_branches=owned, landing_evidence=evidence)
+        run["landing_branches"], run["landing_evidence"] = owned, evidence
 
     def _note_landed(self, identity: str, worktree: dict[str, Any], tip: str, onto: str) -> None:
         """Record where Raticode landed a run's work, for the ticket's patch and history.
@@ -8213,7 +8470,7 @@ class RemHome:
         if run.get("branch_tips") is None:
             return None, None
         commands = [str(t.get("input") or "") for t in traces if t.get("category") == "shell"]
-        known = list(run.get("landing_branches") or run.get("work_branches") or [])
+        known = self._known_branches(run) or list(run.get("work_branches") or [])
         written = written_branches(
             project,
             run["branch_tips"],
@@ -9207,7 +9464,7 @@ class RemHome:
             if role == "execute":
                 evidence = scratch / EVIDENCE_FOLDER
                 instructions += " " + evidence_folder_rule(evidence)
-        if role == "verify" and proving_test_asked(recipe):
+        if role == "verify" and run.get("ui_review") is True and proving_test_asked(recipe):
             # The reviewer's screenshots (rem_ui_review): kept past the turn's end like a
             # worker's evidence, until the review's step is settled in _run.
             shots = (scratch or self.data_dir.joinpath(*TURN_SCRATCH, f"{run['id']}-verify")) / (
@@ -10219,7 +10476,7 @@ class RemHome:
                         run.update(state="cancelling", epoch=run["epoch"] + 1)
                         self.store.put(db, "runs", run)
             self.resetting = True
-            self.conversation_cancel.set()
+            self._cancel_all_replies()
             try:
                 for _, cancel in self.workers.values():
                     cancel.set()
@@ -10234,6 +10491,7 @@ class RemHome:
                     workers = [worker for worker, _ in self.workers.values() if worker.is_alive()]
                     if self.conversation_worker and self.conversation_worker.is_alive():
                         workers.append(self.conversation_worker)
+                    workers.extend(t for t in self.reply_workers.threads.values() if t.is_alive())
                     if not workers and not live:
                         break
                     if time.monotonic() > deadline:
@@ -10320,6 +10578,7 @@ class RemHome:
                 self.workers.clear()
                 self.conversation_worker = None
                 self.conversation_cancel = threading.Event()
+                self.reply_workers = routing.LaneWorkers()
                 return {"conversation": conversation, "removed_thread_ids": ids}
             finally:
                 self.resetting = False
@@ -10404,7 +10663,7 @@ class RemHome:
 
     def close(self) -> None:
         self.stop.set()
-        self.conversation_cancel.set()
+        self._cancel_all_replies()
         self.self_work.close()
         for added in self.rem_self_works.values():
             added.close()

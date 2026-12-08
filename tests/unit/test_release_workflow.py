@@ -219,12 +219,12 @@ def test_release_workflow_uploads_expected_artifacts_and_checksums() -> None:
 
 
 REVIEWED_ADVISORY = (
-    '{"metadata":{"vulnerabilities":{"total":1}},"vulnerabilities":{"minimatch":'
-    '{"via":[{"source":1,"name":"minimatch",'
-    '"url":"https://github.com/advisories/GHSA-g3hv-75wg-m249"}],'
-    '"nodes":["node_modules/minimatch"]}}}'
+    '{"metadata":{"vulnerabilities":{"total":1}},"vulnerabilities":{"tar":'
+    '{"via":[{"source":1,"name":"tar",'
+    '"url":"https://github.com/advisories/GHSA-mhqm-9wj8-w7r4"}],'
+    '"nodes":["node_modules/tar"]}}}'
 )
-NEW_ADVISORY = REVIEWED_ADVISORY.replace("GHSA-g3hv-75wg-m249", "GHSA-2222-3333-4444")
+NEW_ADVISORY = REVIEWED_ADVISORY.replace("GHSA-mhqm-9wj8-w7r4", "GHSA-2222-3333-4444")
 
 
 @pytest.mark.parametrize(
@@ -249,7 +249,7 @@ def test_npm_audit_logs_failure_evidence_and_allows_only_reviewed_advisories(
     (tmp_path / "scripts").mkdir()
     shutil.copy2(REPO_ROOT / "scripts/check-npm-audit.py", tmp_path / "scripts")
     (frontend / "package-lock.json").write_text(
-        '{"packages":{"":{},"node_modules/minimatch":{"version":"3.1.5","dev":true}}}'
+        '{"packages":{"":{},"node_modules/tar":{"version":"7.5.24","dev":true}}}'
     )
     shutil.copy2(REPO_ROOT / "frontend/npm-audit-exceptions.json", frontend)
     bin_dir = tmp_path / "bin"

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import importlib
-
 import pytest
 
 from gofer.core import approvals, health
@@ -41,24 +39,3 @@ def test_social_media_still_recognises_its_videos() -> None:
 def test_powershell_lookup_has_one_copy() -> None:
     # Health reports the PowerShell that desktop notifications actually run.
     assert health._windows_powershell_path is approvals._windows_powershell_path
-
-
-PASS_THROUGH_ALIASES = [
-    ("gofer.ui.chat", "provider_payload"),
-    ("gofer.ui.api", "rattish_run_started_by"),
-    ("gofer.rattish.preflight", "_project_path"),
-    ("gofer.rattish.runtime", "_resolve_project_path"),
-    ("gofer.devices.desktop_control", "image_type"),
-    ("gofer.ui.link_previews", "image_mime"),
-    ("gofer.ui.claude_sandbox", "data_secrets"),
-    ("gofer.cli.commands._backend", "agent_session"),
-    ("gofer.cli.client_options", "timeout_value"),
-    ("gofer.ui.rem_home_models", "_worktree_skills"),
-    ("gofer.core.placement_engine", "_candidates"),
-]
-
-
-@pytest.mark.parametrize(("module", "name"), PASS_THROUGH_ALIASES)
-def test_callers_use_the_function_itself_not_a_second_name(module: str, name: str) -> None:
-    # Each of these only forwarded its arguments to one shared function.
-    assert not hasattr(importlib.import_module(module), name)

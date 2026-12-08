@@ -124,7 +124,7 @@ Open a ticket to see **Evidence** above its history: every file its workers link
 
 - Raticode collects the files itself as each worker reply is saved, while the files still exist, so one deleted before you open the ticket still shows. It checks again when a ticket's run moves it to another column and when you open it. No model reads the replies for this, and workers aren't asked to do anything new: a reply only has to link its files, as workers already do.
 - A ticket collects from the work threads of every run that worked on it, including earlier attempts. Your own comments and Rem's don't count.
-- When a run's [screenshot review](./home.md#ui-changes-are-checked-from-screenshots) accepts changed UI, its final screenshot shows here from **Reviewer**. The reviewer's screenshots from rounds that sent the work back don't. *New in Raticode 0.7.1.*
+- When a run's [screenshot review](./home.md#ui-changes-are-checked-from-screenshots), off by default, accepts changed UI, its final screenshot shows here from **Reviewer**. The reviewer's screenshots from rounds that sent the work back don't. *New in Raticode 0.7.1. Off by default from Raticode 0.7.2.*
 - A file shows once per ticket. When a later reply links the same file again, the tile names that newer run and time. The newest come first, and a ticket keeps up to 100.
 - The rules for [files Rem links to](./attachments.md#files-rem-links-to) apply: web addresses, folders, symbolic links, files that don't exist and files the [sensitive-file rule](./attachments.md#what-rem-won-t-attach) protects get no tile.
 - A file deleted after it was linked stays listed and says it's no longer available.

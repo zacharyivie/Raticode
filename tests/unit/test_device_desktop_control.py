@@ -1803,18 +1803,45 @@ def test_a_resent_draft_read_that_names_its_attempt_still_starts_over(phone):
 
 
 def test_a_phone_message_sent_while_rem_replies_shows_as_waiting(phone, home):
+    from gofer.ui import rem_unread
+
     app, peer, _, send = phone
     app.desktop.enable(peer, True)
     app.desktop.rem = home
     assert send("desktop.action", "rem.message", {"body": "What is running?"})["ok"]
+    # The user is still writing, so Rem waits for them to go quiet before reading it.
+    home.quiet_seconds = rem_unread.QUIET_SECONDS
     queued = send("desktop.action", "rem.message", {"body": "And what finished?"})
     assert queued["ok"], queued
     view = queued["value"]
     assert view["turn_state"] == "replying"
+    assert view["other_replies"] == []
     assert [(m["body"], m.get("state")) for m in view["messages"][-2:]] == [
         ("What is running?", None),
         ("And what finished?", "waiting"),
     ]
+
+
+def test_a_phone_sees_and_cancels_each_reply_rem_writes_at_once(phone, home):
+    app, peer, _, send = phone
+    app.desktop.enable(peer, True)
+    app.desktop.rem = home
+    first = send("desktop.action", "rem.message", {"body": "What is running?"})["value"]
+    asked = first["messages"][-1]["id"]
+    # Ready at once while Rem still answers the first: it gets a reply of its own.
+    view = send("desktop.action", "rem.message", {"body": "And what finished?"})["value"]
+    second = view["messages"][-1]
+    assert second["body"] == "And what finished?" and second.get("state") != "waiting"
+    assert view["turn_state"] == "replying" and view["cancel_reply"] == asked
+    [other] = view["other_replies"]
+    assert other["turn_state"] == "replying"
+    assert other["turn_label"] == "Reading your message"
+    assert other["cancel_reply"] == second["id"] and other["answering"] == second["id"]
+    assert view["answering"] == asked
+    # Cancel under the second stops that one alone; the first goes on.
+    after = send("desktop.action", "rem.reply.cancel", {"message_id": second["id"]})["value"]
+    assert after["other_replies"] == []
+    assert after["turn_state"] == "replying" and after["cancel_reply"] == asked
 
 
 def test_a_phone_sees_the_seconds_left_and_reads_now(phone, home):

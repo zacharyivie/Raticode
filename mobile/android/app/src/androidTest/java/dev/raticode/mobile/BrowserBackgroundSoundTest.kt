@@ -12,7 +12,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.browser.BrowserMediaRules
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -60,7 +59,7 @@ class BrowserBackgroundSoundTest {
             browser.setEngine(BrowserRules.ENGINE_RATICODE)
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
             browser.go("https://example.com/")
         }

@@ -3,13 +3,11 @@ package dev.raticode.mobile
 import android.app.Application
 import android.content.Intent
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.speech.SpeechRecognizer
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.DeviceStore
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.LiveRuntime
 import dev.raticode.mobile.live.TidyResult
 import dev.raticode.mobile.voice.OnDeviceSpeech
@@ -50,15 +48,14 @@ class VoiceDictationTest {
     private fun state() = controller.state
     private fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     private fun waitForSessions(count: Int) = compose.waitUntil(5000) { sessions.size >= count && !current().closed }
-    private fun screenshot(name: String) = instrumentation.uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-voice-dictation-$name.png")
-        .use { ParcelFileDescriptor.AutoCloseInputStream(it).readBytes() }
+    private fun screenshot(name: String) = Screenshots.take("raticode-voice-dictation-$name.png")
 
     @Before fun standIn() {
         assumeTrue("Voice mode needs Android 12", Build.VERSION.SDK_INT >= 31)
         instrumentation.uiAutomation.executeShellCommand("pm grant ${app.packageName} android.permission.RECORD_AUDIO").close()
         DeviceStore(app).reset()
         onMain {
-            LiveRuntime.install(LiveClient(app))
+            LiveRuntime.install(TestClients.make(app))
             controller.cancel()
             controller.speech = { events -> Session(events).also { sessions += it } }
             controller.clock = { now }

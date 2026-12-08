@@ -34,10 +34,7 @@ class RemMediaUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        Thread.sleep(600)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-$name")
     }
 
     private fun sample(): ByteArray = InstrumentationRegistry.getInstrumentation().context.assets.open("rem-sample.mp4").use { it.readBytes() }
@@ -84,8 +81,12 @@ class RemMediaUiTest {
             }
         }
         compose.waitUntil(15000) { compose.onAllNodesWithContentDescription("Pause").fetchSemanticsNodes().isNotEmpty() }
-        // The time moves while it plays.
-        compose.waitUntil(10000) { compose.onAllNodesWithText("0:01 / 0:03").fetchSemanticsNodes().isNotEmpty() }
+        // The time moves while it plays. The label is read every 250 ms, so a busy phone can show 0:02 without having
+        // shown 0:01; either is past the start with the 3-second video still playing.
+        compose.waitUntil(20000) {
+            listOf("0:01 / 0:03", "0:02 / 0:03").any { compose.onAllNodesWithText(it).fetchSemanticsNodes().isNotEmpty() } &&
+                compose.onAllNodesWithContentDescription("Pause").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithTag("videoToggle").performClick()
         compose.onNodeWithContentDescription("Play").assertExists()
         compose.onNodeWithContentDescription("Close").performClick()

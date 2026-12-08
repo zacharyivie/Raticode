@@ -20,6 +20,7 @@ from gofer.devices.desktop_control import (
     _source_notice,
     _task_reason,
 )
+from gofer.ui import rem_reply_slots as reply_slots
 
 # Message position, self-work report position, "-" (where the retired organizations'
 # event position was, so older cursors still read), then the workflow alert position. A
@@ -66,6 +67,7 @@ def messages_page(store: Any, query: dict[str, list[str]]) -> dict[str, Any]:
         messages.append(message)
     with store.read() as db:
         conversation = store.setting(db, "conversation")
+        others = reply_slots.shown(reply_slots.every(db, None))
     return {
         "messages": messages,
         "last": stored["last"],
@@ -78,6 +80,16 @@ def messages_page(store: Any, query: dict[str, list[str]]) -> dict[str, Any]:
             "waiting": [item.get("id") for item in conversation.get("waiting") or []],
             # Messages Rem read together (rem_unread); one reply answers them all.
             "batch": list(conversation.get("batch") or []),
+            # Rem's replies beside its first, each to messages read while that one ran
+            # (rem_reply_slots), so a caller waits for the reply to its own message.
+            "other_replies": [
+                {
+                    "pending": reply.get("pending"),
+                    "processed": reply.get("processed"),
+                    "batch": list(reply.get("batch") or []),
+                }
+                for reply in others
+            ],
         },
     }
 

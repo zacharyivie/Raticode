@@ -225,6 +225,9 @@ def test_the_phone_gets_bounded_cards_with_no_folder():
 
 
 def chat(home: RemHome, request: str, body: str, *, source: str | None = None) -> dict[str, Any]:  # noqa: F811
+    # A tick starts a reply only once the last reply's thread has ended, and that thread can
+    # still be finishing after its message is saved (longer on a busy computer).
+    wait_for(lambda: not (home.conversation_worker and home.conversation_worker.is_alive()))
     home.submit_message({"request_id": request, "body": body}, source=source)  # type: ignore[arg-type]
     home.tick()
     wait_for(

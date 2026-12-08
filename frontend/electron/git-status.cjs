@@ -523,6 +523,43 @@ async function changeGitFiles(projectRoot, relativePaths, action, options = {}) 
 // Why one change of a file's diff can't be staged on its own (group "unstaged") or
 // unstaged on its own (group "staged"), or "" when it can. Only an edit to a file Git
 // already tracks splits into changes; a new, deleted, renamed or conflicted file moves whole.
+const NESTED_REPOSITORY_BLOCKER = "This file is in a Git repository inside another one, so Raticode won't change its index: that repository's own hooks would run. Stage it from a terminal in that repository.";
+
+// Why one change of a file in the repository at `root` can't be staged, or "". Writing
+// a repository's index runs its post-index-change hooks, and a repository inside
+// another one's folder can be one an agent made, with hooks of its own. Only a
+// repository with no repository around it, or one sharing the surrounding
+// repository's Git folder (a linked worktree such as .worktrees/<name>), is changed.
+// With `projectRoot`, the opened project's own repository is changed too, even when
+// the project sits inside another repository (a home folder kept in Git): the
+// refusal covers only repositories inside the project's repository.
+async function nestedRepositoryBlocker(root, runner, projectRoot = "") {
+  const parent = path.dirname(root);
+  if (parent === root) return "";
+  if (projectRoot) {
+    try {
+      const project = await repositoryLocation(projectRoot, runner);
+      const [inner, own] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(project.root)]);
+      if (inner === own) return "";
+    } catch {
+      // The project isn't in a repository: a repository inside it is judged by what surrounds it.
+    }
+  }
+  let outer;
+  try {
+    outer = await repositoryLocation(parent, runner);
+  } catch {
+    return "";
+  }
+  const commonDir = async (folder) => fs.promises.realpath(path.resolve(folder, String(await runner(["-C", folder, "rev-parse", "--git-common-dir"])).trim()));
+  try {
+    const [inner, outside] = await Promise.all([commonDir(root), commonDir(outer.root)]);
+    return inner === outside ? "" : NESTED_REPOSITORY_BLOCKER;
+  } catch {
+    return NESTED_REPOSITORY_BLOCKER;
+  }
+}
+
 function singleChangeBlocker(entry, group) {
   if (!entry) return "This change is no longer present. Refresh source control.";
   if (entry.status === "!") return "Resolve the conflict, then stage the whole file.";
@@ -580,6 +617,8 @@ async function changeGitHunk(targetPath, action, line, options = {}) {
   const { root } = await repositoryLocation(directory, runner);
   const relativePath = path.relative(root, targetPath).replaceAll("\\", "/");
   if (!relativePath || relativePath.startsWith("../") || path.isAbsolute(relativePath)) throw new Error("This file is outside the repository.");
+  const nested = await nestedRepositoryBlocker(root, runner, options.projectRoot);
+  if (nested) throw new Error(nested);
   const group = action === "stage" ? "unstaged" : "staged";
   const entry = parseGitStatus(await readPorcelain(root, runner)).find(item => item.path === relativePath);
   const blocker = singleChangeBlocker(entry, group);
@@ -993,7 +1032,7 @@ async function readGitFileBaseline(targetPath, options = {}) {
     const status = parseGitStatus(await readPorcelain(root, runner));
     const entry = status.find((item) => item.path === relativePath);
     const group = options.group;
-    const cacheKey = `${root}:${targetPath}:${group || ""}`;
+    const cacheKey = `${root}:${targetPath}:${group || ""}:${options.projectRoot || ""}`;
     const revision = gitDir ? `${await baselineRevision(gitDir, targetPath)}:${JSON.stringify(entry)}` : null;
     const cached = baselineCache.get(cacheKey);
     if (revision && cached?.revision === revision) return structuredClone(cached.result);
@@ -1023,7 +1062,7 @@ async function readGitFileBaseline(targetPath, options = {}) {
     const binary = originalBytes.includes(0) || modifiedBytes.includes(0) || /\.(avif|png|jpe?g|gif|webp|ico|bmp|pdf)$/i.test(relativePath);
     // An Unstaged or Staged diff says whether "Stage this change" or "Unstage this change" applies, and if not, why.
     const changeBlocker = group === "unstaged" || group === "staged"
-      ? { changeBlocker: binary ? `A binary file can't be split into changes. ${group === "staged" ? "Unstage" : "Stage"} the whole file.` : singleChangeBlocker(entry, group) } : {};
+      ? { changeBlocker: (await nestedRepositoryBlocker(root, runner, options.projectRoot)) || (binary ? `A binary file can't be split into changes. ${group === "staged" ? "Unstage" : "Stage"} the whole file.` : singleChangeBlocker(entry, group)) } : {};
     const result = { ...changeBlocker, ...(entry?.status === "!" ? { conflict: true, incomingContent: incomingBytes.toString("utf8") } : {}), changed: Boolean(entry && (group ? entry[group] : true)) || !originalBytes.equals(modifiedBytes), content: binary ? "" : content, modifiedContent: binary ? "" : modifiedContent, deleted, hunks: parseGitDiffHunks(diff), tracked: Boolean(entry) || content.length > 0,
       ...(binary ? { binary: true, originalBytes: originalBytes.length, modifiedBytes: modifiedBytes.length,
         originalData: originalBytes.toString("base64"), modifiedData: modifiedBytes.toString("base64") } : {}) };

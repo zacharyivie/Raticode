@@ -1,4 +1,4 @@
-alsa-lib 1.2.12 (libasound), bundled in the Linux sherpa-onnx 2.0.1 wheel as sherpa_onnx.libs/libasound-*.so.2.0.0.
+alsa-lib 1.2.12 (libasound), bundled in the Linux sherpa-onnx 2.0.3 wheel as sherpa_onnx.libs/libasound-*.so.2.0.0.
 Copied verbatim from https://raw.githubusercontent.com/alsa-project/alsa-lib/v1.2.12/COPYING.
 Source: https://github.com/alsa-project/alsa-lib/tree/v1.2.12
 

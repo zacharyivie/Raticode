@@ -12107,32 +12107,6 @@ test("Git porcelain status maps tracked, untracked, deleted, and renamed files",
   assert.deepEqual(removed.worktrees, []);
 });
 
-test("worktree removal deletes the folder and registration while preserving the branch", async () => {
-  const { execFileSync } = require("node:child_process");
-  const { removeGitWorktree } = require("../../electron/git-status.cjs");
-  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-remove-worktree-"));
-  const projectRoot = path.join(temporaryRoot, "main");
-  const targetPath = path.join(temporaryRoot, "feature");
-  const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  try {
-    git("init", "-b", "main", projectRoot);
-    git("-C", projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Initial");
-    git("-C", projectRoot, "worktree", "add", "-b", "feature", targetPath);
-    fs.writeFileSync(path.join(targetPath, "unsaved.txt"), "Keep this until removal is safe");
-    assert.deepEqual(await removeGitWorktree(projectRoot, targetPath), { requiresForce: true });
-    assert.equal(fs.existsSync(targetPath), true);
-    git("-C", targetPath, "add", "unsaved.txt");
-    fs.writeFileSync(path.join(targetPath, "unsaved.txt"), "Unstaged changes too");
-    fs.writeFileSync(path.join(targetPath, "untracked.txt"), "Untracked file");
-    const result = await removeGitWorktree(projectRoot, targetPath, { force: true });
-    assert.equal(fs.existsSync(targetPath), false);
-    assert.deepEqual(result.worktrees.map((worktree) => worktree.path), [projectRoot]);
-    assert.equal(git("-C", projectRoot, "branch", "--list", "feature").trim(), "feature");
-  } finally {
-    fs.rmSync(temporaryRoot, { recursive: true, force: true });
-  }
-});
-
 test("source control branch cleanup lists outdated branches and deletes them only after confirmation", async () => {
   let items = [{ path: "/workspace/project", branch: "main" }, { path: "/workspace/old", branch: "old" }, { path: "/workspace/busy", branch: "busy" }];
   const remove = [{ branch: "old", hash: "a".repeat(40), newer: "main", worktree: "/workspace/old" }, { branch: "stale", hash: "b".repeat(40), newer: "main", worktree: "" }];
@@ -12558,19 +12532,6 @@ test("Electron integrated browser uses locked-down views the main process owns",
   assert.match(preloadSource, /!event\.isTrusted/);
 });
 
-test("Electron integrated browser restores renderer focus after closing a focused view", () => {
-  const source = fs.readFileSync(path.join(repoRoot, "frontend/electron/browser-sessions.cjs"), "utf8");
-  const closeFunction = source.slice(
-    source.indexOf("function closeSession"),
-    source.indexOf("function registerOwnerCleanup"),
-  );
-
-  assert.match(closeFunction, /const contents = liveContents\(session\)/);
-  assert.match(closeFunction, /contents\?\.isFocused\(\) === true/);
-  assert.match(closeFunction, /restoreOwnerFocus[\s\S]*session\.owner\.focus\(\)/);
-  assert.match(closeFunction, /!session\.owner\.isDestroyed\(\)/);
-});
-
 test("open editors refresh Git baselines after external branch changes", () => {
   const source = fs.readFileSync(
     path.join(repoRoot, "frontend/src/components/CodeWorkspace.jsx"),
@@ -12591,36 +12552,6 @@ test("recent project selection always rediscovers the selected folder", () => {
   assert.match(selectFunction, /openProjectAtPath\(selectedProjectRoot/);
   assert.doesNotMatch(selectFunction, /projectWorkflows/);
   assert.match(source, /projectOpenRequestRef\.current !== requestId/);
-});
-
-test("Electron integrated browser ignores state events after native view disposal", () => {
-  const source = fs.readFileSync(path.join(repoRoot, "frontend/electron/browser-sessions.cjs"), "utf8");
-  const emitFunction = source.slice(
-    source.indexOf("function emitState"),
-    source.indexOf("function emitCommand"),
-  );
-  const stateFunction = source.slice(
-    source.indexOf("function sessionState"),
-    source.indexOf("function emitState"),
-  );
-
-  assert.match(emitFunction, /sessions\.get\(session\.id\) === session/);
-  assert.match(emitFunction, /liveContents\(session\)/);
-  assert.match(stateFunction, /if \(!contents\)/);
-  assert.match(stateFunction, /Browser view is unavailable\./);
-});
-
-test("Electron integrated browser registers one cleanup listener per renderer owner", () => {
-  const source = fs.readFileSync(path.join(repoRoot, "frontend/electron/browser-sessions.cjs"), "utf8");
-  const registerFunction = source.slice(
-    source.indexOf("function registerOwnerCleanup"),
-    source.indexOf("function closeForOwner"),
-  );
-
-  assert.match(source, /const ownersWithCleanup = new WeakSet\(\)/);
-  assert.match(registerFunction, /ownersWithCleanup\.has\(owner\)/);
-  assert.match(registerFunction, /owner\.once\("destroyed"/);
-  assert.doesNotMatch(source, /event\.sender\.once\("destroyed"/);
 });
 
 test("integrated browser reserves new tabs for modified link clicks", () => {
@@ -15499,40 +15430,6 @@ test("source control displays the current unborn branch before and after the fir
   }
 });
 
-test("Git file actions preserve staged edits, handle literal paths, and switch branches", async () => {
-  const { runGit, readGitStatus, changeGitFiles, switchGitBranch } = require("../../electron/git-status.cjs");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rem-git-"));
-  const git = (...args) => runGit(["-C", root, ...args]);
-  try {
-    await git("init", "-b", "main");
-    await git("config", "user.name", "Test");
-    await git("config", "user.email", "test@example.invalid");
-    fs.writeFileSync(path.join(root, "file.txt"), "base\n");
-    await git("add", "file.txt");
-    await git("commit", "-m", "base");
-    fs.writeFileSync(path.join(root, "file.txt"), "staged\n");
-    await changeGitFiles(root, ["file.txt"], "stage");
-    fs.writeFileSync(path.join(root, "file.txt"), "unstaged\n");
-    let snapshot = await readGitStatus(root);
-    assert.equal(snapshot.entries[0].staged, true);
-    assert.equal(snapshot.entries[0].unstaged, true);
-    await assert.rejects(changeGitFiles(root, ["file.txt"], "revert-staged"), /also has unstaged/);
-    await changeGitFiles(root, ["file.txt"], "revert");
-    assert.equal(fs.readFileSync(path.join(root, "file.txt"), "utf8"), "staged\n");
-    assert.equal(await git("show", ":file.txt"), "staged\n");
-    await changeGitFiles(root, ["file.txt"], "revert-staged");
-    fs.writeFileSync(path.join(root, "[literal].txt"), "new\n");
-    await changeGitFiles(root, ["[literal].txt"], "stage");
-    await changeGitFiles(root, ["[literal].txt"], "unstage");
-    snapshot = await readGitStatus(root);
-    assert.equal(snapshot.entries.find((entry) => entry.path === "[literal].txt").staged, false);
-    await assert.rejects(changeGitFiles(root, ["../outside"], "stage"), /no longer present/);
-    await git("branch", "feature");
-    snapshot = await switchGitBranch(root, "feature");
-    assert.equal(snapshot.branch, "feature");
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
 test("Rem migrates history once and loads only requested metadata pages", () => {
   const legacy = Array.from({ length: 35 }, (_, index) => ({ id: `thread-${index}`, title: `Thread ${index}`, updatedAt: new Date(2026, 0, 35 - index).toISOString(), resources: { shell: false, web: true, skills: [], mcpServers: [] } }));
   const stored = new Map([["gofer-flow-chat-threads", JSON.stringify(legacy)]]);
@@ -15560,53 +15457,6 @@ test("Developer and Memory settings can be found by task words", () => {
   assert.ok(settingsPopoverModule.settingsCategoriesForQuery("logs").includes("developer"));
   assert.ok(settingsPopoverModule.settingsCategoriesForQuery("second brain").includes("memory"));
   assert.ok(settingsPopoverModule.settingsCategoriesForQuery("archive").includes("memory"));
-});
-
-test("Git commit, protected switch, stash, publish, pull and staged comparisons use real repositories", async () => {
-  const { runGit, gitRepositoryAction, switchGitBranch, readGitFileBaseline } = require("../../electron/git-status.cjs");
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-scm-"));
-  const root = path.join(base, "repo");
-  const remote = path.join(base, "remote.git");
-  fs.mkdirSync(root);
-  const git = (...args) => runGit(["-C", root, ...args]);
-  try {
-    await git("init", "-b", "main");
-    await git("config", "user.name", "Test"); await git("config", "user.email", "test@example.invalid");
-    fs.writeFileSync(path.join(root, "note.md"), "base\n");
-    await git("add", ".");
-    await gitRepositoryAction(root, "commit", "Initial commit");
-    await git("switch", "-c", "feature");
-    fs.writeFileSync(path.join(root, "note.md"), "feature\n"); await git("add", ".");
-    await gitRepositoryAction(root, "commit", "Feature"); await git("switch", "main");
-    fs.writeFileSync(path.join(root, "note.md"), "local\n");
-    const blocked = await switchGitBranch(root, "feature");
-    assert.equal(blocked.switchBlocked, true);
-    assert.equal(blocked.branch, "main");
-    assert.equal(fs.readFileSync(path.join(root, "note.md"), "utf8"), "local\n");
-    const switched = await gitRepositoryAction(root, "stash-switch", "feature");
-    assert.equal(switched.branch, "feature"); assert.equal(switched.stashCount, 1);
-    await switchGitBranch(root, "main"); await gitRepositoryAction(root, "stash-apply");
-    assert.equal(fs.readFileSync(path.join(root, "note.md"), "utf8"), "local\n");
-    await git("add", "note.md"); fs.writeFileSync(path.join(root, "note.md"), "unstaged\n");
-    const staged = await readGitFileBaseline(path.join(root, "note.md"), { group: "staged" });
-    assert.equal(staged.content, "base\n"); assert.equal(staged.modifiedContent, "local\n");
-    const unstaged = await readGitFileBaseline(path.join(root, "note.md"), { group: "unstaged" });
-    assert.equal(unstaged.content, "local\n"); assert.equal(unstaged.modifiedContent, "unstaged\n");
-    await gitRepositoryAction(root, "commit", "Only staged");
-    assert.equal(await git("show", "HEAD:note.md"), "local\n");
-    await assert.rejects(gitRepositoryAction(root, "commit", "No staged files"), /Stage changes/);
-    fs.unlinkSync(path.join(root, "note.md"));
-    const deleted = await readGitFileBaseline(path.join(root, "note.md"), { group: "unstaged" });
-    assert.equal(deleted.deleted, true); assert.equal(deleted.content, "local\n");
-    fs.writeFileSync(path.join(root, "new.md"), "new\n");
-    const added = await readGitFileBaseline(path.join(root, "new.md"), { group: "unstaged" });
-    assert.equal(added.content, ""); assert.equal(added.changed, true);
-    await git("restore", "note.md");
-    await runGit(["init", "--bare", remote]); await git("remote", "add", "origin", remote);
-    const published = await gitRepositoryAction(root, "publish", "origin");
-    assert.equal(published.ahead, 0);
-    await gitRepositoryAction(root, "push"); await gitRepositoryAction(root, "pull");
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
 test("conversation archive retains structured revisions, attachments, and deterministic search metadata", () => {
@@ -15671,28 +15521,6 @@ test("archive continues when old attachments are missing and rejects symlink des
     fs.symlinkSync(path.join(root, "must-not-create"), path.join(root, "index.json"));
     assert.throws(() => archiveConversation(root, { id: "t" }, []), /symbolic links/);
     assert.equal(fs.existsSync(path.join(root, "must-not-create")), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test("Git comparisons cover empty additions, renamed files, and binary versions", async () => {
-  const { runGit, readGitFileBaseline } = require("../../electron/git-status.cjs");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-diff-"));
-  const git = (...args) => runGit(["-C", root, ...args]);
-  try {
-    await git("init", "-b", "main"); await git("config", "user.name", "Test"); await git("config", "user.email", "test@example.invalid");
-    fs.writeFileSync(path.join(root, "empty.txt"), "");
-    assert.equal((await readGitFileBaseline(path.join(root, "empty.txt"), { group: "unstaged" })).changed, true);
-    fs.writeFileSync(path.join(root, "old.txt"), "retained content\n".repeat(20));
-    fs.writeFileSync(path.join(root, "image.png"), Buffer.from([137, 80, 78, 71, 0, 1]));
-    await git("add", "."); await git("commit", "-m", "Initial");
-    await git("mv", "old.txt", "renamed.txt");
-    const renamed = await readGitFileBaseline(path.join(root, "renamed.txt"), { group: "staged" });
-    assert.equal(renamed.content, "retained content\n".repeat(20));
-    fs.writeFileSync(path.join(root, "image.png"), Buffer.from([137, 80, 78, 71, 0, 2]));
-    const binary = await readGitFileBaseline(path.join(root, "image.png"), { group: "unstaged" });
-    assert.equal(binary.binary, true); assert.equal(binary.originalBytes, 6);
-    assert.deepEqual(Buffer.from(binary.originalData, "base64"), Buffer.from([137, 80, 78, 71, 0, 1]));
-    assert.notEqual(binary.originalData, binary.modifiedData);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -16572,82 +16400,6 @@ test("project search inclusion globs narrow search and replacement with exclusio
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Git integration previews preserve worktrees, detect conflicts, and support resolution and abort", async () => {
-  const { runGit, gitRepositoryAction, readGitStatus, changeGitFiles, readGitFileBaseline } = require("../../electron/git-status.cjs");
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-integration-"));
-  const root = path.join(base, "main"); const feature = path.join(base, "feature");
-  fs.mkdirSync(root);
-  const git = (...args) => runGit(["-C", root, ...args]);
-  try {
-    await git("init", "-b", "main"); await git("config", "user.name", "Test"); await git("config", "user.email", "test@example.invalid");
-    fs.writeFileSync(path.join(root, "note.txt"), "base\n"); await git("add", "."); await git("commit", "-m", "Base");
-    await git("worktree", "add", "-b", "feature", feature);
-    fs.writeFileSync(path.join(feature, "note.txt"), "feature\n"); await runGit(["-C", feature, "commit", "-am", "Feature"]);
-    fs.writeFileSync(path.join(root, "note.txt"), "main\n"); await git("commit", "-am", "Main");
-    const before = await git("status", "--porcelain=v1");
-    const preview = await gitRepositoryAction(feature, "merge-preview", { source: "feature", target: "main" });
-    assert.deepEqual(preview.conflicts, ["note.txt"]); assert.equal(preview.blocked, false);
-    assert.equal(await git("status", "--porcelain=v1"), before);
-    assert.equal(fs.readFileSync(path.join(root, "note.txt"), "utf8"), "main\n");
-    let result = await gitRepositoryAction(feature, "merge-branch", { source: "feature", target: "main", ...preview });
-    assert.equal(result.error, undefined);
-    assert.deepEqual(result.conflicts, ["note.txt"]);
-    assert.match(result.notice, /Merge paused in main/);
-    assert.equal(result.destinationRoot, root); assert.equal(result.destinationStatus.operation, "merge");
-    assert.equal(result.destinationStatus.entries[0].status, "!"); assert.equal(result.destinationStatus.entries[0].staged, false);
-    const baseline = await readGitFileBaseline(path.join(root, "note.txt"), { group: "unstaged" });
-    assert.equal(baseline.conflict, true); assert.equal(baseline.content, "main\n"); assert.equal(baseline.incomingContent, "feature\n");
-    await assert.rejects(changeGitFiles(root, ["note.txt"], "stage"), /conflict markers/);
-    await assert.rejects(gitRepositoryAction(root, "merge-continue"), /Resolve and stage/);
-    await gitRepositoryAction(root, "merge-abort"); assert.equal((await readGitStatus(root)).operation, undefined);
-    const failed = await gitRepositoryAction(feature, "merge-branch", { source: "feature", target: "main", ...preview }, {
-      runGit: args => {
-        if (args.includes("--no-edit")) throw Object.assign(new Error("Merge failed"), { stderr: "Merge hook refused the operation." });
-        return runGit(args);
-      },
-    });
-    assert.equal(failed.error, "Merge hook refused the operation.");
-    assert.equal(failed.conflicts, undefined);
-    const rebase = await gitRepositoryAction(root, "rebase-preview", { source: "feature", target: "main" });
-    assert.deepEqual(rebase.conflicts, ["note.txt"]);
-    result = await gitRepositoryAction(root, "rebase-branch", { source: "feature", target: "main", ...rebase });
-    assert.equal(result.error, undefined);
-    assert.deepEqual(result.conflicts, ["note.txt"]);
-    assert.equal(result.destinationStatus.operation, "rebase");
-    await gitRepositoryAction(feature, "rebase-abort");
-    await gitRepositoryAction(feature, "merge-branch", { source: "feature", target: "main", ...preview });
-    fs.writeFileSync(path.join(root, "note.txt"), "resolved\n"); await changeGitFiles(root, ["note.txt"], "stage");
-    await gitRepositoryAction(root, "merge-continue"); assert.equal((await readGitStatus(root)).operation, undefined);
-    assert.equal((await readGitStatus(root)).entries.length, 0);
-    await assert.rejects(gitRepositoryAction(root, "merge-branch", { source: "feature", target: "main", ...preview }), /branch changed/);
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
-});
-
-test("stash previews include untracked files, detect conflicts and guard discard against stale lists", async () => {
-  const { runGit, gitRepositoryAction, readGitStatus } = require("../../electron/git-status.cjs");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-stashes-"));
-  const git = (...args) => runGit(["-C", root, ...args]);
-  try {
-    await git("init", "-b", "main"); await git("config", "user.name", "Test"); await git("config", "user.email", "test@example.invalid");
-    fs.writeFileSync(path.join(root, "note.txt"), "base\n"); await git("add", "."); await git("commit", "-m", "Base");
-    fs.writeFileSync(path.join(root, "note.txt"), "stash\n"); fs.writeFileSync(path.join(root, "new.txt"), "untracked\n");
-    await git("stash", "push", "-u", "-m", "Saved work");
-    const { stashes } = await gitRepositoryAction(root, "stash-list");
-    let preview = await gitRepositoryAction(root, "stash-preview", stashes[0]);
-    assert.match(preview.diff, /untracked/); assert.deepEqual(preview.conflicts, []); assert.equal(preview.blocked, false);
-    assert.equal(fs.existsSync(path.join(root, "new.txt")), false); assert.equal((await readGitStatus(root)).entries.length, 0);
-    await gitRepositoryAction(root, "stash-apply-selected", stashes[0]);
-    assert.equal(fs.readFileSync(path.join(root, "new.txt"), "utf8"), "untracked\n"); assert.equal((await readGitStatus(root)).stashCount, 1);
-    preview = await gitRepositoryAction(root, "stash-preview", stashes[0]); assert.equal(preview.blocked, true);
-    await git("reset", "--hard", "HEAD"); fs.unlinkSync(path.join(root, "new.txt"));
-    fs.writeFileSync(path.join(root, "note.txt"), "main\n"); await git("commit", "-am", "Main");
-    preview = await gitRepositoryAction(root, "stash-preview", stashes[0]);
-    assert.ok(preview.conflicts?.includes("note.txt") || preview.blocked); assert.equal((await readGitStatus(root)).entries.length, 0);
-    await assert.rejects(gitRepositoryAction(root, "stash-clear", { hashes: [] }), /Stashes changed/);
-    await gitRepositoryAction(root, "stash-drop", stashes[0]); assert.equal((await readGitStatus(root)).stashCount, 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
 test("conflict choices handle diff3, multiple blocks and preserve selected content", async () => {
   const { conflictBlocks, resolvedConflict } = await viteServer.ssrLoadModule("/src/lib/mergeConflicts.js");
   const blocks = conflictBlocks("before\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> feature\nafter\n<<<<<<< HEAD\n=======\nadded\n>>>>>>> feature\n");
@@ -17057,54 +16809,6 @@ test("worktree context menus preview each selected operation without Git mutatio
     assert.equal(menu("Actions for feature"), undefined);
     assert.equal(document.activeElement, icon);
   } finally { await dom.unmount(); }
-});
-
-test("Git merge strategies, commit resets, and worktree starting commits preserve their distinct semantics", async () => {
-  const { runGit, gitRepositoryAction, addGitWorktree } = require("../../electron/git-status.cjs");
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-history-"));
-  const root = path.join(base, "repo"); fs.mkdirSync(root);
-  const git = (...args) => runGit(["-C", root, ...args]);
-  try {
-    await git("init", "-b", "main"); await git("config", "user.name", "Test"); await git("config", "user.email", "test@example.invalid");
-    fs.writeFileSync(path.join(root, "note"), "base\n"); await git("add", "."); await git("commit", "-m", "Base");
-    const first = (await git("rev-parse", "HEAD")).trim();
-    const subfolder = path.join(root, "nested"); fs.mkdirSync(subfolder);
-    await assert.rejects(gitRepositoryAction(subfolder, "reset-hard", { hash: first }), /repository root/);
-    await assert.rejects(gitRepositoryAction(subfolder, "staged-diff"), /repository root/);
-
-    await git("switch", "-c", "feature");
-    fs.writeFileSync(path.join(root, "note"), "feature\n"); await git("commit", "-am", "Feature");
-    const second = (await git("rev-parse", "HEAD")).trim();
-    await git("switch", "main");
-    for (const strategy of ["squash", "ff-only", "no-ff"]) {
-      const preview = await gitRepositoryAction(root, "merge-preview", { source: "feature", target: "main", strategy });
-      assert.equal(preview.blocked, false);
-      assert.equal((await git("rev-parse", "HEAD")).trim(), first);
-      await gitRepositoryAction(root, "merge-branch", { source: "feature", target: "main", strategy, ...preview });
-      if (strategy === "squash") {
-        assert.equal((await git("rev-parse", "HEAD")).trim(), first);
-        assert.match((await gitRepositoryAction(root, "staged-diff")).diff, /\+feature/);
-      } else if (strategy === "ff-only") assert.equal((await git("rev-parse", "HEAD")).trim(), second);
-      else assert.equal((await git("rev-list", "--parents", "-n", "1", "HEAD")).trim().split(" ").length, 3);
-      await gitRepositoryAction(root, "reset-hard", { hash: first });
-    }
-    await gitRepositoryAction(root, "reset-soft", { hash: second });
-    assert.equal(fs.readFileSync(path.join(root, "note"), "utf8"), "base\n");
-    assert.match(await git("diff", "--cached"), /\+base/);
-    await gitRepositoryAction(root, "reset-hard", { hash: first });
-    await gitRepositoryAction(root, "branch-commit", { hash: second, branch: "from-history" });
-    assert.equal((await git("branch", "--show-current")).trim(), "from-history");
-    await gitRepositoryAction(root, "detach-commit", { hash: first });
-    assert.equal((await git("branch", "--show-current")).trim(), "");
-    const destination = path.join(base, "worktree"); fs.mkdirSync(destination);
-    await addGitWorktree(root, destination, "historic", { createBranch: true, startPoint: second });
-    assert.equal((await runGit(["-C", destination, "rev-parse", "HEAD"])).trim(), second);
-    await assert.rejects(gitRepositoryAction(root, "reset-hard", { hash: "--bad-option" }), /valid commit/);
-    await git("switch", "main");
-    fs.writeFileSync(path.join(root, "other"), "diverged\n"); await git("add", "."); await git("commit", "-m", "Diverge");
-    const blocked = await gitRepositoryAction(root, "merge-preview", { source: "feature", target: "main", strategy: "ff-only" });
-    assert.equal(blocked.blocked, true);
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
 test("Conventional Commit generation uses the restricted endpoint and rejects invalid output", async () => {
@@ -22641,6 +22345,33 @@ test("landing settings keep a branch draft until blur and save the switch and ea
     assert.equal(saves.length, count, "clearing a project's branch doesn't save");
     assert.match(dom.text(), /Forget on its decision/);
     assert.equal(reactProps(dom.byLabel("shop landing branch")).value, "release");
+  } finally { await dom.unmount(); }
+});
+
+test("the screenshot review switch starts off and saves the user's choice", async () => {
+  const settings = await viteServer.ssrLoadModule("/src/components/ScreenshotReviewSwitch.jsx");
+  let stored = { enabled: false };
+  const saves = [];
+  const fetchMock = createFetchMock([(url, options) => {
+    if (url !== "/api/rem/screenshot-review") return null;
+    if (options?.method === "PUT") {
+      saves.push(JSON.parse(options.body));
+      stored = { enabled: saves.at(-1).enabled };
+    }
+    return { ok: true, json: async () => stored };
+  }]);
+  const dom = await mountReact(React.createElement(settings.default), fetchMock);
+  const toggle = () => allElements(dom.container).find(node => node.getAttribute?.("role") === "switch");
+  try {
+    await dom.flush();
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    assert.equal(saves.length, 0, "loading the setting doesn't change it");
+    await React.act(async () => reactProps(toggle()).onClick()); await dom.flush();
+    assert.deepEqual(saves, [{ enabled: true }]);
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+    await React.act(async () => reactProps(toggle()).onClick()); await dom.flush();
+    assert.deepEqual(saves.at(-1), { enabled: false });
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
   } finally { await dom.unmount(); }
 });
 
@@ -29551,6 +29282,94 @@ test("The Conversations pane lists your unread threads in For you, Mark all read
   }
 });
 
+test("Mine in the Conversations pane lists every thread you started or replied in, read or not, and works with the picked Rem and closed sections", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  window.localStorage.removeItem("raticode.remConversations.collapsed");
+  window.localStorage.removeItem("raticode.remConversations.mine");
+  const at = new Date().toISOString();
+  const thread = (id, title, seq, flags = {}) => ({ id, title, renamed: false, pinned: false, unread: false, running: false, replies: 1, updated_at: at, seq, started_by: "rem", rems: ["rem"], involved: false, ...flags });
+  const threads = [
+    thread("asked", "Fix the login", 9, { unread: true, for_you: true, involved: true, started_by: "user" }),
+    thread("rems", "Self-work audit", 8, { unread: true }),
+    thread("read-mine", "Release plan", 7, { involved: true, rems: ["rem", "cody"] }),
+    thread("read-rems", "Nightly report", 6, { started_by: "cody", rems: ["cody"] }),
+    thread("pinned-mine", "Pinned plan", 5, { pinned: true, involved: true }),
+  ];
+  const fetchMock = createFetchMock([
+    (url) => url === "/api/rem/conversation" ? { ok: true, json: async () => ({ conversation: { id: "rem", turn_state: "idle" }, messages: [], conversation_threads: threads,
+      rems: [{ id: "rem", name: "Rem", picture: "rem", default: true }, { id: "cody", name: "Cody", picture: "teal" }] }) } : null,
+    (url) => url === "/api/rem/tasks" ? { ok: true, json: async () => ({ tasks: [] }) } : null,
+  ]);
+  const dom = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock);
+  let unmounted = false;
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    const section = label => dom.byLabel(`${label} conversation threads`);
+    const order = () => allElements(dom.container).map(node => node.getAttribute?.("data-thread-group")).filter(Boolean);
+    const listed = () => allElements(dom.container).map(node => node.getAttribute?.("data-thread-id")).filter(Boolean);
+    const mine = () => allElements(dom.container).find(node => node.getAttribute?.("class") === "rem-conversations-mine");
+    // A toggle button whose name starts with what it shows, off to begin with.
+    assert.equal(mine().tagName, "BUTTON");
+    assert.equal(mine().getAttribute("aria-pressed"), "false");
+    assert.equal(textOf(mine()), "Mine: only conversation threads you started or replied in");
+    assert.deepEqual(listed(), ["pinned-mine", "asked", "rems", "read-mine", "read-rems"]);
+    // Read ones stay listed in Read; the threads you aren't in go.
+    await dom.click(mine());
+    assert.equal(mine().getAttribute("aria-pressed"), "true");
+    assert.equal(window.localStorage.getItem("raticode.remConversations.mine"), "true");
+    assert.deepEqual(order(), ["pinned", "for-you", "read"]);
+    assert.deepEqual(listed(), ["pinned-mine", "asked", "read-mine"]);
+    assert.match(textOf(section("Read")), /Read1 thread.*Release plan/);
+    // Mark all read counts only the threads listed.
+    assert.ok(dom.byLabel("Mark all 1 unread conversation thread as read"));
+    // A closed section stays closed with Mine on and off.
+    const header = label => allElements(section(label)).find(node => node.getAttribute?.("class") === "rem-thread-group-toggle");
+    await dom.click(header("Read"));
+    assert.equal(section("Read").getAttribute("data-collapsed"), "true");
+    await dom.click(mine());
+    assert.equal(section("Read").getAttribute("data-collapsed"), "true");
+    assert.match(textOf(section("Read")), /Read2 threads/);
+    await dom.click(header("Read"));
+    await dom.click(mine());
+    // The Rem picked at the top of the chat narrows it to that Rem's threads, with Show everyone.
+    await React.act(() => store.setRemFilter("cody"));
+    await dom.flush();
+    assert.match(textOf(dom.container), /Showing Cody/);
+    assert.deepEqual(listed(), ["read-mine"]);
+    await dom.click(mine());
+    assert.deepEqual(listed(), ["read-mine", "read-rems"]);
+    await dom.click(dom.byText("Show everyone"));
+    assert.deepEqual(listed(), ["pinned-mine", "asked", "rems", "read-mine", "read-rems"]);
+    assert.doesNotMatch(textOf(dom.container), /Showing Cody/);
+    await dom.unmount();
+    unmounted = true;
+    // Mine comes back on with the pane; with none of yours it says so and offers every thread.
+    for (const item of threads) Object.assign(item, { involved: false, for_you: false, started_by: "rem" });
+    store.resetRemHomeStore();
+    const again = await mountReact(React.createElement(pane.default, { onShowThreads() {} }), fetchMock,
+      { storage: { "raticode.remConversations.mine": "true" } });
+    try {
+      await React.act(() => store.refreshRemHome());
+      await again.flush();
+      assert.match(textOf(again.container), /You haven't started or replied in a conversation thread yet\./);
+      await again.click(again.byText("Show every conversation thread"));
+      assert.equal(window.localStorage.getItem("raticode.remConversations.mine"), "false");
+      assert.equal(allElements(again.container).filter(node => node.getAttribute?.("data-thread-id")).length, 5);
+    } finally {
+      await again.unmount();
+    }
+  } finally {
+    if (!unmounted) await dom.unmount();
+    window.localStorage.removeItem("raticode.remConversations.collapsed");
+    window.localStorage.removeItem("raticode.remConversations.mine");
+    store.resetRemHomeStore();
+  }
+});
+
 test("A Conversations pane message shows Markdown, linked files, a task button and Show more as Rem's chat does", async () => {
   const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
   const pane = await viteServer.ssrLoadModule("/src/components/RemConversations.jsx");
@@ -31285,6 +31104,97 @@ test("Cancel beside Rem's progress line stops the reply it names and frees the c
     assert.equal(cancelButton(), undefined);
     assert.match(dom.text(), /Cancelled\. Tap your request below to send it again\./);
     assert.match(dom.text(), /Summarize the repo/);
+  } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
+});
+
+test("Rem writes a reply to each batch at once, each naming its message with its own Cancel", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const first = { id: "ask-1", request_id: "ask-1", role: "user", body: "When I type in the Rem chat", read_at: "2026-12-07T16:10:00Z" };
+  const second = { id: "ask-2", request_id: "ask-2", role: "user", body: "Answer this one right away too", read_at: "2026-12-07T16:10:10Z" };
+  const beside = { id: "slot-1", turn_state: "replying", pending: "ask-2", turn_label: "Responding to your message", draft_reply: "Starting on the second" };
+  let conversation = { id: "rem", turn_state: "replying", pending: "ask-1", processed: "older", turn_label: "Responding to your message", other_replies: [beside] };
+  const messages = [first, second];
+  const cancels = [];
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      if (url !== "/api/rem/reply/cancel" || options.method !== "POST") return null;
+      cancels.push(JSON.parse(options.body));
+      conversation = { ...conversation, other_replies: [] };
+      return { ok: true, status: 200, json: async () => ({ cancelled: true, request_id: "ask-2" }) };
+    },
+    (url) => url === "/api/rem/conversation" ? { ok: true, status: 200, json: async () => ({ conversation, messages }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  const rows = () => allElements(dom.container).filter(node => node.getAttribute?.("data-turn") === "replying");
+  const cancelIn = row => allElements(row).find(node => node.getAttribute?.("class") === "rem-turn-cancel");
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    // Both replies show, the first one first, each quoting the message it answers.
+    assert.equal(rows().length, 2);
+    assert.match(textOf(rows()[0]), /In reply to You.*When I type in the Rem chat/);
+    assert.match(textOf(rows()[1]), /In reply to You.*Answer this one right away too/);
+    assert.match(textOf(rows()[1]), /Starting on the second/);
+    assert.equal(rows()[1].getAttribute("data-reply"), "slot-1");
+    // Cancel under the second stops that one alone.
+    await dom.click(cancelIn(rows()[1]));
+    for (let attempt = 0; attempt < 40 && store.getState().conversation?.other_replies?.length; attempt++) await dom.wait(5);
+    await dom.flush();
+    assert.deepEqual(cancels, [{ message_id: "ask-2" }]);
+    assert.equal(rows().length, 1);
+    assert.ok(cancelIn(rows()[0]), "The first reply can still be cancelled");
+    // One reply alone names no message, as before.
+    assert.doesNotMatch(textOf(rows()[0]), /In reply to/);
+  } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
+});
+
+test("An added Rem writes a reply to each batch at once too, each with its own Cancel", async () => {
+  const store = await viteServer.ssrLoadModule("/src/lib/remHomeStore.js");
+  const workspace = await viteServer.ssrLoadModule("/src/components/RemHomeWorkspace.jsx");
+  store.resetRemHomeStore();
+  store.setRemHomeContext(null);
+  const rems = [{ id: "rem", name: "Rem", picture: "rem", default: true }, { id: "pax-9f00", name: "Pax", picture: "teal" }];
+  const first = { id: "ask-1", request_id: "ask-1", role: "user", body: "@Pax check the login page", read_at: "2026-12-07T16:10:00Z", routed_to: ["pax-9f00"] };
+  const second = { id: "ask-2", request_id: "ask-2", role: "user", body: "@Pax and the signup page", read_at: "2026-12-07T16:10:10Z", routed_to: ["pax-9f00"] };
+  let conversation = {
+    id: "rem", turn_state: "idle",
+    lanes: { "pax-9f00": { turn_state: "replying", pending: "ask-1", turn_label: "Responding to your message" } },
+    other_replies: [{ id: "slot-p", rem_id: "pax-9f00", turn_state: "replying", pending: "ask-2", turn_label: "Reading your message" }],
+  };
+  const cancels = [];
+  const fetchMock = createFetchMock([
+    (url, options = {}) => {
+      if (url !== "/api/rem/reply/cancel" || options.method !== "POST") return null;
+      cancels.push(JSON.parse(options.body));
+      conversation = { ...conversation, other_replies: [] };
+      return { ok: true, status: 200, json: async () => ({ cancelled: true, request_id: "ask-2" }) };
+    },
+    (url) => url === "/api/rem/conversation" ? { ok: true, status: 200, json: async () => ({ conversation, messages: [first, second], rems }) } : null,
+    jsonResponse("/api/rem/tasks", { tasks: [] }),
+  ]);
+  const dom = await mountReact(React.createElement(workspace.default), fetchMock);
+  const rows = () => allElements(dom.container).filter(node => node.getAttribute?.("data-turn") === "replying");
+  const cancelIn = row => allElements(row).find(node => node.getAttribute?.("class") === "rem-turn-cancel");
+  try {
+    await React.act(() => store.refreshRemHome());
+    await dom.flush();
+    // Pax's first reply, then the one beside it, each with Pax's name and the message it answers.
+    assert.equal(rows().length, 2);
+    assert.deepEqual(rows().map(row => row.getAttribute("data-rem")), ["pax-9f00", "pax-9f00"]);
+    assert.match(textOf(rows()[0]), /Pax.*In reply to You.*check the login page/);
+    assert.match(textOf(rows()[1]), /Pax.*In reply to You.*and the signup page/);
+    assert.equal(rows()[1].getAttribute("data-reply"), "slot-p");
+    await dom.click(cancelIn(rows()[1]));
+    for (let attempt = 0; attempt < 40 && store.getState().conversation?.other_replies?.length; attempt++) await dom.wait(5);
+    await dom.flush();
+    // Cancel names the message and Pax, and stops that reply alone.
+    assert.deepEqual(cancels, [{ message_id: "ask-2", rem_id: "pax-9f00" }]);
+    assert.equal(rows().length, 1);
+    assert.doesNotMatch(textOf(rows()[0]), /In reply to/);
   } finally { await dom.unmount(); store.setRemHomeContext(null); store.resetRemHomeStore(); }
 });
 

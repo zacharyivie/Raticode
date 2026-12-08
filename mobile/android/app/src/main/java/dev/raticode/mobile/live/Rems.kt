@@ -10,10 +10,22 @@ import org.json.JSONObject
 data class RemPerson(val id: String, val name: String, val picture: String, val isDefault: Boolean = false,
                      val removed: Boolean = false)
 
-/** An added Rem's own reply while it is written: [cancelReply] names the message Cancel stops, or is blank. */
-data class RemLane(val turnState: String, val turnLabel: String, val draftReply: String, val cancelReply: String) {
+/**
+ * An added Rem's own reply while it is written: [cancelReply] names the message Cancel stops, or is blank. [answering] is
+ * the message it answers, quoted while that Rem writes other replies beside it; blank from an older desktop.
+ */
+data class RemLane(val turnState: String, val turnLabel: String, val draftReply: String, val cancelReply: String,
+                   val answering: String = "") {
     val replying get() = turnState == "replying"
 }
+
+/**
+ * One of a Rem's replies beside its first, to messages it read while that one ran, written at the same time. [remId] is
+ * the Rem writing it, [answering] the message it answers and [cancelReply] the one its own Cancel stops, or blank once
+ * it acts on its reply.
+ */
+data class RemOtherReply(val id: String, val turnLabel: String, val draftReply: String, val cancelReply: String, val answering: String,
+                         val remId: String = Rems.DEFAULT_ID)
 
 /** Settings › Rems as the desktop sends it ([Rems.READ]); projects by catalog ID. */
 data class RemsSettings(val revision: Int, val rems: List<RemSettingsRow>, val projects: List<RemProjectChoice>, val pictures: List<String>,
@@ -130,11 +142,23 @@ object Rems {
         return if (found.any { it.id == DEFAULT_ID }) found else listOf(DEFAULT) + found
     }
 
+    /** `other_replies`: each Rem's replies beside its first, oldest first; none from an older desktop. */
+    fun parseOtherReplies(array: JSONArray?): List<RemOtherReply> = buildList {
+        for (i in 0 until (array?.length() ?: 0)) {
+            val reply = array?.optJSONObject(i) ?: continue
+            val id = reply.optString("id").take(64)
+            if (id.isBlank() || reply.optString("turn_state") != "replying") continue
+            add(RemOtherReply(id, reply.optString("turn_label").take(120), reply.optString("draft_reply").take(4000),
+                reply.optString("cancel_reply").take(128), reply.optString("answering").take(128),
+                reply.optString("rem_id").take(64).ifBlank { DEFAULT_ID }))
+        }
+    }.take(24)
+
     fun parseLanes(json: JSONObject?): Map<String, RemLane> = buildMap {
         json?.keys()?.forEach { id ->
             val lane = json.optJSONObject(id) ?: return@forEach
             put(id.take(64), RemLane(lane.optString("turn_state", "idle").take(40), lane.optString("turn_label").take(120),
-                lane.optString("draft_reply").take(4000), lane.optString("cancel_reply").take(128)))
+                lane.optString("draft_reply").take(4000), lane.optString("cancel_reply").take(128), lane.optString("answering").take(128)))
         }
     }
 

@@ -820,6 +820,17 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
     );
   }
 
+  // The open project a file belongs to: the workspace's own project first, then the
+  // project of an open workflow tab. Stage this change goes by it to tell the project's
+  // own repository from one nested inside, so it is never just the file's nearest
+  // repository or folder grant.
+  function openProjectFor(path) {
+    if (workflow?.projectRoot && pathWithin(path, workflow.projectRoot)) return workflow.projectRoot;
+    return [...new Set(Object.values(workflowTabs).map(item => item.projectRoot).filter(Boolean))]
+      .sort((left, right) => right.length - left.length)
+      .find(root => pathWithin(path, root)) || "";
+  }
+
   function renderDocuments(paths) {
     return paths.map((path) => {
       const commitDiff = parseCommitDiffPath(path);
@@ -961,6 +972,7 @@ const CodeWorkspace = forwardRef(function CodeWorkspace({
             svg={svg}
             navigationRequest={navigationRequest?.path === path ? navigationRequest : null}
             path={path}
+            projectRoot={openProjectFor(path)}
             autosaveEnabled={settings.general.autosave}
             editorSettings={settings.editor}
             ref={(editor) => {
@@ -1432,6 +1444,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
   svg = false,
   navigationRequest = null,
   path,
+  projectRoot = "",
   theme,
   onModeChange,
   onOpenRelativeLink,
@@ -1530,7 +1543,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       return null;
     }
     try {
-      const baseline = fresh === true ? await readBaseline(path, gitGroup) : await shareInFlight(`git-baseline:${path}:${gitGroup}`, () => readBaseline(path, gitGroup));
+      const baseline = fresh === true ? await readBaseline(path, gitGroup, projectRoot) : await shareInFlight(`git-baseline:${path}:${gitGroup}:${projectRoot}`, () => readBaseline(path, gitGroup, projectRoot));
       setGitBaseline(baseline?.tracked ? baseline : null);
       if (!baseline?.changed) setDiffMode(false);
       return baseline;
@@ -1539,7 +1552,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       setDiffMode(false);
       return null;
     }
-  }, [path, gitGroup]);
+  }, [path, gitGroup, projectRoot]);
 
   useEffect(() => {
     if (!visible) return undefined;
@@ -1567,7 +1580,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
     if (changeErrorRef.current) setState(current => current.error === changeErrorRef.current ? { ...current, error: "" } : current);
     changeErrorRef.current = "";
     try {
-      const result = await changeFile(path, changeAction, line);
+      const result = await changeFile(path, changeAction, line, projectRoot);
       if (!result || result.error) throw new Error(result?.error || "Restart the desktop app to stage one change at a time.");
     } catch (cause) {
       showError(cause instanceof Error ? cause.message : String(cause));
@@ -1576,7 +1589,7 @@ const TextCodeEditor = forwardRef(function TextCodeEditor({
       setChangeBusy(false);
       await refreshGitBaseline(true);
     }
-  }, [changeAction, path, refreshGitBaseline]);
+  }, [changeAction, path, projectRoot, refreshGitBaseline]);
   runGitChangeRef.current = runGitChange;
 
   useEffect(() => {

@@ -77,25 +77,29 @@ def test_a_call_is_saved_while_another_connection_reads_the_ledger_for_12_s(tmp_
         # The write didn't wait for the read: WAL lets it commit beside it.
         assert not holder.released.is_set()
         assert _saved(path, "inv-during-read")
-        assert holder.released.wait(15)
     finally:
         holder.close()
     with usage_db(tmp_path) as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def test_a_call_waits_out_another_write_past_sqlites_own_10_s_wait(tmp_path: Path):
+def test_a_call_waits_out_another_write_past_sqlites_own_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # The ledger's whole wait is longer than SQLite's own (10 s and 30 s), so a write
+    # held past SQLite's wait is still waited out. Scaled down here to keep the test short.
+    assert usage_ledger.USAGE_LOCK_WAIT > usage_ledger.USAGE_BUSY_TIMEOUT
+    monkeypatch.setattr(usage_ledger, "USAGE_BUSY_TIMEOUT", 0.2)
+    monkeypatch.setattr(usage_ledger, "USAGE_LOCK_WAIT", 5.0)
     path = _ledger(tmp_path)
-    assert usage_ledger.USAGE_BUSY_TIMEOUT == 10
-    assert usage_ledger.USAGE_LOCK_WAIT == 30
-    holder = _Holder(path, "BEGIN IMMEDIATE", 11)
+    holder = _Holder(path, "BEGIN IMMEDIATE", 0.6)
     started = time.monotonic()
     try:
         _record(tmp_path, "inv-after-write")
     finally:
         holder.close()
     # It waited for the other write to end instead of giving up after SQLite's wait.
-    assert time.monotonic() - started >= 10.5
+    assert time.monotonic() - started >= 0.55
     assert holder.released.is_set()
     assert _saved(path, "inv-after-write")
 

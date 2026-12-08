@@ -47,10 +47,13 @@ test("chat drafts are capped at 20,000 characters and the 50 newest, and an empt
   assert.deepEqual(saved().at(-1), ["thread:t52", "draft 52"]);
 });
 
-test("a typing pause saves chat drafts without a window close", async () => {
+test("a typing pause saves chat drafts without a window close", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { saved } = freshWindow();
   setChatDraft(REM_CHAT_DRAFT_KEY, "typed");
-  await new Promise(resolve => setTimeout(resolve, 650));
+  t.mock.timers.tick(499);
+  assert.equal(saved(), null, "still typing");
+  t.mock.timers.tick(1);
   assert.deepEqual(saved(), [[REM_CHAT_DRAFT_KEY, "typed"]]);
 });
 

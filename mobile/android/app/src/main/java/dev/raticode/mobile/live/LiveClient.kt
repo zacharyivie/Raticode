@@ -1403,21 +1403,33 @@ class LiveClient(app: Application,
      * earlier message this one replies to; its ID waits in the encrypted outbox with the message. With [hold], files
      * still uploading don't stop it: the message waits on this phone as [remHeld] and goes once they have all arrived.
      * [edit] is your earlier message put back with Edit after Cancel: the desktop replaces it and sends its kept files.
+     * Rem replying, or an earlier message still waiting for the desktop's answer, doesn't stop it ([RemSend]): each
+     * goes in order behind the last. Only a message waiting for its files ([remHeld]) does: a new one fails with
+     * [RemSend.BEHIND_HELD] rather than overtake it. [onFailed] runs on the main thread, instead of [onCommitted], when
+     * it wasn't queued.
      */
     fun sendRemMessage(text: String, fileIds: List<String>, screen: dev.raticode.mobile.voice.ScreenContext? = null,
                        replyTo: RemReference? = null, hold: Boolean = false, edit: RemRich.Edit? = null,
-                       onCommitted: () -> Unit = {}, onRequest: (String) -> Unit = {}) {
+                       onCommitted: () -> Unit = {}, onRequest: (String) -> Unit = {}, onFailed: () -> Unit = {}) {
         val home = desktopViews["rem.home"] as? RemHome
         // Kept files go only to a desktop that takes them, like the edit itself.
         val kept = edit?.files.orEmpty().takeIf { RemRich.editTaken(edit, home) }.orEmpty()
-        if ((text.isBlank() && fileIds.isEmpty() && kept.isEmpty()) || fileIds.size + kept.size > 8 || text.length > 4000) return
-        if (!desktopAllowed) { requestError = DESKTOP_OFF; return }
+        if ((text.isBlank() && fileIds.isEmpty() && kept.isEmpty()) || fileIds.size + kept.size > RemSend.MAX_FILES || text.length > RemSend.MAX_CHARS) {
+            main.post(onFailed); return
+        }
+        if (!desktopAllowed) { requestError = DESKTOP_OFF; main.post(onFailed); return }
         val params = RemRich.messageParams(text, home, screen?.let { it.app to it.text }, replyTo?.id, edit)
         val sentEdit = edit?.takeIf { params.has("replaces") || params.has("attachments_from") }
         val thread = remFiles
         main.post { desktopBusy = desktopBusy + "rem.home" }
         if (!enqueue {
             try {
+                // A message waiting on this phone for its files goes first. The composer stops Send once it shows, but
+                // a message sent just before then would overtake it, so it comes back with the reason instead.
+                if (saved.has(HeldSends.KEY)) {
+                    main.post { desktopBusy = desktopBusy - "rem.home"; requestError = RemSend.BEHIND_HELD; onFailed() }
+                    return@enqueue
+                }
                 if (hold && fileIds.isNotEmpty() && HeldSends.decide(saved.optJSONObject("files"), fileIds.distinct(), thread,
                         System.currentTimeMillis()/1000) == HeldSends.Check.Wait) {
                     val next = JSONObject(saved.toString())
@@ -1439,11 +1451,11 @@ class LiveClient(app: Application,
                 remSends[request] = RemUnsent(text.trim(), fileIds.distinct(), replyTo = replyTo?.takeIf { params.has("refers_to") }, edit = sentEdit)
                 main.post { remUnsent = null; onCommitted(); onRequest(request) }
             } catch (failure: Exception) {
-                main.post { desktopBusy = desktopBusy - "rem.home" }
+                main.post { desktopBusy = desktopBusy - "rem.home"; onFailed() }
                 if (failure is LiveStorageLimit) throw failure
                 publishStatus("An attachment is no longer ready. Attach it again.")
             }
-        }) main.post { desktopBusy = desktopBusy - "rem.home" }
+        }) main.post { desktopBusy = desktopBusy - "rem.home"; onFailed() }
     }
     /**
      * Asks the desktop for the file behind a tapped link. The desktop resolves the link from the

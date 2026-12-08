@@ -48,9 +48,7 @@ class AskRemUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        instrumentation.uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-askrem-$name.png").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-askrem-$name.png")
     }
 
     private fun press(label: String) {

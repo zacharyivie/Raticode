@@ -13,7 +13,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
-import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.LiveClient.LiveMessage
 import dev.raticode.mobile.ui.ChatHistoryItem
 import dev.raticode.mobile.ui.RaticodeTheme
@@ -27,10 +26,7 @@ class ThreadFormattingUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        Thread.sleep(600)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-$name")
     }
 
     private val thread = run {

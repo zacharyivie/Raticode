@@ -7,12 +7,12 @@ import RemPicture from "./RemPicture.jsx";
 import SteadySpinner from "./SteadySpinner.jsx";
 import { RemMenu } from "./RemHomeParts.jsx";
 import { FoldableText } from "./RemRichParts.jsx";
-import { changeConversationThread, loadEarlierRemMessages, openTaskSheet, showRemMessage, useRemHome } from "../lib/remHomeStore.js";
+import { changeConversationThread, loadEarlierRemMessages, openTaskSheet, setRemFilter, showRemMessage, useRemHome } from "../lib/remHomeStore.js";
 import { replyToRemMessage } from "../lib/remComposer.js";
-import { collapsedConversationGroups, conversationThreadMessages, groupConversationThreads, needsThreadLoad, threadPeople, toggleConversationGroup } from "../lib/remConversations.js";
+import { collapsedConversationGroups, conversationThreadMessages, filterConversationThreads, groupConversationThreads, mineConversationsOnly, needsThreadLoad, saveMineConversationsOnly, threadPeople, toggleConversationGroup } from "../lib/remConversations.js";
 import { messageStamp, repliesLabel, workStatus } from "../lib/remHome.js";
 import { replyTarget } from "../lib/remRich.js";
-import { remById } from "../lib/rems.js";
+import { hasAddedRems, remById } from "../lib/rems.js";
 import { useMinuteClock } from "../lib/timeText.js";
 import "./RemHome.css";
 
@@ -25,7 +25,9 @@ function replyFromPane(message) {
 
 // The side pane beside Rem's chat while the Rem plugin is open: the conversation threads,
 // listed like Rem threads (Pinned, For you, Unread, Read), newest activity first. For you holds
-// the unread threads you started or replied in. Each section's header opens and closes it. It only reads, apart
+// the unread threads you started or replied in. Each section's header opens and closes it.
+// Mine, in the header, lists only the threads you started or replied in, read or not; the Rem
+// picked at the top of Rem's chat lists only the threads it wrote in. It only reads, apart
 // from pinning, renaming, marking read and Reply, which writes in the main message box.
 // [onShowThreads] brings back the Rem threads list. [onOpenLink] opens a file or page a message
 // links to, as it does in Rem's chat.
@@ -39,7 +41,14 @@ export default function RemConversations({ onShowThreads, onOpenLink }) {
   // Closed sections stay closed while a thread is open, and the next time the pane shows.
   const [collapsed, setCollapsed] = useState(() => collapsedConversationGroups());
   const toggleGroup = name => setCollapsed(current => toggleConversationGroup(current, name));
+  // Mine stays on after the pane closes and the app restarts, as closed sections do.
+  const [mine, setMine] = useState(() => mineConversationsOnly());
+  const toggleMine = () => setMine(current => saveMineConversationsOnly(!current));
   const threads = store.conversationThreads;
+  // The Rem picked at the top of Rem's chat, as the chat and the Rem sidebar use it.
+  const remId = hasAddedRems(store.rems) && store.rems.some(rem => rem.id === store.remFilter) ? store.remFilter : null;
+  const picked = remId ? remById(store.rems, remId) : null;
+  const shown = useMemo(() => filterConversationThreads(threads, { mine, remId }), [threads, mine, remId]);
   const open = openId ? threads.find(thread => thread.id === openId) || { id: openId, title: "Conversation", replies: 0 } : null;
   const openThread = thread => {
     setOpenId(thread.id);
@@ -55,20 +64,38 @@ export default function RemConversations({ onShowThreads, onOpenLink }) {
       {open ? <button type="button" className="rem-side-icon" aria-label="Back to conversations" title="Back to conversations" onClick={back}><ArrowLeft size={16} aria-hidden="true" /></button>
         : <MessagesSquare size={16} aria-hidden="true" />}
       <h2 title={open?.title}>{open ? open.title : "Conversations"}</h2>
+      {open ? null : <button type="button" className="rem-conversations-mine" aria-pressed={mine} onClick={toggleMine}
+        title={mine ? "Show every conversation thread" : "Show only the conversation threads you started or replied in"}>
+        {mine ? <Check size={13} aria-hidden="true" /> : <User size={13} aria-hidden="true" />}Mine<span className="sr-only">: only conversation threads you started or replied in</span>
+      </button>}
       <button type="button" className="rem-side-icon" aria-label="Show Rem threads" title="Show Rem threads" onClick={onShowThreads}><ListTree size={16} aria-hidden="true" /></button>
     </div>
     <div className="rem-conversations-scroll workflow-scrollbar">
       {open ? <ConversationThread thread={open} store={store} now={now} onOpenLink={onOpenLink} />
-        : <ConversationList threads={threads} now={now} loading={store.status === "loading"} onOpen={openThread} marks={marks}
-          collapsed={collapsed} onToggle={toggleGroup} />}
+        : <>
+          {picked ? <p className="rem-conversations-showing" role="status">Showing {picked.name}<span aria-hidden="true"> · </span>
+            <button type="button" onClick={() => setRemFilter(null)}>Show everyone</button></p> : null}
+          <ConversationList threads={shown} total={threads.length} now={now} loading={store.status === "loading"} onOpen={openThread} marks={marks}
+            collapsed={collapsed} onToggle={toggleGroup} mine={mine} picked={picked} onShowAll={toggleMine} />
+        </>}
     </div>
   </section>;
 }
 
-function ConversationList({ threads, now, loading, onOpen, marks, collapsed, onToggle }) {
+// [threads] are those Mine and the picked Rem leave; [total] counts every listed thread.
+function ConversationList({ threads, total, now, loading, onOpen, marks, collapsed, onToggle, mine = false, picked = null, onShowAll }) {
   const groups = useMemo(() => groupConversationThreads(threads), [threads]);
-  if (!threads.length) {
+  if (!total) {
     return <p className="rem-conversations-empty">{loading ? "Checking in with Rem…" : "No conversation threads yet. Reply to a message in Rem's chat and it starts one here."}</p>;
+  }
+  if (!threads.length) {
+    const words = mine
+      ? picked ? `You haven't started or replied in a conversation thread with ${picked.name} yet.` : "You haven't started or replied in a conversation thread yet."
+      : `${picked?.name || "Rem"} hasn't written in a conversation thread yet.`;
+    return <div className="rem-conversations-empty text-center">
+      <p>{words}</p>
+      {mine ? <button type="button" className="rem-conversations-show-all" onClick={onShowAll}>Show every conversation thread</button> : null}
+    </div>;
   }
   // Mark all read clears For you and Unread together. It sits on the first of the two shown.
   const unread = [...groups.forYou, ...groups.unread];

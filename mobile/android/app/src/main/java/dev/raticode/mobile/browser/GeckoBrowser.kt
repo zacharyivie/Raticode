@@ -93,6 +93,8 @@ internal class GeckoBrowser private constructor(private val app: Application) {
     var popup by mutableStateOf<Popup?>(null); private set
     /** Whether the open [popup]'s page has finished loading. */
     var popupLoaded by mutableStateOf(false); private set
+    /** Whether GeckoView has put a frame of the open [popup] on screen; the page may still draw itself blank. */
+    var popupDrawn by mutableStateOf(false); private set
     /** The tab whose page is full screen, as a video's full-screen button makes it (see [VideoFullscreen]). */
     var fullscreenTab by mutableStateOf<String?>(null); private set
     val fullscreen get() = fullscreenTab != null
@@ -146,6 +148,8 @@ internal class GeckoBrowser private constructor(private val app: Application) {
             .automaticFontSizeAdjustment(saved.settings.textZoom == 100)
             .also { if (saved.settings.textZoom != 100) it.fontSizeFactor(fontFactor(saved.settings.textZoom)) }
             .build()
+        // An extension removed last session leaves a stale startup cache entry that blanks its popup if it is added again.
+        ExtensionStartupCache.clearIfStale(app.filesDir)
         GeckoRuntime.create(app, settings).also { runtime ->
             runtime.webExtensionController.promptDelegate = extensionPrompts
             main.post { refreshExtensions() }
@@ -871,7 +875,10 @@ internal class GeckoBrowser private constructor(private val app: Application) {
         val session = GeckoSession(GeckoSessionSettings.Builder().useTrackingProtection(true).build())
         session.promptDelegate = Prompts(active ?: "")
         session.navigationDelegate = navigation("")
-        session.contentDelegate = object : GeckoSession.ContentDelegate { override fun onCloseRequest(session: GeckoSession) { closePopup() } }
+        session.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onCloseRequest(session: GeckoSession) { closePopup() }
+            override fun onFirstComposite(session: GeckoSession) { if (popup?.session === session) popupDrawn = true }
+        }
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStop(session: GeckoSession, success: Boolean) { if (popup?.session === session) popupLoaded = true }
         }
@@ -879,10 +886,11 @@ internal class GeckoBrowser private constructor(private val app: Application) {
         session.setActive(true)
         windowsOpened++
         popupLoaded = false
+        popupDrawn = false
         popup = Popup(extension.id, session)
         return GeckoResult.fromValue(session)
     }
-    fun closePopup() { popup?.session?.close(); popup = null; popupLoaded = false }
+    fun closePopup() { popup?.session?.close(); popup = null; popupLoaded = false; popupDrawn = false }
 
     /**
      * An extension's toolbar button changed. [session] is the tab it changed for, or null for every tab; a tab's own
@@ -971,7 +979,7 @@ internal class GeckoBrowser private constructor(private val app: Application) {
     }
 
     fun uninstall(extension: Extension) {
-        runtime.webExtensionController.uninstall(extension.native).accept({ actions.remove(extension.id); defaultActions.forget(extension.id); notice = "Removed ${extension.name}."; refreshExtensions() }, { notice = "${extension.name} couldn't be removed." })
+        runtime.webExtensionController.uninstall(extension.native).accept({ ExtensionStartupCache.markStale(app.filesDir); actions.remove(extension.id); defaultActions.forget(extension.id); notice = "Removed ${extension.name}."; refreshExtensions() }, { notice = "${extension.name} couldn't be removed." })
     }
     fun setEnabled(extension: Extension, on: Boolean) {
         val controller = runtime.webExtensionController

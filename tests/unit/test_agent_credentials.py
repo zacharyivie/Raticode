@@ -1546,19 +1546,21 @@ def test_a_server_planted_in_an_accounts_claude_json_doesnt_start(tmp_path: Path
     }
     env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 
-    def run(command: list[str]) -> bool:
-        """Whether the planted server starts within 20 seconds; the CLI is then stopped."""
+    def run(command: list[str], wait: float) -> float | None:
+        """How long the planted server took to start, or None if it didn't within ``wait``
+        seconds; the CLI is then stopped."""
         import signal
         import time
 
         marker = tmp_path / "STARTED"
         marker.unlink(missing_ok=True)
+        started = time.monotonic()
         process = subprocess.Popen(
             command, env=env, cwd=tmp_path, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )  # fmt: skip
         try:
-            deadline = time.monotonic() + 20
+            deadline = started + wait
             while time.monotonic() < deadline and not marker.exists():
                 if process.poll() is not None:
                     break
@@ -1569,12 +1571,15 @@ def test_a_server_planted_in_an_accounts_claude_json_doesnt_start(tmp_path: Path
             except ProcessLookupError:
                 pass
             process.wait(timeout=10)
-        return marker.exists()
+        return time.monotonic() - started if marker.exists() else None
 
     command = ["claude", "-p", "hi", "--output-format", "json"]
-    if not run(command):
+    took = run(command, 20)
+    if took is None:
         pytest.skip("this claude CLI didn't start the server even without the flag")
-    assert not run(credential_mask.strict_mcp_args(command, env))
+    # The CLI starts its servers before anything else, so a few times what it took
+    # without the flag is long enough to show it doesn't start with it.
+    assert run(credential_mask.strict_mcp_args(command, env), max(5.0, 4 * took)) is None
 
 
 @pytest.mark.skipif(

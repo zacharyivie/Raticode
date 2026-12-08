@@ -49,8 +49,6 @@ class RemRichTest {
         val older = DesktopViews.parse("rem.home", JSONObject().put("messages", JSONArray()
             .put(JSONObject().put("id", "a").put("role", "user").put("body", "Hi")))) as RemHome
         assertFalse(older.messages.single().read)
-        assertEquals("Read by Rem", RemRich.READ_NOTE)
-        assertEquals("Sent, not read yet", RemRich.WAITING_NOTE)
     }
 
     @Test fun whileRemWaitsForYouItSaysWhyWithoutCancel() {

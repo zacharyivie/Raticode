@@ -134,7 +134,9 @@ object DesktopViews {
             // Replies grouped under their root message, with that group's messages from outside these.
             json.optBoolean("reply_groups"), json.objects("reply_extras").map(::remMessage),
             // The Conversations screen: each conversation thread, newest activity first.
-            RemConversations.parse(json.optJSONArray("conversation_threads")))
+            RemConversations.parse(json.optJSONArray("conversation_threads")),
+            // Rem's replies to batches it read while its first reply ran, and the message that first one answers.
+            otherReplies = Rems.parseOtherReplies(json.optJSONArray("other_replies")), answering = json.optString("answering").take(128))
         Rems.READ -> Rems.parseSettings(json)
         RemDecisions.READ -> RemDecisions.parse(json)
         "rem.memories" -> RemMemories(json.optString("mode", "on"), json.objects("memories").map {
@@ -743,7 +745,11 @@ data class RemHome(val turnState: String, val provider: String, val model: Strin
                    /** The roots and replies of the groups [messages] touch that aren't among them, oldest first. */
                    val replyExtras: List<RemMessage> = emptyList(),
                    /** Each conversation thread, newest activity first; empty from an older desktop, which has no such list. */
-                   val conversationThreads: List<RemConversationThread>? = null) {
+                   val conversationThreads: List<RemConversationThread>? = null,
+                   /** Rem's replies beside its first, each to messages read while that one ran; none from an older desktop. */
+                   val otherReplies: List<RemOtherReply> = emptyList(),
+                   /** The message Rem's first reply answers while it replies; blank otherwise or from an older desktop. */
+                   val answering: String = "") {
     /** Whether the user added Rems, so names and pictures show. */
     val severalRems get() = rems.size > 1
     /** Rem is reading and replying, or holding unread messages until you finish: either way its progress line shows. */

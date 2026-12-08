@@ -149,28 +149,43 @@ internal fun RemShowing(home: RemHome, selected: String?, onSelect: (String?) ->
     }
 }
 
-/** Each added Rem replying now in its own lane: its picture, "NAME is replying…", its draft and a Cancel for it. */
+/**
+ * Each added Rem replying now in its own lane: its picture, "NAME is replying…", its draft and a Cancel for it, then its
+ * replies beside that one ([beside]). While it writes more than one, each names the message it answers ([quote]).
+ */
 @RequiresApi(29)
 @Composable
-internal fun RemLaneRows(client: LiveClient, home: RemHome, filter: String?) {
-    home.lanes.filter { (id, lane) -> lane.replying && (filter == null || filter == id) }.forEach { (id, lane) ->
-        val person = Rems.byId(home.rems, id, home.remsFormer)
-        Row(Modifier.padding(top = 10.dp).testTag("remLane-$id"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            RemPicture(person)
-            Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (lane.draftReply.isNotBlank()) ChatMarkdown(lane.draftReply)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(Rems.laneLine(person, lane), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium,
-                        color = LocalRemColors.current.muted)
-                    if (lane.cancelReply.isNotBlank()) {
-                        var tapped by remember(lane.cancelReply) { mutableStateOf(false) }
-                        TextButton(onClick = {
-                            tapped = true
-                            client.desktopAction(RemHome.CANCEL_REPLY, JSONObject().put("message_id", lane.cancelReply).put("rem_id", id))
-                        }, enabled = client.connected && !tapped, modifier = Modifier.testTag("remLaneCancel-$id")
-                            .semantics { contentDescription = "Cancel ${person.name}'s reply" }) {
-                            Text(if (tapped) "Cancelling…" else "Cancel", style = MaterialTheme.typography.labelMedium)
-                        }
+internal fun RemLaneRows(client: LiveClient, home: RemHome, filter: String?, quote: @Composable (String) -> Unit = {},
+                         beside: @Composable (String) -> Unit = {}) {
+    val besideOf = home.otherReplies.map { it.remId }.toSet()
+    val shown = (home.lanes.filter { (_, lane) -> lane.replying }.keys + besideOf).filter { it != Rems.DEFAULT_ID && (filter == null || filter == it) }
+    shown.forEach { id ->
+        val lane = home.lanes[id]?.takeIf { it.replying }
+        if (lane != null) RemLaneRow(client, home, id, lane, if (id in besideOf) ({ quote(lane.answering) }) else ({}))
+        beside(id)
+    }
+}
+
+@RequiresApi(29)
+@Composable
+private fun RemLaneRow(client: LiveClient, home: RemHome, id: String, lane: RemLane, quote: @Composable () -> Unit) {
+    val person = Rems.byId(home.rems, id, home.remsFormer)
+    Row(Modifier.padding(top = 10.dp).testTag("remLane-$id"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        RemPicture(person)
+        Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            quote()
+            if (lane.draftReply.isNotBlank()) ChatMarkdown(lane.draftReply)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(Rems.laneLine(person, lane), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium,
+                    color = LocalRemColors.current.muted)
+                if (lane.cancelReply.isNotBlank()) {
+                    var tapped by remember(lane.cancelReply) { mutableStateOf(false) }
+                    TextButton(onClick = {
+                        tapped = true
+                        client.desktopAction(RemHome.CANCEL_REPLY, JSONObject().put("message_id", lane.cancelReply).put("rem_id", id))
+                    }, enabled = client.connected && !tapped, modifier = Modifier.testTag("remLaneCancel-$id")
+                        .semantics { contentDescription = "Cancel ${person.name}'s reply" }) {
+                        Text(if (tapped) "Cancelling…" else "Cancel", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

@@ -101,7 +101,8 @@ class LiveDesktopControlTest {
             compose.onNodeWithTag("remTasks").performClick()
             compose.onNodeWithText("Check failed workflow runs").performClick()
             waitFor("task detail", client) { client.desktopViews["rem.task:fixture-task"] is RemTask }
-            compose.onNodeWithText("Mon at 09:00", substring = true).assertExists()
+            // The header and the Schedule fact both name it; the fact is the one that says when it runs.
+            compose.onNodeWithTag("remFactSchedule").assertTextContains("Mon at 09:00", substring = true)
             compose.onNodeWithText("Run now", substring = false).performClick()
             waitFor("task run", client) { (client.desktopViews["rem.task:fixture-task"] as? RemTask)?.runs?.any { it.summary == "No failures found" } == true }
             compose.onNodeWithText("Open work thread", substring = false).performScrollTo().performClick()

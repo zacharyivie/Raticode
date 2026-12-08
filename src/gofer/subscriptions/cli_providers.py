@@ -279,6 +279,17 @@ class CliOutput:
     def _copilot_line(self, payload: dict[str, Any]) -> str:
         """Official Copilot SDK events; only the main agent's final answer."""
         kind, data = payload.get("type"), payload.get("data")
+        if kind == "result" and not payload.get("agentId"):
+            # Copilot 1.0.114 ends its JSON output with a result record that has no data:
+            # the turn's exit code, after assistant.idle, where older versions ended with
+            # session.idle.
+            self.records += 1
+            code = payload.get("exitCode")
+            if type(code) is int and code != 0:
+                self.error = self.error or f"Copilot ended with exit code {code}"
+            elif type(code) is int:
+                self.completed = True
+            return ""
         if not isinstance(data, dict) or payload.get("agentId"):
             return ""
         self.records += 1
@@ -341,7 +352,7 @@ class CliOutput:
                 self.error = str(data.get("message") or data.get("errorReason") or "Copilot failed")
             elif kind == "session.shutdown":
                 self.completed = True
-        elif kind == "session.idle":
+        elif kind in {"session.idle", "assistant.idle"}:
             if data.get("aborted") is True:
                 self.error = "Copilot turn cancelled"
             else:
@@ -480,9 +491,17 @@ def cli_invocation(
     read_only: bool = False,
     tool_free: bool = False,
     structured_output: bool = False,
+    write_limited: bool = False,
 ) -> Iterator[tuple[list[str], dict[str, str]]]:
-    """Own additive per-run config through subprocess drain, preserving login stores."""
+    """Own additive per-run config through subprocess drain, preserving login stores.
+
+    A read-only turn gets no tools that change files. Its shell stays only when the
+    turn is write-limited (credential_mask.WriteLimit), whose disk is read-only apart
+    from the turn's own folders, as for a reviewer that takes its own screenshots
+    (rem_ui_review); without that limit nothing would keep a command from writing.
+    """
     child_env = env_with_executable_on_path(command[0], env)
+    shell = resources is not None and resources.shell and (not read_only or write_limited)
     args = list(command)
     if provider == "copilot" and structured_output:
         if "--output-format" in args:
@@ -567,7 +586,7 @@ def cli_invocation(
                     native_tools = []
                     allow = []
                     deny = ["Read(*)", "Write(*)", "Shell(*)", "WebSearch(*)", "Mcp(*)"]
-                if resources.shell and not read_only:
+                if shell:
                     allow.append("Shell(*)")
                     native_tools += ["shell_tool_call", "write_shell_stdin_tool_call"]
                 else:
@@ -618,7 +637,7 @@ def cli_invocation(
                 args += ["--allow-tool", "read"]
                 args += ["--deny-tool" if read_only else "--allow-tool", "write"]
                 args += [
-                    "--allow-tool" if resources.shell and not read_only else "--deny-tool",
+                    "--allow-tool" if shell else "--deny-tool",
                     "shell",
                 ]
                 args += ["--allow-tool" if resources.web else "--deny-tool", "url"]
@@ -647,7 +666,7 @@ def cli_invocation(
                     "list": "allow",
                     "lsp": "allow",
                     "task": "allow" if resources.agents else "deny",
-                    "bash": "allow" if resources.shell and not read_only else "deny",
+                    "bash": "allow" if shell else "deny",
                     "webfetch": "allow" if resources.web else "deny",
                     "websearch": "allow" if resources.web else "deny",
                 }

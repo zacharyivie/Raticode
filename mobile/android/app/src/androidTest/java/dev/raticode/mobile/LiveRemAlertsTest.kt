@@ -71,7 +71,7 @@ class LiveRemAlertsTest {
 
     @Test fun alertsFromAFilteringDesktopFollowTheSwitches() {
         val path = InstrumentationRegistry.getArguments().getString("remAlertsInvitationFile")
-        assumeTrue("Requires a disposable fixture with --alert-filter", path != null)
+        assumeTrue("Requires a disposable fixture with --workspace --remote --desktop --alert-filter", path != null)
         val client = connect(path!!)
         try {
             compose.waitUntil(20000) { client.remAlertFilter == true }
@@ -125,7 +125,7 @@ class LiveRemAlertsTest {
 
     @Test fun anOlderDesktopIsNeverSentTheFilter() {
         val path = InstrumentationRegistry.getArguments().getString("remAlertsOldInvitationFile")
-        assumeTrue("Requires a disposable fixture with --alert-filter-old", path != null)
+        assumeTrue("Requires a disposable fixture with --workspace --remote --desktop --alert-filter-old", path != null)
         val client = connect(path!!)
         try {
             compose.waitUntil(20000) { client.remAlertFilter == false }

@@ -69,10 +69,13 @@ class LiveAppLockTest {
     /** Android's PIN pad is another window; waiting inside the test clock keeps Compose running behind it. */
     private fun waitForPinPad() = waitFor("Android's PIN pad", 20_000) { focus().let { it.contains("BiometricPrompt") || it.contains("systemui", ignoreCase = true) } }
     /** Types the PIN once Android's pad is ready. The pad ignores keys for a moment as it opens, so give it time and allow one more try. */
-    private fun enterPin(done: () -> Boolean) {
+    private fun pinPadReady() {
         waitForPinPad()
         val settle = System.currentTimeMillis()
         compose.waitUntil(5_000) { System.currentTimeMillis() - settle > 1_500 }
+    }
+    private fun enterPin(done: () -> Boolean) {
+        pinPadReady()
         repeat(2) {
             if (done()) return
             shell("input text 1111")
@@ -123,8 +126,8 @@ class LiveAppLockTest {
         assertTrue(lock.locked)
         assertTrue("the main screen only pauses, so the connection stays", mainStage(Stage.PAUSED))
 
-        // Cancelling leaves it locked and explains; Unlock asks again.
-        waitForPinPad()
+        // Cancelling leaves it locked and explains; Unlock asks again. A Back before the pad takes keys reaches the lock screen instead.
+        pinPadReady()
         shell("input keyevent KEYCODE_BACK")
         waitFor("notice") { compose.onAllNodesWithTag("appLockNotice").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty() && lock.locked && focus().contains("AppLock") }
         assertTrue(lock.locked)
@@ -162,7 +165,7 @@ class LiveAppLockTest {
         assumeTrue("Requires a fresh fixture with --workspace --remote --desktop", path != null)
         lateinit var client: LiveClient
         instrumentation.runOnMainSync {
-            client = LiveClient(app); LiveRuntime.install(client)
+            client = TestClients.make(app); LiveRuntime.install(client)
             client.preview(File(path!!).readText()); client.pair()
         }
         RemNotifications.setEnabled(app, true)

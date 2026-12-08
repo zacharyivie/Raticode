@@ -85,6 +85,8 @@ class LiveTaskRetentionTest {
 
             compose.onNodeWithText("Rename the release branch").performScrollTo().performClick()
             waitFor("finished task", client) { client.desktopViews["rem.task:once-done"] is RemTask }
+            // The clean-up note is folded into its chip; tapping it shows the note.
+            compose.onNodeWithTag("remCleanup").performScrollTo().performClick()
             compose.onNodeWithText("This one-time task finished", substring = true).performScrollTo().assertIsDisplayed()
             if (retention) compose.onNodeWithText("Your desktop removes it on", substring = true).assertIsDisplayed()
             screenshot("retention-task.png")

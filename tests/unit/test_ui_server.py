@@ -1706,6 +1706,24 @@ def test_shared_path_containment_contract(tmp_path, case):
     assert allowed is case["allowed"]
 
 
+def test_the_desktop_renews_folder_access_well_before_the_backend_drops_it():
+    """The desktop renews a grant on Rem's once-a-minute poll after its cache expires.
+    It must expire minutes before the backend's grant does, or a late poll leaves the
+    folder ungranted and Rem stops every running task (runs 9584954d and e2bb8f0e)."""
+    import re
+
+    queue = Path(__file__).parents[2] / "frontend" / "electron" / "path-grant-queue.cjs"
+    text = queue.read_text(encoding="utf-8")
+
+    def minutes(name: str) -> int:
+        found = re.search(rf"const {name} = (\d+) \* 60 \* 1000;", text)
+        assert found, name
+        return int(found.group(1))
+
+    assert minutes("BACKEND_GRANT_TTL_MS") * 60 == server_module.PATH_GRANT_TTL_SECONDS
+    assert server_module.PATH_GRANT_TTL_SECONDS - minutes("GRANT_CACHE_MS") * 60 >= 4 * 60
+
+
 def test_commit_message_body_is_rejected_before_reading_large_payload(tmp_path):
     response = _request(
         tmp_path,

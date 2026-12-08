@@ -34,10 +34,7 @@ class TicketPillsUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        Thread.sleep(600)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-$name")
     }
 
     private val now = OffsetDateTime.now()
@@ -60,7 +57,7 @@ class TicketPillsUiTest {
     @Test fun ticketPillsOpenTheirTicketAndSelfWorkCardsAreEachTheirOwnMessage() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val opened = mutableListOf<String>()
         var state by mutableStateOf(home())
         var dark by mutableStateOf(false)

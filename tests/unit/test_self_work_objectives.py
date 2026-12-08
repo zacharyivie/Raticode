@@ -114,13 +114,21 @@ def checker(
 
 
 def step(home: RemHome) -> None:
-    """One pass, letting a check of tickets against the objectives finish first."""
+    """One pass, letting a check of tickets against the objectives finish first.
+
+    A pass that starts a check passes again once the check is done, so the verdict is
+    acted on. The check is told apart by its thread, not by whether it still runs: on
+    a busy computer a fast check could finish before this looked, and the pass that
+    starts the ticket never came.
+    """
     for _ in range(4):
+        before = home.self_work._checker
         tick(home)
         thread = home.self_work._checker
-        if thread is None or not thread.is_alive():
+        if thread is None or thread is before:
             return
-        thread.join(timeout=5)
+        # A deadline, not a wait: a busy computer can take more than 5 s (2026-12-01).
+        thread.join(timeout=30)
 
 
 def calm(home: RemHome) -> bool:
@@ -528,7 +536,13 @@ def test_each_new_task_reads_the_objectives_fresh_and_names_the_one_it_serves(bo
     checker(home, {"Polish the node picker": UX})
     first = add(home, "Polish the node picker")
     at(home, 15)
-    step(home)
+
+    def started() -> bool:
+        # A busy computer can need more than one step before the check lets the task start.
+        step(home)
+        return any(t["title"] == "Polish the node picker" for t in home.store.tasks())
+
+    wait_for(started, 30)
     assert "Raise UX quality of the studio" in task_prompt(home, "Polish the node picker")
     # The user changes the list while that task runs; the next task sees the new list.
     change(home, {"action": "add", "text": "Optimize performance of file handling"}, actor="user")

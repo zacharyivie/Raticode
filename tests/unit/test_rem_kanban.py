@@ -268,7 +268,9 @@ def set_options(home: RemHome, **options: Any) -> None:
     home.self_work.update_settings({**options, "expected_revision": revision})
 
 
-def wait_for(condition: Any, timeout: float = 5) -> None:
+def wait_for(condition: Any, timeout: float = 30) -> None:
+    # Returns as soon as the condition holds; the limit only bounds a failing test, and
+    # a parallel run on a busy machine took over 8 s for waits that take 1 s alone.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if condition():

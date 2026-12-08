@@ -43,7 +43,9 @@ class LiveRemAttachmentSyncTest {
         }
     }
 
-    private fun tile(name: String) = hasTestTag("attachmentTile") and hasAnyDescendant(hasContentDescription(name, substring = true))
+    // A tile with a thumbnail names its file in the picture's description; one without shows the name as text.
+    private fun tile(name: String) = hasTestTag("attachmentTile") and
+        hasAnyDescendant(hasContentDescription(name, substring = true) or hasText(name, substring = true))
     private fun scrollTo(name: String) = compose.onNodeWithTag("remMessages").performScrollToNode(tile(name))
 
     @Test fun attachmentsFromEitherDeviceShowOnThePhone() {
@@ -80,10 +82,11 @@ class LiveRemAttachmentSyncTest {
             assertEquals(picture.size, pictureCopy.size)
             waitFor("thumbnail", client) { client.mediaPreviews[pictureCopy.id] is MediaPreview.Ready }
 
-            // 2. A file deleted on the computer says so instead of loading forever.
-            scrollTo("gone.png")
+            // 2. A file deleted on the computer is listed as no longer available instead of loading forever.
             waitFor("gone file", client) { client.attachmentFetches[gone.id] == RemAttachments.Fetch.Gone }
-            compose.onNode(tile("gone.png")).assert(hasAnyDescendant(hasText("Not on your computer")))
+            val goneLine = hasTestTag("remGoneFiles") and hasText("gone.png", substring = true)
+            compose.onNodeWithTag("remMessages").performScrollToNode(goneLine)
+            compose.onNode(goneLine).assertTextContains("No longer available", substring = true)
             screenshot("desktop-files.png")
 
             // 3. Offline, other files say to connect; a tap explains instead of failing.
@@ -138,7 +141,8 @@ class LiveRemAttachmentSyncTest {
             waitFor("copies restored", client) { client.attachmentCopies == copies && client.files.any { it.id == copies[picture.id] && it.state == "available" } }
             compose.runOnUiThread { client.connect() }
             waitFor("reconnected", client) { client.connected && client.desktopControl }
-            compose.onNodeWithContentDescription("Rem").performClick()
+            // The Rem page's strip of Rems also says "Rem"; this is the bottom bar's.
+            compose.onAllNodes(hasContentDescription("Rem") and !hasTestTag("remStrip-rem")).onFirst().performClick()
             waitFor("desktop message again", client) { desk() != null }
             scrollTo("desk.png")
             waitFor("thumbnail again", client) { client.mediaPreviews[copies[picture.id]] is MediaPreview.Ready }

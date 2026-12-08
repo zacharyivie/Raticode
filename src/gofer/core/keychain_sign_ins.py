@@ -4,7 +4,10 @@ A write-limited turn (``credential_mask.WriteLimit``) can't reach the session bu
 provider CLI that keeps its sign-in in the keychain can't read it there. Where the five
 providers without a sandbox keep theirs on Linux:
 
-- Cursor: ``~/.config/cursor/auth.json``, a file in its state folder.
+- Cursor: ``auth.json`` in ``~/.config/cursor`` (``$XDG_CONFIG_HOME/cursor`` when set),
+  a file in its state folder, until cursor-agent 2026.11 moved the sign-in into the
+  keychain and left only ``{"storedIn": "os-secret-store"}`` there. Such a sign-in can't
+  reach a write-limited turn; ``CURSOR_API_KEY`` can (``cursor_sign_in_missing``).
 - OpenCode: ``~/.local/share/opencode/auth.json``, a file in its state folder.
 - Grok: ``~/.grok/auth.json`` or a Raticode Grok account's folder.
 - Copilot: the keychain, under the service ``copilot-cli``, unless the user chose the
@@ -53,10 +56,40 @@ ANTIGRAVITY_SIGN_IN_MISSING = (
     "gemini in ~/.gemini/antigravity-cli/settings.json, which moves your own agy to the key "
     "too. Do that or use another provider for unattended work, then unblock the ticket."
 )
-# How Antigravity says it couldn't read its sign-in from the keyring.
-ANTIGRAVITY_KEYRING = re.compile(r"keyring|keychain|secret[ -]?service", re.IGNORECASE)
+CURSOR_SIGN_IN_MISSING = (
+    "Cursor keeps its sign-in in the system keyring, which unattended runs can't reach. "
+    "Set CURSOR_API_KEY for Raticode with an API key from your Cursor dashboard, or use "
+    "another provider for unattended work and reviews, then unblock the ticket."
+)
+CURSOR_API_KEY_ENV = "CURSOR_API_KEY"
+# How Antigravity says it couldn't read its sign-in from the keyring. agy 1.5.25 says only
+# "authentication failed or timed out" (its log has "Print mode: not authenticated").
+ANTIGRAVITY_KEYRING = re.compile(
+    r"keyring|keychain|secret[ -]?service|authentication failed|not (?:logged in|authenticated)",
+    re.IGNORECASE,
+)
 
 SecretLookup = Callable[[str, str], str | None]
+
+
+def cursor_sign_in_missing(env: Mapping[str, str], home: Path | None = None) -> bool:
+    """Whether a write-limited Cursor turn has no sign-in it can reach.
+
+    True when no CURSOR_API_KEY is set and cursor-agent's auth.json says the sign-in is
+    in the keychain (``storedIn``). A plain-text sign-in, or none Raticode can read, is
+    left to cursor-agent to judge.
+    """
+    if (env.get(CURSOR_API_KEY_ENV) or "").strip():
+        return False
+    config = env.get("XDG_CONFIG_HOME") or ""
+    folder = Path(config) if os.path.isabs(config) else (home or Path.home()) / ".config"
+    try:
+        with (folder / "cursor" / "auth.json").open("rb") as handle:
+            raw = handle.read(_MAX_CONFIG_BYTES + 1)
+        value = json.loads(raw.decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("storedIn") == "os-secret-store"
 
 
 def secret_service_lookup(service: str, username: str) -> str | None:

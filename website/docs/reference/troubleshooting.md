@@ -40,6 +40,12 @@ API-backed providers need their credentials and network access. See [Provider se
 - Read-only sessions can't change app state.
 - Tool changes apply from the next turn. An earlier turn's tool list can show the old setup.
 
+## A task stopped as "outside the approved Raticode desktop roots"
+
+The desktop app gives the backend access to each open project folder for 15 minutes at a time and renews it while the window is open. In Raticode 0.7.1 and earlier the renewal came one minute before that access ran out, on Rem's once-a-minute check, so it could arrive a moment too late. Rem then stopped every running task at once with "Agent workspace is outside the approved Raticode desktop roots", even though the project was open. The desktop now renews 5 minutes early, and renews on its own timer too, so a window that freezes or is suspended doesn't let the access run out. It keeps renewing a folder for 2 hours after the window last asked for it, as long as one task turn may run. *Fixed in Raticode 0.7.2; it takes effect once the app restarts.*
+
+If it still happens, the project folder was closed, moved or removed while the task ran. Open the project again and ask Rem to continue the task: its progress is saved in its thread.
+
 ## A workflow won't validate
 
 ```bash

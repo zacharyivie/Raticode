@@ -204,14 +204,12 @@ class ShareSession(app: Application) : AndroidViewModel(app) {
                 return "An upload didn't finish. Try again."
             }
         }
-        if (home()?.turnState == "replying" || "rem.home" in client.desktopBusy) {
-            step = "Waiting for Rem to finish replying…"
-            snapshotFlow { home()?.turnState != "replying" && "rem.home" !in client.desktopBusy }.first { it }
-        }
+        // Rem replying doesn't hold it back: Rem reads it with your other unread messages ([dev.raticode.mobile.live.RemSend]).
         step = "Sending to Rem…"
+        // An empty request: it wasn't queued, such as behind a chat message still waiting for its files.
         val queued = CompletableDeferred<String>()
-        client.sendRemMessage(note, ids, onRequest = { queued.complete(it) })
-        val request = withTimeoutOrNull(QUEUE_MS) { queued.await() } ?: return client.requestError ?: NOT_QUEUED
+        client.sendRemMessage(note, ids, onRequest = { queued.complete(it) }, onFailed = { queued.complete("") })
+        val request = withTimeoutOrNull(QUEUE_MS) { queued.await() }?.takeIf { it.isNotEmpty() } ?: return client.requestError ?: NOT_QUEUED
         phase = Phase.QUEUED; watching = true
         step = "Queued on this phone. It goes to Rem as soon as your desktop answers."
         // Stop watching after a while so a share left in the background doesn't keep the phone polling. The message

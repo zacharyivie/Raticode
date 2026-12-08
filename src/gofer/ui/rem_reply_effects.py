@@ -141,8 +141,13 @@ class ReplyEffects:
         dropped_actions: bool,
         *,
         by_user: bool = True,
+        conversation_key: str = "",
     ) -> None:
         self.home = home
+        # The settings key of the conversation this reply settles: its Rem's lane, or one of
+        # the default Rem's replies beside its first (rem_reply_slots). Empty: the lane of
+        # the Rem acting now.
+        self.conversation_key = conversation_key
         # Whether the user's own message, here or on their phone, asked for these changes.
         self.by_user = by_user
         self.decision = decision
@@ -514,6 +519,7 @@ class ReplyEffects:
                 else home.self_work
             ).post_after_reply(db)
         home.store.set_setting(db, "memories", remembered)
-        conversation = home.store.setting(db, rem_routing.lane_key(rems.current()))
+        key = self.conversation_key or rem_routing.lane_key(rems.current())
+        conversation = home.store.setting(db, key)
         conversation.update(turn_state="idle", processed=pending, turn_label=None, draft_reply=None)
-        home.store.set_setting(db, rem_routing.lane_key(rems.current()), conversation)
+        home.store.set_setting(db, key, conversation)

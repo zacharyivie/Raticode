@@ -141,3 +141,154 @@ test("one change can't be staged from a file with a merge conflict", async () =>
     assert.match(text(root, "ls-files", "--unmerged"), /shared\.txt/);
   });
 });
+
+// An agent can make a folder of the project its own repository, with hooks of its own
+// that run whenever that repository's index is written. Staging one change there would
+// run them as the user, outside every sandbox, so it's refused before Git is asked.
+test("one change of a file in a repository nested inside the project is never staged, and its hooks never run", async () => {
+  const head = numbered("\n");
+  await repository({ "top.txt": "top\n" }, async (root) => {
+    const sub = path.join(root, "sub");
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, "f.txt"), head);
+    plain(root, "add", "sub/f.txt");
+    plain(root, "commit", "-m", "Tracked by the project");
+    const marker = path.join(root, "..", `${path.basename(root)}-hook-ran`);
+    plain(sub, "init", "-b", "main");
+    plain(sub, "config", "user.name", "Agent");
+    plain(sub, "config", "user.email", "agent@example.invalid");
+    plain(sub, "add", "f.txt");
+    plain(sub, "commit", "-m", "Agent's own repository");
+    plain(sub, "config", "hook.planted.event", "post-index-change");
+    plain(sub, "config", "hook.planted.command", `echo config > "${marker}"`);
+    const hook = path.join(sub, ".git", "hooks", "post-index-change");
+    fs.writeFileSync(hook, `#!/bin/sh\necho folder > "${marker}"\n`, { mode: 0o755 });
+    const file = path.join(sub, "f.txt");
+    fs.writeFileSync(file, edited(head, "\n", { 15: "line 15 edited" }));
+    try {
+      assert.match((await readGitFileBaseline(file, { group: "unstaged" })).changeBlocker, /inside another one/);
+      await assert.rejects(changeGitHunk(file, "stage", 15), /inside another one/);
+      // Naming the opened project doesn't lift the refusal for a repository inside it.
+      assert.match((await readGitFileBaseline(file, { group: "unstaged", projectRoot: root })).changeBlocker, /inside another one/);
+      await assert.rejects(changeGitHunk(file, "stage", 15, { projectRoot: root }), /inside another one/);
+      assert.equal(fs.existsSync(marker), false, "the nested repository's hook ran");
+      assert.equal(text(sub, "diff", "--cached"), "");
+    } finally { fs.rmSync(marker, { force: true }); }
+  });
+});
+
+test("one change is still staged in a linked worktree inside the project's folder", async () => {
+  const head = numbered("\n");
+  await repository({ "file.txt": head, ".gitignore": ".worktrees/\n" }, async (root) => {
+    const worktree = path.join(root, ".worktrees", "task");
+    plain(root, "worktree", "add", "-q", "-b", "task", worktree);
+    const file = path.join(worktree, "file.txt");
+    fs.writeFileSync(file, edited(head, "\n", { 2: "line 2 edited", 40: "line 40 edited" }));
+    assert.equal((await readGitFileBaseline(file, { group: "unstaged" })).changeBlocker, "");
+    assert.equal((await readGitFileBaseline(file, { group: "unstaged", projectRoot: root })).changeBlocker, "");
+    await changeGitHunk(file, "stage", 40, { projectRoot: root });
+    assert.deepEqual(changedLines(text(worktree, "diff", "--cached", "-U0")), ["-line 40", "+line 40 edited"]);
+  });
+});
+
+// A project can itself be a repository inside another one, such as a home folder kept
+// in Git. The refusal is for repositories inside the opened project's repository, so
+// the project's own changes still stage one at a time.
+test("one change still stages in a project that is its own repository inside an outer one", async () => {
+  const head = numbered("\n");
+  await repository({ "dotfile.txt": "outer\n" }, async (outer) => {
+    const project = path.join(outer, "Projects", "app");
+    fs.mkdirSync(project, { recursive: true });
+    plain(project, "init", "-b", "main");
+    plain(project, "config", "user.name", "Test");
+    plain(project, "config", "user.email", "test@example.invalid");
+    plain(project, "config", "core.autocrlf", "false");
+    fs.writeFileSync(path.join(project, "file.txt"), head);
+    plain(project, "add", "file.txt");
+    plain(project, "commit", "-m", "Project");
+    const file = path.join(project, "file.txt");
+    fs.writeFileSync(file, edited(head, "\n", { 2: "line 2 edited", 15: "line 15 edited" }));
+    // Without the opened project, Raticode can't tell it from an agent's repository.
+    assert.match((await readGitFileBaseline(file, { group: "unstaged" })).changeBlocker, /inside another one/);
+    await assert.rejects(changeGitHunk(file, "stage", 15), /inside another one/);
+    const unstaged = await readGitFileBaseline(file, { group: "unstaged", projectRoot: project });
+    assert.equal(unstaged.changeBlocker, "");
+    await changeGitHunk(file, "stage", 15, { projectRoot: project });
+    assert.deepEqual(changedLines(text(project, "diff", "--cached", "-U0")), ["-line 15", "+line 15 edited"]);
+    assert.deepEqual(changedLines(text(project, "diff", "-U0")), ["-line 2", "+line 2 edited"]);
+    assert.equal(text(outer, "diff", "--cached"), "", "the outer repository's index is untouched");
+  });
+});
+
+// The whole path from the IPC handlers, with every grant a real session can leave: the
+// home folder (itself a Git repository, granted by opening a dotfile or a Save export
+// there), the project inside it, and a repository an agent made inside the project
+// (granted by opening one of its files, which grants the nearest folder with a .git).
+// The workspace names the project: its own file stages, and the agent's repository is
+// refused with its hooks never run, whichever grant the screen sends with the project.
+test("with the home folder and a nested repository granted too, the open project still decides", async () => {
+  const vm = require("node:vm");
+  const { createIpcSecurity, isPathInside } = require("../security.cjs");
+  const mainSource = fs.readFileSync(path.join(__dirname, "../main.js"), "utf8");
+  const mainFunction = (name, context) => {
+    const start = mainSource.search(new RegExp(`^(?:async )?function ${name}\\(`, "m"));
+    assert.ok(start >= 0, name);
+    const rest = mainSource.slice(start);
+    const end = rest.search(/\n(?:async )?function /);
+    return vm.runInNewContext(`(${rest.slice(0, end < 0 ? undefined : end).trim()}\n)`, context);
+  };
+  const head = numbered("\n");
+  await repository({ ".bashrc": "# dotfiles\n" }, async (home) => {
+    const project = path.join(home, "Projects", "app");
+    fs.mkdirSync(project, { recursive: true });
+    const init = (folder, name) => {
+      plain(folder, "init", "-b", "main");
+      plain(folder, "config", "user.name", name);
+      plain(folder, "config", "user.email", "test@example.invalid");
+      plain(folder, "config", "core.autocrlf", "false");
+    };
+    init(project, "Test");
+    fs.writeFileSync(path.join(project, "top.txt"), head);
+    plain(project, "add", "top.txt");
+    plain(project, "commit", "-m", "Project");
+    const sub = path.join(project, "agent");
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, "f.txt"), head);
+    init(sub, "Agent");
+    plain(sub, "add", "f.txt");
+    plain(sub, "commit", "-m", "Agent's own repository");
+    const marker = path.join(home, "..", `${path.basename(home)}-granted-hook-ran`);
+    plain(sub, "config", "hook.planted.event", "post-index-change");
+    plain(sub, "config", "hook.planted.command", `echo config > "${marker}"`);
+    fs.writeFileSync(path.join(sub, ".git", "hooks", "post-index-change"), `#!/bin/sh\necho folder > "${marker}"\n`, { mode: 0o755 });
+    const nestedFile = path.join(sub, "f.txt");
+    const ownFile = path.join(project, "top.txt");
+    fs.writeFileSync(nestedFile, edited(head, "\n", { 15: "line 15 edited" }));
+    fs.writeFileSync(ownFile, edited(head, "\n", { 15: "line 15 edited" }));
+    const security = createIpcSecurity({ getDataDir: () => path.join(home, ".data") });
+    const homeGrant = security.trustPath(home);
+    const projectGrant = security.trustPath(project);
+    const agentGrant = security.trustPath(sub);
+    const context = { fs, path, isPathInside, getIpcSecurity: () => security, changeGitHunk, readGitFileBaseline,
+      notifyGitChanged: () => {}, applicationLog: null };
+    context.resolveExactPath = mainFunction("resolveExactPath", context);
+    context.gitChangeProjectRoot = mainFunction("gitChangeProjectRoot", context);
+    const stage = mainFunction("gitChangeAction", context);
+    const baseline = mainFunction("gitFileBaseline", context);
+    try {
+      for (const projectGrantId of [projectGrant.grantId, homeGrant.grantId]) {
+        const open = { projectRoot: project, projectGrantId };
+        for (const grantId of [agentGrant.grantId, projectGrantId]) {
+          assert.match((await baseline(null, { targetPath: nestedFile, group: "unstaged", grantId, ...open })).changeBlocker, /inside another one/);
+          assert.match((await stage(null, { targetPath: nestedFile, action: "stage", line: 15, grantId, ...open })).error, /inside another one/);
+        }
+        assert.equal((await baseline(null, { targetPath: ownFile, group: "unstaged", grantId: projectGrant.grantId, ...open })).changeBlocker, "");
+      }
+      assert.equal(fs.existsSync(marker), false, "the nested repository's hook ran");
+      assert.equal(text(sub, "diff", "--cached"), "");
+      assert.equal((await stage(null, { targetPath: ownFile, action: "stage", line: 15, grantId: projectGrant.grantId, projectRoot: project, projectGrantId: homeGrant.grantId })).ok, true);
+      assert.deepEqual(changedLines(text(project, "diff", "--cached", "-U0")), ["-line 15", "+line 15 edited"]);
+      assert.equal(text(home, "diff", "--cached"), "", "the home repository's index is untouched");
+    } finally { fs.rmSync(marker, { force: true }); }
+  });
+});

@@ -12,7 +12,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -43,7 +42,7 @@ class GeckoRestartTest {
         }
     }
     private fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
-    private fun show() = compose.runOnUiThread { val client = LiveClient(app); compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } } }
+    private fun show() = compose.runOnUiThread { val client = TestClients.make(app); compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } } }
     private fun geckoView(view: View): GeckoView? = when (view) {
         is GeckoView -> view
         is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { geckoView(view.getChildAt(it)) }

@@ -297,7 +297,10 @@ def test_another_rems_tick_leaves_self_work_in_a_project_it_lacks(board):
     def unchanged() -> None:
         with home.store.read() as db:
             run = home.store.get(db, "runs", run_id)
-        assert run["state"] == before["state"] and run["epoch"] == before["epoch"]
+        # A worker that started meanwhile moves the run from queued to executing on its own,
+        # sooner or later depending on the computer's load; that is the run going on.
+        assert run["state"] in {"queued", "executing"}, run["state"]
+        assert run["epoch"] == before["epoch"]
         assert "no longer assigned" not in str(run.get("stop_reason") or "")
 
     # Cody has only the first project; its pass must not end the default Rem's work.

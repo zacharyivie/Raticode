@@ -67,7 +67,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from gofer.core import socket_filter
@@ -592,10 +592,30 @@ class StateFolder:
     the CLI starts or loosen what it asks before running one: settings, MCP servers,
     hooks, plugins, permission rules and the CLI's own binaries. Ones ending in ``/``
     are folders.
+
+    ``private`` are folders in it the CLI writes files to for one run only: a
+    write-limited turn sees each empty and writable, on a folder of its own that goes
+    when the turn ends, so nothing it writes there reaches the real folder.
+
+    ``xdg`` names the variable (XDG_CONFIG_HOME and the like) that moves the folder when
+    it is set, for a CLI that follows it: ``path`` then starts with that variable's
+    default in the home folder, such as ``.config/``. The home folder's copy stays a
+    state folder too when it is there (``provider_state_folders``).
     """
 
     path: str
     program_files: tuple[str, ...] = ()
+    private: tuple[str, ...] = ()
+    xdg: str | None = None
+
+
+# Each XDG variable's default folder in the home folder.
+XDG_DEFAULTS = {
+    "XDG_CONFIG_HOME": ".config",
+    "XDG_DATA_HOME": ".local/share",
+    "XDG_STATE_HOME": ".local/state",
+    "XDG_CACHE_HOME": ".cache",
+}
 
 
 # The folders among the program files of an account folder or a Grok folder.
@@ -632,12 +652,16 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
                 "plugins/",
                 "extensions/",
                 "argv.json",
-                "sandbox-policies/",
                 "skills/",
                 "skills-cursor/",
             ),
+            # cursor-agent 2026.11 writes its run's sandbox policy here as it starts
+            # (sandbox-policy-<hash>) and removes it after; a turn that couldn't failed
+            # before its model ran.
+            private=("sandbox-policies/",),
         ),
-        StateFolder(".config/cursor"),
+        # cursor-agent keeps its sign-in here, in XDG_CONFIG_HOME when that is set.
+        StateFolder(".config/cursor", xdg="XDG_CONFIG_HOME"),
         # The installed versions of cursor-agent itself.
         StateFolder(".local/share/cursor-agent", ("versions/",)),
     ),
@@ -678,10 +702,14 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
                 "mode/",
                 "modes/",
             ),
+            # OpenCode keeps its folders where the XDG variables say, when they are set.
+            xdg="XDG_CONFIG_HOME",
         ),
-        StateFolder(".local/share/opencode", ("bin/",)),
-        StateFolder(".cache/opencode", ("bin/", "node_modules/", "package.json")),
-        StateFolder(".local/state/opencode"),
+        StateFolder(".local/share/opencode", ("bin/",), xdg="XDG_DATA_HOME"),
+        StateFolder(
+            ".cache/opencode", ("bin/", "node_modules/", "package.json"), xdg="XDG_CACHE_HOME"
+        ),
+        StateFolder(".local/state/opencode", xdg="XDG_STATE_HOME"),
     ),
     "antigravity": (
         StateFolder(
@@ -734,7 +762,9 @@ class WriteLimit:
     home credential stores the command can't read (``home_secrets``), covered like
     Raticode's credential folders. ``emptied`` folders, such as a shared ``/var/tmp``
     above a summary's folder (``summary_launch``), are seen empty and read-only, apart
-    from the writable and read-only paths bound inside them.
+    from the writable and read-only paths bound inside them. ``private`` folders
+    (``StateFolder.private``) are seen empty and writable, on a folder of the turn's own
+    that goes when it ends.
     """
 
     writable: tuple[Path, ...]
@@ -742,6 +772,7 @@ class WriteLimit:
     stubs: tuple[tuple[Path, Path], ...] = ()
     hidden: tuple[Path, ...] = ()
     emptied: tuple[Path, ...] = ()
+    private: tuple[Path, ...] = ()
 
     def stub_folders(self) -> list[Path]:
         """The folders bubblewrap may leave a stub in."""
@@ -751,15 +782,48 @@ class WriteLimit:
 def provider_state_folders(
     provider: str, env: Mapping[str, str] | None = None, home: Path | None = None
 ) -> list[tuple[Path, tuple[str, ...]]]:
-    """``provider``'s state folders on this computer and their program files."""
-    home = home or Path.home()
+    """``provider``'s state folders on this computer and their program files.
+
+    A folder its XDG variable moves is listed where the variable says, and in the home
+    folder too when that one is there, since a CLI started without the variable uses it.
+    """
     found: list[tuple[Path, tuple[str, ...]]] = []
     for folder in PROVIDER_STATE_FOLDERS.get(provider, ()):
-        path = home / folder.path
-        if provider == "grok" and (env or {}).get("GROK_HOME"):
-            path = Path((env or {})["GROK_HOME"])
+        path = _state_path(provider, folder, env, home)
         found.append((path, folder.program_files))
+        default = (home or Path.home()) / folder.path
+        if folder.xdg and path != default and default.is_dir():
+            found.append((default, folder.program_files))
     return found
+
+
+def private_state_folders(
+    provider: str, env: Mapping[str, str] | None = None, home: Path | None = None
+) -> list[Path]:
+    """The folders in ``provider``'s state folders it writes for one run only
+    (``StateFolder.private``)."""
+    return [
+        _state_path(provider, folder, env, home) / name.rstrip(_FOLDER_SUFFIX)
+        for folder in PROVIDER_STATE_FOLDERS.get(provider, ())
+        for name in folder.private
+    ]
+
+
+def _state_path(
+    provider: str, folder: StateFolder, env: Mapping[str, str] | None, home: Path | None
+) -> Path:
+    """Where ``folder`` is: in the home folder, or where its XDG variable or GROK_HOME
+    moves it. A variable that isn't an absolute path is ignored, as the CLIs ignore it."""
+    values = env or {}
+    if provider == "grok" and values.get("GROK_HOME"):
+        return Path(values["GROK_HOME"])
+    path = (home or Path.home()) / folder.path
+    if folder.xdg:
+        moved = values.get(folder.xdg) or ""
+        default = XDG_DEFAULTS[folder.xdg]
+        if os.path.isabs(moved) and PurePosixPath(folder.path).is_relative_to(default):
+            path = Path(moved) / PurePosixPath(folder.path).relative_to(default)
+    return path
 
 
 def home_secrets(own: Iterable[Path] = ()) -> list[Path]:
@@ -1017,7 +1081,15 @@ def write_limit(
         *data_secret_files(data_dir),
     ]
     own = _own_state_folders(provider, data_dir, env, home)
+    owned = [Path(os.path.realpath(folder)) for folder, _files in own]
+    private = [
+        path
+        for path in private_state_folders(provider, env, home)
+        if any(Path(os.path.realpath(path.parent)) == folder for folder in owned)
+    ]
     links = [path for folder, files in own for path in linked_program_files(folder, files)]
+    # A link there would carry the turn's own folder somewhere else.
+    links += [path for path in private if os.path.islink(path)]
     if links:
         raise WriteLimitUnavailable(_linked_reason(links))
     # Before anything is made: a link on the way to a provider's folder doesn't change.
@@ -1059,11 +1131,22 @@ def write_limit(
     trees = _writable_trees([*writes, *made])
     for folder in made:
         writes += _writable_ancestry(folder, trees)[0]
+    covered: list[Path] = []
+    for path in private:
+        real = Path(os.path.realpath(path.parent)) / path.name
+        try:
+            # The mount point, so the cover goes on the folder's own path.
+            real.mkdir(mode=0o700, exist_ok=True)
+        except OSError as exc:
+            logger.warning("Couldn't make %s for a write-limited turn: %s", real, exc)
+            continue
+        covered.append(real)
     return WriteLimit(
         writable=tuple(dict.fromkeys(writes)),
         read_only=tuple(dict.fromkeys(protected)),
         stubs=tuple(stubs),
         hidden=tuple(hidden),
+        private=tuple(dict.fromkeys(covered)),
     )
 
 
@@ -1205,7 +1288,8 @@ def write_limit_arguments(limit: WriteLimit) -> list[str]:
     folder bound back read-only when one holds it), empty folders over
     the session sockets' folders, an empty file over the X cookie and their variables
     unset, then each writable path bound back (outer folders first), then the read-only
-    paths and stubs inside them, and last an empty file over each session socket no
+    paths and stubs inside them, an empty folder of its own over each private folder, and
+    last an empty file over each session socket no
     folder covers (``session_socket_files``), so a writable folder can't show one again.
     ``masked_command`` makes the emptied folders read-only after the credential folders
     are covered, since bubblewrap can't make a mount point in a read-only folder.
@@ -1238,6 +1322,9 @@ def write_limit_arguments(limit: WriteLimit) -> list[str]:
             args += ["--ro-bind", str(real), str(real)]
     for source, path in limit.stubs:
         args += ["--ro-bind", str(source), str(path)]
+    for path in limit.private:
+        if any(path.is_relative_to(w) for w in writable):
+            args += ["--tmpfs", str(path)]
     for path in session_socket_files():
         args += ["--ro-bind", os.devnull, str(path)]
     return args

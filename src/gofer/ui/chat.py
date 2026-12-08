@@ -76,6 +76,7 @@ from gofer.rattish.artifacts import (
     rattish_assistant_skill_path,
     rattish_docs_root,
 )
+from gofer.subscriptions import codex_rollout
 from gofer.subscriptions.acp_providers import ACP_PROVIDERS, acp_command, stream_acp
 from gofer.subscriptions.acp_transport import AcpTransportError
 from gofer.subscriptions.antigravity import antigravity_command, stream_antigravity
@@ -172,6 +173,10 @@ class _ClaudeTraceState:
     streamed_assistant_message: bool = False
     # Interactive threads show answer text as it arrives instead of per block.
     stream_text: bool = False
+    # Each subagent's own messages, by the Agent call that runs it (parent_tool_use_id).
+    # Claude Code doesn't stream a subagent's messages, and they can arrive while the main
+    # agent is still streaming its own, so sharing its state dropped them as copies.
+    subagents: dict[str, _ClaudeTraceState] = field(default_factory=dict)
 
 
 class ChatProviderError(ValueError):
@@ -1471,6 +1476,13 @@ async def stream_workflow_chat(
             sign_in_env = keychain_sign_ins.copilot_environment()
         except keychain_sign_ins.SignInMissing as exc:
             raise ChatProviderError(f"{SIGN_IN_BLOCKED} {exc}") from None
+    if (
+        write_limited
+        and provider == "cursor"
+        and keychain_sign_ins.cursor_sign_in_missing({**os.environ, **account_env})
+    ):
+        # Checked before anything runs: cursor-agent would only say to sign in again.
+        raise ChatProviderError(f"{SIGN_IN_BLOCKED} {keychain_sign_ins.CURSOR_SIGN_IN_MISSING}")
     # Checked at the start of every turn, so turning Allow cloud processing off stops
     # a running thread at its next turn.
     library_dir = (library_data_dir or accounts_dir).resolve()
@@ -1593,6 +1605,18 @@ async def stream_workflow_chat(
     # track_chat_usage keeps the sizes with this turn and doesn't pass the event on.
     yield context_sent
     extra_paths = _trusted_workflow_paths(workflow, resolved_working_dir)
+    if provider == "copilot":
+        # Copilot's file tools refuse a folder outside the project that --add-dir doesn't
+        # name, without asking when nobody is there to answer. A reviewer opens the
+        # screenshots it saves in its scratch folder and those in the worker's evidence
+        # folder (rem_ui_review).
+        extra_paths += _unique_existing_directories(
+            [
+                path
+                for path in (trusted_scratch_dir, _review_evidence(workflow, resolved_data_dir))
+                if path is not None
+            ]
+        )
     if provider in ADDITIONAL_PROVIDERS or not trust_data_dir:
         # Without the data folder, path-restricted CLIs still need to read skills.
         extra_paths += _skill_read_paths(workflow)
@@ -2036,6 +2060,8 @@ async def stream_workflow_chat(
     protocol_lines = ProtocolLines()
     parse_error: str | None = None
     provider_payloads: list[dict[str, Any]] = []
+    # The Codex thread this turn ran in, whose session log names the images it viewed.
+    codex_thread = ""
     claude_trace_state = (
         _ClaudeTraceState(stream_text=(workflow or {}).get("remStreamText") is True)
         if provider == "claude_code"
@@ -2168,6 +2194,8 @@ async def stream_workflow_chat(
                     if payload is None and line.lstrip().startswith(("{", "[")):
                         parse_error = "Provider emitted malformed JSON output"
                     if payload is not None:
+                        if provider == "codex" and payload.get("type") == "thread.started":
+                            codex_thread = str(payload.get("thread_id") or "")
                         if _session and (payload.get("session_id") or payload.get("thread_id")):
                             _session.observe(
                                 {"sessionId": payload.get("session_id") or payload.get("thread_id")}
@@ -2190,6 +2218,22 @@ async def stream_workflow_chat(
                 if payload is not None:
                     for record_event in record_events(payload, stream=pending_stream):
                         yield record_event
+            if codex_thread:
+                # Codex's JSON stream says nothing when the model views an image; its
+                # session log does (codex_rollout), so a reviewer's look at a screenshot
+                # shows in the turn's traces as a Claude Code Read does.
+                for trace in codex_rollout.image_views(
+                    codex_rollout.codex_home(process_env), codex_thread
+                ):
+                    yield {
+                        "type": "thought",
+                        "provider": provider,
+                        "model": model,
+                        "effort": effort,
+                        "stream": "stdout",
+                        "text": trace["title"],
+                        "trace": trace,
+                    }
             provider_error = _provider_error_message(provider_payloads)
             answer = _provider_final_message(provider, provider_payloads)
             if (
@@ -2435,6 +2479,8 @@ async def _stream_cli_provider_turn(
             env=turn.env,
             read_only=((turn.workflow or {}).get("remManagedTask") or {}).get("readOnly") is True,
             structured_output="remManagedTask" in (turn.workflow or {}),
+            # A read-only turn keeps its shell only inside the write limit.
+            write_limited=turn.write_limit is not None,
             extra_paths=_unique_existing_directories(turn.cli_extra_paths),
             second_brain_cli_path=turn.second_brain_cli_path,
             session_dir=turn.session_dir,
@@ -2580,6 +2626,9 @@ def _provider_trace_entries(
 def _claude_trace_entries(
     payload: dict[str, Any], state: _ClaudeTraceState | None = None
 ) -> list[dict[str, Any]]:
+    parent = _trace_text(payload.get("parent_tool_use_id"))
+    if state is not None and parent:
+        state = state.subagents.setdefault(parent, _ClaudeTraceState())
     if payload.get("type") == "stream_event":
         return _claude_stream_event_trace_entries(payload.get("event"), state)
 
@@ -2851,6 +2900,23 @@ def _codex_trace_entries(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     item.get("result") or item.get("output") or item.get("error")
                 ),
                 "status": "error" if item.get("error") else status,
+                "phase": phase,
+            }
+        ]
+    if item_type == "image_view":
+        # The app-server's imageView item; `codex exec` has none (codex_rollout).
+        path = codex_rollout.file_path(item.get("path"))
+        if not path or phase != "result":
+            return []
+        return [
+            {
+                "id": item_id,
+                "kind": "tool",
+                "title": codex_rollout.TITLE,
+                "category": "read",
+                "detail": path,
+                "input": json.dumps({"path": path}, ensure_ascii=False),
+                "status": "completed",
                 "phase": phase,
             }
         ]

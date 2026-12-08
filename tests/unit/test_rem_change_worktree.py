@@ -11,6 +11,7 @@ goes back to the worker as a repair turn.
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -333,7 +334,11 @@ def test_work_committed_on_another_branch_goes_back_to_the_worker(
         (folder / "feature.txt").write_text("feature\n")
         git(folder, "add", "feature.txt")
         git(folder, "commit", "-qm", "feat: feature")
-        return [f"git -C {project} worktree add -b mine {folder} dev", f"git -C {folder} commit"]
+        return [
+            f"git -C {shlex.quote(str(project))} worktree add -b mine "
+            f"{shlex.quote(str(folder))} dev",
+            f"git -C {shlex.quote(str(folder))} commit",
+        ]
 
     def cherry_pick(root: Path, turn: int) -> None:
         git(root, "cherry-pick", "mine")

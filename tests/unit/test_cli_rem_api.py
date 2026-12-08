@@ -90,14 +90,16 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     # Stands in for Rem's worker: answers a pending chat message with the stub reply.
-    # Like Rem's own loop, it also starts a message that arrived while Rem was still
-    # replying; without that, a slow machine leaves it waiting forever.
+    # Like Rem's own loop (RemHome.tick), it also reads a message that arrived while Rem
+    # was still replying and starts the reply it gets beside the first (rem_reply_slots);
+    # without that, a slow machine leaves it waiting forever.
     stop = threading.Event()
 
     def answer() -> None:
         while not stop.wait(0.05):
             service._promote_waiting()
             service._reply()
+            service._start_other_replies()
 
     replier = threading.Thread(target=answer, daemon=True)
     replier.start()
@@ -117,6 +119,8 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     finally:
         stop.set()
         replier.join(timeout=5)
+        for beside in list(service.reply_workers.threads.values()):
+            beside.join(timeout=5)
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
@@ -147,7 +151,12 @@ def test_chat_send_wait_read_and_search(backend):
     waited = cli("rem", "say", "How are you?", "--wait", "--timeout", "30s")
     assert [m["body"] for m in waited["data"]["replies"]] == ["Noted."]
     page = cli("rem", "messages", "--tail", "3")["data"]
-    assert [m["body"] for m in page["messages"]][-2:] == ["How are you?", "Noted."]
+    # Rem answers both messages at the same time (rem_reply_slots), so the reply to the
+    # first can land on either side of the second; each answer follows its own message.
+    ids = [m["id"] for m in page["messages"]]
+    asked = waited["data"]["request_id"]
+    assert ids.index(asked) < ids.index(f"reply-{asked}")
+    assert page["messages"][-1]["body"] == "Noted."
     later = cli("rem", "messages", "--after", str(page["last"]))["data"]
     assert later["messages"] == [] and later["last"] == page["last"]
     found = cli("rem", "search", "Hello")["data"]
@@ -1755,6 +1764,33 @@ def test_landing_set_refuses_bad_usage_before_sending_anything(backend, monkeypa
     assert error["http"] == 400
     assert f"There is no project folder at {gone.resolve()}" in error["message"]
     assert service.landing()["projects"][0]["branch"] == ""
+
+
+def test_screenshot_review_show_and_set_send_the_setting_and_print_it(backend, monkeypatch):
+    service, _, _ = backend
+    seen = _requests(monkeypatch)
+    shown = cli("rem", "screenshot-review", "show", "--output", "text").stdout
+    assert seen[-1][:2] == ("GET", "/rem/screenshot-review")
+    off = "Screenshot review: off. Reviews don't ask for screenshots of changed UI."
+    assert shown.strip() == off
+    turned_on = cli("rem", "screenshot-review", "set", "on")
+    assert seen[-1] == ("PUT", "/rem/screenshot-review", {"enabled": True}, None)
+    assert turned_on["data"] == {"enabled": True} and service.ui_review_on() is True
+    shown = cli("rem", "screenshot-review", "show", "--output", "text").stdout
+    assert shown.startswith("Screenshot review: on. Reviews of develop and maintain work")
+    cli("rem", "screenshot-review", "set", "off")
+    assert seen[-1] == ("PUT", "/rem/screenshot-review", {"enabled": False}, None)
+    assert service.screenshot_review() == {"enabled": False}
+
+
+def test_screenshot_review_set_refuses_a_bad_state_before_sending_anything(backend, monkeypatch):
+    service, _, _ = backend
+    seen = _requests(monkeypatch)
+    for state in ("yes", "ON", "true"):
+        refused = cli("rem", "screenshot-review", "set", state, code=ExitCode.USAGE)["error"]
+        assert refused["code"] == "usage" and "Give on or off" in refused["message"], state
+    assert seen == []
+    assert service.ui_review_on() is False
 
 
 def test_rems_from_the_cli_with_their_own_objectives_and_confirmed_auto_approval(backend, tmp_path):

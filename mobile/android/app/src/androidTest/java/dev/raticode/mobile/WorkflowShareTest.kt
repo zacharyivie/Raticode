@@ -116,7 +116,10 @@ class WorkflowShareTest {
         assertEquals("notes", input)
         compose.onNodeWithTag("runInput:notes").assert(hasText(link))
         compose.onNodeWithTag("runInput:url").performScrollTo().performTextInput("https://example.org")
-        compose.onNodeWithTag("workflowRunSend").performScrollTo().performClick()
+        // The keyboard opening after typing can still move the sheet, so a tap that lands where Send was is tried again.
+        repeat(3) {
+            if (sent.isEmpty()) { compose.waitForIdle(); compose.onNodeWithTag("workflowRunSend").performScrollTo().performClick(); compose.waitForIdle() }
+        }
         assertEquals(link, sent.single().getString("notes"))
     }
 

@@ -99,6 +99,7 @@ API_PATHS = (
     "/rem/reset",
     "/rem/runs",
     "/rem/runs/acknowledge",
+    "/rem/screenshot-review",
     "/rem/search",
     "/rem/tasks",
     "/rem/threads",

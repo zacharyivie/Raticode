@@ -7,7 +7,9 @@
 // it with a slight overlap and names who started it in a pill, its text keeps readable
 // contrast, keyboard focus shows, Back returns the focus to the thread it left, and nothing
 // spills sideways at the narrowest and widest pane. For you sits between Pinned and Unread, and
-// each section's header closes and opens it.
+// each section's header closes and opens it. Mine, in the header, lists only the threads you
+// started or replied in, read or not, and the keyboard reaches and turns it on; with a Rem picked
+// at the top of the chat it lists only that Rem's.
 require("../electron/tests/background-display.cjs").runInBackgroundDisplay();
 const { testViteCacheDir } = require("../electron/tests/test-vite-cache.cjs");
 const assert = require("node:assert/strict");
@@ -51,13 +53,14 @@ const titles = [
   // Unread, but you never wrote in it: Unread.
   ["Started “Find work for Audit the current state of Raticode”", "rem", ["rem"], { replies: 0, running: true, unread: true }],
   ["The default right side pane on Rem plugin should show conversations", "user", ["rem", "cody"], {}],
-  ["Audit the Antigravity integration", "ada", ["ada", "rem", "cody"], {}],
+  // You replied in this one: it's yours though Ada started it.
+  ["Audit the Antigravity integration", "ada", ["ada", "rem", "cody"], { involved: true }],
   ["The pace limits for Codex on the $20 pro plan", "user", ["rem"], {}],
   ["Pulled REM-921 (project: auto-day-trading) from the backlog", "max", ["max"], {}],
 ];
 const threads = titles.map(([title, started, who, flags], index) => ({
   id: "t" + index, title, renamed: false, pinned: false, unread: false, running: false,
-  replies: 1 + (index * 3) % 7, updated_at: minutes(index * 47), seq: 100 - index, started_by: started, rems: who, ...flags,
+  replies: 1 + (index * 3) % 7, updated_at: minutes(index * 47), seq: 100 - index, started_by: started, rems: who, involved: started === "user", ...flags,
 }));
 const messages = [
   { id: "t0", role: "user", body: threads[0].title + ". Replies should fold under the message they answer.", created_at: minutes(90), replies: { count: 3, ids: ["t0-a", "t0-b", "t0-c"], tasks: [], files: [] } },
@@ -175,7 +178,7 @@ async function main() {
       const tag = `${theme}-${width}`;
       await win.loadURL(`${base}?pane=${width}`);
       await evaluate(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
-      await evaluate("localStorage.removeItem('raticode.remConversations.collapsed'); __rem.refreshRemHome()"); await sleep(700);
+      await evaluate("localStorage.removeItem('raticode.remConversations.collapsed'); localStorage.removeItem('raticode.remConversations.mine'); __rem.setRemFilter(null); __rem.refreshRemHome()"); await sleep(700);
       await evaluate(helpers);
       const found = await evaluate(measure);
       // (1) The pane is the Rem workspace's panel, so it matches the rest of the plugin; in
@@ -202,6 +205,33 @@ async function main() {
       assert.deepEqual(await evaluate(sections), [["pinned", "true", "t2"], ["for-you", "true", "t0 t1"], ["unread", "true", "t5"], ["read", "true", "t3 t4 t6 t7 t8 t9"]], `${tag}: For you sits above Unread`);
       const headerContrast = await evaluate("Math.min(...[...document.querySelectorAll('.rem-conversations .rem-thread-group-toggle > span:nth-child(2), .rem-conversations .rem-thread-group-action')].map(el => __h.contrast(el)))");
       assert.ok(headerContrast >= 4.5, `${tag}: section header contrast ${headerContrast}`);
+      // (5) Mine: Shift+Tab from the list button reaches it, a toggle button with a focus ring;
+      // Space turns it on and the pane lists only your threads, read ones in Read.
+      const mine = "document.querySelector('.rem-conversations-mine')";
+      await evaluate("document.querySelector('[aria-label=\"Show Rem threads\"]').focus()");
+      for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode: "Tab", modifiers: ["shift"] });
+      await sleep(200);
+      assert.deepEqual(await evaluate(`(() => { const el = document.activeElement; const style = getComputedStyle(el); return [el === ${mine}, el.getAttribute('aria-pressed'), el.matches(':focus-visible') && style.outlineStyle === 'solid'] })()`),
+        [true, "false", true], `${tag}: Shift+Tab reaches Mine, off, with a focus ring`);
+      assert.ok(await evaluate(`__h.contrast(${mine})`) >= 4.5, `${tag}: Mine is readable`);
+      for (const type of ["keyDown", "keyUp"]) win.webContents.sendInputEvent({ type, keyCode: "Space" });
+      win.webContents.sendInputEvent({ type: "char", keyCode: " " });
+      await sleep(250);
+      assert.equal(await evaluate(`${mine}.getAttribute('aria-pressed')`), "true", `${tag}: Space turns Mine on`);
+      assert.ok(await evaluate(`__h.contrast(${mine})`) >= 4.5, `${tag}: Mine on is readable`);
+      assert.deepEqual(await evaluate(sections), [["for-you", "true", "t0 t1"], ["read", "true", "t3 t4 t6 t7 t8"]], `${tag}: Mine lists your threads, read ones too`);
+      assert.deepEqual(await evaluate(overflow), { scrollers: [], outside: [] }, `${tag}: Mine on doesn't spill sideways`);
+      if (width !== 520) await shot(`conversations-${tag}-mine`);
+      // With Cody picked at the top of the chat: only Cody's threads, and of those only yours.
+      await evaluate("__rem.setRemFilter('cody')"); await sleep(250);
+      assert.match(await evaluate("document.querySelector('.rem-conversations-showing').textContent"), /^Showing Cody/);
+      assert.deepEqual(await evaluate(sections), [["for-you", "true", "t0"], ["read", "true", "t6 t7"]], `${tag}: Mine with Cody picked`);
+      assert.deepEqual(await evaluate(overflow), { scrollers: [], outside: [] }, `${tag}: Showing Cody doesn't spill sideways`);
+      if (width === 380) await shot(`conversations-${tag}-mine-cody`);
+      await evaluate(`${mine}.click()`); await sleep(200);
+      assert.deepEqual(await evaluate(sections), [["pinned", "true", "t2"], ["for-you", "true", "t0"], ["read", "true", "t6 t7"]], `${tag}: Cody's threads, Mine off`);
+      await evaluate("document.querySelector('.rem-conversations-showing button').click(); document.activeElement?.blur(); true"); await sleep(200);
+      assert.deepEqual(await evaluate(sections), [["pinned", "true", "t2"], ["for-you", "true", "t0 t1"], ["unread", "true", "t5"], ["read", "true", "t3 t4 t6 t7 t8 t9"]], `${tag}: Show everyone lists every thread`);
       if (width !== 380) continue;
       await shot(`conversations-${tag}`);
       // Clicking each header closes its section, keeping the header, count and Mark all read;

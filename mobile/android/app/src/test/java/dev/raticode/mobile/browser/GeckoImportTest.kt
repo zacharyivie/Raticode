@@ -1,8 +1,8 @@
 package dev.raticode.mobile.browser
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -149,26 +149,26 @@ user_pref("identity.fxaccounts.account.device.name", "secret");
     }
 
     @Test fun looksAtTheClipboardEachTimeFocusComesBackAndStays() = runBlocking {
-        val focus = MutableStateFlow(false)
+        // A channel hands over every change in order. The watcher shares runBlocking's one thread, so it
+        // sees the changes below only when the test waits, all at once, and no step races a sleep.
+        val focus = Channel<Boolean>(Channel.UNLIMITED)
         val checks = AtomicInteger()
-        suspend fun until(count: Int) = withTimeout(5000) { while (checks.get() < count) delay(10) }
-        val watching = launch(Dispatchers.Default) { GeckoImport.onFocusBack(focus, settleMs = 300) { checks.incrementAndGet() } }
-        delay(50)
-        assertEquals("Not while Firefox has the screen", 0, checks.get())
-        focus.value = true
+        suspend fun until(count: Int) = withTimeout(5000) { while (checks.get() < count) delay(5) }
+        val watching = launch { GeckoImport.onFocusBack(focus.consumeAsFlow(), settleMs = 20) { checks.incrementAndGet() } }
+        focus.send(false)
+        focus.send(true)
         until(1)
-        focus.value = false
-        delay(50)
-        focus.value = true
+        focus.send(false)
+        focus.send(true)
         until(2)
-        assertEquals("Once for each return", 2, checks.get())
-        focus.value = false
-        delay(50)
-        focus.value = true
-        focus.value = false
-        delay(600)
-        assertEquals("Focus that doesn't stay doesn't count", 2, checks.get())
-        watching.cancel()
+        // Focus that leaves again before it settles: when the changes run out, onFocusBack returns
+        // only after the last one is handled, so any late check would already be counted.
+        focus.send(false)
+        focus.send(true)
+        focus.send(false)
+        focus.close()
+        watching.join()
+        assertEquals("Once for each return that stays, never while Firefox has the screen", 2, checks.get())
     }
 
     @Test fun anExtensionTurnedOffInFirefoxIsSeenAsOff() {

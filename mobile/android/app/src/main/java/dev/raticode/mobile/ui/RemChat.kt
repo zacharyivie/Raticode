@@ -370,8 +370,13 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
     val replying = home.turnState == "replying"
     // Rem's progress line shows while it replies and while it holds unread messages for you to finish.
     val progress = home.busy && (filter == null || filter == Rems.DEFAULT_ID || waitingFor.any { it.id == filter })
+    // Each Rem's replies beside its first, each to messages it read while that one ran; the default Rem's show under its
+    // progress line, an added Rem's under its lane.
+    val others = home.otherReplies.filter { filter == null || filter == it.remId }
+    val remOthers = others.filter { it.remId == Rems.DEFAULT_ID }
+    val laneOthers = others.any { it.remId != Rems.DEFAULT_ID }
     // Added Rems replying at the same time, each in its own lane.
-    val lanes = home.lanes.any { (id, lane) -> lane.replying && (filter == null || filter == id) }
+    val lanes = home.lanes.any { (id, lane) -> lane.replying && (filter == null || filter == id) } || laneOthers
     val followUpsFor = RemRich.followUpsFor(messages)
     val newestRem = RemRich.latestRemMessageId(messages)
     // Only the newest message about a run shows its live progress, as on the desktop.
@@ -400,10 +405,11 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
             if (atEnd) { unseen = 0; seenId = newestId }
         }
     }
-    val last = rows.size + (if (progress) 1 else 0) + (if (lanes) 1 else 0) + (if (client.remUnsent != null) 1 else 0) + (if (client.remHeld != null) 1 else 0)
+    val last = rows.size + (if (progress) 1 else 0) + (if (remOthers.isNotEmpty()) 1 else 0) + (if (lanes) 1 else 0) +
+        (if (client.remUnsent != null) 1 else 0) + (if (client.remHeld != null) 1 else 0)
     // The reply as it is written: small deltas from a desktop that sends them, else the whole draft in rem.home.
     val draft = client.remDraft.ifBlank { home.draftReply }
-    LaunchedEffect(newestId, progress, draft.length / 200, client.remUnsent, client.remHeld) {
+    LaunchedEffect(newestId, progress, others.size, draft.length / 200, client.remUnsent, client.remHeld) {
         if (rows.isEmpty()) return@LaunchedEffect
         if (pinned) { scrollToEnd(list, last); seenId = newestId } else unseen = messagesAfter(messages, seenId)
     }
@@ -536,6 +542,8 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
             Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 RemMessageFace(waitingFor.firstOrNull() ?: Rems.byId(home.rems, Rems.DEFAULT_ID, home.remsFormer))
                 Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // While several replies run, each names the message it answers so they can be told apart.
+                    if (replying && remOthers.isNotEmpty()) AnsweringQuote(everything, home.answering, shown) { show(it) }
                     // The reply as it is written. TalkBack reads the finished message instead of every fragment.
                     if (replying && draft.isNotBlank()) Box(Modifier.clearAndSetSemantics { testTag = "remDraft" }) { ChatMarkdown(draft) }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -552,13 +560,68 @@ internal fun RemConversation(client: LiveClient, home: RemHome, onTask: (String)
                 }
             }
         }
-        if (lanes) item(key = "lanes") { RemLaneRows(client, home, filter) }
+        if (remOthers.isNotEmpty()) item(key = "otherReplies") {
+            Column {
+                remOthers.forEach { reply ->
+                    RemOtherReplyRow(client, home, reply) { AnsweringQuote(everything, reply.answering, shown) { show(it) } }
+                }
+            }
+        }
+        if (lanes) item(key = "lanes") {
+            RemLaneRows(client, home, filter, quote = { id -> AnsweringQuote(everything, id, shown) { show(it) } }) { remId ->
+                others.filter { it.remId == remId }.forEach { reply ->
+                    RemOtherReplyRow(client, home, reply) { AnsweringQuote(everything, reply.answering, shown) { show(it) } }
+                }
+            }
+        }
         client.remUnsent?.let { unsent -> item(key = "unsent") { RemUnsentRow(client, unsent, onSuggest, onReply, onEdit) } }
         client.remHeld?.let { held -> item(key = "held") { RemHeldRow(client, held, onEditHeld) } }
     }
     // Straight to the very end, however far up: an animated scroll stopped short while the rows it passed measured.
     NewMessagesPill(unseen, onClick = { pinned = true; unseen = 0; seenId = newestId; scope.launch { scrollToEnd(list, last) } },
         Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
+    }
+}
+
+/** The message one of several replies Rem writes at once answers, as a quote that shows it when tapped. */
+@Composable
+private fun AnsweringQuote(messages: List<RemMessage>, id: String, shown: Set<String>, onShow: (String) -> Unit) {
+    val message = messages.firstOrNull { it.id == id && id.isNotBlank() } ?: return
+    ReplyQuote(RemReference(message.id, message.role, message.body, message.createdAt), onShow = if (id in shown) ({ onShow(id) }) else null)
+}
+
+/**
+ * One of a Rem's replies beside its first, to messages it read while that one ran: the Rem's picture, the message it
+ * answers, the reply as it is written, its progress and its own Cancel, which stops this reply alone. As on the desktop.
+ */
+@RequiresApi(29)
+@Composable
+private fun RemOtherReplyRow(client: LiveClient, home: RemHome, reply: RemOtherReply, quote: @Composable () -> Unit) {
+    val person = Rems.byId(home.rems, reply.remId, home.remsFormer)
+    Row(Modifier.padding(top = 10.dp).testTag("remOtherReply-${reply.id}"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        RemMessageFace(person)
+        Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            quote()
+            if (reply.draftReply.isNotBlank()) Box(Modifier.clearAndSetSemantics { }) { ChatMarkdown(reply.draftReply) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(RemRich.otherReplyLine(reply, person), Modifier.weight(1f, fill = false).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodyMedium, color = LocalRemColors.current.muted)
+                if (reply.cancelReply.isNotBlank()) {
+                    var tapped by remember(reply.cancelReply) { mutableStateOf(false) }
+                    TextButton(onClick = {
+                        tapped = true
+                        val params = org.json.JSONObject().put("message_id", reply.cancelReply)
+                        if (reply.remId != Rems.DEFAULT_ID) params.put("rem_id", reply.remId)
+                        client.desktopAction(RemHome.CANCEL_REPLY, params)
+                    },
+                        enabled = client.connected && !tapped, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = LocalRemColors.current.muted),
+                        modifier = Modifier.heightIn(min = 32.dp).testTag("remOtherReplyCancel-${reply.id}").semantics { contentDescription = "Cancel this reply" }) {
+                        Text(if (tapped) "Cancelling…" else "Cancel", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1325,8 +1388,10 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
     // Files still uploading don't hold up Send; one that stopped has to be removed or attached again first.
     val ready = attachments.all { id -> client.files.any { it.id == id && it.state in setOf("offered", "receiving", "available") } }
     val held = client.remHeld != null
-    // Forget text whose file left the message, except a waiting message's, which Edit can bring back.
-    LaunchedEffect(attachments, client.remHeld) { texts.keys.retainAll((attachments + client.remHeld?.fileIds.orEmpty()).toSet()) }
+    // Files of messages sent but not yet queued on this phone: they left the box, and may come back if it fails.
+    var sending by remember { mutableStateOf(listOf<String>()) }
+    // Forget text whose file left the message, except a waiting or sending message's, which can come back.
+    LaunchedEffect(attachments, client.remHeld, sending) { texts.keys.retainAll((attachments + sending + client.remHeld?.fileIds.orEmpty()).toSet()) }
     Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (editing != null) Row(Modifier.fillMaxWidth().padding(start = 8.dp).testTag("remEditing").semantics { liveRegion = LiveRegionMode.Polite },
@@ -1372,26 +1437,31 @@ internal fun RemComposer(client: LiveClient, home: RemHome?, draft: String, repl
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 AttachButton(canAttach, room, onPicked = { reader.add(it) }, onNotice = { notice = it })
                 OutlinedTextField(field, ::typed, Modifier.weight(1f).focusRequester(focus).testTag("remComposer").semantics { contentDescription = "Message Rem" },
-                    placeholder = { Text(when {
-                        !client.connected -> "Rem isn't connected"
-                        held -> "Your message sends once its files upload"
-                        replying -> "Rem is replying…"
-                        attachments.isNotEmpty() || kept.isNotEmpty() -> "Add a note about the attached file"
-                        else -> Rems.hint(home?.severalRems == true)
-                    }) }, shape = MaterialTheme.shapes.large, maxLines = 4, textStyle = MaterialTheme.typography.bodyLarge)
+                    placeholder = { Text(RemSend.placeholder(client.connected, held, replying, attachments.isNotEmpty() || kept.isNotEmpty(),
+                        home?.severalRems == true), maxLines = 1, overflow = TextOverflow.Ellipsis) }, shape = MaterialTheme.shapes.large, maxLines = 4, textStyle = MaterialTheme.typography.bodyLarge)
                 FilledIconButton(onClick = {
+                    val words = draft
                     val sent = attachments
                     val linked = replyTo
                     val edited = edit
                     // An edit replaces the message only while it is still the one to edit; otherwise it goes as a new message.
                     val outgoing = if (edited != null && edited != editing) edited.without(stopEditing = true) else edited
-                    // Clears when the message is queued or, with files still uploading, waiting on this phone.
-                    client.sendRemMessage(draft, sent, replyTo = linked, hold = true, edit = outgoing, onCommitted = {
-                        onDraft(""); if (attachments == sent) attachments = emptyList(); if (currentReply == linked) onReplyTo(null)
-                        if (currentEdit == edited) onEdit(null); notice = null
-                    })
-                }, enabled = client.connected && !replying && !held && ready && reader.waiting.isEmpty() && editNotice?.canSend != false &&
-                    (draft.isNotBlank() || attachments.isNotEmpty() || kept.isNotEmpty()),
+                    // The box empties at once, as on the desktop, so the next message can be typed and sent while Rem
+                    // replies or this one is still on its way; the messages go in the order sent.
+                    onDraft(""); attachments = emptyList(); if (linked != null) onReplyTo(null); if (edited != null) onEdit(null); notice = null
+                    sending = sending + sent
+                    client.sendRemMessage(words, sent, replyTo = linked, hold = true, edit = outgoing,
+                        onCommitted = { sending = sending - sent.toSet() },
+                        onFailed = {
+                            // Not queued: it comes back ahead of anything typed since, so nothing is lost.
+                            sending = sending - sent.toSet()
+                            onDraft(RemSend.restoredDraft(words, latestDraft))
+                            attachments = RemSend.restoredFiles(sent, attachments, AttachPlan.MAX_FILES)
+                            if (currentReply == null && linked != null) onReplyTo(linked)
+                            if (currentEdit == null && edited != null) onEdit(edited)
+                        })
+                }, enabled = RemSend.canSend(client.connected, held, ready, reader.waiting.isNotEmpty(), editNotice?.canSend != false,
+                    draft.isNotBlank() || attachments.isNotEmpty() || kept.isNotEmpty()),
                     shape = MaterialTheme.shapes.medium, modifier = Modifier.size(48.dp).semantics { contentDescription = "Send" }) {
                     Icon(ThreadIcons.Send, null, Modifier.size(20.dp))
                 }

@@ -373,7 +373,11 @@ def link_paths(href: str) -> list[str]:
 
 
 def linked_files(
-    text: str, data_dir: Path | None = None, *, skip: frozenset[str] = frozenset()
+    text: str,
+    data_dir: Path | None = None,
+    *,
+    skip: frozenset[str] = frozenset(),
+    limit: int = LINKED_FILES_MAX,
 ) -> list[dict[str, Any]]:
     """Files ``text`` links to with Markdown links, to show as attachments, in order.
 
@@ -383,15 +387,19 @@ def linked_files(
     Raticode's own data) keeps its link but gets no attachment, as Rem wouldn't attach it.
     Paths in ``skip`` already show on the message (its files or saved-report cards).
     Each is ``{id, name, path, href, size, type}``; ``href`` is the destination as the
-    message writes it, which is what a phone's ``files.link`` sends back.
+    message writes it, which is what a phone's ``files.link`` sends back. At most
+    ``limit`` files: a message shows LINKED_FILES_MAX, and the screenshot review reads
+    more (rem_ui_review.worker_screenshots).
     """
     period = int(time.monotonic() // _FRESH_SECONDS)
-    found = _linked(text, str(data_dir) if data_dir else "", period)
-    return [dict(item) for item in found if dict(item)["path"] not in skip][:LINKED_FILES_MAX]
+    found = _linked(text, str(data_dir) if data_dir else "", period, limit)
+    return [dict(item) for item in found if dict(item)["path"] not in skip][:limit]
 
 
 @lru_cache(maxsize=2048)
-def _linked(text: str, data_dir: str, _period: int) -> tuple[tuple[tuple[str, Any], ...], ...]:
+def _linked(
+    text: str, data_dir: str, _period: int, limit: int = LINKED_FILES_MAX
+) -> tuple[tuple[tuple[str, Any], ...], ...]:
     from gofer.ui.rem_home import sensitive_path
 
     found: list[tuple[tuple[str, Any], ...]] = []
@@ -424,7 +432,7 @@ def _linked(text: str, data_dir: str, _period: int) -> tuple[tuple[tuple[str, An
                 )
             )
             break
-        if len(found) >= LINKED_FILES_MAX * 2:
+        if len(found) >= limit * 2:
             break
     return tuple(found)
 

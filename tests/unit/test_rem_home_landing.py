@@ -4,6 +4,7 @@ project's decided integration branch (``branch.integration``); there is no built
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from gofer.ui.rem_home_landing import (
     branch_tips,
     checked_head_feedback,
     contains,
+    git_writes,
     landing_feedback,
     landing_opted_out,
     move_onto,
@@ -23,6 +25,11 @@ from gofer.ui.rem_home_models import worktree_skill
 from tests.helpers.git import git
 from tests.unit.test_rem_home import home, recipe, wait_run  # noqa: F401
 from tests.unit.test_rem_thread_parity import skill, thread_defaults
+
+
+def q(path: Path) -> str:
+    """A path as a shell command has to write it: the test folder has spaces."""
+    return shlex.quote(str(path))
 
 
 def repository(tmp_path: Path) -> Path:
@@ -42,12 +49,12 @@ def feature(project: Path, tmp_path: Path, name: str) -> tuple[Path, list[str]]:
     """Create a worktree branch with one commit, as a worker following the skill would."""
     slug = name.replace("/", "-")
     folder = tmp_path / "wt" / slug
-    commands = [f"git -C {project} worktree add -b {name} {folder} dev"]
+    commands = [f"git -C {q(project)} worktree add -b {name} {q(folder)} dev"]
     git(project, "worktree", "add", "-q", "-b", name, str(folder), "dev")
     (folder / f"{slug}.txt").write_text("change\n")
     git(folder, "add", f"{slug}.txt")
     git(folder, "commit", "-qm", f"feat: {name}")
-    commands.append(f'cd {folder} && git add {slug}.txt && git commit -m "feat: {slug}"')
+    commands.append(f'cd {q(folder)} && git add {slug}.txt && git commit -m "feat: {slug}"')
     return folder, commands
 
 
@@ -82,7 +89,7 @@ def test_uncommitted_changes_on_the_runs_branch_are_not_landed(tmp_path: Path):
     git(project, "worktree", "add", "-q", "-b", "half-done", str(folder), "dev")
     (folder / "README.md").write_text("edited\n")
     found = unlanded_branches(
-        project, before, [f"git worktree add -b half-done {folder} dev"], integration="dev"
+        project, before, [f"git worktree add -b half-done {q(folder)} dev"], integration="dev"
     )
     assert found and found[0]["uncommitted"] and not found[0]["commits"]
     assert "uncommitted changes" in landing_feedback(found, "dev")
@@ -94,23 +101,118 @@ def test_other_tasks_branches_and_the_users_checkout_are_not_this_runs(tmp_path:
     assert before is not None
     # Another task commits on its own branch while this run only reads it.
     folder, _ = feature(project, tmp_path, "someone-else")
-    reads = [f"git -C {folder} log --oneline -3", "git branch -vv", "git diff dev someone-else"]
+    reads = [f"git -C {q(folder)} log --oneline -3", "git branch -vv", "git diff dev someone-else"]
     assert unlanded_branches(project, before, reads, integration="dev") == []
     # The user's own checkout moving is never a task's unlanded work.
     (project / "notes.txt").write_text("user\n")
     git(project, "add", "notes.txt")
     git(project, "commit", "-qm", "user work")
     assert (
-        unlanded_branches(project, before, [f"cd {project} && git commit -am x"], integration="dev")
+        unlanded_branches(
+            project, before, [f"cd {q(project)} && git commit -am x"], integration="dev"
+        )
         == []
     )
     # A branch that already existed and didn't move isn't this run's either.
     later = branch_tips(project)
     assert later is not None
     assert (
-        unlanded_branches(project, later, [f"git -C {folder} commit --amend"], integration="dev")
+        unlanded_branches(project, later, [f"git -C {q(folder)} commit --amend"], integration="dev")
         == []
     )
+
+
+def test_reading_another_tasks_branch_next_to_a_write_doesnt_make_it_this_runs(tmp_path: Path):
+    """Run 841e8499 (mobile hot release prep) was held for the test-suite overhaul's
+    branch, and run 32a1ff9c (dev reset) for a backup branch: both only read them."""
+    project = repository(tmp_path)
+    before = branch_tips(project)
+    assert before is not None
+    # Another task commits on its own branch while this run compares against it.
+    feature(project, tmp_path, "overhaul-the-test-suite")
+    feature(project, tmp_path, "dev-backup-before-reset-2026-12-05")
+    reads = [
+        # The prep run's own commands: a read and a branch listing on one line.
+        f"cd {q(project)} && B=overhaul-the-test-suite; git merge-base overhaul-the-test-suite"
+        " dev; git branch -r --contains HEAD | head; git log --oneline -1 $B",
+        f"cd {q(project)} && git merge-tree --write-tree --name-only HEAD overhaul-the-test-suite",
+        f"cd {q(project)} && git reflog show overhaul-the-test-suite -5; git commit --allow-empty"
+        " -m x",
+        # "reset" inside a branch name is part of the name, not git reset.
+        f"cd {q(project)} && git rev-parse --short dev dev-backup-before-reset-2026-12-05;"
+        " git status --short",
+        json.dumps({"command": "git log dev..overhaul-the-test-suite && git branch --list"}),
+    ]
+    assert unlanded_branches(project, before, reads, integration="dev") == []
+
+
+def test_a_backup_branch_of_an_existing_commit_holds_no_work_to_land(tmp_path: Path):
+    project = repository(tmp_path)
+    dev_home = tmp_path / "dev-home"
+    (dev_home / "later.txt").write_text("later\n")
+    git(dev_home, "add", "later.txt")
+    git(dev_home, "commit", "-qm", "later dev work")
+    before = branch_tips(project)
+    assert before is not None
+    # A dev reset task bookmarks dev, then resets dev to an older commit.
+    commands = [
+        f"git -C {q(project)} branch dev-backup dev",
+        f"git -C {q(dev_home)} reset --hard HEAD~1",
+    ]
+    git(project, "branch", "dev-backup", "dev")
+    git(dev_home, "reset", "-q", "--hard", "HEAD~1")
+    assert unlanded_branches(project, before, commands, integration="dev") == []
+    # A commit made on the bookmark during the run is work again.
+    git(project, "worktree", "add", "-q", str(tmp_path / "backup"), "dev-backup")
+    (tmp_path / "backup" / "new.txt").write_text("new\n")
+    git(tmp_path / "backup", "add", "new.txt")
+    git(tmp_path / "backup", "commit", "-qm", "new work")
+    found = unlanded_branches(project, before, commands, integration="dev")
+    assert [item["branch"] for item in found] == ["dev-backup"]
+
+
+@pytest.mark.parametrize(
+    ("command", "named", "head"),
+    [
+        ("git worktree add -b fix/a ../wt/a dev", {"fix/a"}, True),
+        ("git -C /repo branch new-one dev", {"new-one"}, False),
+        ("git branch -m old new", {"old", "new"}, False),
+        ("git checkout -b topic", {"topic"}, False),
+        ("git switch -c topic origin/dev", {"topic"}, False),
+        ("git rebase dev topic", {"topic"}, False),
+        ("git push . HEAD:refs/heads/dev", {"dev"}, False),
+        ("git fetch . topic:dev", {"dev"}, False),
+        ("git update-ref refs/heads/side HEAD", {"side"}, False),
+        ("git replay --onto dev base..topic", {"topic"}, False),
+        ("git replay --advance dev base..topic", {"dev", "topic"}, False),
+        ("git commit -am 'reset the branch list'", set(), True),
+        ("git -c user.name=x merge --ff-only topic", set(), True),
+    ],
+)
+def test_each_git_write_names_what_it_writes(command: str, named: set[str], head: bool):
+    writes = git_writes(command)
+    assert len(writes) == 1
+    assert writes[0].named == named and writes[0].head is head
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git log --oneline dev..topic",
+        "git branch -vv",
+        "git branch --contains abc123",
+        "git branch -D old",
+        "git merge-base topic dev",
+        "git merge-tree --write-tree dev topic",
+        "git rev-parse dev-backup-before-reset",
+        "git checkout topic -- file.txt",
+        "git worktree list",
+        "git diff dev reset-branch",
+        "echo 'git commit' > notes.txt",
+    ],
+)
+def test_reads_are_never_git_writes(command: str):
+    assert git_writes(command) == []
 
 
 def test_projects_without_the_integration_branch_or_git_are_skipped(tmp_path: Path):
@@ -243,7 +345,7 @@ def worker_source(project: Path, tmp_path: Path, *, land_on_repair: bool):
             return
         if land_on_repair:
             git(tmp_path / "dev-home", "merge", "-q", "--ff-only", "fix/rem-change")
-            yield shell(f"git -C {tmp_path / 'dev-home'} merge --ff-only fix/rem-change")
+            yield shell(f"git -C {q(tmp_path / 'dev-home')} merge --ff-only fix/rem-change")
         yield shell("pytest tests/test_feature.py")
         yield {"type": "final", "message": {"body": f"Turn {len(turns)} done."}}
 
@@ -553,3 +655,112 @@ def test_moving_a_branch_onto_dev_never_rebases_another_branch_its_head_names(
     moved = move_onto({"repository": str(repo), "checkout": str(worktree), "branch": "task"}, "dev")
     assert moved["outcome"] == "moved"
     assert git(repo, "rev-parse", "main") == main
+
+
+def test_a_folder_with_unquoted_spaces_is_read_whole():
+    """Some agents' traces write a folder with spaces without quotes."""
+    added = git_writes("git -C /x/Application Support ñ/repo worktree add -b fix/x /x/wt dev")
+    assert [(w.named, w.head) for w in added] == [({"fix/x"}, True)]
+    committed = git_writes("cd /x/My Projects/wt && git commit -m 'feat: x'")
+    assert [(w.folder, w.head) for w in committed] == [("/x/My Projects/wt", True)]
+    # A Codex trace keeps the command as an argv list.
+    moved = git_writes(json.dumps({"command": ["git", "-C", "/x/My Projects/wt", "commit"]}))
+    assert [w.folder for w in moved] == ["/x/My Projects/wt"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Codex runs each shell command through bash -lc, as text or as an argv list.
+        "/bin/bash -lc 'cd /w/My Projects/wt && git commit -m hi'",
+        "bash -lc \"cd /w/My Projects/wt && git commit -m hi\"",
+        json.dumps({"command": ["/bin/bash", "-lc", "cd /w/My Projects/wt && git commit -m hi"]}),
+        json.dumps(["bash", "-lc", "cd '/w/My Projects/wt' 2>/dev/null && git commit -am x"]),
+        # A cd that isn't the first word of its part, and git given by its path.
+        "set -e; pushd /tmp; cd /w/My Projects/wt; /usr/bin/git commit -m hi",
+        "cd /w/My Projects/wt && /usr/bin/git commit -m hi",
+    ],
+)
+def test_a_commit_after_cd_inside_a_wrapped_shell_names_its_folder(command: str):
+    """cb8be26f read a cd only at the start of a part, so a Codex `bash -lc 'cd X &&
+    git commit'` named no folder and its branch wasn't counted as written."""
+    writes = git_writes(command)
+    assert [(w.folder, w.head) for w in writes] == [("/w/My Projects/wt", True)]
+
+
+def test_git_given_by_path_writes_like_git():
+    writes = git_writes("/usr/bin/git -C /w/wt worktree add -b fix/y /w/wt2 dev")
+    assert [(w.named, w.folder) for w in writes] == [({"fix/y"}, "/w/wt2")]
+
+
+def stored_run(home: RemHome, identity: str, task: str, **fields: Any) -> dict[str, Any]:  # noqa: F811
+    run = {"id": identity, "task_id": task, "occurrence": identity, "state": "blocked", **fields}
+    with home.store.connect() as db:
+        home.store.put(db, "runs", run)
+    return run
+
+
+def saved(home: RemHome, identity: str) -> dict[str, Any]:  # noqa: F811
+    with home.store.read() as db:
+        return home.store.get(db, "runs", identity)
+
+
+def test_a_branch_saved_as_this_runs_is_read_again_and_let_go_when_it_isnt(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+):
+    """Run 841e8499 (mobile hot release prep) saved the test-suite overhaul's branch as
+    its own under the old reading of its commands. A blocked run keeps its saved
+    branches, so it stayed held for that branch even after the reading was fixed."""
+    project = repository(tmp_path)
+    before = branch_tips(project)
+    assert before is not None
+    overhaul, _ = feature(project, tmp_path, "overhaul-the-test-suite")
+    own, _ = feature(project, tmp_path, "prepare-the-hot-release")
+    # The overhaul is another task's own change worktree, which Raticode made.
+    stored_run(
+        home,
+        "overhaul-run",
+        "overhaul-task",
+        worktree={"branch": "overhaul-the-test-suite", "lands": "dev", "checkout": str(overhaul)},
+    )
+    latest = {"branch_tips": before}
+    prep = stored_run(
+        home,
+        "prep-run",
+        "prep-task",
+        recipe={"project_dir": str(project)},
+        landing_branches=["overhaul-the-test-suite"],
+        **latest,
+    )
+    found = home._other_branches(prep, latest, [], "prepare-the-hot-release", "dev")
+    assert found == []
+    assert saved(home, "prep-run")["landing_branches"] == []
+
+    # A branch saved with the commands that wrote it stays while they still write it,
+    # also when the turn that reads it again runs no git at all.
+    stray, commands = feature(project, tmp_path, "stray")
+    prep = stored_run(
+        home,
+        "prep-run",
+        "prep-task",
+        recipe={"project_dir": str(project)},
+        **latest,
+    )
+    traces = [{"category": "shell", "input": command} for command in commands]
+    found = home._other_branches(prep, latest, traces, "prepare-the-hot-release", "dev")
+    assert [item["branch"] for item in found] == ["stray"]
+    kept = saved(home, "prep-run")
+    assert kept["landing_branches"] == ["stray"]
+    assert kept["landing_evidence"]["stray"] and all(
+        "stray" in command or str(stray) in command
+        for command in kept["landing_evidence"]["stray"]
+    )
+    found = home._other_branches(kept, latest, [], "prepare-the-hot-release", "dev")
+    assert [item["branch"] for item in found] == ["stray"]
+
+    # Saved commands that no longer read as writing it let the branch go.
+    kept["landing_evidence"] = {"stray": [f"cd {q(project)} && git merge-base stray dev"]}
+    found = home._other_branches(kept, latest, [], "prepare-the-hot-release", "dev")
+    assert found == []
+    assert saved(home, "prep-run")["landing_branches"] == []

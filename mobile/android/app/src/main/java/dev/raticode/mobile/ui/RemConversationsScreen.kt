@@ -1,5 +1,7 @@
 package dev.raticode.mobile.ui
 
+import android.content.Context
+import android.content.SharedPreferences
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,13 +17,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import dev.raticode.mobile.live.LinkSource
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.RemConversationThread
@@ -33,10 +38,22 @@ import dev.raticode.mobile.live.RemTask
 import dev.raticode.mobile.live.RemWork
 import dev.raticode.mobile.live.Rems
 
+/** Whether Mine is on, kept on this phone so the Conversations screen comes back the way it was left, as on the desktop. */
+internal object ConversationPrefs {
+    private const val MINE = "mine"
+    private fun prefs(context: Context) = context.getSharedPreferences("rem_conversations", Context.MODE_PRIVATE)
+    fun mine(context: Context) = mine(prefs(context))
+    fun mine(prefs: SharedPreferences) = prefs.getBoolean(MINE, false)
+    fun saveMine(context: Context, on: Boolean) = saveMine(prefs(context), on)
+    fun saveMine(prefs: SharedPreferences, on: Boolean) = prefs.edit { putBoolean(MINE, on) }
+}
+
 /**
  * The Conversations screen, opened from Rem's chat as the desktop's Conversations pane is beside it: each conversation
  * thread in Pinned, For you, Unread and Read, newest activity first, with a spinner while its tasks run. For you holds the
- * unread threads you started or replied in, as the desktop decides; tapping a section's header closes or opens it. A thread opens read only;
+ * unread threads you started or replied in, as the desktop decides; tapping a section's header closes or opens it. Mine in the
+ * header lists only the threads you started or replied in, read or not, and [remFilter] (the Rem picked at the top of the chat)
+ * only the threads that Rem wrote in, with Show everyone ([onRemFilter]). A thread opens read only;
  * Reply under a message, or at the end for its first message, goes back to the chat with that message quoted in the
  * message box ([onReply]). A task line opens its task ([onTask]). Nothing else here writes but pinning, renaming and
  * marking read.
@@ -44,18 +61,27 @@ import dev.raticode.mobile.live.Rems
 @RequiresApi(29)
 @Composable
 internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHome?, openId: String?, onOpen: (String?) -> Unit,
-                                    onReply: (RemMessage) -> Unit, onTask: (String) -> Unit, onBack: () -> Unit) {
+                                    onReply: (RemMessage) -> Unit, onTask: (String) -> Unit, remFilter: String? = null,
+                                    onRemFilter: (String?) -> Unit = {}, onBack: () -> Unit) {
     val threads = home?.conversationThreads.orEmpty()
     val open = openId?.let { id -> threads.firstOrNull { it.id == id } ?: RemConversationThread(id, "Conversation") }
     val canChange = client.connected && client.desktopControl
     // Closed sections, by name, kept while threads open and close and across a rotation.
     var closed by rememberSaveable { mutableStateOf("") }
     val collapsed = closed.split(',').filter { it.isNotBlank() }.toSet()
+    val context = LocalContext.current
+    var mine by remember { mutableStateOf(ConversationPrefs.mine(context)) }
+    val setMine: (Boolean) -> Unit = { mine = it; ConversationPrefs.saveMine(context, it) }
+    // A Rem the desktop no longer lists shows everyone, as in the chat.
+    val remId = remFilter?.takeIf { id -> home?.severalRems == true && home.rems.any { it.id == id } }
     fun change(id: String, pinned: Boolean? = null, title: String? = null, read: Boolean? = null) {
         if (canChange) client.desktopAction(RemConversations.CHANGE, RemConversations.change(id, pinned, title, read))
     }
     Header(open?.title ?: "Conversations", if (open == null) "" else "${open.replies} ${if (open.replies == 1) "reply" else "replies"}",
-        onBack = onBack, backLabel = if (open == null) "Back to chat" else "Back to conversations")
+        onBack = onBack, backLabel = if (open == null) "Back to chat" else "Back to conversations") {
+        if (open == null && threads.isNotEmpty()) MineChip(mine, setMine)
+    }
+    if (open == null && home != null) RemShowing(home, remId, onRemFilter)
     Box(Modifier.weight(1f)) {
         DesktopGate(client, "rem.home", "Loading Rem's conversations from your desktop…") {
             if (home == null) return@DesktopGate
@@ -64,17 +90,48 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
                 onToggle = { closed = RemConversations.toggle(collapsed, it).joinToString(",") }, onOpen = { thread ->
                 onOpen(thread.id)
                 if (thread.unread) change(thread.id, read = true)
-            }, onChange = ::change)
+            }, onChange = ::change, mine = mine, remId = remId, onShowAll = { setMine(false) })
         }
     }
 }
 
+/**
+ * Mine: on, the list holds only the conversation threads you started or replied in, read or not. A chip that fills and shows a
+ * check while on;
+ * TalkBack reads it as a toggle named for what it lists.
+ */
 @Composable
-internal fun ConversationList(threads: List<RemConversationThread>, rems: List<RemPerson>, former: Map<String, RemPerson>, canChange: Boolean,
-                             collapsed: Set<String>, onToggle: (String) -> Unit, onOpen: (RemConversationThread) -> Unit, onChange: (String, Boolean?, String?, Boolean?) -> Unit) {
-    if (threads.isEmpty()) {
+internal fun MineChip(mine: Boolean, onChange: (Boolean) -> Unit) {
+    FilterChip(mine, { onChange(!mine) }, label = { Text("Mine") },
+        leadingIcon = { Icon(if (mine) ThreadIcons.Check else ThreadIcons.User, null, Modifier.size(16.dp)) },
+        modifier = Modifier.padding(end = 4.dp).testTag("conversationsMine")
+            .semantics { contentDescription = "Mine: only conversation threads you started or replied in" })
+}
+
+/**
+ * The sections of conversation threads. [all] is every thread the desktop listed; with [mine] only yours show and with [remId]
+ * only that Rem's, and when that leaves none it says so, with Show every conversation thread ([onShowAll]) while Mine is on.
+ */
+@Composable
+internal fun ConversationList(all: List<RemConversationThread>, rems: List<RemPerson>, former: Map<String, RemPerson>, canChange: Boolean,
+                             collapsed: Set<String>, onToggle: (String) -> Unit, onOpen: (RemConversationThread) -> Unit, onChange: (String, Boolean?, String?, Boolean?) -> Unit,
+                             mine: Boolean = false, remId: String? = null, onShowAll: () -> Unit = {}) {
+    if (all.isEmpty()) {
         Text("No conversation threads yet. Reply to a message in Rem's chat and it starts one here.",
             Modifier.padding(20.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    val threads = remember(all, mine, remId) { RemConversations.filter(all, mine, remId) }
+    if (threads.isEmpty()) {
+        val name = remId?.let { Rems.byId(rems, it, former).name }
+        val words = if (mine) name?.let { "You haven't started or replied in a conversation thread with $it yet." }
+            ?: "You haven't started or replied in a conversation thread yet."
+        else "${name ?: "Rem"} hasn't written in a conversation thread yet."
+        Column(Modifier.fillMaxWidth().padding(20.dp).testTag("remConversationsNone"), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(words, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            if (mine) TextButton(onClick = onShowAll) { Text("Show every conversation thread") }
+        }
         return
     }
     val groups = remember(threads) { RemConversations.groups(threads) }

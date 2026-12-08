@@ -915,7 +915,10 @@ class Pair:
         if not pending:
             self.main.fleet_probed.clear()
             pending = self.main._refresh_fleet(force=True)
-        concurrent.futures.wait(pending, timeout=10)
+        # A session for a queued task stays open until the worker answers it, which can
+        # be never in a test that holds the worker back. The callers poll their own
+        # condition, and a later call reuses a session still open, so wait only briefly.
+        concurrent.futures.wait(pending, timeout=0.5)
 
     def handed_over(self, run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         """The stand-in once sent, and the worker's own run for it once running."""

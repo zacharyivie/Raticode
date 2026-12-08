@@ -196,7 +196,7 @@ def test_clear_finds_the_conversation_of_a_long_chat(home: RemHome):
     )
     assert cleared["conversation"]["id"] != snapshot["conversation"]["id"]
     assert home.store.conversation() == {
-        "conversation": {**cleared["conversation"], "lanes": {}},
+        "conversation": {**cleared["conversation"], "lanes": {}, "other_replies": []},
         "messages": [],
         "earlier": 0,
         "rems": [{"id": "rem", "name": "Rem", "picture": "rem", "default": True}],

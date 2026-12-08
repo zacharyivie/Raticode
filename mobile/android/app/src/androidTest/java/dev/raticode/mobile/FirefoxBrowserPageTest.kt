@@ -13,7 +13,6 @@ import dev.raticode.mobile.browser.BrowserApp
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.Firefox
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserAppPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Rule
@@ -35,7 +34,7 @@ class FirefoxBrowserPageTest {
         compose.runOnUiThread {
             val browser = BrowserRuntime.get(app)
             browser.setEngine(Firefox.ENGINE)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserAppPage(client, browser, firefox, null) { installed } } }
         }
         try {

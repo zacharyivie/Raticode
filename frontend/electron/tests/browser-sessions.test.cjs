@@ -337,6 +337,50 @@ test("a reloaded or crashed studio closes the tabs it had instead of leaving the
   assert.equal(restored.contents.isDestroyed(), true);
 });
 
+test("a window's tabs share one cleanup listener, which closes them all when the window goes", () => {
+  const { open, owner } = harness();
+  const tabs = [open({ url: "https://one.example/" }), open({ url: "https://two.example/" }), open({ url: "https://three.example/" })];
+  assert.equal(owner.listenerCount("destroyed"), 1);
+  owner.emit("destroyed");
+  assert.deepEqual(tabs.map((tab) => tab.contents.isDestroyed()), [true, true, true]);
+});
+
+test("closing the focused tab gives the studio its focus back; closing another tab leaves focus alone", () => {
+  const { browsers, event, open, owner } = harness();
+  let focused = 0;
+  owner.focus = () => { focused += 1; };
+  const quiet = open({ url: "https://one.example/" });
+  const typing = open({ url: "https://two.example/" });
+  browsers.browserAction(event, { id: quiet.id, action: "close" });
+  assert.equal(focused, 0);
+  typing.contents.isFocused = () => true;
+  browsers.browserAction(event, { id: typing.id, action: "close" });
+  assert.equal(focused, 1);
+});
+
+test("a tab's page events send no state once its view is destroyed or closed", () => {
+  const { browsers, event, open, sent } = harness();
+  const title = (contents, text) => { contents.title = text; contents.emit("page-title-updated", { preventDefault() {} }, text); };
+  const tab = open({ url: "https://one.example/" });
+  const count = () => sent("gofer:browser-state").length;
+  // A live tab reports a new title.
+  let before = count();
+  title(tab.contents, "Live");
+  assert.equal(count(), before + 1);
+  // Electron destroyed the page; its own "destroyed" event hasn't arrived yet.
+  tab.contents.destroyed = true;
+  before = count();
+  title(tab.contents, "Late");
+  tab.contents.emit("did-navigate", {}, "https://late.example/");
+  assert.equal(count(), before);
+  // A closed tab's page can still deliver an event already queued.
+  const other = open({ url: "https://two.example/" });
+  browsers.browserAction(event, { id: other.id, action: "close" });
+  before = count();
+  title(other.contents, "After close");
+  assert.equal(count(), before);
+});
+
 test("tabs, previews and Rem use separate profiles", () => {
   const { browsers, open, openRem, profiles, directory, owner, mainWindow, event, contentsById } = harness();
   const web = open({ url: "example.com" });

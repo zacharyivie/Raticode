@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import socket
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +204,44 @@ async def test_extra_address_shares_authentication_and_closes_its_sessions(tmp_p
         a.close()
         b.close()
     assert listener.extra == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["close", "remove_host", "move"])
+async def test_a_connection_arriving_as_an_address_closes_ends_cleanly(tmp_path, monkeypatch, stop):
+    # asyncio finishes an accepted connection one loop turn later. Closing the address
+    # in that gap used to leave a half-made connection whose clean-up woke the closed
+    # server a second time: "TypeError: 'NoneType' object is not iterable" from
+    # Server._wakeup, printed as an ignored exception whenever it was collected.
+    ignored: list[BaseException | None] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda raised: ignored.append(raised.exc_value))
+    registry = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
+    try:
+        for turns in range(4):
+            listener = DeviceListener(registry, Invitations(registry))
+            port = await listener.start("127.0.0.1")
+            if stop == "remove_host":
+                await listener.add_host("127.0.0.2", port)
+            address = "127.0.0.2" if stop == "remove_host" else "127.0.0.1"
+            phone = socket.create_connection((address, port), timeout=2)
+            try:
+                for _ in range(turns):
+                    await asyncio.sleep(0)
+                async with asyncio.timeout(5):
+                    if stop == "close":
+                        await listener.close()
+                    elif stop == "remove_host":
+                        await listener.remove_host("127.0.0.2")
+                    else:
+                        await listener.move("127.0.0.3", port)
+                    await asyncio.sleep(0.05)
+            finally:
+                phone.close()
+                await listener.close()
+            gc.collect()
+    finally:
+        registry.close()
+    assert ignored == []
 
 
 class FakeTailnet:

@@ -149,6 +149,9 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
     // The Rem tab opens to the chat. Tapping Rem's status opens the task list as its own screen, with a back arrow.
     var nav by rememberSaveable(stateSaver = RemNav.Saver) { mutableStateOf(RemNav()) }
     var creating by rememberSaveable { mutableStateOf(false) }
+    // Every Rem's picture at the top of the chat; tapping one filters the chat to it, as on the desktop, and the
+    // Conversations screen to the threads it wrote in.
+    var remFilter by rememberSaveable { mutableStateOf<String?>(null) }
     // Reply on the Conversations screen: the message the chat's message box quotes next, handed over as the chat opens.
     var paneReply by remember { mutableStateOf<RemReference?>(null) }
     // The chat keeps its draft, reply, scroll position and attached files while tasks, a task, a thread, memories or decisions are open.
@@ -180,7 +183,8 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
             // A task opened from a conversation thread covers it until Back.
             nav.conversations && nav.taskId == null && nav.threadId == null ->
                 RemConversationsScreen(client, home, nav.conversationId, onOpen = { nav = nav.copy(conversationId = it) },
-                    onReply = { message -> paneReply = RemRich.replyTarget(message); nav = RemNav() }, onTask = { nav = nav.copy(taskId = it) }) { nav = nav.back() }
+                    onReply = { message -> paneReply = RemRich.replyTarget(message); nav = RemNav() }, onTask = { nav = nav.copy(taskId = it) },
+                    remFilter = remFilter, onRemFilter = { remFilter = it }) { nav = nav.back() }
             // A task opened from a question's asked line covers the decisions until Back.
             nav.decisions && nav.taskId == null && nav.threadId == null ->
                 RemDecisionScreen(client, focusDecision, onFocused = { focusDecision = null }, onTask = { nav = nav.copy(taskId = it) }) { nav = nav.back() }
@@ -252,8 +256,6 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                 }
                 LaunchedEffect(client.remJump) { client.remJump?.let { (id, _) -> if (id == opening) jump(id) } }
                 LaunchedEffect(client.remHistoryBusy) { if (!client.remHistoryBusy && client.remHistoryError.isNotBlank()) opening = null }
-                // Every Rem's picture; tapping one filters the chat to it, as on the desktop.
-                var remFilter by rememberSaveable { mutableStateOf<String?>(null) }
                 if (searching) RemSearchBar(query, { query = it }, onSearch = { client.searchRem(query) }, onClose = closeSearch)
                 else RemHeader(home, remFilter.takeIf { home?.severalRems == true }, { remFilter = it }, buildList {
                     add(RemHeaderItem("Tasks", ThreadIcons.Log, "remTasks", detail = RemNav.tasksCount(listed)) { nav = nav.copy(tasks = true) })
@@ -272,9 +274,11 @@ internal fun RemPage(client: LiveClient, handoff: RemHandoff? = null, onHandoffT
                     DesktopGate(client, "rem.home", "Loading Rem from your desktop…") {
                         if (home != null) {
                             // A suggested reply sends at once, under the same rules as the Send button, and leaves the draft alone.
-                            // The busy check runs at tap time too, so a second tap before the chips redraw doesn't send twice.
-                            val canSend = client.connected && client.desktopControl && home.turnState != "replying" && "rem.home" !in client.desktopBusy && client.remHeld == null
-                            val sendFollowUp: (String) -> Unit = { text -> if ("rem.home" !in client.desktopBusy) client.sendRemMessage(text, emptyList()) }
+                            // Rem replying doesn't stop it. Each one sends once for the reply it sits under, so a second tap
+                            // before the chips redraw doesn't send it twice.
+                            val canSend = RemSend.canFollowUp(client.connected, client.desktopControl, client.remHeld != null)
+                            val followedUp = remember(home.messages.lastOrNull()?.id) { mutableSetOf<String>() }
+                            val sendFollowUp: (String) -> Unit = { text -> if (followedUp.add(text)) client.sendRemMessage(text, emptyList(), onFailed = { followedUp.remove(text) }) }
                             RemConversation(client, home, onTask = { nav = nav.copy(taskId = it) }, onThread = { nav = nav.copy(threadId = it) }, onSuggest = { draft = it },
                                 onFollowUp = sendFollowUp.takeIf { canSend }, onReply = { target: RemReference -> replyTo = target }.takeIf { client.desktopControl && home.replies }, showRequest = showMessage,
                                 foundRequest = foundMessage, foundWords = foundWords,

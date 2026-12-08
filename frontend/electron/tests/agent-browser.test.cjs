@@ -427,11 +427,29 @@ test("an agent tab that never opens is cleaned up", async () => {
   assert.deepEqual(closed, ["pending"]);
 });
 
+// Runs run() on node:test's mock clock, 25 ms at a time, letting promises settle
+// between steps, so a request that waits seconds on its timers takes none and its
+// measured time doesn't depend on how busy the machine is.
+const onMockTimers = new WeakSet();
+async function onMockClock(t, run) {
+  if (!onMockTimers.has(t)) {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    onMockTimers.add(t);
+  }
+  let done = false;
+  const pending = run().finally(() => { done = true; });
+  for (let step = 0; step < 4000 && !done; step += 1) {
+    for (let turn = 0; turn < 3 && !done; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    if (!done) t.mock.timers.tick(25);
+  }
+  return pending;
+}
+
 // A page whose main document is ready at once but whose frame never finishes,
 // in the shape of an Electron tab (built-in isLoadingMainFrame that stays true
 // while any frame loads, plus dom-ready) or a Chrome/Firefox tab (whose
 // isLoadingMainFrame turns false at DOMContentLoaded).
-function slowFrameTab({ electron, domMs = 50 }) {
+function slowFrameTab({ electron, domMs = 50, t }) {
   const { EventEmitter } = require("node:events");
   const contents = new EventEmitter();
   const state = { loading: false, document: false, url: "about:blank", title: "", clicks: 0 };
@@ -495,18 +513,18 @@ function slowFrameTab({ electron, domMs = 50 }) {
     normalizeUrl: normalizeBrowserUrl,
     policy: () => ({ remConfirm: "never" }),
   });
-  const timed = async (request) => {
+  const timed = (request) => onMockClock(t, async () => {
     const started = Date.now();
     const result = await controller.handle({ agent: AGENT, ...request });
     return { result, ms: Date.now() - started };
-  };
+  });
   return { timed, state };
 }
 
 for (const electron of [true, false]) {
   const kind = electron ? "a Raticode tab" : "a Chrome, Edge or Firefox tab";
-  test(`open returns when the page's DOM is ready, not when a slow frame finishes, in ${kind}`, async () => {
-    const { timed } = slowFrameTab({ electron });
+  test(`open returns when the page's DOM is ready, not when a slow frame finishes, in ${kind}`, async (t) => {
+    const { timed } = slowFrameTab({ electron, t });
     const { result, ms } = await timed({ action: "open", url: "https://slow.example/" });
     // The DOM plus at most about 2 s more, never the old 30 s.
     assert.ok(ms >= 1900 && ms < 3500, `open took ${ms} ms`);
@@ -515,8 +533,8 @@ for (const electron of [true, false]) {
     assert.match(result.note, /still loading.*snapshot/i);
   });
 
-  test(`a click that doesn't navigate returns at once on a still-loading page, in ${kind}`, async () => {
-    const { timed, state } = slowFrameTab({ electron });
+  test(`a click that doesn't navigate returns at once on a still-loading page, in ${kind}`, async (t) => {
+    const { timed, state } = slowFrameTab({ electron, t });
     await timed({ action: "open", url: "https://slow.example/" });
     const { result, ms } = await timed({ action: "click", selector: "#button" });
     assert.equal(state.clicks, 1);
@@ -524,8 +542,8 @@ for (const electron of [true, false]) {
     assert.equal(result.loading, true);
   });
 
-  test(`a click that navigates waits for the new DOM, then at most about 2 s, in ${kind}`, async () => {
-    const { timed } = slowFrameTab({ electron, domMs: 600 });
+  test(`a click that navigates waits for the new DOM, then at most about 2 s, in ${kind}`, async (t) => {
+    const { timed } = slowFrameTab({ electron, domMs: 600, t });
     await timed({ action: "open", url: "https://slow.example/" });
     const { result, ms } = await timed({ action: "click", selector: "#link" });
     assert.equal(result.title, "Next");

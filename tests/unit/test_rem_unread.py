@@ -409,6 +409,10 @@ def test_rem_say_waits_for_the_reply_to_messages_read_together():
     state["processed"] = "b"
     assert _answered({"conversation": state}, "a", True)
     assert not _answered({"conversation": {**state, "waiting": ["c"]}}, "c", True)
+    # Read while that reply ran, so answered by a reply of its own beside it.
+    beside = {"pending": "d", "processed": None, "batch": ["c", "d"]}
+    assert not _answered({"conversation": {**state, "other_replies": [beside]}}, "c", True)
+    assert _answered({"conversation": {**state, "other_replies": []}}, "c", True)
 
 
 # The countdown and Read now ------------------------------------------------------------
@@ -473,19 +477,23 @@ def test_read_now_reads_every_waiting_message_together_at_once(waiting_home: Rem
     assert "Report how this project works" in prompts[0] and "The Raticode project" in prompts[0]
 
 
-def test_read_now_while_rem_replies_changes_nothing(waiting_home: RemHome):
+def test_read_now_while_rem_replies_reads_them_into_a_reply_of_their_own(waiting_home: RemHome):
     home = waiting_home
     home.submit_message({"request_id": "one", "body": "Check the build"})
     home.read_now()
     assert home.store.conversation()["conversation"]["turn_state"] == "replying"
-    # Sent while Rem replies to the first: it waits, and Read now leaves it waiting.
+    # Sent while Rem replies to the first: it waits for the user to go quiet...
     home.submit_message({"request_id": "two", "body": "And the tests"})
-    before = home.store.conversation()
-    assert home.read_now() == {"read": []}
+    home.submit_message({"request_id": "three", "body": "And the docs"})
+    home._promote_waiting(clock=sent(home) + 1, others_only=True)
+    assert [m["id"] for m in home.store.conversation()["waiting"]] == ["two", "three"]
+    # ...and Read now reads them together at once, beside the first reply.
+    assert home.read_now() == {"read": ["two", "three"]}
     after = home.store.conversation()
-    assert after["conversation"] == before["conversation"]
-    assert [m["id"] for m in after["waiting"]] == ["two"]
+    assert after["waiting"] == []
     assert after["conversation"]["pending"] == "one"
+    [other] = after["conversation"]["other_replies"]
+    assert other["batch"] == ["two", "three"] and other["pending"] == "three"
 
 
 def test_read_now_with_nothing_waiting_reads_nothing(waiting_home: RemHome):

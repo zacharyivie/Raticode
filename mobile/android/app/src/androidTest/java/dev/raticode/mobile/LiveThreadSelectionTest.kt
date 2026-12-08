@@ -92,8 +92,6 @@ class LiveThreadSelectionTest {
             compose.onNodeWithTag("threadSelectionBar").assertDoesNotExist()
             for ((name, thread) in listOf("active" to active, "pinned" to pinned, "archived" to archived))
                 org.junit.Assert.assertEquals("$name thread read state ${client.threadContexts[thread]}", false, client.threadContexts[thread]?.unread)
-            // Let the desktop's final state reach the fixture's report.
-            Thread.sleep(3000)
         } finally {
             compose.runOnUiThread { owners.clear() }
         }

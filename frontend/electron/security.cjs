@@ -219,6 +219,12 @@ function createIpcSecurity({
     return path.resolve(fallbackPath);
   }
 
+  // The folder a project grant names, or "" for a missing, expired or user grant. A
+  // user grant only covers a file the user opened, so it never names a project.
+  function grantedRoot(grantId) {
+    return (typeof grantId === "string" && grantedRoots.get(grantId)) || "";
+  }
+
   function grantForPath(targetPath) {
     const candidate = realpathForContainment(path.resolve(targetPath));
     for (const [grantId, root] of grantedRoots.entries()) {
@@ -242,6 +248,7 @@ function createIpcSecurity({
     assertTrustedSender,
     restoreTrustedPath,
     grantForPath,
+    grantedRoot,
     grantUserPath,
     userGrantForPath,
     isUserGrant: (grantId) => userPaths.has(grantId),

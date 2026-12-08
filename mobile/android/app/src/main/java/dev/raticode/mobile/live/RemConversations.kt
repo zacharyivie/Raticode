@@ -7,16 +7,18 @@ import org.json.JSONArray
  * (rem_chat_replies.conversation_threads). [id] is its first message. [startedBy] is "user" or the ID of the Rem that wrote
  * it, and [rems] every Rem that wrote in it, in the order each first did; an older desktop sends neither. [forYou] is the
  * desktop's word that it is unread and you started it or replied in it, so it lists in For you; an older desktop never says so.
+ * [involved] is the desktop's word that you started it or replied in it, read or not; null from an older desktop that sends none.
  */
 data class RemConversationThread(val id: String, val title: String, val renamed: Boolean = false, val pinned: Boolean = false,
                                  val unread: Boolean = false, val running: Boolean = false, val replies: Int = 0,
                                  val updatedAt: String = "", val startedBy: String = "", val rems: List<String> = emptyList(),
-                                 val forYou: Boolean = false)
+                                 val forYou: Boolean = false, val involved: Boolean? = null)
 
 /**
  * The Conversations screen, as the desktop's Conversations pane: conversation threads in Pinned, For you, Unread and Read,
- * newest activity first, each opening read only with Reply under every message. Pinning, renaming and marking read go to the
- * desktop with [CHANGE].
+ * newest activity first, each opening read only with Reply under every message. Mine lists only the threads you started or
+ * replied in, and the Rem picked at the top of the chat only the threads it wrote in, as on the desktop. Pinning, renaming
+ * and marking read go to the desktop with [CHANGE].
  */
 object RemConversations {
     const val CHANGE = "rem.conversation_thread"
@@ -59,7 +61,8 @@ object RemConversations {
                 t.optBoolean("pinned"), t.optBoolean("unread"), t.optBoolean("running"), t.optInt("replies").coerceAtLeast(0),
                 t.optString("updated_at").take(64), t.optString("started_by").take(64),
                 t.optJSONArray("rems")?.let { ids -> (0 until ids.length()).mapNotNull { ids.optString(it).take(64).takeIf(String::isNotBlank) } }
-                    .orEmpty().take(20), forYou = t.optBoolean("for_you"))
+                    .orEmpty().take(20), forYou = t.optBoolean("for_you"),
+                involved = if (t.opt("involved") is Boolean) t.getBoolean("involved") else null)
         }.distinctBy { it.id }.take(MAX)
     }
 
@@ -70,6 +73,23 @@ object RemConversations {
     fun groups(threads: List<RemConversationThread>) = Groups(threads.filter { it.pinned },
         threads.filter { !it.pinned && it.unread && it.forYou }, threads.filter { !it.pinned && it.unread && !it.forYou },
         threads.filter { !it.pinned && !it.unread })
+
+    /**
+     * Whether you are in [thread]: you started it or replied in it, read or not, as the desktop's threadIsMine. An older
+     * desktop sends no involved, so a thread it lists in For you or one you started counts.
+     */
+    fun mine(thread: RemConversationThread): Boolean = thread.involved ?: (thread.forYou || thread.startedBy == "user")
+
+    /** Whether the Rem [remId] started [thread] or wrote in it. */
+    fun hasRem(thread: RemConversationThread, remId: String): Boolean = thread.startedBy == remId || remId in thread.rems
+
+    /**
+     * The threads the screen lists, as the desktop's filterConversationThreads: with [mine], only those you are in; with
+     * [remId] (the Rem picked at the top of the chat), only those it started or wrote in. Both together narrow to both;
+     * [groups] then sorts what is left into the sections.
+     */
+    fun filter(threads: List<RemConversationThread>, mine: Boolean = false, remId: String? = null): List<RemConversationThread> =
+        threads.filter { (!mine || mine(it)) && (remId == null || hasRem(it, remId)) }
 
     /** [collapsed] with the section [name] opened if closed or closed if open; an unknown name changes nothing. */
     fun toggle(collapsed: Set<String>, name: String): Set<String> =

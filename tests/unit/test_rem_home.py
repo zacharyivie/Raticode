@@ -16,6 +16,7 @@ import pytest
 from gofer.core.command_slots import memory_hold as real_memory_hold
 from gofer.core.provider_capabilities import CLI_PROVIDERS
 from gofer.core.provider_groups import UNSANDBOXED_CLI_PROVIDERS
+from gofer.ui import rem_unread
 from gofer.ui.chat import INCOMPLETE_JSON_RECORD
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
@@ -3806,6 +3807,8 @@ def test_messages_sent_while_rem_replies_wait_and_are_read_together_next(home: R
 
     home.generate = generate
     home.submit_message({"request_id": "first", "body": "What is running?"})
+    # The user is still writing: what follows waits for them to go quiet (rem_unread).
+    home.quiet_seconds = rem_unread.QUIET_SECONDS
     queued = home.submit_message(
         {"request_id": "second", "body": "Also, what finished overnight?"}, source="phone"
     )
@@ -3826,6 +3829,7 @@ def test_messages_sent_while_rem_replies_wait_and_are_read_together_next(home: R
     home._reply()
     # Rem answered the first request without seeing one it hadn't reached yet.
     assert "what finished overnight" not in prompts[0]
+    home.quiet_seconds = 0  # The user went quiet.
     for _ in range(2):
         home.tick()
         if home.conversation_worker:
@@ -3858,6 +3862,8 @@ def test_a_phone_can_leave_only_a_few_messages_waiting(home: RemHome):
     import gofer.ui.rem_home as rem_home_module
 
     home.submit_message({"request_id": "busy", "body": "Start"})
+    # The user keeps writing, so none of them is ready to read.
+    home.quiet_seconds = rem_unread.QUIET_SECONDS
     for index in range(rem_home_module.MAX_WAITING_MESSAGES):
         home.submit_message({"request_id": f"w{index}", "body": f"Next {index}"}, source="phone")
     with pytest.raises(RemConflict, match="messages waiting"):
@@ -5782,8 +5788,9 @@ def test_waiting_or_running_tests_keep_a_quiet_turn_alive(
     from gofer.core.command_slots import activity_path, heartbeat, slots_root
 
     # The idle window leaves a busy machine time to start each turn and finish it
-    # after its last event; the worker's silence is still more than twice as long.
-    monkeypatch.setattr(rem_home_module, "TURN_IDLE_SECONDS", 1.0)
+    # after its last event, and its heartbeat thread time to run (a 1 s window ran out
+    # on a machine with a load of 36); the worker's silence is still twice as long.
+    monkeypatch.setattr(rem_home_module, "TURN_IDLE_SECONDS", 2.0)
     monkeypatch.setattr("gofer.core.command_slots.HEARTBEAT_SECONDS", 0.05)
     original = home.source
 
@@ -5794,7 +5801,7 @@ def test_waiting_or_running_tests_keep_a_quiet_turn_alive(
         path.parent.mkdir(parents=True, exist_ok=True)
         with heartbeat(str(path)):
             if "independent read-only reviewer" not in kwargs["agent_instructions"]:
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(4.0)
             async for event in original(**kwargs):
                 yield event
 

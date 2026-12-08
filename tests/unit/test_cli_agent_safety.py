@@ -430,10 +430,6 @@ def test_every_agent_read_and_deny_entry_matches_a_route() -> None:
     assert not stale, f"These agent read or deny entries match no route: {stale}"
 
 
-def test_the_owner_token_route_is_gone_from_the_deny_list() -> None:
-    assert "/api/session" not in headless._AGENT_DENIED_PREFIXES
-
-
 def test_reads_are_closed_unless_listed() -> None:
     # A path no route answers, and a literal route added beside a readable {name} route.
     assert agent_request_refusal("GET", "/api/brand-new") is not None

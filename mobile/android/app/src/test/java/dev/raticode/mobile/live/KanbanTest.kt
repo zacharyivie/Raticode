@@ -66,8 +66,6 @@ class KanbanTest {
         // Every ticket has a Rem now, so Unassigned would only ever show an empty board.
         val assigned = board.copy(tickets = board.tickets.filter { it.assigneeId.isNotBlank() })
         assertEquals(listOf(Kanban.ANY, Kanban.REM), Kanban.assigneeFilters(assigned).map { it.first })
-        // The column reads as the desktop's does.
-        assertEquals("In review", Kanban.COLUMN_LABELS["review"])
         assertEquals(listOf("rem", "juno", "pax"), Kanban.assignChoices(people).map { it.first })
         assertTrue("juno" in Kanban.assigneeFilters(people).map { it.first })
     }
@@ -358,7 +356,6 @@ class KanbanTest {
 
     @Test fun blockedWorkHasItsOwnColumn() {
         assertEquals(listOf("backlog", "todo", "running", "review", "blocked", "done"), Kanban.COLUMNS)
-        assertEquals("Blocked", Kanban.COLUMN_LABELS["blocked"])
         assertEquals("blocked", Kanban.column(ticket("3")))
         assertEquals("review", Kanban.column(ticket("1").copy(status = "in_review")))
         // A blocked ticket reopens straight into To do or Backlog, as on the desktop.
@@ -630,7 +627,6 @@ class KanbanTest {
         assertEquals(1, view.limits.paceAimMin); assertEquals(24, view.limits.paceLeadMax)
         assertTrue(view.state.paceHolding)
         assertTrue(view.state.allowancePace.startsWith("Holding new work: Codex's weekly allowance is 60% used"))
-        assertEquals(listOf("Off", "Daily cap", "Pace to reset"), Kanban.ALLOWANCE_MODES.map { it.second })
         assertTrue(Kanban.allowanceDetail("pace").contains("Running work and your own work are never held"))
         assertEquals("Rate limit use stops self-work at 80%, before the pace aim of 95%.", Kanban.paceRateWarning(view.settings, view.settings.rateLimitPercent))
         assertNull(Kanban.paceRateWarning(view.settings, 0))

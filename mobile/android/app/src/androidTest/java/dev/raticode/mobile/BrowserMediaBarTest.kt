@@ -25,7 +25,6 @@ import dev.raticode.mobile.browser.BrowserMedia
 import dev.raticode.mobile.browser.BrowserMediaRules
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserMediaBar
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
@@ -64,7 +63,7 @@ class BrowserMediaBarTest {
             browser.setEngine(BrowserRules.ENGINE_RATICODE)
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { Column(Modifier.fillMaxSize()) {
                 BrowserMedia.bar?.let { BrowserMediaBar(it, onOpen = { onBrowser = true }) }
                 Box(Modifier.weight(1f)) { if (onBrowser) BrowserPage(client, null) {} else Text("Rem", Modifier.testTag("elsewhere")) }

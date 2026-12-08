@@ -29,6 +29,7 @@ os.environ["PATH"] = os.pathsep.join(
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -57,6 +58,27 @@ from gofer.utils.paths import get_data_dir
 pytest_plugins = ["tests.helpers.serial_tests"]
 
 TESTS = Path(__file__).resolve().parent
+
+# Nothing in a test survives a power cut, so its writes needn't wait for the disk. Every
+# SQLite commit and atomic file write waits for an fsync, which on a busy btrfs disk took
+# most of the suite's time: two self-work files ran in 49 s, 22 s with SQLite's syncs
+# off and 14 s with fsync off too (the same as on a RAM disk). Code that asks for a sync
+# level itself, such as the device registry's FULL, still gets it, and a test that
+# replaces os.fsync to check it is called still does.
+_sqlite_connect = sqlite3.connect
+
+
+def _connect_without_syncs(*args: object, **kwargs: object) -> sqlite3.Connection:
+    db = _sqlite_connect(*args, **kwargs)  # type: ignore[call-overload]
+    try:
+        db.execute("PRAGMA synchronous=OFF")
+    except sqlite3.Error:
+        pass  # Not a database it can open; the caller finds out at its first statement.
+    return db  # type: ignore[no-any-return]
+
+
+sqlite3.connect = _connect_without_syncs  # type: ignore[assignment]
+os.fsync = lambda fd: None
 
 
 def checkouts(here: Path = TESTS.parent) -> list[Path]:

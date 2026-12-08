@@ -148,4 +148,40 @@ class RemConversationsTest {
         assertFalse(RemConversations.unread(threads, "z"))
         assertFalse(RemConversations.unread(null, "a"))
     }
+
+    @Test
+    fun mineListsEveryThreadYouStartedOrRepliedInReadOrNotInTheUsualSections() {
+        val listed = RemConversations.parse(JSONArray()
+            .put(JSONObject().put("id", "for-you").put("unread", true).put("for_you", true).put("involved", true))
+            .put(JSONObject().put("id", "rems-unread").put("unread", true).put("involved", false))
+            .put(JSONObject().put("id", "mine-read").put("involved", true))
+            .put(JSONObject().put("id", "rems-read").put("involved", false))
+            .put(JSONObject().put("id", "mine-pinned").put("pinned", true).put("involved", true))
+            .put(JSONObject().put("id", "older").put("started_by", "user")))!!
+        assertEquals(listOf(true, false, true, false, true, null), listed.map { it.involved })
+        assertEquals(listed, RemConversations.filter(listed))
+        val mine = RemConversations.groups(RemConversations.filter(listed, mine = true))
+        assertEquals(listOf("mine-pinned"), mine.pinned.map { it.id })
+        assertEquals(listOf("for-you"), mine.forYou.map { it.id })
+        assertEquals(emptyList<String>(), mine.unread.map { it.id })
+        assertEquals(listOf("mine-read", "older"), mine.read.map { it.id })
+        // An older desktop sends no involved: For you and the threads you started count, as on the desktop.
+        assertTrue(RemConversations.mine(RemConversationThread("a", "A", unread = true, forYou = true)))
+        assertTrue(RemConversations.mine(RemConversationThread("b", "B", startedBy = "user")))
+        assertFalse(RemConversations.mine(RemConversationThread("c", "C", startedBy = "rem", unread = true)))
+        assertFalse(RemConversations.mine(RemConversationThread("d", "D", startedBy = "user", involved = false)))
+    }
+
+    @Test
+    fun theRemPickedInTheChatNarrowsTheListToItsThreadsAndMineNarrowsThemFurther() {
+        val threads = listOf(
+            RemConversationThread("cody-started", "A", startedBy = "cody", rems = listOf("cody"), involved = false),
+            RemConversationThread("cody-replied", "B", startedBy = "user", rems = listOf("rem", "cody"), involved = true),
+            RemConversationThread("rem-only", "C", startedBy = "user", rems = listOf("rem"), involved = true),
+            RemConversationThread("old", "D"))
+        assertEquals(listOf("cody-started", "cody-replied"), RemConversations.filter(threads, remId = "cody").map { it.id })
+        assertEquals(listOf("cody-replied"), RemConversations.filter(threads, mine = true, remId = "cody").map { it.id })
+        assertEquals(listOf("cody-replied", "rem-only"), RemConversations.filter(threads, remId = "rem").map { it.id })
+        assertFalse(RemConversations.hasRem(RemConversationThread("x", "X"), "cody"))
+    }
 }

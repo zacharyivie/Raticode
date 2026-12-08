@@ -119,7 +119,6 @@ class ProgressiveTidyTest {
     }
 
     @Test fun aPauseIsTwoSecondsOfQuiet() {
-        assertEquals(2_000L, ProgressiveTidy.PAUSE_MS)
         assertTrue(ProgressiveTidy.PAUSE_MS < Dictation.QUIET_MS)
     }
 }

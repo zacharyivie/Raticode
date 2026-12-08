@@ -19,7 +19,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = ROOT / "website/docs/reference/cli-commands.md"
@@ -86,25 +86,46 @@ def _summary(text: str | None) -> str:
     return " ".join(paragraph.split())
 
 
+def _option_type(param: Any) -> tuple[list[Any], str | None]:
+    """An option's choices, or else its type name, from click or Typer 0.29+ parameters."""
+    kind = getattr(param, "type", None)
+    if kind is not None:
+        return list(getattr(kind, "choices", None) or ()), kind.name
+    # Typer 0.29 dropped click types: the parameter describes its annotation instead.
+    desc = getattr(param, "type_descriptor", None)
+    if desc is None:
+        return [], None
+    if desc.is_choice:
+        return list(desc.choices or ()), None
+    if desc.is_path:
+        return [], "path"
+    if desc.is_ranged:
+        return [], f"{desc.ranged_type_name} range"
+    annotation = get_args(desc.annotation)[0] if desc.is_list else desc.annotation
+    return [], getattr(annotation, "__name__", str(annotation))
+
+
 def _param_line(param: Any) -> str | None:
     # Typer may ship its own copy of click, so read parameters by duck type.
     if getattr(param, "hidden", False):
         return None
     help_text = _escape(_summary(getattr(param, "help", None)))
     if param.param_type_name == "argument":
-        name = (param.human_readable_name or param.name or "").upper()
+        # click's human_readable_name, which Typer 0.29's arguments don't have.
+        name = (param.metavar or param.name or "").upper()
         required = "required" if param.required else "optional"
         many = ", repeatable" if param.nargs == -1 else ""
         line = f"- `{name}` ({required}{many})"
     else:
         names = [*param.opts, *param.secondary_opts]
         line = "- " + " / ".join(f"`{name}`" for name in names)
+        choices, type_name = _option_type(param)
         if getattr(param, "is_flag", False) or getattr(param, "count", False):
             pass
-        elif getattr(param.type, "choices", None):
-            line += " " + " / ".join(f"`{choice}`" for choice in param.type.choices)
-        elif param.type is not None:
-            line += f" `{param.type.name.upper()}`"
+        elif choices:
+            line += " " + " / ".join(f"`{choice}`" for choice in choices)
+        elif type_name is not None:
+            line += f" `{type_name.upper()}`"
         if param.required:
             line += " (required)"
         if param.multiple:

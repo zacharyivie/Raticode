@@ -97,6 +97,8 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Clears the LiveClients tests make, so the run never reaches Android's limit on network callbacks (TestClients.kt).
+        testInstrumentationRunnerArguments["listener"] = "dev.raticode.mobile.ClearTestClients"
         // GeckoView ships a native engine per processor type; these two cover current phones and the emulator.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -157,6 +159,11 @@ configurations.configureEach {
 // this, Gradle would call them up to date after a manifest change and skip them.
 tasks.withType<Test>().configureEach {
     inputs.files(fileTree("src") { include("*/AndroidManifest.xml") }).withPathSensitivity(PathSensitivity.RELATIVE)
+    // Dates and month names shown on the phone follow its own zone and language. Pin the test JVM's, as on CI,
+    // so the results don't depend on the computer that runs them.
+    systemProperty("user.timezone", "UTC")
+    systemProperty("user.language", "en")
+    systemProperty("user.country", "US")
 }
 
 dependencies {

@@ -60,6 +60,9 @@ def worker_prompts(fake: Any, thread_id: str) -> list[str]:
 
 
 def reply_to(home: RemHome, request: str, body: str) -> str:
+    # A tick starts a reply only once the last reply's thread has ended, and that thread can
+    # still be finishing after its message is saved (longer on a busy computer).
+    wait_for(lambda: not (home.conversation_worker and home.conversation_worker.is_alive()))
     home.submit_message({"request_id": request, "body": body})
     home.tick()
     wait_for(

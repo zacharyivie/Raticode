@@ -418,7 +418,7 @@ def test_macos_speech_dependency_and_permissions_are_packaged() -> None:
     dependencies = project["project"]["dependencies"]
     # One offline speech engine on every platform, with no per-OS pin and no Vosk.
     assert [value for value in dependencies if value.startswith("sherpa-onnx")] == [
-        "sherpa-onnx==2.0.1"
+        "sherpa-onnx==2.0.3"
     ]
     assert not [value for value in dependencies if Requirement(value).name == "vosk"]
     mac = _read_json(REPO_ROOT / "frontend/package.json")["build"]["mac"]

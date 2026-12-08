@@ -41,7 +41,7 @@ class RemMessageFacesUiTest {
     private fun show(home: RemHome) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         compose.setContent {
             RaticodeTheme(darkTheme = true) {
                 Surface(color = MaterialTheme.colorScheme.background) { RemConversation(client, home, onTask = {}, onThread = {}, onSuggest = {}) }

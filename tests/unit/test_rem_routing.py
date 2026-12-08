@@ -87,7 +87,9 @@ def test_quick_questions_stay_with_rem_when_the_call_fails(setup) -> None:  # no
     assert routes["w"] == ([ids["ham"]], True)
 
 
-def test_given_messages_queue_behind_a_busy_lane(setup) -> None:  # noqa: ANN001
+def test_given_messages_get_a_reply_beside_a_busy_lane(setup) -> None:  # noqa: ANN001
+    from gofer.ui import rem_reply_slots as reply_slots
+
     store, ids, _ = setup
     with store.connect() as db:
         for identity in ("a", "b", "c"):
@@ -96,12 +98,34 @@ def test_given_messages_queue_behind_a_busy_lane(setup) -> None:  # noqa: ANN001
         rem_routing.give(db, store, ids["pax"], ["a"], "owner")
         rem_routing.give(db, store, ids["pax"], ["c"], "owner")
         lane = store.setting(db, f"conversation@{ids['pax']}")
-        assert lane["pending"] == "a" and lane["queued"] == ["c"]
+        assert lane["pending"] == "a" and not lane.get("queued")
         assert lane["turn_state"] == "replying"
+        # The message given while Pax replies is answered at once, beside that reply.
+        [beside] = reply_slots.every(db, ids["pax"]).values()
+        assert beside["pending"] == "c" and beside["rem_id"] == ids["pax"]
+        assert beside["turn_state"] == "replying"
         a = json.loads(db.execute("SELECT body FROM messages WHERE id='a'").fetchone()[0])
         b = json.loads(db.execute("SELECT body FROM messages WHERE id='b'").fetchone()[0])
         assert a["routed_to"] == [ids["pax"]] and a["auto_routed"] is True
         assert "routed_to" not in b
+
+
+def test_given_messages_queue_only_when_the_rem_writes_all_the_replies_it_may(
+    setup,  # noqa: ANN001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gofer.ui import rem_reply_slots as reply_slots
+
+    monkeypatch.setattr(reply_slots, "MAX_REPLIES", 1)
+    store, ids, _ = setup
+    with store.connect() as db:
+        for identity in ("a", "c"):
+            store.message(db, identity, identity=identity, role="user")
+        rem_routing.give(db, store, ids["pax"], ["a"], "owner")
+        rem_routing.give(db, store, ids["pax"], ["c"], "owner")
+        lane = store.setting(db, f"conversation@{ids['pax']}")
+        assert lane["pending"] == "a" and lane["queued"] == ["c"]
+        assert reply_slots.every(db, ids["pax"]) == {}
         # Once the reply ends, the queued message starts.
         lane.update(turn_state="idle", processed="a")
         store.set_setting(db, f"conversation@{ids['pax']}", lane)

@@ -171,7 +171,12 @@ class BrowserKeyboardTypingTest {
         var connection: android.view.inputmethod.InputConnection? = null
         instrumentation.runOnMainSync { connection = compose.activity.window.decorView.findFocus()?.onCreateInputConnection(android.view.inputmethod.EditorInfo()) }
         if (connection == null) failures += "$label: nothing on the screen takes typing"
-        for (letter in typed) { instrumentation.runOnMainSync { connection?.commitText(letter.toString(), 1) }; SystemClock.sleep(80) }
+        // Each letter waits for the one before to land: GeckoView applies commits on its own thread and a busy phone put
+        // a later letter ahead of an earlier one ('Typed i geckon'), which no keyboard waiting on the field would do.
+        typed.forEachIndexed { at, letter ->
+            instrumentation.runOnMainSync { connection?.commitText(letter.toString(), 1) }
+            runCatching { waitFor({ "" }, 2000) { (report(title())?.value?.length ?: 0) > at } }
+        }
         runCatching { waitFor({ "" }, 8000) { report(title())?.value == typed } }
         if (report(title())?.value != typed) failures += "$label: the keyboard typed '$typed', the field holds '${report(title())?.value}'"
         // And as key presses, which `adb input text` sends all at once. Every letter must land. GeckoView itself can put
@@ -293,7 +298,7 @@ class BrowserKeyboardTypingTest {
             gecko = GeckoBrowser.get(app)
             gecko.tabs.map { it.id }.forEach(gecko::close)
         }
-        val server = serve(mapOf("/bottom" to page("bottom"), "/sheet" to page("sheet")))
+        val server = servePages(mapOf("/bottom" to page("bottom"), "/sheet" to page("sheet")))
         try {
             showBrowserPage(BrowserRules.ENGINE_GECKO)
             waitFor({ "the Gecko page" }) { shown("geckoPage") }
@@ -350,27 +355,5 @@ class BrowserKeyboardTypingTest {
             ${if (mode == "bottom") "window.scrollTo(0,document.body.scrollHeight);" else ""}
             report();setInterval(report,150);
             </script>""".trimIndent()
-    }
-
-    /** A plain HTTP server on this phone's loopback address, so the Gecko page has a real origin without the internet. */
-    private fun serve(pages: Map<String, String>): java.net.ServerSocket {
-        val socket = java.net.ServerSocket(0, 16, java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
-        Thread {
-            while (!socket.isClosed) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                runCatching {
-                    client.use {
-                        val path = it.getInputStream().bufferedReader().readLine().orEmpty().split(' ').getOrElse(1) { "/" }
-                        val body = (pages[path] ?: "").toByteArray()
-                        val status = if (pages.containsKey(path)) "200 OK" else "404 Not Found"
-                        it.getOutputStream().apply {
-                            write("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
-                            write(body); flush()
-                        }
-                    }
-                }
-            }
-        }.apply { isDaemon = true }.start()
-        return socket
     }
 }

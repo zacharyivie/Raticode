@@ -11,7 +11,6 @@ import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.BrowserApps
 import dev.raticode.mobile.browser.Firefox
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -142,7 +141,7 @@ class FirefoxSwitchingTest {
             browser = BrowserRuntime.get(app)
             browser.setEngine(Firefox.ENGINE)
             browser.setAppMode(Firefox.ENGINE, BrowserApps.MODE_APP)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
         }
         try {

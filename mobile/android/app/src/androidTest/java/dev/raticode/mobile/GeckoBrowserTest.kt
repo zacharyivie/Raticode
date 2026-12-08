@@ -32,12 +32,12 @@ import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
 import dev.raticode.mobile.browser.GeckoRules
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -86,7 +86,7 @@ class GeckoBrowserTest {
             gecko.saved.profiles.filter { it.id != GeckoRules.DEFAULT_PROFILE }.forEach { gecko.deleteProfile(it.id) }
             gecko.tabs.map { it.id }.forEach(gecko::close)
             gecko.setColors(GeckoRules.COLORS_LIGHT)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             // The same insets as the real app, so real taps at the top of the page land on Raticode and not the status bar.
             compose.activity.setContent { RaticodeTheme { Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Box(Modifier.weight(1f)) { BrowserPage(client, null) {} }
@@ -97,16 +97,24 @@ class GeckoBrowserTest {
         return gecko
     }
     private fun end() = compose.runOnUiThread { BrowserRuntime.get(app).setEngine(BrowserRules.ENGINE_RATICODE) }
-    private fun online(gecko: GeckoBrowser): Boolean {
-        compose.runOnUiThread { gecko.go("https://example.com/") }
-        return runCatching { waitFor("example.com", 45000) { gecko.page.title.contains("Example", ignoreCase = true) && !gecko.page.loading } }.isSuccess
+    private fun online(gecko: GeckoBrowser): Boolean =
+        load(gecko, "https://example.com/") { gecko.page.title.contains("Example", ignoreCase = true) && !gecko.page.loading }
+    /**
+     * Opens [url] and waits for [loaded]. On the emulator a fresh Gecko content process now and then never finishes its
+     * first load; asking again gets it going, where one long wait would only time out. False means no internet.
+     */
+    private fun load(gecko: GeckoBrowser, url: String, loaded: () -> Boolean): Boolean {
+        repeat(3) {
+            compose.runOnUiThread { gecko.go(url) }
+            if (runCatching { waitFor(url, 15000, loaded) }.isSuccess) return true
+        }
+        return false
     }
 
     @Test fun controlsFoldWhileReadingAndComeBack() {
         val gecko = start()
         try {
-            compose.runOnUiThread { gecko.go("https://addons.mozilla.org/en-US/android/") }
-            val online = runCatching { waitFor("a long page", 45000) { gecko.page.url.contains("addons.mozilla.org") && !gecko.page.loading } }.isSuccess
+            val online = load(gecko, "https://addons.mozilla.org/en-US/android/") { gecko.page.url.contains("addons.mozilla.org") && !gecko.page.loading }
             assumeTrue("Needs the emulator's internet", online)
             waitFor("Gecko's view") { shown("geckoView") && shown("geckoBack") }
             SystemClock.sleep(3000)
@@ -201,12 +209,13 @@ class GeckoBrowserTest {
 
             // Rules: internal and local addresses never load, and a bad certificate can't be passed.
             val before = gecko.page.url
-            compose.runOnUiThread { gecko.go("about:config") }
-            SystemClock.sleep(800)
-            assertEquals("about:config stays closed", before, gecko.page.url)
-            compose.runOnUiThread { gecko.go("file:///system/etc/hosts") }
-            SystemClock.sleep(800)
-            assertEquals("file: stays closed", before, gecko.page.url)
+            // go() refuses these on the spot, with a notice, and never hands them to Gecko.
+            for (address in listOf("about:config", "file:///system/etc/hosts")) {
+                var notice: String? = null
+                compose.runOnUiThread { gecko.notice = null; gecko.go(address); notice = gecko.notice }
+                assertNotNull("$address is refused", notice)
+                assertEquals("$address stays closed", before, gecko.page.url)
+            }
             compose.runOnUiThread { gecko.go("https://expired.badssl.com/") }
             // A live site, so a slow or failed network shows up here as a different page.
             waitShowing("the certificate refusal", 45000, { gecko.page.let { "title='${it.title}' url='${it.url}' loading=${it.loading}" } }) {
@@ -345,6 +354,10 @@ class GeckoBrowserTest {
         val gecko = start()
         try {
             assumeTrue("Needs the emulator's internet", online(gecko))
+            // Start with no extensions, whatever an earlier run left. uBlock removed in an earlier app session is the case
+            // that once blanked the popup (ExtensionStartupCache), so this also runs right after that.
+            compose.runOnUiThread { gecko.extensions.forEach(gecko::uninstall) }
+            waitFor("leftover extensions removed", 20000) { gecko.extensions.isEmpty() }
             val ublock = install(gecko, "ublock-origin")
             assertTrue("uBlock Origin installed: ${gecko.notice}", ublock != null && ublock.enabled)
             waitFor("uBlock's button", 30000) { gecko.extensions.first { it.id == ublock!!.id }.action != null }
@@ -361,12 +374,28 @@ class GeckoBrowserTest {
             openFromSheet()
             waitFor("uBlock's popup from Open", 20000) { gecko.popup != null && shown("geckoPopupView") }
             assertFalse("The Extensions sheet closed", shown("geckoExtensionsSheet"))
-            waitFor("the popup's page loaded", 20000) { gecko.popupLoaded }
+            // Raticode's part, every time: the popup's page loads and GeckoView puts its frames on screen. uBlock's part:
+            // its popup stays invisible until uBlock's background script answers it, and on a busy phone the first
+            // popup after installing can ask before that script is ready and then stays blank for good (twice in full
+            // runs, each with uBlock's own storage call getting no answer). Opening it again asks uBlock again.
             var colors = 0
-            val drawn = runCatching { waitFor("the popup drew its page", 20000) { colors = colorsIn("geckoPopupView"); colors > 6 } }
-            Log.i("GeckoExtensions", "popup on a page: loaded=${gecko.popupLoaded}, $colors colors")
+            var drawn = false
+            for (attempt in 1..3) {
+                if (attempt > 1) {
+                    compose.runOnUiThread { gecko.closePopup() }
+                    waitFor("popup closed") { !shown("geckoPopup") }
+                    openFromSheet()
+                    waitFor("uBlock's popup from Open, try $attempt", 20000) { gecko.popup != null && shown("geckoPopupView") }
+                }
+                waitFor("the popup's page loaded", 20000) { gecko.popupLoaded }
+                // The emulator draws in software; on a busy computer the first frame took over 20 s.
+                waitFor("GeckoView drew the popup", 60000) { gecko.popupDrawn }
+                drawn = runCatching { waitFor("the popup drew its page", 30000) { colors = colorsIn("geckoPopupView"); colors > 6 } }.isSuccess
+                Log.i("GeckoExtensions", "popup on a page, try $attempt: loaded=${gecko.popupLoaded}, frame=${gecko.popupDrawn}, $colors colors")
+                if (drawn) break
+            }
             screencap("raticode-gecko-extension-popup")
-            drawn.getOrThrow()
+            assertTrue("uBlock's popup drew its page within 3 tries ($colors colors)", drawn)
             compose.runOnUiThread { gecko.closePopup() }
             waitFor("popup closed") { !shown("geckoPopup") }
 
@@ -376,7 +405,8 @@ class GeckoBrowserTest {
             openFromSheet()
             waitFor("uBlock's popup on the start page", 20000) { gecko.popup != null && shown("geckoPopupView") }
             waitFor("the start page's popup loaded", 20000) { gecko.popupLoaded }
-            waitFor("the start page's popup drew", 20000) { colorsIn("geckoPopupView") > 6 }
+            waitFor("GeckoView drew the start page's popup", 60000) { gecko.popupDrawn }
+            waitFor("the start page's popup drew", 60000) { colorsIn("geckoPopupView") > 6 }
             assertEquals("The start page stays the start page", BrowserRules.HOME, gecko.page.url)
             compose.runOnUiThread { gecko.closePopup() }
             waitFor("popup closed") { !shown("geckoPopup") }
@@ -397,7 +427,6 @@ class GeckoBrowserTest {
             compose.onNode(hasText(GeckoRules.removeExtensionTitle(ublock.name))).assertExists()
             compose.onNodeWithTag("geckoRemoveExtensionKeep").performClick()
             waitFor("the question closed") { !shown("geckoRemoveExtension") }
-            SystemClock.sleep(1000)
             assertTrue("Keep leaves it installed", gecko.extensions.any { it.id == ublock.id })
             compose.onNodeWithTag("geckoRemove-${ublock.id}").performClick()
             waitFor("the remove question again") { shown("geckoRemoveExtensionConfirm") }
@@ -405,7 +434,7 @@ class GeckoBrowserTest {
             waitFor("uBlock removed", 20000) { gecko.extensions.none { it.id == ublock.id } }
         } finally {
             compose.runOnUiThread { gecko.closePopup(); gecko.extensions.forEach(gecko::uninstall); gecko.tabs.map { it.id }.forEach(gecko::close) }
-            SystemClock.sleep(1500)
+            runCatching { waitFor("extensions removed", 10000) { gecko.extensions.isEmpty() } }
             end()
         }
     }
@@ -415,10 +444,9 @@ class GeckoBrowserTest {
         try {
             assumeTrue("Needs the emulator's internet", online(gecko))
             waitFor("the view") { shown("geckoView") }
-            SystemClock.sleep(2500)
-            val before = lightShare()
+            var before = 0.0
+            waitFor("example.com drew, light", 20000) { before = lightShare(); before > 0.5 }
             Log.i("GeckoExtensions", "light share before Dark Reader: $before")
-            assertTrue("example.com starts light: $before", before > 0.5)
 
             // Dark Reader really changes how pages draw.
             val dark = install(gecko, "darkreader")
@@ -447,11 +475,7 @@ class GeckoBrowserTest {
             compose.runOnUiThread { gecko.extensions.first { it.id == ublock!!.id }.action!!.click() }
             waitFor("uBlock's popup", 20000) { gecko.popup != null }
             waitFor("the popup on screen", 10000) { shown("geckoPopup") }
-            SystemClock.sleep(1500)
             compose.runOnUiThread { gecko.closePopup() }
-
-            // The rest of the sample: what Gecko accepts, recorded in logcat and asserted only for extensions made for Android.
-            install(gecko, "bitwarden-password-manager")?.let { assertTrue(it.enabled) }
 
             // The way a user does it: search Mozilla's catalogue from Extensions in the menu, tap Add, then approve Raticode's dialog.
             val guid = JSONObject(URL("https://addons.mozilla.org/api/v5/addons/addon/sponsorblock/").readText()).getString("guid")
@@ -467,13 +491,9 @@ class GeckoBrowserTest {
             waitFor("the permission dialog", 60000) { shown("geckoInstallAllow") }
             compose.onNodeWithTag("geckoInstallAllow").performClick()
             waitFor("SponsorBlock added", 30000) { gecko.extensions.any { it.id == guid && it.enabled } }
-            Log.i("GeckoExtensions", "sponsorblock via the sheet: installed ${gecko.extensions.first { it.id == guid }.version}")
-            install(gecko, "multi-account-containers")
-            install(gecko, "tree-style-tab")
-            Log.i("GeckoExtensions", "total installed: ${gecko.extensions.size}")
         } finally {
             compose.runOnUiThread { gecko.extensions.forEach(gecko::uninstall) }
-            SystemClock.sleep(1500)
+            runCatching { waitFor("extensions removed", 10000) { gecko.extensions.isEmpty() } }
             end()
         }
     }

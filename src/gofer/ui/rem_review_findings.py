@@ -188,3 +188,33 @@ def feedback(findings: list[dict[str, str]]) -> str:
 def fingerprint(findings: list[dict[str, str]]) -> list[list[str]]:
     """What a repeated-result check compares: which findings sent the work back."""
     return sorted([f["severity"], f["axis"], f["file"]] for f in findings)
+
+
+# A send-back paragraph this long that comes back word for word is the same finding, not
+# a short shared phrase.
+REPEATED_PART_CHARS = 40
+
+
+def _parts(message: str) -> list[str]:
+    """A send-back message's paragraphs written as prose, such as Raticode's own rules.
+
+    Listed items (the reviewer's findings and the problems its screenshots showed) are
+    left out: the worker gets two repairs for those, as for any failed check.
+    """
+    parts: list[str] = []
+    for paragraph in (message or "").split("\n\n"):
+        lines = [line.strip() for line in paragraph.splitlines() if line.strip()]
+        if lines and not any(line.startswith("- ") for line in lines):
+            parts.append(" ".join(lines))
+    return [part for part in parts if len(part) >= REPEATED_PART_CHARS]
+
+
+def repeated(previous: str, current: str) -> list[str]:
+    """The paragraphs of ``current`` the previous send-back already held word for word.
+
+    Raticode's own send-backs (the screenshot rule, the landing gate) are fixed text, so
+    one that comes back unchanged after a repair means the repair couldn't clear it, and
+    sending it again only repeats the same turn.
+    """
+    earlier = set(_parts(previous))
+    return [part for part in _parts(current) if part in earlier]

@@ -1,6 +1,7 @@
 package dev.raticode.mobile
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -20,6 +22,8 @@ import dev.raticode.mobile.live.RemConversations
 import dev.raticode.mobile.live.RemPerson
 import dev.raticode.mobile.live.Rems
 import dev.raticode.mobile.ui.ConversationList
+import dev.raticode.mobile.ui.Header
+import dev.raticode.mobile.ui.MineChip
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -36,10 +40,10 @@ class RemConversationsUiTest {
 
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext
 
-    /** Saves the list as evidence where `adb pull` reaches it. */
-    private fun shot(name: String) {
+    /** Saves the list (or the node tagged [tag]) as evidence where `adb pull` reaches it. */
+    private fun shot(name: String, tag: String = "remConversations") {
         compose.waitForIdle()
-        val bitmap = compose.onNodeWithTag("remConversations").captureToImage().asAndroidBitmap()
+        val bitmap = compose.onNodeWithTag(tag).captureToImage().asAndroidBitmap()
         val file = File(app.getExternalFilesDir(null), "rem-conversations-$name.png")
         file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -102,6 +106,82 @@ class RemConversationsUiTest {
         // Mark all read, on For you's header, clears For you and Unread together.
         compose.onNodeWithContentDescription("Mark all 3 unread conversation threads as read").performClick()
         assertEquals(listOf("mine", "replied", "rems"), read)
+    }
+
+    @Test fun mineListsEveryThreadYouStartedOrRepliedInReadOrNotAndWorksWithThePickedRemAndClosedSections() {
+        val now = OffsetDateTime.now().toString()
+        val rems = listOf(Rems.DEFAULT, RemPerson("cody", "Cody", "teal"))
+        val threads = listOf(
+            RemConversationThread("asked", "Fix the login on Safari", unread = true, forYou = true, involved = true, replies = 3, updatedAt = now,
+                startedBy = "user", rems = listOf("rem")),
+            RemConversationThread("rems", "Self-work audit of the sync engine", unread = true, involved = false, replies = 0, updatedAt = now,
+                startedBy = "rem", rems = listOf("rem")),
+            RemConversationThread("read-mine", "Release plan for Friday", involved = true, replies = 2, updatedAt = now, startedBy = "cody",
+                rems = listOf("cody", "rem")),
+            RemConversationThread("read-rems", "Nightly report", involved = false, replies = 1, updatedAt = now, startedBy = "cody", rems = listOf("cody")),
+            RemConversationThread("pin", "Flaky test in CI", pinned = true, involved = true, replies = 4, updatedAt = now, startedBy = "user", rems = listOf("rem")),
+        )
+        var shown by mutableStateOf(threads)
+        var mine by mutableStateOf(false)
+        var remId by mutableStateOf<String?>(null)
+        var collapsed by mutableStateOf(emptySet<String>())
+        var dark by mutableStateOf(false)
+        compose.setContent {
+            RaticodeTheme(darkTheme = dark) {
+                Surface(Modifier.size(400.dp, 720.dp).testTag("conversationsScreen"), color = MaterialTheme.colorScheme.background) {
+                    Column {
+                        Header("Conversations", onBack = {}, backLabel = "Back to chat") { MineChip(mine) { mine = it } }
+                        ConversationList(shown, rems, emptyMap(), canChange = true, collapsed = collapsed,
+                            onToggle = { collapsed = RemConversations.toggle(collapsed, it) }, onOpen = {}, onChange = { _, _, _, _ -> },
+                            mine = mine, remId = remId, onShowAll = { mine = false })
+                    }
+                }
+            }
+        }
+        fun rows() = compose.onAllNodes(hasTestTagStartingWith("conversation-")).fetchSemanticsNodes()
+            .map { it.config[SemanticsProperties.TestTag].removePrefix("conversation-") }
+        val chip = compose.onNodeWithTag("conversationsMine")
+        // A toggle named for what it lists, off to begin with.
+        chip.assertContentDescriptionEquals("Mine: only conversation threads you started or replied in").assertIsNotSelected().assertHasClickAction()
+        assertEquals(listOf("pin", "asked", "rems", "read-mine", "read-rems"), rows())
+        shot("mine-off-light", "conversationsScreen")
+        // On: only yours, read ones still in Read, and the sections keep their order.
+        chip.performClick()
+        compose.waitForIdle()
+        chip.assertIsSelected()
+        assertEquals(listOf("pin", "asked", "read-mine"), rows())
+        compose.onNodeWithTag("group-read").assertContentDescriptionEquals("Read, 1 thread")
+        compose.onNodeWithContentDescription("Mark all 1 unread conversation thread as read").assertIsDisplayed()
+        shot("mine-on-light", "conversationsScreen")
+        dark = true
+        shot("mine-on-dark", "conversationsScreen")
+        // A closed section stays closed with Mine on and off.
+        compose.onNodeWithTag("group-read").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("pin", "asked"), rows())
+        chip.performClick()
+        compose.waitForIdle()
+        assertEquals(setOf("read"), collapsed)
+        assertEquals(listOf("pin", "asked", "rems"), rows())
+        compose.onNodeWithTag("group-read").performClick()
+        // The Rem picked in the chat narrows the list to its threads; Mine narrows them further.
+        remId = "cody"
+        compose.waitForIdle()
+        assertEquals(listOf("read-mine", "read-rems"), rows())
+        chip.performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("read-mine"), rows())
+        // None of yours: it says so and offers every thread, which turns Mine off.
+        remId = null
+        shown = threads.map { it.copy(involved = false, forYou = false) }
+        dark = false
+        compose.waitForIdle()
+        compose.onNodeWithText("You haven't started or replied in a conversation thread yet.").assertIsDisplayed()
+        shot("mine-none-light", "conversationsScreen")
+        compose.onNodeWithText("Show every conversation thread").performClick()
+        compose.waitForIdle()
+        chip.assertIsNotSelected()
+        assertEquals(listOf("pin", "asked", "rems", "read-mine", "read-rems"), rows())
     }
 
     private fun hasTestTagStartingWith(prefix: String) = SemanticsMatcher("test tag starts with $prefix") { node ->

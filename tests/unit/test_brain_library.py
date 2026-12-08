@@ -410,8 +410,10 @@ def test_automatic_report_selects_all_relevant_sources_from_large_ai_written_lib
             encoding="utf-8",
         )
     brain = library.open({"root": str(root)})
+    # Indexing commits its progress once per note, which takes about 6 s here and far
+    # longer when a parallel test run keeps the disk busy.
     for task in library.snapshot()["tasks"]:
-        wait_task(library, task)
+        wait_task(library, task, timeout=90)
     params = {
         "brainId": brain["id"],
         "question": "Write a report about index durability",

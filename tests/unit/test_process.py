@@ -311,25 +311,20 @@ async def test_stream_subprocess_timeout_yields_nonzero_exit() -> None:
 @pytest.mark.asyncio
 async def test_stream_subprocess_cancel_event_terminates_process() -> None:
     cancel_event = threading.Event()
-
-    async def set_cancel() -> None:
-        await anyio.sleep(0.2)
-        cancel_event.set()
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(set_cancel)
-        events = [
-            event
-            async for event in stream_subprocess(
-                [
-                    sys.executable,
-                    "-u",
-                    "-c",
-                    ("import time\nprint('ready', flush=True)\ntime.sleep(5)\n"),
-                ],
-                cancel_event=cancel_event,
-            )
-        ]
+    events = []
+    # Stop it once it says it's ready, not after a fixed delay a busy computer can outrun.
+    async for event in stream_subprocess(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            ("import time\nprint('ready', flush=True)\ntime.sleep(5)\n"),
+        ],
+        cancel_event=cancel_event,
+    ):
+        events.append(event)
+        if event.get("text") == "ready\n":
+            cancel_event.set()
 
     assert any(event["text"] == "ready\n" for event in events)
     assert any("Process stopped by user" in event["text"] for event in events)

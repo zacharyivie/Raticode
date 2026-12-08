@@ -64,7 +64,7 @@ class LiveTaskProgressTest {
 
     @Test fun aPhoneStartedTaskShowsItsStepsAndStaysHiddenOnceDismissed() {
         val path = InstrumentationRegistry.getArguments().getString("taskProgressInvitationFile")
-        assumeTrue("Requires a disposable fixture with --task-progress", path != null)
+        assumeTrue("Requires a disposable fixture with --workspace --remote --desktop --task-progress", path != null)
         val client = connect(path!!)
         try {
             client.sendRemMessage("Start progress", emptyList())

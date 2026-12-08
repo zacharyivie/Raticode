@@ -32,7 +32,7 @@ class RemFoldUiTest {
     private fun show(messages: List<RemMessage>): Int {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val home = RemHome("idle", "", "", 0, messages, emptyList(), replies = true)
         var screen = 0
         compose.setContent {

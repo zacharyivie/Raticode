@@ -17,13 +17,13 @@ Desktop installers also carry it in their resources/third-party-licenses folder.
 
 ## Reviewed metadata gaps
 
-* sherpa-onnx-core 2.0.1 declares `License: Apache-2.0` but its wheel has no license
+* sherpa-onnx-core 2.0.3 declares `License: Apache-2.0` but its wheel has no license
   file. The supplied notice is the project's LICENSE, copied verbatim from
-  https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.1/LICENSE (identical to
-  the LICENSE in the sherpa-onnx 2.0.1 wheel).
-* sherpa-onnx 2.0.1 ships its Apache-2.0 LICENSE. Its Linux wheel also bundles
+  https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/LICENSE (identical to
+  the LICENSE in the sherpa-onnx 2.0.3 wheel).
+* sherpa-onnx 2.0.3 ships its Apache-2.0 LICENSE. Its Linux wheel also bundles
   alsa-lib 1.2.12 (`sherpa_onnx.libs/libasound-*.so.2.0.0`, LGPL-2.1-or-later), which
-  the native module links dynamically. The supplied sherpa-onnx-2.0.1-LICENSE holds
+  the native module links dynamically. The supplied sherpa-onnx-2.0.3-LICENSE holds
   alsa-lib's COPYING, copied verbatim from its v1.2.12 tag. It stays a separate shared
   library inside the backend, and Raticode's source and build instructions are public,
   so it can be replaced.

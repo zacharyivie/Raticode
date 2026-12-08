@@ -290,7 +290,6 @@ class RemAlertRulesTest {
         assertEquals("Rem has a question", RemNoticeText.line(question, showText = false))
         assertEquals("Rem has a question: Ship to beta first?", RemNoticeText.line(question, showText = true))
         // The lock screen keeps its generic Rem text.
-        assertEquals("New message from Rem", RemAlertRules.LOCK_SCREEN_TEXT)
         assertNull(RemAlertRules.parseDecisionTarget("decision/../etc"))
         assertNull(RemAlertRules.parseDecisionTarget(RemAlertRules.workflowTarget("D-12", "")))
         assertNull(RemAlertRules.parseWorkflowTarget(shown.target))

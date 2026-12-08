@@ -10,7 +10,6 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -57,8 +56,12 @@ class BrowserPageFileDownloadTest {
             arrayOf(name, name.substringBeforeLast('.') + " (%)." + name.substringAfterLast('.')), "${MediaStore.Downloads.DATE_ADDED} DESC")?.use { cursor ->
             if (!cursor.moveToFirst()) return null
             val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(0))
-            // The row appears before its bytes are written; only a written file counts.
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }?.takeIf { it.isNotEmpty() } ?: return null
+            // The row appears before its file exists and before its bytes are written; only a written file counts.
+            val bytes = try {
+                resolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (_: java.io.FileNotFoundException) {
+                null
+            }?.takeIf { it.isNotEmpty() } ?: return null
             resolver.delete(uri, null, null)
             return bytes
         }
@@ -73,7 +76,7 @@ class BrowserPageFileDownloadTest {
             browser.setEngine(BrowserRules.ENGINE_RATICODE)
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
             browser.go("https://example.com/")
         }
@@ -100,7 +103,8 @@ class BrowserPageFileDownloadTest {
             // WebView may pass a detached link's own name as a Content-Disposition; either name is right.
             assertTrue("$label: ${ask.name}", ask.name == name || (label == "file-saver" && ask.name == "ignored.html"))
             assertEquals(label, html.length.toLong(), ask.size)
-            assertEquals(label, "example.com", ask.host)
+            // A data: link carries no origin of its own, so the question names only the page it came from.
+            assertEquals(label, if (label == "data") "a page on example.com" else "example.com", ask.host)
             instrumentation.runOnMainSync { browser.download(compose.activity) }
             // The page shows the "Saved" notice and clears it, so look in Downloads instead.
             var saved: ByteArray? = null

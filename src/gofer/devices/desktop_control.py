@@ -1784,6 +1784,8 @@ def _path_value(settings: dict[str, Any], key: str) -> Any:
 
 # At most this many Rems in a phone's view; the desktop allows the default Rem and 12.
 REMS_MAX = 13
+# At most this many replies beside a first one, every Rem's together, in a phone's view.
+OTHER_REPLIES_MAX = 24
 
 
 def _rem_people(raw: Any) -> list[dict[str, Any]]:
@@ -1818,8 +1820,34 @@ def _rems_home(snapshot: dict[str, Any], conversation: dict[str, Any]) -> dict[s
             "draft_reply": _text(lane.get("draft_reply"), 4000) if replying else "",
             # The request rem.reply.cancel with this rem_id stops now, or "".
             "cancel_reply": cancellable_request(lane),
+            # The message it answers, quoted above it while that Rem writes other replies too.
+            "answering": _text(lane.get("pending"), 128) if replying else "",
         }
+    others = conversation.get("other_replies")
+    shown_others = [
+        {
+            "id": _text(reply.get("id"), 64),
+            # The Rem writing it; rem.reply.cancel names it with the message_id.
+            "rem_id": _text(reply.get("rem_id") or "rem", 64),
+            "turn_state": _text(reply.get("turn_state") or "idle", 40),
+            "turn_label": _text(reply.get("turn_label"), 120),
+            "draft_reply": _text(reply.get("draft_reply"), 4000),
+            # The request rem.reply.cancel with this message_id stops now, or "".
+            "cancel_reply": cancellable_request(reply),
+            # The message it answers, quoted above it.
+            "answering": _text(reply.get("pending"), 128),
+        }
+        for reply in (others if isinstance(others, list) else [])
+        if isinstance(reply, dict) and reply.get("turn_state") == "replying"
+    ]
     return {
+        # Each Rem's replies to messages it read while its first reply ran, oldest
+        # first, each with its own Cancel (rem_reply_slots).
+        "other_replies": shown_others[:OTHER_REPLIES_MAX],
+        # The message Rem's first reply answers, quoted above it while others run too.
+        "answering": _text(conversation.get("pending"), 128)
+        if conversation.get("turn_state") == "replying"
+        else "",
         "rems": _rem_people(snapshot.get("rems")),
         "rems_former": {
             _text(key, 64): {

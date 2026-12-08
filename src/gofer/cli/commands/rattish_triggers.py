@@ -1110,6 +1110,10 @@ def login(
         typer.echo("It starts at your next login. To start now: Raticode rattish triggers start")
 
 
+# How long `start` waits for its triggers to load before it says it is running.
+READY_SECONDS = 30
+
+
 @app.command("start")
 def start(data_dir: Path | None = _DATA_DIR_OPTION) -> None:
     """Run triggers in this process until it's stopped."""
@@ -1131,8 +1135,18 @@ def start(data_dir: Path | None = _DATA_DIR_OPTION) -> None:
     deadline = time.monotonic() + 2
     while not engine.is_owner and time.monotonic() < deadline and not stop.is_set():
         time.sleep(0.05)
-    if engine.is_owner:
+    # Say so only once its triggers are loaded and their folders watched, so a file
+    # created right after this line fires its trigger.
+    ready = False
+    ready_by = time.monotonic() + READY_SECONDS
+    while engine.is_owner and not ready and time.monotonic() < ready_by and not stop.is_set():
+        ready = engine.wait_until_ready(0.1)
+    if ready:
         typer.echo(f"Running triggers from {engine.data_dir}. Press Ctrl+C to stop.")
+    elif engine.is_owner:
+        typer.echo(
+            f"Running triggers from {engine.data_dir}, still loading them. Press Ctrl+C to stop."
+        )
     else:
         typer.echo(
             "Another Raticode process is already running these triggers. "

@@ -43,6 +43,7 @@ class ContactPickerCardsTest {
     @Before fun setUp() {
         assertEquals("The app must not hold the contacts permission", android.content.pm.PackageManager.PERMISSION_DENIED,
             app.checkSelfPermission(Manifest.permission.READ_CONTACTS))
+        grantThePickerItsPermissions()
         insert("Raticode Test Baby Bro", "+1 555-010-0001" to Phone.TYPE_MOBILE)
         insert("Raticode Test Big Bro", "555-010-0002" to Phone.TYPE_MOBILE, "555-010-0009" to Phone.TYPE_WORK)
         PeopleStore.load(app)
@@ -149,6 +150,21 @@ class ContactPickerCardsTest {
         } finally { automation.dropShellPermissionIdentity() }
     }
 
+    /**
+     * On a fresh emulator the contacts app asks for its own permissions the first time it opens, so the picker never
+     * shows and the test's taps land on that question. Grant them ahead, to whichever app answers the app's pick.
+     */
+    private fun grantThePickerItsPermissions() {
+        val pick = android.content.Intent(android.content.Intent.ACTION_PICK).setType(Phone.CONTENT_TYPE)
+        // The app may not see the picker's package (package visibility), so the usual ones are named too; a grant to
+        // a package that isn't installed just fails.
+        val pickers = listOfNotNull(app.packageManager.resolveActivity(pick, 0)?.activityInfo?.packageName,
+            "com.google.android.contacts", "com.android.contacts").filter { it != "android" }.distinct()
+        for (picker in pickers) for (permission in listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS,
+                Manifest.permission.GET_ACCOUNTS, Manifest.permission.READ_PHONE_NUMBERS, Manifest.permission.READ_PHONE_STATE))
+            automation.executeShellCommand("pm grant $picker $permission").close()
+    }
+
     private fun foreign(): AccessibilityNodeInfo? = automation.rootInActiveWindow?.takeIf { it.packageName?.toString() != app.packageName }
 
     private fun awaitForeign() = compose.waitUntil(20_000) { foreign() != null }
@@ -190,8 +206,6 @@ class ContactPickerCardsTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        automation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        dev.raticode.mobile.Screenshots.take("raticode-$name")
     }
 }

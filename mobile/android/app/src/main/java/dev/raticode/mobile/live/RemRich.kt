@@ -355,6 +355,16 @@ object RemRich {
         return if (countdown.isEmpty()) "$label…" else "$label · $countdown"
     }
 
+    /**
+     * The progress line of one of a Rem's replies beside its first ([RemOtherReply]): as [progressLine] says the default
+     * Rem's, and with the Rem's name as [Rems.laneLine] says an added Rem's.
+     */
+    fun otherReplyLine(reply: RemOtherReply, person: RemPerson? = null): String = when {
+        person != null && !person.isDefault -> Rems.laneLine(person, RemLane("replying", reply.turnLabel, "", ""))
+        reply.turnLabel.isBlank() -> "Rem is replying…"
+        else -> "${reply.turnLabel.removeSuffix("…")}…"
+    }
+
     /** What the waiting line says after its label: "reading in 7 s", then "reading now"; empty with no countdown. */
     fun readCountdownText(secondsLeft: Int?): String = when {
         secondsLeft == null -> ""

@@ -11,7 +11,9 @@ and named in its own commands or result, that the integration branch does not co
 
 from __future__ import annotations
 
+import json
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -86,26 +88,312 @@ def _worktrees(project: str | Path) -> tuple[str | None, dict[str, str]]:
     return main_checkout(records), branch_folders(records)
 
 
-# Git commands that create or change a branch. Reading one (log, diff, status) doesn't
-# make it this run's branch.
-_WRITES = re.compile(
-    r"\bgit\b[^\n;&|]*?\b(?:worktree\s+add|commit|rebase|merge|cherry-pick|am|reset"
-    r"|checkout\s+-[bB]|switch\s+-[cC]|branch)\b"
+# How a run's shell commands are read for the git invocations that write a branch. Each
+# git invocation is read on its own, by its subcommand: a read (log, merge-base,
+# merge-tree, branch --contains) never makes a branch the run's, even when another
+# command on the same line writes, and a word such as "reset" inside a branch name is
+# just part of the name. Before this, `git merge-base X dev; git branch -r` counted as
+# writing X, so a release run was held for a test-suite branch it only looked at.
+_SEPARATORS = re.compile(r"&&|\|\||\$\(|[;|\n()`]")
+# Git's own options before the subcommand that take a value.
+_GIT_VALUE_OPTIONS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 )
+# Subcommands that move the branch checked out in the folder they run in.
+_HEAD_WRITES = frozenset(
+    {"commit", "merge", "rebase", "cherry-pick", "am", "reset", "revert", "pull"}
+)
+# Option values a rebase takes, which aren't the branches it is given.
+_REBASE_VALUE_OPTIONS = frozenset(
+    {"--onto", "-s", "--strategy", "-X", "--strategy-option", "-x", "--exec"}
+)
+# git branch options that only list branches, and those that create, move or copy one.
+_BRANCH_LISTING = frozenset(
+    {
+        "-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose",
+        "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+        "--show-current", "--format", "--sort", "--column", "--no-column", "--color",
+        "--no-color", "-i", "--ignore-case", "-u", "--set-upstream-to", "--unset-upstream",
+        "--edit-description",
+    }
+)  # fmt: skip
+_BRANCH_RENAMES = frozenset({"-m", "-M", "--move", "-c", "-C", "--copy"})
+_BRANCH_DELETES = frozenset({"-d", "-D", "--delete"})
 
 
-def _mentioned(name: str, text: str) -> bool:
-    return bool(re.search(rf"(?<![\w./-]){re.escape(name)}(?![\w/-])", text))
+class GitWrite:
+    """One git invocation that writes a branch: the folder it ran in, whether it moves
+    the branch checked out there (``head``), and the branches it names as written."""
+
+    __slots__ = ("folder", "head", "named")
+
+    def __init__(self, folder: str | None, head: bool, named: set[str]) -> None:
+        self.folder, self.head, self.named = folder, head, named
+
+
+def _command_text(command: str) -> str:
+    """A trace's shell text: the command field of a JSON tool input, or the text itself."""
+    try:
+        value = json.loads(command)
+    except ValueError:
+        return command
+    if isinstance(value, dict):
+        value = value.get("command") or value.get("cmd") or ""
+    if isinstance(value, list):
+        # An argv list, quoted again so a path with spaces stays one word.
+        return shlex.join(str(v) for v in value)
+    return value if isinstance(value, str) else command
+
+
+def _tokens(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        # A part cut out of a quoted `bash -lc '…'` string.
+        return [t.strip("'\"") for t in text.split()]
+
+
+def _option(arg: str) -> str:
+    return arg.split("=", 1)[0]
+
+
+def _positionals(args: list[str], valued: frozenset[str] = frozenset()) -> list[str]:
+    """The arguments that aren't options or option values, up to ``--``."""
+    found: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--":
+            break
+        elif arg.startswith("-"):
+            skip = arg in valued
+        else:
+            found.append(arg)
+    return found
+
+
+def _branch_name(ref: str) -> str:
+    return ref.lstrip("+").removeprefix("refs/heads/")
+
+
+def _write_of(sub: str, rest: list[str], where: str | None) -> GitWrite | None:
+    """What one git subcommand with its arguments writes, or None for a read."""
+    flags = {_option(a) for a in rest if a.startswith("-")}
+    if sub in _HEAD_WRITES:
+        if sub == "rebase":
+            given = _positionals(rest, _REBASE_VALUE_OPTIONS)
+            if len(given) >= 2:
+                # `git rebase <upstream> <branch>` rebases the branch it names.
+                return GitWrite(where, False, {given[-1]})
+        return GitWrite(where, True, set())
+    given = _positionals(rest)
+    if sub == "branch":
+        if flags & _BRANCH_DELETES or not given:
+            return None
+        if flags & _BRANCH_RENAMES:
+            return GitWrite(where, False, set(given))
+        if flags & _BRANCH_LISTING:
+            return None
+        # `git branch <name> [<start>]` creates <name>; the start point is only read.
+        return GitWrite(where, False, {given[0]})
+    if sub in {"checkout", "switch"}:
+        made = {"-b", "-B", "--orphan", "-c", "-C", "--create", "--force-create"}
+        for index, arg in enumerate(rest[:-1]):
+            if arg in made:
+                return GitWrite(where, False, {rest[index + 1]})
+        return None
+    if sub == "worktree":
+        if not given or given[0] != "add":
+            return None
+        named: set[str] = set()
+        for index, arg in enumerate(rest[:-1]):
+            if arg in {"-b", "-B"}:
+                named.add(rest[index + 1])
+        # Positionals after "add" with -b's value taken out: <path> [<commit-ish>]. The
+        # commit-ish is only a start point; commits made in the new folder later move
+        # the branch checked out there, which ``head`` and the folder account for.
+        place = _positionals(rest, frozenset({"-b", "-B", "--reason"}))[1:]
+        folder = place[0] if place else where
+        if folder and where and not Path(folder).is_absolute():
+            folder = str(Path(where) / folder)
+        return GitWrite(folder, True, named)
+    if sub == "update-ref":
+        if "-d" in flags or not given:
+            return None
+        return GitWrite(where, False, {_branch_name(given[0])})
+    if sub == "replay":
+        # Since Git 2.56 replay moves the branches it replays (and --advance's branch):
+        # the right side of each range, never --onto's commit or an excluded ^ref.
+        replayed = _positionals(rest, frozenset({"--onto", "--advance"}))
+        named = {
+            arg.split("..")[-1]
+            for arg in replayed
+            if not arg.startswith("^") and arg.split("..")[-1]
+        }
+        for index, arg in enumerate(rest[:-1]):
+            if arg == "--advance":
+                named.add(rest[index + 1])
+        return GitWrite(where, False, named)
+    if sub in {"push", "fetch"} and given[:1] == ["."]:
+        # `git push . HEAD:dev` moves a local branch.
+        return GitWrite(where, False, {_branch_name(s.split(":")[-1]) for s in given[1:]})
+    return None
+
+
+# Git subcommands, to find where one starts after an unquoted path with spaces.
+_SUBCOMMANDS = frozenset(
+    {
+        *_HEAD_WRITES, "branch", "checkout", "switch", "worktree", "update-ref", "replay",
+        "push", "fetch", "log", "status", "diff", "show", "rev-parse", "rev-list",
+        "merge-base", "merge-tree", "reflog", "for-each-ref", "ls-files", "cat-file", "add",
+        "rm", "mv", "stash", "tag", "remote", "config", "describe", "blame", "grep", "clean",
+        "restore", "apply", "notes", "gc", "fsck", "init", "clone", "ls-remote", "cherry",
+        "range-diff", "shortlog", "var", "symbolic-ref", "check-ignore", "format-patch",
+    }
+)  # fmt: skip
+
+
+def _redirect(token: str) -> bool:
+    """A shell redirection such as ``2>/dev/null`` or ``>log``, which ends a folder."""
+    return bool(re.match(r"\d*[<>]", token)) or token == "&>"
+
+
+def _cd_folder(tokens: list[str]) -> tuple[int, str | None]:
+    """Where a ``cd`` starts in a part's words and the folder it names, or (len, None).
+
+    The ``cd`` can sit anywhere in the part, such as inside ``bash -lc 'cd X && …'``,
+    whose first part reads ``bash -lc 'cd X``. Its folder is the rest of the part up to
+    a redirection, so a folder written without quotes around its spaces is read whole.
+    """
+    for index, token in enumerate(tokens):
+        if token != "cd":
+            continue
+        words: list[str] = []
+        for word in tokens[index + 1 :]:
+            if _redirect(word):
+                break
+            words.append(word)
+        if words and words != ["-"]:
+            return index, " ".join(words)
+    return len(tokens), None
+
+
+def _git_at(tokens: list[str]) -> int | None:
+    """The index of the git executable in a part's words, given by name or by path."""
+    for index, token in enumerate(tokens):
+        if token == "git" or token.endswith("/git"):
+            return index
+    return None
+
+
+def git_writes(command: str) -> list[GitWrite]:
+    """Each git invocation in one shell command that writes a branch.
+
+    A folder comes from the invocation's ``-C`` or the last ``cd`` before it, anywhere in
+    the command (also inside a ``bash -lc '…'`` string or an argv list); None when the
+    command names neither. A folder written without quotes around its spaces is read
+    whole: ``cd`` takes the rest of its part, and ``-C`` the words up to the subcommand.
+    """
+    folder: str | None = None
+    found: list[GitWrite] = []
+    for part in _SEPARATORS.split(_command_text(command)):
+        tokens = _tokens(part.strip())
+        start, named = _cd_folder(tokens)
+        if named is not None:
+            folder = named
+        # A git after the cd in the same part would be part of its folder's words.
+        at = _git_at(tokens[:start])
+        if at is None:
+            continue
+        args = tokens[at + 1 :]
+        where, position = folder, 0
+        while position < len(args) and args[position].startswith("-"):
+            option = args[position]
+            if option == "-C" and position + 1 < len(args):
+                end = position + 2
+                while end < len(args) and args[end] not in _SUBCOMMANDS:
+                    end += 1
+                if end == len(args):
+                    end = position + 2
+                given = " ".join(args[position + 1 : end])
+                where = str(Path(where) / given) if where and not given.startswith("/") else given
+                position = end
+                continue
+            position += 2 if option in _GIT_VALUE_OPTIONS else 1
+        if position >= len(args):
+            continue
+        write = _write_of(args[position], args[position + 1 :], where)
+        if write is not None:
+            found.append(write)
+    return found
+
+
+def _same_folder(folder: str, path: str) -> bool:
+    folder, path = folder.rstrip("/"), path.rstrip("/")
+    return folder == path or folder.startswith(path + "/")
 
 
 def _written_by(branch: str, path: str | None, commands: list[str]) -> bool:
-    """True when one of the run's git commands that writes names the branch or its folder."""
+    """True when one of the run's git invocations writes the branch by name, or moves
+    the branch checked out in its folder."""
     for command in commands:
-        if not _WRITES.search(command):
-            continue
-        if _mentioned(branch, command) or (path and path in command):
-            return True
+        for write in git_writes(command):
+            if branch in write.named:
+                return True
+            if write.head and path and write.folder and _same_folder(write.folder, path):
+                return True
     return False
+
+
+# The commands kept as proof that a run wrote a branch, so a later turn can read them
+# again: a few per branch, and none so long that keeping it would bloat the run.
+EVIDENCE_COMMANDS = 3
+EVIDENCE_COMMAND_CHARS = 8000
+
+
+def write_evidence(
+    project: str | Path, branches: list[str], commands: list[str]
+) -> dict[str, list[str]]:
+    """For each branch, the run's commands that write it, by name or by its folder."""
+    _, paths = _worktrees(project)
+    kept: dict[str, list[str]] = {}
+    for branch in branches:
+        found = [
+            command
+            for command in commands
+            if len(command) <= EVIDENCE_COMMAND_CHARS
+            and _written_by(branch, paths.get(branch), [command])
+        ]
+        if found:
+            kept[branch] = found[:EVIDENCE_COMMANDS]
+    return kept
+
+
+def recheck_known(
+    project: str | Path,
+    known: list[str] | tuple[str, ...],
+    evidence: dict[str, list[str]],
+    others: frozenset[str] | set[str] = frozenset(),
+) -> list[str]:
+    """The branches an earlier turn found this run wrote that still read as its own.
+
+    A branch saved with the commands that wrote it stays only while those commands
+    still write it as read now, so a branch an older reading of a command misattributed
+    is let go. One saved before commands were kept stays unless it is another task's
+    own change worktree branch (``others``): run 841e8499 was held for the test-suite
+    overhaul's branch that way.
+    """
+    _, paths = _worktrees(project) if evidence else (None, {})
+    kept = []
+    for branch in known:
+        proof = evidence.get(branch)
+        if proof:
+            if _written_by(branch, paths.get(branch), list(proof)):
+                kept.append(branch)
+        elif branch not in others:
+            kept.append(branch)
+    return kept
 
 
 def written_branches(
@@ -131,6 +419,18 @@ def written_branches(
         if branch in known or _written_by(branch, path, commands):
             found.append(branch)
     return found
+
+
+def _made_commits(project: str | Path, tip: str, before: dict[str, str]) -> bool:
+    """Whether ``tip`` has commits that no branch had when the run started.
+
+    True when git can't say, so an unreadable answer never hides work.
+    """
+    starts = sorted({commit for commit in before.values() if commit})
+    if not starts:
+        return True
+    out = _git(project, "rev-list", "--count", tip, "--not", *starts)
+    return not (out and out.strip() == "0")
 
 
 def branch_worktrees(project: str | Path) -> dict[str, str]:
@@ -175,6 +475,11 @@ def unlanded_branches(
         dirty = bool(
             path and (_git(path, "status", "--porcelain", "--untracked-files=no") or "").strip()
         )
+        if commits and not dirty and not _made_commits(project, tip, before):
+            # A bookmark, such as a backup of dev before a reset: the branch points at
+            # a commit some branch already had when the run started, so it holds no
+            # work of this run's to land.
+            continue
         if commits or dirty:
             found.append(
                 {"branch": branch, "worktree": path, "commits": commits, "uncommitted": dirty}
@@ -266,13 +571,16 @@ def landed_commits(worktree: dict[str, Any], tip: str, onto: str) -> int | None:
     since = onto if tip != onto and _ancestor(repository, onto, tip) else ""
     if not since:
         try:
-            since = ticket_patch.fork_point(
-                repository,
-                tip,
-                str(worktree.get("lands") or "") or None,
-                str(worktree.get("base") or "") or None,
-                str(worktree.get("branch") or "") or None,
-            ) or ""
+            since = (
+                ticket_patch.fork_point(
+                    repository,
+                    tip,
+                    str(worktree.get("lands") or "") or None,
+                    str(worktree.get("base") or "") or None,
+                    str(worktree.get("branch") or "") or None,
+                )
+                or ""
+            )
         except ticket_patch.PatchError:
             since = ""
     if not since:
