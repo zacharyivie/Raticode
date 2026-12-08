@@ -75,8 +75,9 @@ class LiveRemAttachTest {
             awaitText("Files on")
             tapText("Download")
             awaitText("Files in Download")
-            tapText(name)
-            awaitWindow { it == app.packageName }
+            // The picker can still be laying out its list when the name first shows, so a tap that lands while it moves
+            // is tried again while the picker stays in front.
+            tapTextUntil(name) { automation.rootInActiveWindow?.packageName?.toString() == app.packageName }
             waitFor("file upload", client) { client.files.any { it.name == name && it.state == "available" } }
             compose.onNodeWithText(name).assertExists()
 
@@ -129,6 +130,14 @@ class LiveRemAttachTest {
         }
         val bounds = android.graphics.Rect().also { target!!.getBoundsInScreen(it) }
         shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
+    }
+
+    private fun tapTextUntil(text: String, done: () -> Boolean) {
+        repeat(3) {
+            tapText(text)
+            if (runCatching { compose.waitUntil(6_000) { done() } }.isSuccess) return
+        }
+        compose.waitUntil(6_000) { done() }
     }
 
     private fun tapDescription(description: String, timeout: Long = 20_000) {

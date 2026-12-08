@@ -382,3 +382,20 @@ def test_a_malformed_findings_list_gets_a_fresh_review(
     assert run["state"] == "succeeded", run
     # The blocker can't be lost to a typo: the review runs again instead of passing.
     assert len(calls["review"]) == 2 and len(calls["work"]) == 1
+
+
+def test_a_send_back_repeated_word_for_word_is_found_and_a_changed_one_is_not():
+    screenshots = (
+        "The review passed the UI without a screenshot it could show. Take headless "
+        "screenshots of each changed screen, open them and look at them."
+    )
+    first = "Add CLI tests for show and set.\n\n" + screenshots
+    # The 0.7.1 release run: different reviewer text, the same screenshot rule again.
+    assert findings.repeated(first, "Fix the version label.\n\n" + screenshots) == [screenshots]
+    # The reviewer's listed findings keep the usual two repairs.
+    listed = "The review found:\n- [blocker, spec] in a.py: the cards overlap the titles."
+    assert findings.repeated(listed, listed) == []
+    # A paragraph that changed, or a short shared phrase, is not a repeat.
+    assert findings.repeated(screenshots, screenshots.replace("each", "every")) == []
+    assert findings.repeated("Rerun the checks.", "Rerun the checks.") == []
+    assert findings.repeated("", screenshots) == []

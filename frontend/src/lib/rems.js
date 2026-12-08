@@ -121,12 +121,22 @@ export function belongsTo(message, remId) {
   return remOf(message) === remId;
 }
 
-// Which Rems are replying now: the default Rem and each lane.
+// Each Rem's replies to messages it read while its first reply ran, oldest first, with the
+// rem_id of the Rem writing it (the default Rem's from a backend that names none). Each runs at
+// the same time as that Rem's first reply and has its own Cancel. An older backend sends none.
+export function otherReplies(conversation) {
+  const others = Array.isArray(conversation?.other_replies) ? conversation.other_replies : [];
+  return others.filter(reply => reply && typeof reply.id === "string" && reply.turn_state === "replying")
+    .map(reply => (typeof reply.rem_id === "string" && reply.rem_id ? reply : { ...reply, rem_id: DEFAULT_REM_ID }));
+}
+
+// Which Rems are replying now: the default Rem, each lane and each Rem with a reply beside its first.
 export function replyingRems(conversation, rems = []) {
   const lanes = conversation?.lanes || {};
   const ids = [];
   if (conversation?.turn_state === "replying") ids.push(DEFAULT_REM_ID);
   for (const [id, lane] of Object.entries(lanes)) if (lane?.turn_state === "replying") ids.push(id);
+  for (const reply of otherReplies(conversation)) if (!ids.includes(reply.rem_id)) ids.push(reply.rem_id);
   return ids.map(id => remById(rems, id));
 }
 

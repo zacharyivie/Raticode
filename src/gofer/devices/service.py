@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 from gofer.devices.application import DeviceApplication
@@ -47,6 +48,27 @@ REFUSAL_LOG_INTERVAL = 600.0
 # A phone that cannot sign in retries every 2-30 s. Say why once, then count repeats.
 FAILED_SIGN_IN_LOG_INTERVAL = 300.0
 TURNED_AWAY_LOG_INTERVAL = 60.0
+
+
+async def _stop_accepting(server: asyncio.Server) -> None:
+    """Close ``server`` for new connections without leaving one half-made.
+
+    asyncio sets up an accepted connection one loop turn after accepting it. If the
+    server closes in that gap, the connection fails to join it, and when that
+    leftover is collected it wakes the closed server a second time: an ignored
+    "TypeError: 'NoneType' object is not iterable" from Server._wakeup. So
+    accepting stops first, the connections already accepted get their turn to
+    join, and only then does the server close.
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        for sock in server.sockets:
+            loop.remove_reader(sock.fileno())
+    except NotImplementedError:  # Windows' proactor loop accepts another way.
+        pass
+    else:
+        await asyncio.sleep(0)
+    server.close()
 
 
 class DeviceSession:
@@ -275,23 +297,40 @@ class DeviceListener:
         server = await asyncio.start_server(self._connection, host, port, limit=MAX_FRAME + 4)
         previous, self.server = self.server, server
         # Stop accepting only; waiting for the old server would wait on its sessions.
-        previous.close()
+        await _stop_accepting(previous)
 
     async def remove_host(self, host: str) -> None:
         """Stop accepting on ``host`` and end the sessions that arrived through it."""
         server = self.extra.pop(host, None)
         if server is None:
             return
-        server.close()
-        await server.wait_closed()
-        tasks = [
-            task
-            for writer, task in list(self.connections.items())
-            if (writer.get_extra_info("sockname") or ("",))[0] == host
-        ]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await self._shut(
+            server, lambda writer: (writer.get_extra_info("sockname") or ("",))[0] == host
+        )
+
+    async def _shut(
+        self, server: asyncio.Server, arrived: Callable[[asyncio.StreamWriter], bool]
+    ) -> None:
+        """Close ``server`` and end the sessions ``arrived`` picks as its own.
+
+        Since Python 3.12 wait_closed() waits for every open connection, so the
+        sessions are ended rather than waited on. A connection accepted just before
+        the close starts its session a few loop turns later, so the sessions are
+        looked up again until the server reports every connection gone.
+        """
+        await _stop_accepting(server)
+        closed = asyncio.ensure_future(server.wait_closed())
+        try:
+            while True:
+                tasks = [task for writer, task in list(self.connections.items()) if arrived(writer)]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if closed.done():
+                    break
+                await asyncio.wait({closed}, timeout=0.02)
+        finally:
+            closed.cancel()
 
     def _allow(self, host: str) -> bool:
         now = time.monotonic()
@@ -535,10 +574,10 @@ class DeviceListener:
     async def close(self) -> None:
         for host in list(self.extra):
             await self.remove_host(host)
-        if self.server is not None:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        server, self.server = self.server, None
+        if server is not None:
+            # Every session ends, including those from an address move() left behind.
+            await self._shut(server, lambda writer: True)
         tasks = list(self.connections.values())
         for task in tasks:
             task.cancel()

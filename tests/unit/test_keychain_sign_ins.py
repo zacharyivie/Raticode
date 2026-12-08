@@ -97,3 +97,25 @@ def test_the_turn_gets_copilot_github_token_or_is_refused(
 def test_the_keychain_is_never_asked_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keychain_sign_ins.sys, "platform", "darwin")
     assert keychain_sign_ins.secret_service_lookup("copilot-cli", ACCOUNT) is None
+
+
+def test_a_cursor_sign_in_in_the_keyring_is_missing_without_an_api_key(tmp_path: Path) -> None:
+    """cursor-agent 2026.11 leaves only {"storedIn": "os-secret-store"} in auth.json, in
+    XDG_CONFIG_HOME/cursor when that is set, else ~/.config/cursor."""
+    home, config = tmp_path / "home", tmp_path / "config"
+    keyring = json.dumps({"storedIn": "os-secret-store"})
+    for folder in (home / ".config" / "cursor", config / "cursor"):
+        folder.mkdir(parents=True)
+    (config / "cursor" / "auth.json").write_text(keyring, encoding="utf-8")
+    missing = keychain_sign_ins.cursor_sign_in_missing
+    assert missing({"XDG_CONFIG_HOME": str(config)}, home)
+    assert not missing({"XDG_CONFIG_HOME": str(config), "CURSOR_API_KEY": "key"}, home)
+    # The home folder's file when no variable moves it: a sign-in kept in the file, or
+    # none Raticode can read, is cursor-agent's to judge.
+    assert not missing({}, home)
+    (home / ".config" / "cursor" / "auth.json").write_text(
+        json.dumps({"accessToken": "t", "refreshToken": "r"}), encoding="utf-8"
+    )
+    assert not missing({}, home)
+    (home / ".config" / "cursor" / "auth.json").write_text(keyring, encoding="utf-8")
+    assert missing({"XDG_CONFIG_HOME": "relative"}, home)

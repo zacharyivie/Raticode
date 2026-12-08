@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.Kanban
 import dev.raticode.mobile.live.KanbanBoard
 import dev.raticode.mobile.live.KanbanTicket
@@ -29,10 +28,7 @@ class TicketDetailUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        Thread.sleep(600)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-$name")
     }
 
     private val why = "grok_accounts.py already declares device_sign_in_args=('login','--device-auth'). xAI documents that device code login " +

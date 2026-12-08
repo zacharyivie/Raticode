@@ -11,7 +11,6 @@ import dev.raticode.mobile.browser.BrowserApps
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.ChromeApps
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -105,7 +104,7 @@ class ChromeBrowserTest {
         compose.runOnUiThread {
             browser = BrowserRuntime.get(app)
             browser.setEngine(BrowserRules.ENGINE_RATICODE); browser.setAppMode(ChromeApps.ENGINE, BrowserApps.MODE_APP); browser.notice = null
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
         }
         try {
@@ -131,7 +130,9 @@ class ChromeBrowserTest {
             compose.runOnUiThread { browser.setEngine(ChromeApps.ENGINE) }
             compose.waitUntil(8000) { compose.onAllNodesWithTag("chromePage").fetchSemanticsNodes().isNotEmpty() }
 
-            // Open Chrome once and finish its first-run screens, as a user's own Chrome already has.
+            // Open Chrome once and finish its first-run screens, as a user's own Chrome already has. Chrome also asks
+            // Android about notifications, sometimes after its other screens are done; a user's Chrome answered long ago.
+            shell("pm grant com.android.chrome android.permission.POST_NOTIFICATIONS")
             compose.onNodeWithTag("chromeOpen").performScrollTo().performClick()
             waitForChrome("Open Chrome")
             pause(1500); finishChromeWelcome()

@@ -29,7 +29,6 @@ import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
 import dev.raticode.mobile.browser.TabRecovery
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -38,12 +37,15 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 
 /**
- * Run each test in its own instrumentation run (`-e class BrowserTabRecoveryTest#name`): Android waits longer each time
- * before restarting a page process the test ended, and that adds up across tests in one app process.
+ * Run each test in its own instrumentation run (`-e class dev.raticode.mobile.BrowserTabRecoveryTest#name`, or the Gradle
+ * argument `-Pandroid.testInstrumentationRunnerArguments.class=...`): Android waits longer each time before restarting a
+ * page process the test ended, and that adds up across tests in one app process. In a full run that held back every later
+ * test's Gecko pages, so the tests skip unless the run names one of them.
  *
  * A tab whose page process ends while the user is away (Android freeing memory, a crash, a stuck page) comes back by
  * itself, with its address, back/forward list and private mode, and with no "stopped working" message. Covers both of
@@ -54,6 +56,11 @@ class BrowserTabRecoveryTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as Application
     private var onBrowser by mutableStateOf(true)
+
+    @Before fun aloneInItsRun() {
+        assumeTrue("Ends page processes, so it runs only on its own: -e class dev.raticode.mobile.BrowserTabRecoveryTest#<test>",
+            InstrumentationRegistry.getArguments().getString("class").orEmpty().contains("BrowserTabRecoveryTest#"))
+    }
 
     private fun shown(tag: String) = compose.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
     private fun says(text: String) = compose.onAllNodesWithText(text, substring = true, ignoreCase = true).fetchSemanticsNodes().isNotEmpty()
@@ -66,7 +73,7 @@ class BrowserTabRecoveryTest {
     private fun show(engine: String) {
         compose.runOnUiThread {
             BrowserRuntime.get(app).setEngine(engine)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Box(Modifier.weight(1f)) { if (onBrowser) BrowserPage(client, null) {} else Text("Rem", Modifier.testTag("elsewhere")) }
             } } }
@@ -210,10 +217,16 @@ class BrowserTabRecoveryTest {
     private fun loaded(gecko: GeckoBrowser, part: String, timeout: Long = 45000) =
         runCatching { compose.waitUntil(timeout) { gecko.page.url.contains(part) && !gecko.page.loading && gecko.page.progress == 100 && gecko.page.title.contains("Example", true) } }.isSuccess
 
-    /** Ends Gecko's page processes, as Android does to free memory. They run as this app, so the test may end them. */
-    private fun endGeckoPages(gecko: GeckoBrowser) {
+    /**
+     * Ends Gecko's page processes, as Android does to free memory. They run as this app, so the test may end them.
+     * [onScreen] ends only the shown page's process, as a crash would, and leaves Gecko's spare page process (cached)
+     * alone: ending both at the same instant left GeckoView unable to start any page process again in about 1 run in 7,
+     * which no crash or memory reclaim of one page does.
+     */
+    private fun endGeckoPages(gecko: GeckoBrowser, onScreen: Boolean = false) {
         val pids = app.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
-            .filter { it.pid != Process.myPid() && "tab" in it.processName }.map { it.pid }
+            .filter { it.pid != Process.myPid() && "tab" in it.processName }
+            .filter { !onScreen || it.importance < ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED }.map { it.pid }
         assumeTrue("Gecko's page process is visible to the app", pids.isNotEmpty())
         pids.forEach(Process::killProcess)
         compose.waitUntil(15000) { gecko.session == null }
@@ -268,11 +281,11 @@ class BrowserTabRecoveryTest {
         compose.runOnUiThread { gecko.go("https://example.com/?looking") }
         assumeTrue("Needs the emulator's internet connection", loaded(gecko, "?looking"))
         repeat(TabRecovery.MAX_RESTORES) { round ->
-            endGeckoPages(gecko)
+            endGeckoPages(gecko, onScreen = true)
             compose.waitUntil(TabRecovery.BACKOFF_MS[round] + 30000) { gecko.session != null && !gecko.page.loading && gecko.page.progress == 100 && gecko.page.url.contains("?looking") }
             noStopMessage()
         }
-        endGeckoPages(gecko)
+        endGeckoPages(gecko, onScreen = true)
         compose.waitUntil(5000) { shown("geckoStopped") }
         assertNull("Shown in the tab, not as a message", gecko.notice)
         compose.onNodeWithText("Reload").performClick()

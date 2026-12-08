@@ -11,7 +11,6 @@ import dev.raticode.mobile.live.DeviceStore
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.LiveRuntime
 import dev.raticode.mobile.voice.VoicePrefs
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -22,7 +21,11 @@ import java.io.File
  * The voice setup offer on real launches of Raticode against `live-device-fixture.py --workspace --remote --desktop`:
  * Set up opens the phone's own settings, choosing Raticode there is confirmed on return, a chosen assistant isn't
  * offered again, Not now asks again and Don't ask again stops. More › Voice assistant opens the setup page.
- * The test stands in for the user's choice in Settings with `cmd role`, then restores the previous assistant.
+ *
+ * Run both with `scripts/run-voice-tests.sh`, which sets the assistant from outside each run. When Raticode stops being
+ * the assistant, Android revokes the permissions the role gave it (texting) and ends its process, and with it any test
+ * running inside. So these tests never take the role away: each one starts with Raticode not the assistant, and the
+ * first stands in for the user's choice in Settings by giving Raticode the role, which ends nothing.
  */
 class LiveVoiceSetupTest {
     @get:Rule val compose = createEmptyComposeRule()
@@ -35,6 +38,7 @@ class LiveVoiceSetupTest {
     private fun screenshot(name: String) { shell("screencap -p /data/local/tmp/raticode-voice-setup-$name.png") }
     private fun shown(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     private fun focus() = shell("dumpsys window").lines().firstOrNull { it.trim().startsWith("mCurrentFocus") }.orEmpty()
+    private fun isAssistant() = shell("cmd role get-role-holders android.app.role.ASSISTANT").split(';').any { it.trim() == app.packageName }
     /** Opening Raticode from its icon: a new launcher start, not a return to an open screen. */
     private fun launch() {
         app.startActivity(Intent(app, MainActivity::class.java).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -47,19 +51,25 @@ class LiveVoiceSetupTest {
         runCatching { compose.waitUntil(4000) { shown("voiceOffer") } }
         return shown("voiceOffer")
     }
-
-    @Test fun launchOfferLeadsToAndroidsAssistantChoice() {
+    /** A phone paired with this test's fixture that hasn't chosen Raticode, with the offer turned on. */
+    private fun pairedWithoutRaticodeAsAssistant(): LiveClient {
         val path = InstrumentationRegistry.getArguments().getString("voiceSetupInvitationFile")
-        assumeTrue("Requires a fresh fixture with --workspace --remote --desktop", path != null)
+        assumeTrue("Requires a fresh fixture with --workspace --remote --desktop; run scripts/run-voice-tests.sh", path != null)
         assumeTrue("Voice mode needs Android 12", Build.VERSION.SDK_INT >= 31)
+        assumeTrue("Raticode is the assistant, and taking the role away here would end this test's process; " +
+            "scripts/run-voice-tests.sh removes it before the run", !isAssistant())
         shell("input keyevent KEYCODE_WAKEUP"); shell("wm dismiss-keyguard")
-        val previous = shell("cmd role get-role-holders android.app.role.ASSISTANT").trim()
-        shell("cmd role remove-role-holder android.app.role.ASSISTANT ${app.packageName}")
         VoicePrefs.setOfferSetup(app, true)
         DeviceStore(app).reset()
         lateinit var client: LiveClient
-        instrumentation.runOnMainSync { client = LiveClient(app); LiveRuntime.install(client); client.preview(File(path!!).readText()); client.pair() }
+        instrumentation.runOnMainSync { client = TestClients.make(app); LiveRuntime.install(client); client.preview(File(path!!).readText()); client.pair() }
         compose.waitUntil(30000) { client.paired }
+        return client
+    }
+
+    /** Leaves Raticode as the assistant; the script restores the phone's own choice afterwards. */
+    @Test fun launchOfferLeadsToAndroidsAssistantChoice() {
+        val client = pairedWithoutRaticodeAsAssistant()
         try {
             // 1. Opening Raticode offers setup; Set up opens the phone's assistant settings.
             launch()
@@ -84,12 +94,17 @@ class LiveVoiceSetupTest {
             compose.waitUntil(5000) { shown("voicePage") }
             compose.onNodeWithTag("voiceAssistantRole").assertTextEquals("Raticode is your digital assistant.")
             screenshot("page")
+        } finally {
+            instrumentation.runOnMainSync { client.disconnect() }
+        }
+    }
 
-            // 3. Switched back to another assistant: offered again; Not now asks next time, Don't ask again stops.
-            shell("cmd role remove-role-holder android.app.role.ASSISTANT ${app.packageName}")
-            previous.split(';').filter { it.isNotBlank() }.forEach { shell("cmd role add-role-holder android.app.role.ASSISTANT $it") }
+    /** A phone whose assistant is another app, as after switching back from Raticode, is offered again until told not to. */
+    @Test fun notNowAsksAgainAndDontAskAgainStops() {
+        val client = pairedWithoutRaticodeAsAssistant()
+        try {
             launch()
-            assertTrue(offered())
+            assertTrue("Offered while another app is the assistant", offered())
             compose.onNodeWithTag("voiceOfferLater").performClick()
             launch()
             assertTrue("Not now asks again", offered())
@@ -99,10 +114,7 @@ class LiveVoiceSetupTest {
             assertTrue(!VoicePrefs.offerSetup(app))
         } finally {
             VoicePrefs.setOfferSetup(app, true)
-            shell("cmd role remove-role-holder android.app.role.ASSISTANT ${app.packageName}")
-            previous.split(';').filter { it.isNotBlank() }.forEach { shell("cmd role add-role-holder android.app.role.ASSISTANT $it") }
             instrumentation.runOnMainSync { client.disconnect() }
         }
-        assertEquals(previous, shell("cmd role get-role-holders android.app.role.ASSISTANT").trim())
     }
 }

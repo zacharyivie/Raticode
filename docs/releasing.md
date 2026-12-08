@@ -335,7 +335,7 @@ Developer ID certificate existed, with Windows signing left optional.
 
 ## Dictation on Mac and Windows
 
-Every platform bundles sherpa-onnx 2.0.1 (pinned in `pyproject.toml`) for the offline
+Every platform bundles sherpa-onnx 2.0.3 (pinned in `pyproject.toml`) for the offline
 model: `sherpa_onnx/lib/_sherpa_onnx*` and its own ONNX Runtime 1.28.2
 (`libonnxruntime.so`, `libonnxruntime.dylib` or `onnxruntime.dll`) next to it, plus
 `sherpa_onnx.libs/libasound` on Linux. `scripts/test-release-packages.py` fails if they

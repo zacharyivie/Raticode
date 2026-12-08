@@ -12,7 +12,6 @@ import dev.raticode.mobile.browser.BrowserMediaRules
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -76,7 +75,7 @@ class BrowserMediaControlsTest {
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
             BrowserMedia.setLockScreenTitles(app, true)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
             browser.go("https://example.com/")
         }
@@ -170,7 +169,7 @@ class BrowserMediaControlsTest {
             browser.setEngine(BrowserRules.ENGINE_GECKO)
             gecko = GeckoBrowser.get(app)
             gecko.tabs.map { it.id }.forEach(gecko::close)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
         }
         waitFor("the Gecko page", 10000) { compose.onAllNodesWithTag("geckoPage").fetchSemanticsNodes().isNotEmpty() }

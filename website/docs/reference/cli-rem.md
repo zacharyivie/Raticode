@@ -72,8 +72,8 @@ Raticode rem conversation-thread rem-msg-120 --pin --name "Login bug"
 - `messages` reads the chat. Each message has a position, `seq`. Pass the answer's `last` as `--after` next time to read only what's new.
 - `search` finds words in the whole saved chat, like the app's search. No model reads the query.
 - `follow` prints each new message as it arrives until it is stopped or `--timeout` passes.
-- `cancel-reply` stops the reply Rem is still reading or thinking about, like **Cancel** in the chat. With `--message ID` (the `request_id` `say` printed) it stops only the reply to that message. Its result says `"cancelled": true` when it stopped one; once Rem acts on its answer, such as starting a task, nothing is cancelled. See [Cancel a reply](../rem/home.md#cancel-a-reply). *New in 0.7.0.*
-- `read-now` has Rem read your unread messages now, like **Read now** in the chat, instead of after its 10-second wait. They are still read together. Its result lists the messages read in `read`; while Rem is replying it reads nothing, since Rem reads them next anyway. See [How Rem reads your messages](../rem/home.md#how-rem-reads-your-messages). *New in 0.7.0.*
+- `cancel-reply` stops the reply Rem is still reading or thinking about, like **Cancel** in the chat. With `--message ID` (the `request_id` `say` printed) it stops only the reply to that message, including one of several replies Rem writes at once (*Changed in Raticode 0.7.2*). Its result says `"cancelled": true` when it stopped one; once Rem acts on its answer, such as starting a task, nothing is cancelled. See [Cancel a reply](../rem/home.md#cancel-a-reply). *New in 0.7.0.*
+- `read-now` has Rem read your unread messages now, like **Read now** in the chat, instead of after its 10-second wait. They are still read together. Its result lists the messages read in `read`; while Rem is replying, it reads them too and Rem answers them in a reply of their own beside that one (*Changed in Raticode 0.7.2*; 0.7.1 read nothing then). See [How Rem reads your messages](../rem/home.md#how-rem-reads-your-messages). *New in 0.7.0.*
 - `conversation-thread ID` pins (`--pin`/`--unpin`), renames (`--name`; an empty name goes back to the first message's words) or marks read (`--read`/`--unread`) one conversation thread, like the **Conversations** pane. `ID` is the thread's first message; `messages` shows each message's `reply_root`. See [Conversation threads](../rem/home.md#conversation-threads). *New in 0.7.0.*
 - `take-back ID` takes back a message Rem hasn't read yet, like **Take back** in the chat: Rem never reads it, and the command prints its text (the result's `taken_back` holds the whole message) so nothing is lost. Once Rem has read the message it is refused with *Rem has already read this message. Cancel the reply to change it.* *New in 0.7.0.*
 
@@ -210,6 +210,16 @@ Raticode rem landing set --project /path/to/project --branch release
 ```
 
 These work as in [Turn landing off, or land somewhere else](../rem/home.md#turn-landing-off-or-land-somewhere-else). `show` prints whether Raticode lands finished work by itself and the default landing branch, then each open project's landing branch and whether its work lands, and where each comes from (`--project` shows one folder). `set` without `--project` changes the defaults for every project: `--automatic on|off` and `--branch` (the branch for projects with no landing branch decision, or `''` for none). With `--project`, `--automatic default` makes the project follow the default again, and `--branch` becomes the project's landing branch decision, recorded as yours. That branch must exist in the project's repository: a name it doesn't have is refused with some of the branches it does have. `--project` is a folder path resolved where you type the command, so `--project .` means the folder you're in. A folder that doesn't exist is refused, except with `--automatic default`, which still clears a setting kept for a project folder you have since moved or deleted. Agent tokens can read these settings but can't change them. *New in 0.7.0.*
+
+## Screenshot review
+
+```bash
+Raticode rem screenshot-review show
+Raticode rem screenshot-review set on
+Raticode rem screenshot-review set off
+```
+
+These work as in [UI changes are checked from screenshots](../rem/home.md#ui-changes-are-checked-from-screenshots). `show` prints whether reviews of develop and maintain work that changes UI take and look at screenshots. `set on` turns that on from the next worker turn and review, and `set off` turns it off. It's off until you turn it on. Agent tokens can read the setting but can't change it. *New in Raticode 0.7.2.*
 
 ## Alerts
 

@@ -735,6 +735,49 @@ def test_real_file_events_start_the_workflow(data_dir: Path, source: Path, tmp_p
         engine.stop()
 
 
+def test_the_engine_is_ready_only_once_its_folders_are_watched(
+    data_dir: Path, source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file written as soon as the engine is ready fires its trigger.
+
+    The engine owns the triggers a moment before it watches their folders. `triggers
+    start` said it was running in that gap, and on a busy computer a file written right
+    after the line was never seen.
+    """
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    runs = FakeRuns()
+    engine = TriggerEngine(
+        data_dir, runner=runs, poll_seconds=0.02, standby_seconds=0.02, enable_webhooks=False
+    )
+    record, _ = engine.store.create(
+        kind="file", source_path=source, config={"path": str(watched), "debounceSeconds": 0.1}
+    )
+    syncing, release = threading.Event(), threading.Event()
+    sync = engine._sync_watchers
+
+    def slow_sync() -> None:
+        syncing.set()
+        release.wait(10)
+        sync()
+
+    monkeypatch.setattr(engine, "_sync_watchers", slow_sync)
+    engine.start()
+    try:
+        assert syncing.wait(10)
+        assert engine.is_owner
+        assert not engine.wait_until_ready(0.2)
+        release.set()
+        assert engine.wait_until_ready(10)
+        assert record.id in engine._watches
+        (watched / "first.txt").write_text("yes", encoding="utf-8")
+        _wait_for(lambda: len(runs.started) == 1, timeout=10)
+    finally:
+        release.set()
+        engine.stop()
+    assert not engine.wait_until_ready(0)
+
+
 def test_two_triggers_can_watch_one_folder(data_dir: Path, source: Path, tmp_path: Path) -> None:
     watched = tmp_path / "watched"
     watched.mkdir()
@@ -1103,7 +1146,16 @@ def test_webhook_tokens_are_not_stored_and_the_database_is_private(
     webhook: tuple[TriggerEngine, FakeRuns, str, str], data_dir: Path
 ) -> None:
     engine, _, _, token = webhook
-    stored = b"".join(path.read_bytes() for path in engine.store.root.iterdir() if path.is_file())
+
+    def contents(path: Path) -> bytes:
+        # SQLite deletes its -wal and -shm files when the last connection closes, which a
+        # background thread can do while this reads; a deleted file holds nothing.
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return b""
+
+    stored = b"".join(contents(path) for path in engine.store.root.iterdir() if path.is_file())
     assert token.encode() not in stored
     assert stat.S_IMODE(engine.store.root.stat().st_mode) == 0o700
     assert stat.S_IMODE(engine.store.path.stat().st_mode) == 0o600

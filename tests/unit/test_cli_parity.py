@@ -23,7 +23,7 @@ import json
 import re
 import textwrap
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -199,6 +199,49 @@ def test_command_index_catches_a_changed_option(monkeypatch) -> None:
     assert generator.render() != before
 
 
+def test_command_index_reads_typer_parameters_without_click_types() -> None:
+    # Typer 0.29 dropped click's parameter types and argument names: a parameter
+    # describes its annotation instead.
+    line = _generator()._param_line
+
+    def descriptor(annotation: Any, **flags: Any) -> SimpleNamespace:
+        kinds = ("is_choice", "is_path", "is_ranged", "is_list")
+        return SimpleNamespace(annotation=annotation, **{k: flags.get(k, False) for k in kinds})
+
+    def option(opts: list[str], desc: SimpleNamespace, **extra: Any) -> SimpleNamespace:
+        fields = {"required": False, "multiple": False, "is_flag": False, "count": False}
+        fields |= extra
+        return SimpleNamespace(
+            param_type_name="option",
+            opts=opts,
+            secondary_opts=[],
+            help="",
+            type_descriptor=desc,
+            **fields,
+        )
+
+    argument = SimpleNamespace(
+        param_type_name="argument", name="run_id", metavar=None, required=True, nargs=-1
+    )
+    assert line(argument) == "- `RUN_ID` (required, repeatable)"
+    argument.metavar = "TICKET"
+    assert line(argument) == "- `TICKET` (required, repeatable)"
+    assert line(option(["--port"], descriptor(int))) == "- `--port` `INT`"
+    assert line(option(["--tag"], descriptor(list[str], is_list=True), multiple=True)) == (
+        "- `--tag` `STR` (repeatable)"
+    )
+    assert line(option(["--dir"], descriptor(Path, is_path=True), required=True)) == (
+        "- `--dir` `PATH` (required)"
+    )
+    ranged = descriptor(float, is_ranged=True)
+    ranged.ranged_type_name = "float"
+    assert line(option(["--interval"], ranged)) == "- `--interval` `FLOAT RANGE`"
+    choice = descriptor(str, is_choice=True)
+    choice.choices = ("text", "json")
+    assert line(option(["--format"], choice)) == "- `--format` `text` / `json`"
+    assert line(option(["--quiet"], descriptor(bool), is_flag=True)) == "- `--quiet`"
+
+
 def test_command_index_text_cannot_break_the_website() -> None:
     escape = _generator()._escape
     assert escape("{{secret.X}} <data> [Legacy] a|b") == (
@@ -318,6 +361,7 @@ REM_ROUTES = {
     "GET /api/rem/conversation",
     "GET /api/rem/decisions",
     "GET /api/rem/landing",
+    "GET /api/rem/screenshot-review",
     "GET /api/rem/events",
     "GET /api/rem/history",
     "GET /api/rem/kanban",
@@ -371,6 +415,7 @@ REM_ROUTES = {
     "PUT /api/rem/kanban/settings",
     "PUT /api/rem/landing",
     "PUT /api/rem/memory-mode",
+    "PUT /api/rem/screenshot-review",
 }
 
 
@@ -532,7 +577,7 @@ def _dispatched(key: str) -> bool:
 
 
 def test_route_table_declares_every_moved_route() -> None:
-    assert len(REM_ROUTES) == 64
+    assert len(REM_ROUTES) == 66
     assert len(WORKFLOW_ROUTES) == 33
     assert len(CHAT_ROUTES) == 26
     assert len(INLINE_ROUTES) == 10

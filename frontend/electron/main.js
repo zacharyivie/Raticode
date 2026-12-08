@@ -87,9 +87,12 @@ const { createMainErrorHandler, createTerminalOutput, describeError, rejectionLe
 const util = require("node:util");
 const { createArchiveQueue } = require("./archive-queue.cjs");
 const conversationArchives = createArchiveQueue();
-const { createPathGrantQueue } = require("./path-grant-queue.cjs");
+const { createPathGrantQueue, RENEW_CHECK_MS } = require("./path-grant-queue.cjs");
 const backendPathGrants = createPathGrantQueue();
-// Folder access is renewed every 14 minutes; the log notes each folder once per backend.
+// Folder access is renewed here too, not only when the renderer's poll asks, so a frozen
+// or suspended window doesn't stop running tasks as outside the approved roots.
+setInterval(() => { void backendPathGrants.renewDue(); }, RENEW_CHECK_MS).unref?.();
+// Folder access is renewed every 10 minutes; the log notes each folder once per backend.
 const loggedPathGrants = new Set();
 let archivesDrained = false;
 let logsDrained = false;
@@ -3059,7 +3062,7 @@ async function gitFileAction(_event, options = {}) {
 async function gitChangeAction(_event, options = {}) {
   const targetPath = resolveExactPath(options.targetPath, { grantId: options.grantId, mustExist: false });
   try {
-    const { root } = await changeGitHunk(targetPath, options.action, options.line);
+    const { root } = await changeGitHunk(targetPath, options.action, options.line, { projectRoot: gitChangeProjectRoot(targetPath, options) });
     notifyGitChanged(root, ["index"]);
     return { ok: true };
   } catch (error) {
@@ -3105,7 +3108,24 @@ async function gitStatus(_event, options = {}) {
 
 async function gitFileBaseline(_event, options = {}) {
   const targetPath = resolveExactPath(options.targetPath, { grantId: options.grantId, mustExist: false });
-  return readGitFileBaseline(targetPath, { group: options.group });
+  return readGitFileBaseline(targetPath, { group: options.group, projectRoot: gitChangeProjectRoot(targetPath, options) });
+}
+
+// The project open in the workspace a file's diff belongs to. Stage this change refuses
+// a repository nested inside that project's repository, but not the project's own
+// repository when the project itself sits inside another one, such as a home folder
+// kept in Git. The workspace names the project (options.projectRoot), because grants
+// alone can't tell: opening a file of a repository an agent made inside the project
+// grants that repository, and opening a dotfile grants a home folder kept in Git. The
+// project must sit inside a project grant (options.projectGrantId) and hold the file.
+// Without one the stricter rule applies: any repository inside another is refused.
+function gitChangeProjectRoot(targetPath, options = {}) {
+  if (typeof options.projectRoot !== "string" || !options.projectRoot) return "";
+  const grantRoot = getIpcSecurity().grantedRoot?.(options.projectGrantId) || "";
+  if (!grantRoot) return "";
+  let projectRoot;
+  try { projectRoot = resolveExactPath(options.projectRoot, { mustExist: true }); } catch { return ""; }
+  return isPathInside(projectRoot, grantRoot) && isPathInside(targetPath, projectRoot) ? projectRoot : "";
 }
 
 async function gitHistory(_event, options = {}) {
@@ -3367,7 +3387,7 @@ async function sendBackendPathGrant(handle) {
     }
     if (!loggedPathGrants.has(handle.path)) {
       loggedPathGrants.add(handle.path);
-      writeBackendLog(`Gave the backend access to ${handle.path} (renewed quietly every 14 minutes)`, "debug");
+      writeBackendLog(`Gave the backend access to ${handle.path} (renewed quietly every 10 minutes)`, "debug");
     }
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") reason = "timeout";

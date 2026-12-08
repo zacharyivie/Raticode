@@ -209,7 +209,7 @@ class LiveSourceControlTest {
             client = openRepository(path!!)
             assertTrue(client.sourceControlHistory == true)
             compose.onNode(hasText("History", substring = false) and isSelected()).assertIsDisplayed()
-            compose.onNodeWithText("Drag the graph sideways", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("Newer commits are above their ancestors", substring = true).performScrollTo().assertIsDisplayed()
             // Changes: grouped like the desktop panel, each file by name and folder.
             compose.onNodeWithText("Changes · 4").performClick()
             val repo = (client.desktopViews[SourceControl.LIST] as SourceProjectList).projects.first { it.name == "Fixture repo" }
@@ -250,7 +250,7 @@ class LiveSourceControlTest {
             // History: the graph, panned sideways when it's wider than its third of the screen.
             compose.onNodeWithText("History", substring = false).performClick()
             waitFor("history", client) { client.desktopViews.values.any { it is SourceHistory } }
-            compose.onNodeWithText("Drag the graph sideways", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("Newer commits are above their ancestors", substring = true).performScrollTo().assertIsDisplayed()
             // The fixture's worker branch points at a commit still in its turn's own objects folder: the graph shows the rest and names it.
             compose.onNodeWithTag("historyUnavailable").assertIsDisplayed()
                 .assertTextEquals("1 branch isn't shown yet: agent/task. Its newest commit is still with a worker.")
@@ -261,9 +261,13 @@ class LiveSourceControlTest {
             val stats = compose.onAllNodesWithTag("commitStats", useUnmergedTree = true).fetchSemanticsNodes()
             val rows = compose.onAllNodesWithTag("historyRow").fetchSemanticsNodes()
             assertTrue(ids.isNotEmpty() && ids.size == stats.size)
+            // Unclipped positions: boundsInRoot is cut to the scrolling list, so a row at its edge would look misplaced.
+            fun left(node: androidx.compose.ui.semantics.SemanticsNode) = node.positionInRoot.x
+            fun right(node: androidx.compose.ui.semantics.SemanticsNode) = node.positionInRoot.x + node.size.width
+            fun middle(node: androidx.compose.ui.semantics.SemanticsNode) = node.positionInRoot.y + node.size.height / 2f
             ids.zip(stats).forEach { (id, count) ->
-                assertTrue("Counts sit inside the ID group, after the ID", count.boundsInRoot.left > id.boundsInRoot.left + 8 && count.boundsInRoot.right <= id.boundsInRoot.right + 1)
-                assertTrue("Counts share the ID's line", kotlin.math.abs(count.boundsInRoot.center.y - id.boundsInRoot.center.y) < 4)
+                assertTrue("Counts sit inside the ID group, after the ID", left(count) > left(id) + 8 && right(count) <= right(id) + 1)
+                assertTrue("Counts share the ID's line", kotlin.math.abs(middle(count) - middle(id)) < 4)
             }
             val row = rows.first().boundsInRoot
             assertTrue("Counts stay in the text's two thirds", stats.first().boundsInRoot.right <= row.left + row.width * 2 / 3 + 2)
@@ -280,10 +284,13 @@ class LiveSourceControlTest {
             compose.onAllNodes(hasText("+0") and hasAnyAncestor(hasContentDescription("Add the app icon", substring = true)), useUnmergedTree = true).assertCountEquals(0)
             screenshot("pane-history-counts.png")
             compose.onNodeWithTag("sourceHistory").performScrollToIndex(0)
+            // The graph pans only when its lanes are wider than the screen, which the note above it says.
+            val pans = compose.onAllNodesWithText("Drag the graph sideways", substring = true).fetchSemanticsNodes().isNotEmpty()
             val before = graphImage()
             compose.onAllNodesWithTag("historyRow").onFirst().performTouchInput { swipeLeft(startX = right - 4f, endX = right - width / 3f + 4f) }
             compose.waitForIdle()
-            assertFalse("The graph moved", before.contentEquals(graphImage()))
+            if (pans) assertFalse("The graph moved", before.contentEquals(graphImage()))
+            else assertTrue("A graph that fits stays put", before.contentEquals(graphImage()))
             screenshot("pane-history-panned.png")
             compose.onNodeWithTag("sourceHistory").performScrollToNode(hasText("Merge feature/graph"))
             compose.onNodeWithText("⌂ v0.1").assertIsDisplayed()

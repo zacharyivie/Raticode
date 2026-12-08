@@ -18,7 +18,6 @@ import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
 import dev.raticode.mobile.browser.GeckoImport
 import dev.raticode.mobile.browser.GeckoRules
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -74,7 +73,7 @@ class GeckoFirefoxImportTest {
             gecko.setTracking(GeckoRules.TRACKING_STANDARD); gecko.setColors(GeckoRules.COLORS_SYSTEM); gecko.setKeepHistory(true)
             gecko.bookmarks.forEach(gecko::removeBookmark)
             gecko.addFavorites(listOf(GeckoRules.Link("https://kept.example.org/", "Already here")))
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { CompositionLocalProvider(LocalActivityResultRegistryOwner provides picker) { BrowserPage(client, null) {} } } }
         }
         waitFor("the Gecko page", 10000) { shown("geckoPage") }

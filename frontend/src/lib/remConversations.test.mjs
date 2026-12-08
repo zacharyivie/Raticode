@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collapsedConversationGroups, conversationThreadMessages, groupConversationThreads, needsThreadLoad, threadPeople, threadsReadInChat, toggleConversationGroup, windowAttentive } from "./remConversations.js";
+import { collapsedConversationGroups, conversationThreadMessages, filterConversationThreads, groupConversationThreads, mineConversationsOnly, needsThreadLoad, saveMineConversationsOnly, threadHasRem, threadIsMine, threadPeople, threadsReadInChat, toggleConversationGroup, windowAttentive } from "./remConversations.js";
 
 test("conversation threads list pinned, then unread, then read, newest activity first", () => {
   const groups = groupConversationThreads([
@@ -37,6 +37,56 @@ test("unread threads you started or replied in list in For you, read ones in Rea
   assert.deepEqual([ids(again.forYou), ids(again.unread)], [["read-mine", "mine", "older-mine"], ["rems"]]);
   // A for_you mark on a read thread doesn't keep it out of Read.
   assert.deepEqual(ids(groupConversationThreads([{ id: "x", seq: 1, for_you: true }]).read), ["x"]);
+});
+
+test("Mine lists every thread you started or replied in, read or not, in the usual sections", () => {
+  const ids = list => list.map(thread => thread.id);
+  const threads = [
+    { id: "for-you", seq: 9, unread: true, involved: true, for_you: true },
+    { id: "rems-unread", seq: 8, unread: true, involved: false },
+    { id: "mine-read", seq: 7, involved: true },
+    { id: "rems-read", seq: 6, involved: false },
+    { id: "mine-pinned", seq: 5, pinned: true, involved: true },
+    { id: "rems-pinned", seq: 4, pinned: true, unread: true, involved: false },
+  ];
+  assert.deepEqual(filterConversationThreads(threads), threads);
+  const mine = groupConversationThreads(filterConversationThreads(threads, { mine: true }));
+  assert.deepEqual([ids(mine.pinned), ids(mine.forYou), ids(mine.unread), ids(mine.read)],
+    [["mine-pinned"], ["for-you"], [], ["mine-read"]]);
+  // An older desktop sends no involved: For you and the threads you started count.
+  assert.equal(threadIsMine({ for_you: true }), true);
+  assert.equal(threadIsMine({ started_by: "user" }), true);
+  assert.equal(threadIsMine({ started_by: "rem", unread: true }), false);
+  assert.equal(threadIsMine({ started_by: "user", involved: false }), false);
+  assert.equal(threadIsMine(null), false);
+});
+
+test("the Rem picked at the top of the chat narrows the pane to its threads, and Mine narrows them further", () => {
+  const ids = list => list.map(thread => thread.id);
+  const threads = [
+    { id: "cody-started", seq: 5, started_by: "cody", rems: ["cody"], involved: false },
+    { id: "cody-replied", seq: 4, started_by: "user", rems: ["rem", "cody"], involved: true },
+    { id: "rem-only", seq: 3, started_by: "user", rems: ["rem"], involved: true },
+    { id: "old", seq: 2 },
+  ];
+  assert.deepEqual(ids(filterConversationThreads(threads, { remId: "cody" })), ["cody-started", "cody-replied"]);
+  assert.deepEqual(ids(filterConversationThreads(threads, { remId: "cody", mine: true })), ["cody-replied"]);
+  assert.deepEqual(ids(filterConversationThreads(threads, { remId: "rem" })), ["cody-replied", "rem-only"]);
+  assert.equal(threadHasRem({ id: "x" }, "cody"), false);
+});
+
+test("Mine stays on this computer until it is turned off", () => {
+  const saved = new Map();
+  const storage = { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) };
+  assert.equal(mineConversationsOnly(storage), false);
+  assert.equal(saveMineConversationsOnly(true, storage), true);
+  assert.equal(mineConversationsOnly(storage), true);
+  assert.equal(saveMineConversationsOnly(false, storage), false);
+  assert.equal(mineConversationsOnly(storage), false);
+  // Missing or failing storage: off, and turning it on still works for now.
+  assert.equal(mineConversationsOnly(null), false);
+  assert.equal(mineConversationsOnly({ getItem() { throw new Error("denied"); } }), false);
+  assert.equal(saveMineConversationsOnly(true, { setItem() { throw new Error("full"); } }), true);
 });
 
 test("a closed Conversations section stays closed on this computer until its header opens it", () => {

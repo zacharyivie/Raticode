@@ -216,7 +216,7 @@ class VideoFullscreenTest {
             gecko = GeckoBrowser.get(app)
             gecko.tabs.map { it.id }.forEach(gecko::close)
         }
-        val server = serve(mapOf("/video" to page(320, 180)))
+        val server = servePages(mapOf("/video" to page(320, 180)))
         try {
             showBrowserPage(BrowserRules.ENGINE_GECKO)
             val activity = compose.activity
@@ -286,27 +286,4 @@ class VideoFullscreenTest {
         b.onclick=function(){v.play();v.requestFullscreen().then(function(){document.title='Full '+id},function(e){document.title='Refused '+e.name})};
         document.addEventListener('fullscreenchange',function(){if(!document.fullscreenElement)setTimeout(function(){document.title='Inline '+id+' '+(v.paused?'paused':'playing')},300)});
         </script>""".trimIndent()
-
-    /** A plain HTTP server on this phone's loopback address, so the Gecko page has a real origin without the internet. */
-    private fun serve(pages: Map<String, String>): java.net.ServerSocket {
-        val socket = java.net.ServerSocket(0, 16, java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
-        Thread {
-            while (!socket.isClosed) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                runCatching {
-                    client.use {
-                        val path = it.getInputStream().bufferedReader().readLine().orEmpty().split(' ').getOrElse(1) { "/" }
-                        val body = (pages[path] ?: "").toByteArray()
-                        val status = if (pages.containsKey(path)) "200 OK" else "404 Not Found"
-                        it.getOutputStream().apply {
-                            write("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
-                            write(body); flush()
-                        }
-                    }
-                }
-            }
-        }.apply { isDaemon = true }.start()
-        return socket
-    }
-
 }

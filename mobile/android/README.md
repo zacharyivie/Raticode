@@ -4,7 +4,7 @@
 
 If pairing waits at authentication, check desktop's device-network opt-in and firewall before reinstalling. Normal `electron:dev` startup does not enable phone connections. A listening device port still needs a firewall rule allowing the phone. See [connection setup and recovery](../../website/docs/mobile/pairing.md) and [Linux firewall checks](../../website/docs/mobile/pairing.md).
 
-Android companion for Raticode Desktop. The app opens directly into live pairing or authorized conversations with Rem. The local demo is no longer included in the APK. Historical simulator helpers live only in test source sets; upgrading does not delete their old encrypted data or existing live pairing, drafts, files and queued messages.
+Android companion for Raticode Desktop. The app opens directly into live pairing or authorized conversations with Rem. The local demo is no longer included in the APK, and its simulator has been removed from the tests too; upgrading does not delete its old encrypted data or existing live pairing, drafts, files and queued messages.
 
 Live messaging requires Android 10 or newer. Desktop confirmation and project/thread grants remain authoritative. The phone talks to your desktop over Wi-Fi, using pinned end-to-end TLS 1.3. Away from home it can use your own Tailscale network if you turn that on; otherwise it never uses mobile data, a VPN or an internet relay. No Raticode SaaS backend exists. All Rem work runs in Raticode on your computer; the phone only sends requests and shows results.
 
@@ -150,6 +150,16 @@ Version 0.30.0 adds **Ask Rem** to the places you read code. In **Files**, long-
 Each one opens Rem's chat with the project, the file's path inside it, the lines or the commit ID, and any text you picked already in the message box, up to 2,000 characters of it. Add your question and send it yourself: **nothing sends on its own**, and the words never pass through the phone's clipboard. Rem handles the message under the same desktop rules as anything you type, so asking it to fix something from here starts an ordinary request, and Ask Rem gives neither the phone nor Rem any new permission.
 
 Line numbers appear when the phone can tell which lines you picked. A word that appears on several lines is settled by where you long-pressed it. Rendered Markdown shows only the words, because it has no line numbers of its own; switch to the source to include them. HTML and SVG previews have no Ask Rem. Files whose names look like they hold secrets, such as `.env` or a private key, offer no Ask Rem and their contents stay on the computer, as before. Needs no desktop update.
+
+### Send while Rem replies, Mine in Conversations and a Cancel for each reply, 0.41.0
+
+- **Send** no longer waits for Rem's reply. The message box empties as you tap it and says *Rem is replying… keep typing*, so several messages go in a row, in the order you sent them. Suggested replies and **Share to Rem** don't wait either. A message still waiting on the phone for its files stays first: one sent after it holds back, and a share says so and sends nothing. If the phone can't queue a message, its words and files come back in the box.
+- With Raticode 0.7.2 on the computer:
+  - Messages sent while Rem replies are read after the usual 10 seconds and answered in a reply of their own beside the first, as on the desktop. Each reply shows its Rem's picture, a quote of the message it answers, its progress line and its own **Cancel**, which stops that reply alone. With an older computer, they wait until Rem's reply is done.
+  - **Mine** at the top of the Conversations screen lists only the threads you started or replied in, read or not, and stays on on this phone until you turn it off. With a Rem's picture tapped at the top of the chat, the screen lists only that Rem's threads, under **Showing Hamtaro** with **Show everyone**.
+- A browser extension removed and added again in a later session opens its popup instead of a blank sheet. The first start after this update rebuilds the browser's saved extension details once.
+- Built with Android Gradle plugin 9.5.3, Gradle 9.9.3, CameraX 1.7.0 and commonmark 0.33.0.
+- Tested with unit tests, UI tests on a headless emulator and protocol fixtures; not yet tried on a real phone.
 
 ### A tidier Rem header, For you in Conversations and times that read like the desktop, 0.40.0
 
@@ -373,6 +383,8 @@ Voice mode keeps listening through pauses. Since version 0.19.0 there is no **Do
 ### Voice assistant setup offer, 0.10.0
 
 Opening Raticode from its icon on a paired Android 12+ phone now offers to make Rem the phone's assistant, until Raticode is chosen or you tap **Don't ask again**; **Not now** asks again next time. **Set up** opens the phone's own assistant settings, because Android lets only you choose the assistant, and when you come back Raticode says whether it was chosen. The steps name each maker's menus, including the Galaxy S20, whose side key usually can't open a third-party assistant. Voice setup also has its own page at **More › Voice assistant**, where the offer can be turned back on. When another app opens voice mode through Android's assist entry, it never sends without a tap. No desktop update is needed. Tested on an emulator only.
+
+The emulator tests `LiveVoiceSetupTest` and `LiveVoiceTest` run against the desktop's code with `./scripts/run-voice-tests.sh` on a private headless emulator. The script sets the phone's assistant before each test and restores it at the end, because when Raticode stops being the assistant Android revokes the permissions the role gave it (texting) and ends its process, along with any test running inside it.
 
 ### Voice assistant, 0.9.0
 

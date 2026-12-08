@@ -538,8 +538,9 @@ def test_an_at_name_goes_straight_to_that_rem_while_rem_is_replying(
     snapshot = home.store.conversation()
     assert snapshot["conversation"]["pending"] == "r1"
     assert snapshot["conversation"]["lanes"][two_rems["ham"]]["pending"] == "h1"
-    # The message for the default Rem waits for it, unread.
-    assert [m["id"] for m in snapshot["waiting"]] == ["r2"]
+    # The message for the default Rem gets a reply of its own beside the first.
+    assert snapshot["waiting"] == []
+    assert [r["pending"] for r in snapshot["conversation"]["other_replies"]] == ["r2"]
 
 
 def test_the_tick_hands_an_at_name_to_its_rem_while_rems_reply_thread_runs(
@@ -548,7 +549,8 @@ def test_the_tick_hands_an_at_name_to_its_rem_while_rems_reply_thread_runs(
 ) -> None:
     """While the default Rem's reply is still being written, "@Hamtaro …" goes to Hamtaro
     on the usual tick once the user is quiet, without Read now and without waiting for
-    that reply. The quiet wait still holds it until then, and Rem's own message waits."""
+    that reply. The quiet wait still holds it until then, and Rem's own message then gets
+    a reply of its own beside the first (rem_reply_slots)."""
     import threading
 
     answered = threading.Event()
@@ -582,13 +584,14 @@ def test_the_tick_hands_an_at_name_to_its_rem_while_rems_reply_thread_runs(
         assert snapshot["conversation"]["pending"] == "r1"
         assert snapshot["conversation"]["turn_state"] == "replying"
         assert snapshot["conversation"]["lanes"][two_rems["ham"]]["pending"] == "h1"
-        assert [m["id"] for m in snapshot["waiting"]] == ["r2"]
+        assert snapshot["waiting"] == []
+        assert [r["pending"] for r in snapshot["conversation"]["other_replies"]] == ["r2"]
         assert answered.wait(20), "Hamtaro answered while Rem was still replying"
     finally:
         release.set()
         if home.conversation_worker:
             home.conversation_worker.join(timeout=20)
-        for thread in home.lane_workers.threads.values():
+        for thread in [*home.lane_workers.threads.values(), *home.reply_workers.threads.values()]:
             thread.join(timeout=20)
 
 

@@ -17,6 +17,8 @@ by the default Rem. The default Rem reads the rest:
 A message given to an added Rem goes into that Rem's lane: its own ``conversation@<id>``
 setting with the same ``pending``/``processed``/``turn_state`` fields the default Rem's
 conversation has, answered on its own thread, so several Rems reply at the same time.
+Messages given to a Rem while its lane replies get a reply of their own beside that one
+(rem_reply_slots), up to its limit; only past it do they queue for the lane.
 The user's message records ``routed_to`` (and ``auto_routed`` when Rem chose), which
 the apps show as a small "Auto-routed to NAME" line; the default Rem posts nothing.
 """
@@ -261,13 +263,22 @@ def give_all(
 
 
 def give(db: sqlite3.Connection, store: Any, rem_id: str, ids: list[str], owner: str) -> None:
-    """Hand messages to an added Rem's lane: answered now, or after its current reply."""
+    """Hand messages to an added Rem's lane: answered now, in its lane or beside its reply.
+
+    While the lane replies they get a reply of their own beside it (rem_reply_slots); only
+    when that Rem already writes as many replies as it may do they wait for the lane.
+    """
+    from gofer.ui import rem_reply_slots as reply_slots
+
     key = lane_key(rem_id)
     lane = store.setting(db, key)
-    if lane.get("turn_state") == "replying":
-        lane["queued"] = [*(lane.get("queued") or []), *ids]
-    else:
+    if lane.get("turn_state") != "replying":
         start(lane, ids, owner)
+    elif reply_slots.room(db, store, rem_id):
+        reply_slots.start(db, store, ids, owner, rem_id)
+        return
+    else:
+        lane["queued"] = [*(lane.get("queued") or []), *ids]
     store.set_setting(db, key, lane)
 
 
@@ -286,11 +297,18 @@ def start(lane: dict[str, Any], ids: list[str], owner: str) -> None:
 
 def next_queued(db: sqlite3.Connection, store: Any, rem_id: str, owner: str) -> bool:
     """Start a free lane's queued messages; True when it has something to answer."""
+    from gofer.ui import rem_reply_slots as reply_slots
+
     key = lane_key(rem_id)
     lane = store.setting(db, key)
+    queued = [str(i) for i in lane.get("queued") or []]
+    if lane.get("turn_state") == "replying" and queued and reply_slots.room(db, store, rem_id):
+        # One of its replies finished, so what waited for room is answered beside the lane.
+        lane["queued"] = []
+        reply_slots.start(db, store, queued, owner, rem_id)
+        store.set_setting(db, key, lane)
     if lane.get("turn_state") in {"replying", "resetting"}:
         return bool(lane.get("pending") != lane.get("processed"))
-    queued = [str(i) for i in lane.get("queued") or []]
     if not queued:
         return False
     lane["queued"] = []

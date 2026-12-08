@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
-import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.RemCheck
 import dev.raticode.mobile.live.RemChecks
 import dev.raticode.mobile.live.RemRun
@@ -28,10 +27,7 @@ class RemTaskChecksUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        Thread.sleep(600)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-$name")
     }
 
     private val reason = "The export ignores the status filter: with Failed selected, the file still held all 48 rows. " +

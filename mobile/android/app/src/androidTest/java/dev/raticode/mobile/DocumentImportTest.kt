@@ -1,6 +1,5 @@
 package dev.raticode.mobile
 
-import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentResolver
 import android.content.ContentValues
@@ -11,8 +10,6 @@ import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.data.DocumentImport
-import dev.raticode.mobile.data.LocalVault
-import dev.raticode.mobile.ui.RemViewModel
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -68,38 +65,25 @@ class DocumentImportTest {
     private fun cancellation(stallQuery: Boolean) {
         val provider = Provider(queryStalls = stallQuery, readStalls = !stallQuery)
         val importer = DocumentImport(ContentResolver.wrap(provider))
-        val application = instrumentation.targetContext.applicationContext as Application
-        val vault = LocalVault(application)
-        vault.reset()
-        lateinit var model: RemViewModel
-        main { model = RemViewModel(application, importer) }
-        await { !model.busy }
-        main { model.pair() }
-        await { !model.busy }
-        main { model.attach(model.state.activeId!!, uri) }
+        var late: Result<DocumentImport.Prepared>? = null
+        main { assertTrue(importer.start(uri) { late = it }) }
         assertTrue(provider.entered.await(5, TimeUnit.SECONDS))
         main {
-            assertTrue(model.importing)
-            model.cancelImport()
-            assertFalse(model.busy)
+            importer.cancel()
+            // The stalled worker keeps its slot, so repeated tries can't pile up stuck threads.
             repeat(100) {
                 assertFalse(DocumentImport(ContentResolver.wrap(provider)).start(uri) { fail("Stalled worker must retain its slot") })
             }
-            model.reset()
         }
-        await { !model.busy }
-        assertFalse(model.state.demo)
         await { provider.cancelled.get() }
         provider.release.countDown()
         assertTrue(provider.finished.await(5, TimeUnit.SECONDS))
+        // The slot frees only after the stalled worker's result has been handled, so a late result would be here by now.
         waitForWorker(importer)
-        await { !model.busy }
-        assertFalse(vault.load().demo)
-        assertTrue(java.io.File(application.noBackupFilesDir, "workspace").listFiles().orEmpty().isEmpty())
-        vault.reset()
+        main { assertNull("A cancelled import must never complete late", late) }
     }
-    @Test fun stalledQueryCanCancelAndResetWithoutLateCommit() = cancellation(true)
-    @Test fun stalledReadCanCancelAndResetWithoutLateCommit() = cancellation(false)
+    @Test fun stalledQueryCanCancelWithoutALateResult() = cancellation(true)
+    @Test fun stalledReadCanCancelWithoutALateResult() = cancellation(false)
     @Test fun deadlineReleasesCallerEvenWhenProviderIgnoresCancellation() {
         val provider = Provider(queryStalls = true)
         val importer = DocumentImport(ContentResolver.wrap(provider))

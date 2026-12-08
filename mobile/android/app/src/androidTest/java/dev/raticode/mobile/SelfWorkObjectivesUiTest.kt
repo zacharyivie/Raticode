@@ -3,7 +3,9 @@ package dev.raticode.mobile
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.test.*
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.DesktopViews
 import dev.raticode.mobile.live.Kanban
 import dev.raticode.mobile.live.SelfWorkView
@@ -13,6 +15,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 
@@ -187,8 +190,7 @@ class SelfWorkObjectivesUiTest {
         assertNothingSent()
         // Back dismisses it too.
         compose.onNodeWithTag("selfWorkObjectiveRemove").performClick()
-        compose.onNodeWithText("Remove this objective?").assertIsDisplayed()
-        pressBack()
+        pressBackIn(compose.onNodeWithText("Remove this objective?").assertIsDisplayed())
         compose.onNodeWithText("Remove this objective?").assertDoesNotExist()
         assertNothingSent()
 
@@ -259,8 +261,7 @@ class SelfWorkObjectivesUiTest {
         assertNothingSent()
         // Back dismisses it too.
         node("selfWorkAutoApprove").performClick()
-        compose.onNodeWithTag("selfWorkAutoApproveConfirm").assertIsDisplayed()
-        pressBack()
+        pressBackIn(compose.onNodeWithTag("selfWorkAutoApproveConfirm").assertIsDisplayed())
         compose.onNodeWithTag("selfWorkAutoApproveConfirm").assertDoesNotExist()
         assertNothingSent()
 
@@ -276,6 +277,20 @@ class SelfWorkObjectivesUiTest {
         assertTrue(objectivesSent.isEmpty() && stopSent.isEmpty())
     }
 
-    private fun pressBack() = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
-        .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK).also { compose.waitForIdle() }
+    /**
+     * Back is a key, and a key goes to whichever window has the focus: the lock screen or another app's window takes it,
+     * while this class's taps reach its own views directly. The screen is woken and unlocked for each test, and Back is
+     * pressed only once the dialog holding [node] has the focus.
+     */
+    @Before fun screenOnAndUnlocked() {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        listOf("input keyevent KEYCODE_WAKEUP", "wm dismiss-keyguard").forEach { automation.executeShellCommand(it).close() }
+    }
+
+    private fun pressBackIn(node: SemanticsNodeInteraction) {
+        val window = (node.fetchSemanticsNode().root as ViewRootForTest).view
+        compose.waitUntil(10_000) { window.hasWindowFocus() }
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        compose.waitForIdle()
+    }
 }

@@ -216,6 +216,9 @@
     "GET /api/rem/landing": {
       "cli": "rem landing show"
     },
+    "GET /api/rem/screenshot-review": {
+      "cli": "rem screenshot-review show"
+    },
     "GET /api/rem/memories": {
       "cli": "rem memories list"
     },
@@ -1005,6 +1008,9 @@
     },
     "PUT /api/rem/memory-mode": {
       "cli": "rem memories mode"
+    },
+    "PUT /api/rem/screenshot-review": {
+      "cli": "rem screenshot-review set"
     }
   },
   "phoneOperations": {
@@ -1846,6 +1852,8 @@
     "rem follow": "backend",
     "rem landing set": "backend",
     "rem landing show": "backend",
+    "rem screenshot-review set": "backend",
+    "rem screenshot-review show": "backend",
     "rem mcp add": "offline",
     "rem mcp clear-cache": "offline",
     "rem mcp list": "offline",

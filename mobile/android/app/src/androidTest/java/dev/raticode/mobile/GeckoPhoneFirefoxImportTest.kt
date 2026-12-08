@@ -14,7 +14,6 @@ import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.Firefox
 import dev.raticode.mobile.browser.GeckoBrowser
 import dev.raticode.mobile.browser.GeckoImport
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -83,7 +82,7 @@ class GeckoPhoneFirefoxImportTest {
             gecko = GeckoBrowser.get(app)
             gecko.tabs.map { it.id }.forEach(gecko::close)
             gecko.importer.reset()
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
         }
         compose.waitUntil(15000) { shown("geckoPage") }

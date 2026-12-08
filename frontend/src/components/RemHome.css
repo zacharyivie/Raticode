@@ -768,6 +768,16 @@ span.rem-strip-item:hover { background: transparent; color: var(--rem-muted); }
 .rem-conversations .rem-side-icon:hover { background: color-mix(in srgb, var(--rem-ink) 8%, transparent); color: var(--rem-ink); }
 .rem-conversations-scroll { min-height: 0; flex: 1; overflow-y: auto; padding: 10px 8px 16px; }
 .rem-conversations-empty { padding: 16px 10px; font-size: 12px; line-height: 1.55; color: var(--rem-muted); }
+/* Mine in the header: a pill that fills with the accent while it lists only your threads. */
+.rem-conversations-mine { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; height: 26px; padding: 0 10px 0 8px; border: 1px solid var(--rem-soft-line); border-radius: 999px; color: var(--rem-muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.rem-conversations-mine:hover { background: color-mix(in srgb, var(--rem-ink) 6%, transparent); color: var(--rem-ink); }
+.rem-conversations-mine[aria-pressed="true"] { border-color: color-mix(in srgb, var(--rem-accent) 45%, transparent); background: var(--rem-accent-soft); color: var(--rem-ink); }
+.rem-conversations-mine[aria-pressed="true"] > svg { color: var(--rem-accent); }
+.rem-conversations .rem-conversations-mine:focus-visible { outline-offset: 1px; }
+/* "Showing Cody · Show everyone" above the list while a Rem is picked, as under the chat's header. */
+.rem-conversations-showing { margin: 0 0 8px; padding: 0 10px; color: var(--rem-muted); font-size: 11.5px; }
+.rem-conversations-showing button, .rem-conversations-show-all { padding: 0; border: 0; background: none; color: var(--rem-accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.rem-conversations-show-all { margin-top: 6px; font-size: 12px; }
 .rem-conversations .rem-thread-group + .rem-thread-group { margin-top: 16px; padding-top: 12px; border-top-color: var(--rem-soft-line); }
 .rem-conversations .rem-thread-group-header { margin-bottom: 6px; }
 .rem-conversations .rem-thread-group-action { color: var(--rem-muted); }

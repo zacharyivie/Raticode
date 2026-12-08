@@ -192,20 +192,24 @@ def fake_alert_filter(desktop, advertise):
     now = lambda: datetime.now(timezone.utc).isoformat()
     def item(identity, kind, reason, body):
         return {"id": identity, "kind": kind, "reason": reason, "body": body, "created_at": now(), "title": "Fixture secret title", "needs_user": reason == "needs_you"}
-    # What each mark's read finds. Round 0 is from before the switches went on, and round 1 is named twice.
+    # What each mark's read finds, with marks in the shape the desktop checks (n1.<position>.-). Round 0 is from
+    # before the switches went on, and round 1 is named twice.
     script = {
-        "": ("m1", [item("round-0", "proposals", "proposals", "Fixture old round")]),
-        "m0": ("m1", [item("round-0", "proposals", "proposals", "Fixture old round")]),
-        "m1": ("m2", [item("needs-1", "self_work", "needs_you", "Fixture secret needs"), item("done-1", "task_update", "finished", "Fixture secret done"),
+        "": ("n1.1.-", [item("round-0", "proposals", "proposals", "Fixture old round")]),
+        "n1.0.-": ("n1.1.-", [item("round-0", "proposals", "proposals", "Fixture old round")]),
+        "n1.1.-": ("n1.2.-", [item("needs-1", "self_work", "needs_you", "Fixture secret needs"), item("done-1", "task_update", "finished", "Fixture secret done"),
                       item("round-1", "proposals", "proposals", "Fixture secret round"), item("round-0", "proposals", "proposals", "Fixture old round")]),
-        "m2": ("m3", [item("round-1", "proposals", "proposals", "Fixture secret round")]),
-        "m3": ("m4", [item("quiet-1", "task_update", "finished", "Fixture quiet finish")]),
-        "m4": ("m5", [item("words-1", "task_update", "needs_you", "Fixture words shown")]),
+        "n1.2.-": ("n1.3.-", [item("round-1", "proposals", "proposals", "Fixture secret round")]),
+        "n1.3.-": ("n1.4.-", [item("quiet-1", "task_update", "finished", "Fixture quiet finish")]),
+        "n1.4.-": ("n1.5.-", [item("words-1", "task_update", "needs_you", "Fixture words shown")]),
     }
     def read(peer, op, params, services=None):
         value = plain(peer, op, params, services)
         if op == "overview" and advertise:
             return {**value, "rem_notices_filter": True}
+        if op == "overview":
+            # An older desktop doesn't say it filters; the real overview now always does.
+            return {key: item for key, item in value.items() if key != "rem_notices_filter"}
         if op != "rem.notices" or "include" not in params:
             return value
         if not advertise:
@@ -213,10 +217,33 @@ def fake_alert_filter(desktop, advertise):
         mark = params.get("mark", "")
         # Waits for every switch, so the script doesn't depend on when a read lands between taps.
         if set(params["include"]) != {"needs_you", "finished", "proposals"}:
-            return {**value, "mark": mark or "m0"}
+            return {**value, "mark": mark or "n1.0.-"}
         following, notices = script.get(mark, (mark, []))
         return {**value, "mark": following, "notices": notices}
     desktop._read = read
+
+
+class FixtureSelfWork:
+    """Self-work that has done nothing yet: no report rows for a phone's alerts."""
+    def __init__(self, root):
+        self.root = pathlib.Path(root)
+        self._home = None
+
+    def alerts_after(self, after):
+        return {"last": 0, "more": False, "alerts": []}
+
+    def view(self):
+        """What the desktop's own self-work shows before it has done anything, from a real, idle Rem home in
+        the fixture's folder, so the phone reads the desktop's current shape rather than a copy that drifts."""
+        if self._home is None:
+            from gofer.ui.chat_jobs import ChatJobs
+            from gofer.ui.chat_steering import ChatSteering
+            from gofer.ui.rem_home import RemHome
+            data = self.root / "self-work-home"
+            data.mkdir(parents=True, exist_ok=True)
+            self._home = RemHome(data, source=None, jobs=ChatJobs(data), steering=ChatSteering(data),
+                                 authorize=lambda config, request: None, generate=lambda prompt, config, cancel: {}, start=False)
+        return self._home.self_work.view()
 
 
 class FixtureRem:
@@ -374,6 +401,7 @@ class FixtureRem:
             self.messages += [{"id": f"later-{i}", "role": "user" if i % 2 else "rem", "created_at": f"2026-10-2{1 + i // 40}T10:{i % 60:02d}:00+00:00",
                                "body": f"Routine fixture note {i}"} for i in range(160)]
         self.calls = []
+        self.self_work = FixtureSelfWork(root)
     def _search_store(self):
         """The desktop's real store holding these messages, so search and paging run the desktop's own code."""
         import json as store_json
@@ -389,12 +417,18 @@ class FixtureRem:
         return self._search_store().search(query, before=before, limit=limit)
     def page(self, before, through=None, limit=40):
         return self._search_store().page(before, through=through, limit=limit)
-    def find_message(self, message_id):
-        # files.link looks the tapped message, and its reply group, up in the desktop's store.
-        return self._search_store().find_message(message_id)
+    def find_message(self, message_id, waiting=False):
+        # files.link looks the tapped message, and its reply group, up in the desktop's store; rem.message looks a
+        # resent request up among the unread too (waiting).
+        found = self._search_store().find_message(message_id)
+        if found is None and waiting:
+            found = next((m for m in self.__dict__.get("rapid", {}).get("unread", []) if m["id"] == message_id), None)
+        return found
     def group_replies(self, root, *, roles=()):
         return self._search_store().group_replies(root, roles=roles)
     def conversation(self):
+        if "--rapid-fire" in sys.argv:
+            return self.rapid_fire_conversation()
         if "--rich" in sys.argv:
             return {"conversation": {"turn_state": "replying", "provider": "claude_code", "turn_label": "Reading earlier messages",
                                      "draft_reply": "Here is what I found so f"}, "messages": self.messages}
@@ -402,6 +436,25 @@ class FixtureRem:
     def reply_extras(self, messages):
         # The fixture's chat has no conversation threads, so no reply group reaches outside the window.
         return []
+    def find_message(self, identity, waiting=False):
+        """One chat message by ID, or None, as the desktop's store finds it (a resent request isn't stored twice)."""
+        return next((m for m in self.messages if m.get("id") == identity), None)
+    def group_replies(self, root, roles=()):
+        return [m for m in self.messages if m.get("reply_root") == root and (not roles or m.get("role") in roles)]
+    def taken_back_message(self, message_id):
+        return None
+    def note_typing(self, dictating=False):
+        return {"typing": True, "dictating": dictating}
+    def _current_config(self):
+        # No provider accounts set up on the fixture desktop.
+        return {}
+    def task_detail(self, identity, summary=False):
+        """The one task the phone opened; KeyError when it is gone, as on the desktop."""
+        self.advance_progress()
+        item = self.items.get(identity)
+        if item is None or item["state"] == "deleted":
+            raise KeyError(identity)
+        return item
     def tasks(self, summary=False):
         # Desktop dev 6da259b asks for summaries; this stand-in returns the same tasks either way.
         self.advance_progress()
@@ -479,8 +532,74 @@ class FixtureRem:
         item = self.items["rich-task"]
         item["active_run"] = {**item["last_run"], "state": "verifying", "review_retryable": False, "phase_label": "Checking the work"}
         item["last_run"] = item["active_run"]
+    # --rapid-fire: Rem's reply to a message takes RAPID_REPLY_S seconds. Messages sent meanwhile wait unread, as on
+    # the desktop, until RAPID_QUIET_S passes without another; then Rem reads them together and answers them in a
+    # reply of its own beside the running one, which takes RAPID_OTHER_S. Shorter than the desktop's 10 s wait, so
+    # the test is quick.
+    RAPID_REPLY_S = 20
+    RAPID_QUIET_S = 8
+    RAPID_OTHER_S = 6
+
+    def rapid_fire_conversation(self):
+        import time
+        now = time.monotonic()
+        state = self.__dict__.setdefault("rapid", {"until": 0.0, "answering": [], "unread": [], "last": 0.0, "others": []})
+
+        def answer(ids):
+            body = "Read your message." if len(ids) == 1 else f"Read your {len(ids)} messages together."
+            self.messages.append({"id": "reply-" + ids[-1], "role": "rem", "body": body, "created_at": self.rapid_stamp(),
+                                  "reply_to": ids[-1]})
+
+        for other in [o for o in state["others"] if now >= o["until"]]:
+            answer(other["ids"]); state["others"].remove(other)
+        if state["answering"] and now >= state["until"]:
+            answer(state["answering"]); state["answering"] = []
+            if state["others"]:
+                # The oldest reply beside it is now Rem's first.
+                first = state["others"].pop(0)
+                state["answering"], state["until"] = first["ids"], first["until"]
+        if state["unread"] and now - state["last"] >= self.RAPID_QUIET_S:
+            # Rem reads everything that waited, together, and starts answering at once.
+            self.messages += state["unread"]
+            ids = [m["id"] for m in state["unread"]]
+            state["unread"] = []
+            if state["answering"]:
+                state["others"].append({"ids": ids, "until": now + self.RAPID_OTHER_S})
+            else:
+                state["answering"], state["until"] = ids, now + self.RAPID_OTHER_S
+        if state["answering"]:
+            others = [{"id": "other-" + o["ids"][-1], "rem_id": "rem", "turn_state": "replying",
+                       "turn_label": "Responding to your messages", "pending": o["ids"][-1]} for o in state["others"]]
+            return {"conversation": {"turn_state": "replying", "provider": "codex", "turn_label": "Responding to your message",
+                                     "pending": state["answering"][-1], "other_replies": others},
+                    "messages": self.messages, "waiting": state["unread"]}
+        return {"conversation": {"turn_state": "idle", "provider": "codex"}, "messages": self.messages, "waiting": state["unread"]}
+
+    def rapid_stamp(self):
+        self.__dict__["rapid_count"] = self.__dict__.get("rapid_count", 0) + 1
+        return f"2026-10-27T09:{self.rapid_count // 60:02d}:{self.rapid_count % 60:02d}+00:00"
+
     def submit_message(self, payload, source=None):
         self.calls.append(("message", payload["body"]))
+        if "--rapid-fire" in sys.argv:
+            import time
+            self.rapid_fire_conversation()
+            state = self.rapid
+            sent = {"id": payload["request_id"], "role": "user", "body": payload["body"], "created_at": self.rapid_stamp()}
+            if state["answering"]:
+                state["unread"].append(sent)
+                state["last"] = time.monotonic()
+            else:
+                self.messages.append(sent)
+                state["answering"] = [sent["id"]]
+                state["until"] = time.monotonic() + self.RAPID_REPLY_S
+                if payload["body"] == "Check on the sync research":
+                    # A task finishes while Rem is still on the reply: its result, with suggested replies, is now Rem's
+                    # newest message, so the phone shows the suggestions while Rem replies.
+                    self.messages.append({"id": "rapid-result", "role": "rem", "created_at": self.rapid_stamp(),
+                                          "body": "The sync research finished: Automerge fits best.",
+                                          "suggestions": ["What did it find?", "Start the next step"]})
+            return {"accepted": True, "request_id": sent["id"], "waiting": bool(state["unread"])}
         if payload.get("attachments"):
             # Names, sizes and SHA-256 of the files the phone attached, as the desktop stored them.
             import hashlib
@@ -706,7 +825,7 @@ async def main():
                                     # Previews come from a stand-in: the fixture never contacts real sites.
                                     application.desktop.fetch_preview = lambda url: {"url": url, "kind": "page", "title": "Fixture guide page",
                                         "description": "A page the fixture made up", "site_name": "Example", "image": ""}
-                                application.desktop.usage = lambda: {"days": 30, "observed_at": "2026-10-27T09:00:00+00:00", "accounts": [{"provider": "codex", "label": "Codex",
+                                application.desktop.usage = lambda **period: {"days": 30, "observed_at": "2026-10-27T09:00:00+00:00", "accounts": [{"provider": "codex", "label": "Codex",
                                     "status": "available", "reason": "", "windows": [{"label": "Weekly", "used_percent": 35, "resets_at": "2026-11-01T00:00:00+00:00"}]}],
                                     "activity": {"calls": 7, "input_tokens": 900, "output_tokens": 300, "providers": [{"provider": "codex", "calls": 7}]}}
                                 window_settings = {"appearance": {"theme": "system"}, "assistant": {"provider": "codex", "model": "fixture-a"}, "editor": {"fontSize": 13},

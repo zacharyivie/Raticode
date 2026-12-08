@@ -106,6 +106,45 @@ class RemsTest {
     }
 
     @Test
+    fun remsRepliesBesideItsFirstEachKeepTheirOwnMessageAndCancel() {
+        val replies = Rems.parseOtherReplies(JSONArray()
+            .put(JSONObject().put("id", "a1").put("turn_state", "replying").put("turn_label", "Responding to your message")
+                .put("draft_reply", "On it").put("cancel_reply", "m2").put("answering", "m2"))
+            .put(JSONObject().put("id", "b2").put("turn_state", "idle").put("answering", "m3"))
+            .put(JSONObject().put("turn_state", "replying")))
+        // Only replies still being written, each with an ID; the rest are left out.
+        assertEquals(listOf("a1"), replies.map { it.id })
+        assertEquals("m2", replies[0].cancelReply)
+        assertEquals("m2", replies[0].answering)
+        assertEquals("On it", replies[0].draftReply)
+        assertEquals("Responding to your message…", RemRich.otherReplyLine(replies[0]))
+        assertEquals("Rem is replying…", RemRich.otherReplyLine(replies[0].copy(turnLabel = "")))
+        // An older desktop sends none.
+        assertTrue(Rems.parseOtherReplies(null).isEmpty())
+        val home = DesktopViews.parse("rem.home", JSONObject().put("turn_state", "replying").put("answering", "m1")
+            .put("other_replies", JSONArray().put(JSONObject().put("id", "a1").put("turn_state", "replying").put("answering", "m2"))))
+        assertTrue(home is RemHome)
+        home as RemHome
+        assertEquals("m1", home.answering)
+        assertEquals(listOf("m2"), home.otherReplies.map { it.answering })
+        // A desktop that names no Rem means the default Rem's.
+        assertEquals(Rems.DEFAULT_ID, home.otherReplies[0].remId)
+    }
+
+    @Test
+    fun anAddedRemsReplyBesideItsFirstKeepsItsRemAndNamesIt() {
+        val pax = rems[2]
+        val replies = Rems.parseOtherReplies(JSONArray().put(JSONObject().put("id", "p1").put("rem_id", pax.id)
+            .put("turn_state", "replying").put("turn_label", "Responding to your message").put("cancel_reply", "m4").put("answering", "m4")))
+        assertEquals(pax.id, replies[0].remId)
+        assertEquals("Pax: Responding to your message…", RemRich.otherReplyLine(replies[0], pax))
+        assertEquals("Responding to your message…", RemRich.otherReplyLine(replies[0], Rems.DEFAULT))
+        // The lane's own reply names its message too, for the quote above it.
+        val lanes = Rems.parseLanes(JSONObject().put(pax.id, JSONObject().put("turn_state", "replying").put("answering", "m3")))
+        assertEquals("m3", lanes.getValue(pax.id).answering)
+    }
+
+    @Test
     fun eachRemsObjectivesGoWithItsRemIdAndKeepTheirOwnView() {
         assertFalse(Rems.forRem(JSONObject(), "rem").has("rem_id"))
         assertFalse(Rems.forRem(JSONObject(), null).has("rem_id"))

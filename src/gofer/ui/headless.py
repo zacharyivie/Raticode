@@ -610,6 +610,7 @@ _AGENT_READS: frozenset[str] = frozenset(
         "/api/rem/notices",
         "/api/rem/decisions",
         "/api/rem/landing",
+        "/api/rem/screenshot-review",
         "/api/rem/memories",
         "/api/rem/events",
         "/api/rem/kanban",

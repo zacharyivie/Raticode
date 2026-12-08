@@ -68,7 +68,7 @@ class VoiceTalkBackScreenTest {
         RemSpeaker.voiceLookup = { null }
         lateinit var client: LiveClient
         onMain {
-            client = LiveClient(app); LiveRuntime.install(client)
+            client = TestClients.make(app); LiveRuntime.install(client)
             controller.cancel(); controller.speech = { _: SpeechEvents -> Quiet() }
         }
         compose.waitUntil(10000) { client.loaded }
@@ -82,6 +82,18 @@ class VoiceTalkBackScreenTest {
         shell("cmd role remove-role-holder android.app.role.ASSISTANT ${app.packageName}")
         shell("cmd role add-role-holder android.app.role.ASSISTANT com.google.android.googlequicksearchbox")
         shell("input keyevent KEYCODE_HOME")
+    }
+
+    /**
+     * Makes Raticode the assistant, as the user would. The role grants Raticode's text and call permissions, and taking
+     * the role back in [restore] revokes what it granted, which ends this app's process and with it the whole test run.
+     * Granting them first, as the user would on first use, leaves nothing for the role to take back.
+     */
+    private fun becomeTheAssistant() {
+        for (permission in listOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.SEND_SMS, android.Manifest.permission.CALL_PHONE))
+            instrumentation.uiAutomation.grantRuntimePermission(app.packageName, permission)
+        shell("cmd role add-role-holder android.app.role.ASSISTANT ${app.packageName}")
+        compose.waitUntil(10000) { shell("cmd role get-role-holders android.app.role.ASSISTANT").contains(app.packageName) }
     }
 
     @Test fun talkBackSwitchesWithNoVoiceAndSaysNothingWhenOff() {
@@ -125,9 +137,7 @@ class VoiceTalkBackScreenTest {
 
     @Test fun theScreenIsSharedOnlyWhenTappedForThisMessage() {
         VoicePrefs.setSpeak(app, false)
-        shell("pm grant ${app.packageName} android.permission.RECORD_AUDIO")
-        shell("cmd role add-role-holder android.app.role.ASSISTANT ${app.packageName}")
-        compose.waitUntil(10000) { shell("cmd role get-role-holders android.app.role.ASSISTANT").contains(app.packageName) }
+        becomeTheAssistant()
 
         // Sharing not allowed in settings: Android isn't asked for the screen and there is no share button.
         VoicePrefs.setScreen(app, false); RemVoiceInteractionService.screenSettingChanged()
@@ -175,9 +185,7 @@ class VoiceTalkBackScreenTest {
         VoicePrefs.setSpeak(app, false)
         val sessions = mutableListOf<SpeechEvents>()
         onMain { controller.speech = { events -> sessions += events; Quiet() } }
-        shell("pm grant ${app.packageName} android.permission.RECORD_AUDIO")
-        shell("cmd role add-role-holder android.app.role.ASSISTANT ${app.packageName}")
-        compose.waitUntil(10000) { shell("cmd role get-role-holders android.app.role.ASSISTANT").contains(app.packageName) }
+        becomeTheAssistant()
         assist()
         compose.waitUntil(10000) { shown("voiceAttach") && sessions.isNotEmpty() }
         onMain { sessions.last().partial("Book a meeting") }

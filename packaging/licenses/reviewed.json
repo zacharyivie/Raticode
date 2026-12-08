@@ -448,13 +448,13 @@
       "license": "MIT",
       "version": "10.1.0"
     },
-    "react-router-dom@7.18.5": {
+    "react-router-dom@7.18.7": {
       "license": "MIT",
-      "version": "7.18.5"
+      "version": "7.18.7"
     },
-    "react-router@7.18.5": {
+    "react-router@7.18.7": {
       "license": "MIT",
-      "version": "7.18.5"
+      "version": "7.18.7"
     },
     "react@18.3.1": {
       "license": "MIT",
@@ -876,7 +876,7 @@
     },
     "pypdf": {
       "license": "BSD-3-Clause",
-      "version": "7.0.1"
+      "version": "7.1.1"
     },
     "pytest": {
       "license": "MIT",
@@ -884,7 +884,7 @@
     },
     "pytest-asyncio": {
       "license": "Apache-2.0",
-      "version": "1.4.1.post1"
+      "version": "1.5.0"
     },
     "pytest-cov": {
       "license": "MIT",
@@ -948,11 +948,11 @@
     },
     "sherpa-onnx": {
       "license": "Apache licensed, as found in the LICENSE file",
-      "version": "2.0.1"
+      "version": "2.0.3"
     },
     "sherpa-onnx-core": {
       "license": "Apache-2.0",
-      "version": "2.0.1"
+      "version": "2.0.3"
     },
     "sortedcontainers": {
       "license": "Apache 2.0",
@@ -976,7 +976,7 @@
     },
     "typer": {
       "license": "MIT",
-      "version": "0.27.3"
+      "version": "0.29.2"
     },
     "typing-extensions": {
       "license": "PSF-2.0",
@@ -1000,7 +1000,7 @@
     },
     "watchdog": {
       "license": "Apache-2.0",
-      "version": "7.1.0"
+      "version": "7.1.1"
     },
     "win32-setctime": {
       "license": "MIT license",

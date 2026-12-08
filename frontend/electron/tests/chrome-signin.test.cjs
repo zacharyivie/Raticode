@@ -133,9 +133,16 @@ test("a sign-in in the Chrome window carries over to Raticode's Chrome tabs, not
 
     // The user closes the window. Chrome writes cookies to the profile in
     // batches every 30 seconds and when it quits normally; the test ends the
-    // window with a signal, so it first waits for that batch.
+    // window with a signal, which loses an unwritten batch, so it first waits
+    // until the cookie's name is in the profile's cookie database (its value is
+    // encrypted), then a moment for the write to finish.
+    const cookieFile = path.join(engine.profileDir(), "Default", "Cookies");
+    const cookieSaved = () => { try { return fs.readFileSync(cookieFile).includes("session"); } catch { return false; } };
+    const saved = Date.now() + 45000;
+    while (Date.now() < saved && !cookieSaved()) await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.ok(cookieSaved(), "Chrome never wrote the sign-in cookie to its profile");
+    await new Promise((resolve) => setTimeout(resolve, 500));
     const closed = new Promise((resolve) => engine.events.once("sign-in-window-closed", resolve));
-    await new Promise((resolve) => setTimeout(resolve, 33000));
     windows[0].child.kill("SIGTERM");
     await closed;
 

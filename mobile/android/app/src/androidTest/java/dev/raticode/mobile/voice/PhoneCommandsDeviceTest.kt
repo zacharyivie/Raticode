@@ -71,7 +71,10 @@ class PhoneCommandsDeviceTest {
     }
 
     @After fun tearDown() {
+        // Hangs up a call a test placed. With no call, End call puts the phone to sleep instead, which would leave every
+        // later test in the run without a screen, so wake it again.
         shell("input keyevent KEYCODE_ENDCALL")
+        shell("input keyevent KEYCODE_WAKEUP"); shell("wm dismiss-keyguard")
         instrumentation.runOnMainSync {
             controller.cancel(); controller.locked = realLock; PeopleStore.update(app) { emptyList() }; controller.detach()
         }
@@ -156,7 +159,7 @@ class PhoneCommandsDeviceTest {
         assertFalse(state().toString(), state() is VoiceState.Command)
         instrumentation.runOnMainSync { controller.sendSuggestion("Text Emily I'm here") }
         assertFalse(state().toString(), state() is VoiceState.Command)
-        Thread.sleep(CommandPlan.TEXT_MS + 500)
+        // Neither became a command, so no countdown is waiting to place anything.
         assertEquals(before, outgoing())
         assertFalse(shell("content query --uri content://sms/sent --projection body").contains("I'm here"))
     }

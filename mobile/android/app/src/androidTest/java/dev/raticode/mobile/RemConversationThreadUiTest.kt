@@ -29,7 +29,7 @@ class RemConversationThreadUiTest {
     @Test fun messagesShowAsInRemsChat() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val now = OffsetDateTime.now().toString()
         val report = RemLinkedFile("plan.html", 900, ChatLink.File("/home/me/reports/plan.html", "plan.html"))
         val long = (1..40).joinToString("\n\n") { "Line $it of the long answer." }
@@ -75,7 +75,7 @@ class RemConversationThreadUiTest {
     @Test fun timesReadAsInRemsChat() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
         fun at(day: LocalDate, hour: Int, minute: Int) = day.atTime(LocalTime.of(hour, minute)).atZone(zone).toOffsetDateTime().toString()

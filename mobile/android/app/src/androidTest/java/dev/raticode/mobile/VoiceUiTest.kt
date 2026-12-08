@@ -38,7 +38,7 @@ class VoiceUiTest {
         assumeTrue("Voice mode needs Android 12", Build.VERSION.SDK_INT >= 31)
         DeviceStore(app).reset()
         lateinit var client: LiveClient
-        instrumentation.runOnMainSync { client = LiveClient(app); LiveRuntime.install(client) }
+        instrumentation.runOnMainSync { client = TestClients.make(app); LiveRuntime.install(client) }
         compose.waitUntil(10000) { client.loaded }
     }
 

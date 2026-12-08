@@ -1,5 +1,10 @@
 """The screenshot review of develop and maintain work that changes what a user sees.
 
+It is optional and off by default: the Rem setting ``ui_review`` (``SETTING``) turns it
+on, in Settings > Rem or with ``Raticode rem screenshot-review set``. While it is off,
+workers and reviewers get none of this guidance, the reviewer gets no ``ui_changes`` and
+no review is sent back for screenshots. A run's review keeps the value it started with.
+
 Raticode reads which files the work changed (``ui_files``): style sheets, markup,
 components and screen code in any project, such as the desktop app's frontend, the
 phone app's layouts and Compose screens, the website's theme or another project's
@@ -9,16 +14,23 @@ itself, headless, look at each one and answer ``ui_review`` next to its criteria
 (``WORKER_GUIDANCE``).
 
 ``judge`` turns that answer into the gate's step. A screenshot counts only when it is
-an image in one of the run's screenshot folders and the reviewer opened it with a file
-tool in this review: saying it looked isn't enough. Problems seen in the screenshots,
-or no screenshot at all, send the work back with what was seen; a review that skipped
-the screenshots is checked again in a fresh session first. Only an accepted pass keeps
+an image that belongs to the work, in one of the run's screenshot folders or linked in
+the worker's result (``worker_screenshots``), and the reviewer opened it (or the same
+image) with a file tool in this review: saying it looked isn't enough. Problems seen in
+the screenshots, or no screenshot at all, send the work back with what was seen; a
+review that skipped the screenshots is checked again in a fresh session first. A
+reviewer that can't take its own screenshots where it runs (a phone change reviewed
+without /dev/kvm for the emulator) judges the worker's linked screenshots of this run
+instead, and passes the gate once it opened them. A
+review that never opens the screenshots the worker linked doesn't send the work back:
+the worker can't fix a review's miss. Only an accepted pass keeps
 a final screenshot (``keep_final``), copied into the run's evidence folder, where it
 is linked from the work thread, the ticket's Evidence and Rem's update in chat.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,7 +40,57 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from gofer.subscriptions.tool_trace import SUCCESS_STATUSES
+from gofer.subscriptions.tool_trace import SUCCESS_STATUSES, tool_call_trace
+
+# The Rem setting that turns the screenshot review on: {"enabled": bool}, off by default.
+SETTING = "ui_review"
+# Tool calls that don't show the model a file: commands, changes to files, searches, web
+# fetches and calls that hand work to a subagent (whose own Read counts instead), by
+# their category (shell, an ACP kind) or their title, lowercased with spaces as
+# underscores.
+NOT_LOOKING = frozenset({"shell", "edit", "delete", "move", "search", "fetch", "think"})
+NOT_READING_TOOLS = frozenset(
+    {
+        "agent",
+        "task",
+        "grep",
+        "glob",
+        "ls",
+        "list",
+        "list_dir",
+        "list_directory",
+        "find",
+        "find_by_name",
+        "grep_search",
+        "file_search",
+        "codebase_search",
+        "greptoolcall",
+        "globtoolcall",
+        "lstoolcall",
+        "webfetch",
+        "web_fetch",
+        "websearch",
+        "web_search",
+        "todowrite",
+        # Writing tools.
+        "edit",
+        "write",
+        "multiedit",
+        "notebookedit",
+        "apply_patch",
+        "create",
+        "create_file",
+        "edit_file",
+        "write_file",
+        "write_to_file",
+        "replace_file_content",
+        "str_replace",
+        "editfiletoolcall",
+        "writetoolcall",
+        "deletetoolcall",
+    }
+)
+FAILED_STATUSES = frozenset({"error", "failed", "cancelled", "canceled"})
 
 # Files whose type alone says they shape what a user sees.
 UI_SUFFIXES = frozenset(
@@ -60,22 +122,33 @@ UI_SUFFIXES = frozenset(
         ".twig",
     }
 )
-# Code files that draw a screen only when their text says so (SCREEN_CODE).
-CODE_SUFFIXES = frozenset(
-    {".js", ".mjs", ".cjs", ".ts", ".mts", ".kt", ".java", ".swift", ".dart", ".py"}
-)
-# What marks a code file as screen code: a component, the DOM, an Electron window, a
-# Compose, SwiftUI, Flutter or Android view, or a Python UI toolkit.
-SCREEN_CODE = re.compile(
+# What marks a code file as screen code, in its own language (SCREEN_CODE): a component,
+# the DOM or an Electron window in JavaScript, a Compose or Android view in Kotlin and
+# Java, SwiftUI or UIKit, a Flutter widget, or a Python UI toolkit. Each language is read
+# for its own marks only, so a Python script holding a page's HTML in a string isn't
+# screen code. Two words are split so this file's own text doesn't count (it isn't).
+WEB_CODE = re.compile(
     r"from\s+['\"](?:react|preact|vue|svelte|solid-js|lit)['\"]|\brequire\(['\"]react['\"]\)"
     r"|\bclassName\s*=|\bdocument\.(?:querySelector|getElementById|createElement|body)"
-    r"|\.innerHTML\b|\bnew\s+BrowserWindow\b|\bcustomElements\.define\b"
-    r"|@Composable\b|\bimport\s+androidx\.compose\.ui\b|\bsetContentView\("
-    r"|\bimport\s+SwiftUI\b|\bimport\s+UIKit\b|\bWidget\s+build\("
-    r"|^\s*(?:import|from)\s+(?:streamlit|tkinter|PyQt\d|PySide\d|gradio|dash|nicegui"
+    r"|\.inner"
+    r"HTML\b|\bnew\s+BrowserWindow\b|\bcustomElements\.define\b"
+)
+JVM_CODE = re.compile(
+    r"@Compos"
+    r"able\b|\bimport\s+androidx\.compose\.ui\b|\bsetContentView\("
+)
+PYTHON_CODE = re.compile(
+    r"^\s*(?:import|from)\s+(?:streamlit|tkinter|PyQt\d|PySide\d|gradio|dash|nicegui"
     r"|textual|flet|pygame)\b|\brender_template\(",
     re.MULTILINE,
 )
+SCREEN_CODE = {
+    **dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".mts"), WEB_CODE),
+    **dict.fromkeys((".kt", ".java"), JVM_CODE),
+    ".swift": re.compile(r"\bimport\s+SwiftUI\b|\bimport\s+UIKit\b"),
+    ".dart": re.compile(r"\bWidget\s+build\("),
+    ".py": PYTHON_CODE,
+}
 # Folders whose files are tests, fixtures or build output, not the shipped screens.
 NOT_SCREENS = frozenset(
     {
@@ -119,6 +192,8 @@ FINAL_NAME = "final-ui-screenshot"
 PROBLEM_CHARS = 600
 MAX_PROBLEMS = 20
 MAX_SCREENSHOTS = 40
+# How many of the worker result's linked files are read for its screenshots.
+LINKED_FILES = 200
 RESULTS = ("pass", "fail", "unknown", "not_ui")
 
 HEADLESS = (
@@ -150,18 +225,35 @@ REVIEW_GUIDANCE = (
     "another way (a desktop app, a phone app, a website or another project's screens), "
     "take screenshots of each changed screen yourself, in the state the task is about. "
     + HEADLESS
-    + " Open every screenshot with your file-reading tool and look at it, and look at the "
-    "worker's own screenshots in its evidence folder when there are any. Fail it for a "
+    + " Open every screenshot with your file-reading tool and look at it, and open the "
+    "worker's own screenshots (worker_screenshots, when given) the same way. Name the "
+    "files you opened, not copies of them. When you can't take your own where you run "
+    "(no display, no emulator or no screenshot tool), judge the changed screens from the "
+    "worker's screenshots you opened: answer pass or fail from what they show, and say "
+    "in problems that you couldn't take your own. Fail it for a "
     "regression in what was already there, a broken, clipped, overlapping, cramped, "
-    "unreadable or ugly layout, or a screen that doesn't do what the task asked. Return "
+    "unreadable or ugly layout, a screen that doesn't do what the task asked, or a "
+    "changed screen no screenshot shows. Return "
     "ui_review:{result:pass|fail|unknown|not_ui,screenshots:[absolute path of each "
     "image you opened],final_screenshot:absolute path of the one that best shows the "
     "finished change, for a pass,problems:[one line per problem you saw, naming the "
     "screen]}. not_ui only when nothing a user sees changed and ui_changes is not given. "
-    "unknown when you couldn't take or open screenshots, with why in problems. fail and "
-    "unknown send the work back with your problems; only a pass keeps final_screenshot "
-    "as the task's evidence.\n"
+    "unknown only when you could neither take screenshots nor open the worker's, with "
+    "why in problems. fail sends the work back with your problems; only a pass keeps "
+    "final_screenshot as the task's evidence.\n"
 )
+
+
+def is_on(stored: dict[str, Any]) -> bool:
+    """Whether the stored setting turns the screenshot review on. Off unless it says so."""
+    return stored.get("enabled") is True
+
+
+def setting_change(payload: dict[str, Any]) -> dict[str, Any]:
+    """The stored setting for the user's change, ``{"enabled": true|false}``."""
+    if set(payload) != {"enabled"} or not isinstance(payload["enabled"], bool):
+        raise ValueError("Give enabled: true or false")
+    return {"enabled": payload["enabled"]}
 
 
 def reviewer_folder_rule(folder: Path) -> str:
@@ -180,13 +272,45 @@ def _shown(path: str) -> bool:
     return not TEST_NAME.search(parts[-1] if parts else "")
 
 
-def _screen_code(file: Path) -> bool:
+def _open_regular(path: Path, limit: int | None = None) -> int | None:
+    """A read descriptor for ``path`` when it is a regular file of at most ``limit``
+    bytes, else None.
+
+    The worker writes these files, so a link as the last part is refused, and a FIFO or
+    device opens without waiting (O_NONBLOCK) and is refused by its descriptor. Checking
+    the open descriptor, not the path, leaves no gap in which the file can be swapped.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        with file.open("rb") as handle:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and (limit is None or info.st_size <= limit):
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def _screen_code(file: Path, marks: re.Pattern[str]) -> bool:
+    fd = _open_regular(file)
+    if fd is None:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
             text = handle.read(READ_BYTES).decode("utf-8", "replace")
     except OSError:
         return False
-    return bool(SCREEN_CODE.search(text))
+    return bool(marks.search(text))
 
 
 def ui_files(paths: list[str], top: Path | None) -> list[str]:
@@ -205,7 +329,11 @@ def ui_files(paths: list[str], top: Path | None) -> list[str]:
             continue
         if suffix in UI_SUFFIXES or (suffix == ".xml" and ANDROID_RESOURCES.search(path)):
             found.append(path)
-        elif suffix in CODE_SUFFIXES and top is not None and _screen_code(top / path):
+        elif (
+            suffix in SCREEN_CODE
+            and top is not None
+            and _screen_code(top / path, SCREEN_CODE[suffix])
+        ):
             found.append(path)
         if len(found) >= LISTED:
             break
@@ -232,8 +360,12 @@ def parse(value: Any) -> UiReview | None:
         return found if isinstance(found, list) else []
 
     def path(item: Any) -> str:
-        # A path keeps its own spaces; only the ends are trimmed.
-        return item.strip()[:4096] if isinstance(item, str) else ""
+        # A path keeps its own spaces; only the ends are trimmed. A reviewer may write its
+        # home folder as ~, where the tool it read the file with had the whole path.
+        if not isinstance(item, str):
+            return ""
+        text = item.strip()[:4096]
+        return os.path.expanduser(text) if text.startswith("~") else text
 
     def line(item: Any) -> str:
         return " ".join(item.split())[:PROBLEM_CHARS] if isinstance(item, str) else ""
@@ -249,16 +381,20 @@ def parse(value: Any) -> UiReview | None:
 def image_suffix(path: Path) -> str | None:
     """The image type of a regular file no larger than SCREENSHOT_BYTES, or None.
 
-    A link, a folder or a file that isn't a PNG, JPEG, GIF or WebP image is None.
+    A link, a folder, a FIFO or a file that isn't a PNG, JPEG, GIF or WebP image is None.
     """
+    fd = _open_regular(path, SCREENSHOT_BYTES)
+    if fd is None:
+        return None
     try:
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > SCREENSHOT_BYTES:
-            return None
-        with path.open("rb") as handle:
+        with os.fdopen(fd, "rb") as handle:
             head = handle.read(16)
     except OSError:
         return None
+    return _image_type(head)
+
+
+def _image_type(head: bytes) -> str | None:
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return ".webp"
     for magic, suffix in IMAGE_MAGIC:
@@ -284,39 +420,203 @@ def _inside(path: Path, folders: list[Path]) -> bool:
     return False
 
 
-def opened(path: str, traces: list[dict[str, Any]]) -> bool:
-    """Whether a finished, successful file tool call in ``traces`` names ``path``.
+def _path_forms(path: str) -> set[str]:
+    """``path`` as a tool's input may hold it: as it is or as the file it leads to, each
+    plain, inside a JSON string or as a ``file://`` URL."""
+    names = {path}
+    try:
+        names.add(os.path.realpath(path))
+    except (OSError, ValueError):
+        pass
+    forms: set[str] = set()
+    for name in names:
+        forms |= {name, json.dumps(name)[1:-1], json.dumps(name, ensure_ascii=False)[1:-1]}
+        try:
+            forms.add(Path(name).as_uri())
+        except ValueError:
+            pass
+    return {form for form in forms if form}
 
-    A shell command doesn't count: it doesn't show the image to the model.
+
+# What can't touch a named path on either side: a character that makes it a longer path.
+PATH_CHAR = r"[\w.~/\\-]"
+
+
+def _naming(path: str) -> re.Pattern[str]:
+    """Text that names ``path`` as a whole path, not as part of a longer one."""
+    forms = sorted(_path_forms(path), key=len, reverse=True)
+    return re.compile(rf"(?<!{PATH_CHAR})(?:{'|'.join(map(re.escape, forms))})(?!{PATH_CHAR})")
+
+
+def _calls(traces: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """The tool calls in ``traces``, each as its traces in order.
+
+    A call's start, update and result traces share its ID. Some providers number their
+    calls afresh in each turn (Antigravity by step, Codex as item_0, item_1 and so on), and
+    a review's traces can hold more than one turn (a restated verdict adds its own), so an
+    ID seen again after its call finished starts a new call. Traces without an ID are a
+    call each.
     """
-    forms = {path, json.dumps(path)[1:-1]}
+    calls: list[list[dict[str, Any]]] = []
+    current: dict[str, tuple[list[dict[str, Any]], bool]] = {}
     for trace in traces:
-        if trace.get("category") == "shell" or trace.get("error"):
+        if not tool_call_trace(trace):
             continue
-        if str(trace.get("status") or "").lower() not in SUCCESS_STATUSES:
-            continue
-        given = str(trace.get("input") or "")
-        if any(form and form in given for form in forms):
-            return True
+        status = str(trace.get("status") or "").lower()
+        finishes = bool(trace.get("error")) or status in SUCCESS_STATUSES | FAILED_STATUSES
+        key = str(trace.get("id") or "")
+        found = current.get(key) if key else None
+        if found is None or found[1]:
+            found = ([], False)
+            calls.append(found[0])
+        found[0].append(trace)
+        if key:
+            current[key] = (found[0], found[1] or finishes)
+    return calls
+
+
+def opened(path: str, traces: list[dict[str, Any]]) -> bool:
+    """Whether a finished, successful file-reading tool call in ``traces`` names ``path``.
+
+    Each provider's reviewer shows its look at an image its own way: Claude Code's Read,
+    Cursor's read tool, Copilot's view, OpenCode's read, a Grok ACP call of kind read
+    (its title names the file), Antigravity's read_file (view_file before agy 1.5.25)
+    and Codex's view_image
+    (codex_rollout). The traces of one call are taken together (_calls): Claude Code
+    streams a call's input in its update trace, and only the result says the call
+    succeeded. The path may be in the call's input, detail or title, in any turn of the
+    review, and the call may be the reviewer's own or a subagent's it started.
+
+    A shell command doesn't count, since it doesn't show the image to the model, and
+    neither does a call that writes, edits, searches for or lists the file, or one that
+    only asks a subagent to look. The worker's narration never does.
+    """
+    naming = _naming(path)
+    for call in _calls(traces):
+        named = ok = False
+        for trace in call:
+            title = str(trace.get("title") or "").lower().replace(" ", "_")
+            status = str(trace.get("status") or "").lower()
+            if (
+                trace.get("category") in NOT_LOOKING
+                or title in NOT_READING_TOOLS
+                or trace.get("error")
+                or status in FAILED_STATUSES
+            ):
+                break
+            ok = ok or status in SUCCESS_STATUSES
+            text = " ".join(str(trace.get(key) or "") for key in ("input", "detail", "title"))
+            named = named or bool(naming.search(text))
+        else:
+            if named and ok:
+                return True
     return False
 
 
+def worker_screenshots(answer: str, data_dir: Path | None = None) -> list[str]:
+    """The images the worker's result links with Markdown links, in order.
+
+    Only files that exist as regular images count, and never one the sensitive-file rule
+    protects (file_mentions.linked_files), so they are the same files the user sees as
+    the result's attachments. A worker that isn't given an evidence folder (one whose
+    turn isn't sandboxed) saves its screenshots where it ran them, such as /var/tmp, and
+    these links are how the review knows they belong to this work.
+    """
+    from gofer.ui.file_mentions import linked_files
+
+    found = linked_files(str(answer or ""), data_dir, limit=LINKED_FILES)
+    return [
+        str(item["path"]) for item in found if image_suffix(Path(str(item["path"]))) is not None
+    ][:MAX_SCREENSHOTS]
+
+
+def _digest(path: Path) -> str | None:
+    """The SHA-256 of the image at ``path``, read once from a regular file of at most
+    SCREENSHOT_BYTES, or None when it isn't one."""
+    fd = _open_regular(path, SCREENSHOT_BYTES)
+    if fd is None:
+        return None
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            head = handle.read(16)
+            if _image_type(head) is None:
+                return None
+            digest.update(head)
+            size = len(head)
+            while chunk := handle.read(1 << 20):
+                size += len(chunk)
+                if size > SCREENSHOT_BYTES:
+                    return None
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _modified(path: Path) -> float:
+    """When the file at ``path`` last changed, or minus infinity when it can't be read."""
+    try:
+        return path.stat().st_mtime
+    except (OSError, ValueError):
+        return float("-inf")
+
+
+def _real(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
+
+
 def seen_screenshots(
-    review: UiReview, folders: list[Path], traces: list[dict[str, Any]]
+    review: UiReview,
+    folders: list[Path],
+    traces: list[dict[str, Any]],
+    linked: list[str] | tuple[str, ...] = (),
 ) -> list[str]:
-    """The reviewer's screenshots that are images in ``folders`` it opened in ``traces``."""
+    """The reviewer's screenshots that count: images that belong to this work and that
+    it opened in ``traces``.
+
+    An image belongs to the work when it is in one of the run's screenshot folders
+    (``folders``) or the worker's result links it (``linked``, worker_screenshots). An
+    image counts as opened when the reviewer read that file with a file tool, or when it
+    has the same bytes as another named image it read: a reviewer that opened the
+    worker's screenshot and then copied it into its own folder (with cp, which shows it
+    nothing new) saw what the copy shows.
+    """
     named = [*review.screenshots, *([review.final] if review.final else [])]
-    seen: list[str] = []
+    belongs = {_real(item) for item in linked}
+    images: dict[str, str] = {}
     for item in dict.fromkeys(named):
         path = Path(item)
-        if (
-            path.is_absolute()
-            and _inside(path, folders)
-            and image_suffix(path) is not None
-            and opened(item, traces)
-        ):
+        if path.is_absolute():
+            data = _digest(path)
+            if data is not None:
+                images[item] = data
+    looked = {images[item] for item in images if opened(item, traces)}
+    seen: list[str] = []
+    for item, data in images.items():
+        path = Path(item)
+        if not (_inside(path, folders) or (_real(item) in belongs and not path.is_symlink())):
+            continue
+        if data in looked:
             seen.append(item)
     return seen
+
+
+def looked_elsewhere(review: UiReview, traces: list[dict[str, Any]]) -> list[str]:
+    """Images the reviewer named and opened that are neither in the run's screenshot
+    folders nor linked by the worker, so they can't count (seen_screenshots)."""
+    named = [*review.screenshots, *([review.final] if review.final else [])]
+    return [
+        item
+        for item in dict.fromkeys(named)
+        if Path(item).is_absolute()
+        and image_suffix(Path(item)) is not None
+        and opened(item, traces)
+    ]
 
 
 @dataclass
@@ -325,10 +625,12 @@ class Judgment:
 
     skip: no UI changed. accept: the screenshots pass, and ``final`` is the one to keep.
     recheck: the review skipped them; review again in a fresh session. repair: send the
-    work back with ``feedback``.
+    work back with ``feedback``. block: the worker's screenshots exist but the fresh
+    recheck didn't open them either; the worker can't fix that, so the gate reviews once
+    more (RemHome._acceptance) and then stops with ``feedback`` as the reason.
     """
 
-    action: Literal["skip", "accept", "recheck", "repair"]
+    action: Literal["skip", "accept", "recheck", "repair", "block"]
     feedback: str = ""
     final: str = ""
     why: str = ""
@@ -347,13 +649,25 @@ def judge(
     folders: list[Path],
     traces: list[dict[str, Any]],
     rechecked: bool,
+    linked: list[str] | tuple[str, ...] = (),
+    since: float | None = None,
 ) -> Judgment:
     """The gate's step for a review's ``ui_review`` (``value``).
 
     ``changed`` is what ``ui_files`` found, ``folders`` the run's screenshot folders,
-    ``traces`` the review's own traces and ``rechecked`` whether this review already is
-    the fresh recheck. Work Raticode found no UI in is reviewed for screenshots only when
-    the reviewer says it changed what a user sees.
+    ``traces`` the review's own traces, ``rechecked`` whether this review already is
+    the fresh recheck, ``linked`` the images the worker's result links
+    (worker_screenshots) and ``since`` when the run started (a POSIX time), when known.
+    Work Raticode found no UI in is reviewed for screenshots only when the reviewer says
+    it changed what a user sees.
+
+    An unknown, the reviewer couldn't take its own screenshots, passes when it opened
+    worker-linked screenshots made during this run; otherwise it sends the work back.
+
+    A pass with no screenshot that counts is rechecked once. Then, when the worker's
+    result links screenshots that exist, the work isn't sent back (block: the review
+    missed them); otherwise it is, saying whether the review opened screenshots the
+    worker never linked or none at all. Only the last is a missing screenshot.
     """
     review = parse(value)
     required = bool(changed)
@@ -382,6 +696,22 @@ def judge(
             why="the screenshots show UI problems",
         )
     if review.result == "unknown":
+        # A reviewer that can't take its own screenshots where it runs (no /dev/kvm for a
+        # phone emulator, no display) but opened the worker's linked screenshots of this
+        # run has the evidence the gate asks for: the worker can't fix the review's
+        # sandbox, so sending the work back only returns the same result. Screenshots it
+        # saw problems in are a fail, not an unknown.
+        current = [
+            item for item in linked if since is None or _modified(Path(item)) >= since
+        ]
+        seen = seen_screenshots(review, [], traces, current)
+        if seen:
+            final = review.final if review.final in seen else seen[-1]
+            return Judgment(
+                "accept",
+                final=final,
+                why="the review couldn't take its own screenshots and judged the worker's",
+            )
         return Judgment(
             "repair",
             feedback="The reviewer couldn't check the changed UI from screenshots"
@@ -391,20 +721,52 @@ def judge(
             "your result.",
             why="the UI couldn't be checked from screenshots",
         )
-    seen = seen_screenshots(review, folders, traces)
-    if not seen:
-        why = "the review passed the UI without opening a screenshot it saved"
+    seen = seen_screenshots(review, folders, traces, linked)
+    if seen:
+        final = review.final if review.final in seen else seen[-1]
+        return Judgment("accept", final=final)
+    if linked:
+        # The worker's screenshots exist and its result links them: the review is what
+        # missed them, so the work isn't sent back. The worker could only send the same
+        # result again, which stops the task as a repeat.
+        why = "the review passed the UI without opening the screenshots the worker linked"
+        if not rechecked:
+            return Judgment("recheck", why=why)
+        return Judgment(
+            "block",
+            feedback="Each review passed the UI without opening the screenshots the "
+            "worker's result links ("
+            + ", ".join(PurePosixPath(item).name for item in linked[:10])
+            + "), so Raticode couldn't count them. They exist, so the work wasn't sent "
+            "back; use Run again to review it again.",
+            why=why,
+        )
+    elsewhere = looked_elsewhere(review, traces)
+    if elsewhere:
+        # The reviewer looked, but at images nothing ties to this work: the worker never
+        # linked them and they aren't in the run's screenshot folders.
+        why = "the review opened screenshots the worker didn't link"
         if not rechecked:
             return Judgment("recheck", why=why)
         return Judgment(
             "repair",
-            feedback="The review passed the UI without a screenshot it could show. Take "
-            "headless screenshots of each changed screen, open them and look at them, and "
-            "link them in your result.",
+            feedback="The review opened these screenshots, but your result doesn't link "
+            "them, so Raticode couldn't tie them to this work:\n"
+            + "\n".join(f"- {item}" for item in elsewhere)
+            + "\nIf they show your finished change, link each one in your result; "
+            "otherwise take headless screenshots of each changed screen and link those.",
             why=why,
         )
-    final = review.final if review.final in seen else seen[-1]
-    return Judgment("accept", final=final)
+    why = "the review passed the UI without opening a screenshot it saved"
+    if not rechecked:
+        return Judgment("recheck", why=why)
+    return Judgment(
+        "repair",
+        feedback="The review passed the UI without a screenshot it could show. Take "
+        "headless screenshots of each changed screen, open them and look at them, and "
+        "link them in your result.",
+        why=why,
+    )
 
 
 def keep_final(source: str, evidence: Path) -> Path | None:
@@ -412,19 +774,47 @@ def keep_final(source: str, evidence: Path) -> Path | None:
 
     Named FINAL_NAME with the image's own type, numbered when one is already there. None
     when the file is no longer an image or can't be copied.
+
+    The source is opened once and copied from that descriptor, so a screenshot the
+    reviewer's folder swaps for a link, a FIFO or a larger file after it was judged is
+    never what lands in the evidence folder.
     """
-    path = Path(source)
-    suffix = image_suffix(path)
-    if suffix is None:
+    fd = _open_regular(Path(source), SCREENSHOT_BYTES)
+    if fd is None:
         return None
+    with os.fdopen(fd, "rb") as handle:
+        try:
+            data = handle.read(SCREENSHOT_BYTES + 1)
+        except OSError:
+            return None
+    suffix = _image_type(data[:16])
+    if suffix is None or len(data) > SCREENSHOT_BYTES:
+        return None
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         evidence.mkdir(parents=True, exist_ok=True)
-        target = evidence / f"{FINAL_NAME}{suffix}"
-        number = 2
-        while target.exists() or target.is_symlink():
-            target = evidence / f"{FINAL_NAME}-{number}{suffix}"
-            number += 1
-        shutil.copyfile(path, target, follow_symlinks=False)
+        number = 1
+        while True:
+            name = f"{FINAL_NAME}{suffix}" if number == 1 else f"{FINAL_NAME}-{number}{suffix}"
+            target = evidence / name
+            try:
+                out = os.open(target, flags, 0o600)
+                break
+            except FileExistsError:
+                number += 1
+        try:
+            with os.fdopen(out, "wb") as handle:
+                handle.write(data)
+        except OSError:
+            target.unlink(missing_ok=True)
+            return None
     except OSError:
         return None
     return target
@@ -453,7 +843,7 @@ def summary_line(value: Any) -> str:
     said = {
         "pass": "the changed UI looks right",
         "fail": "the changed UI has problems",
-        "unknown": "the changed UI couldn't be checked",
+        "unknown": "the reviewer couldn't take its own screenshots of the changed UI",
     }[review.result]
     lines = [f"Screenshot review: {said}."]
     lines += [f"- {p}" for p in review.problems]

@@ -3,6 +3,128 @@
 This file records the major user-facing changes in Raticode. Releases through
 version 0.1.3 used an earlier product name.
 
+## 0.7.2 - 2026-12-07
+
+Changes since the `v0.7.1` tag. Raticode Mobile 0.41.0 ships alongside it from
+its own `mobile-v0.41.0` tag; its changes are marked (phone) and listed in full
+in `mobile/android/README.md`.
+
+### Added
+
+- Rem: **Mine** at the top of the Conversations pane, and of the phone's
+  Conversations screen, lists every conversation thread you started or replied
+  in, read or not, in the usual sections. It stays on until you turn it off.
+  With a Rem picked at the top of the chat, the pane lists only that Rem's
+  threads.
+
+### Changed
+
+- Rem: checking UI changes from screenshots is now a setting, off by default:
+  **Settings > Rem > Commits and landing > Check UI changes from screenshots**,
+  or `Raticode rem screenshot-review set on`. With it off, workers and
+  reviewers get no screenshot instructions and no work goes back for
+  screenshots. With it on, every provider's reviewer counts, including Codex,
+  whose image views are read from its own session log.
+- Rem answers each batch of messages as soon as it's ready. Messages you send
+  while Rem replies wait the usual 10 seconds, then get a reply of their own
+  beside the one Rem is still writing, up to 5 at a time for each Rem,
+  added Rems included. Each reply has its own progress line and **Cancel**,
+  which stops that reply alone (phone). **Read now** while Rem replies reads
+  the waiting messages into a new reply instead of doing nothing, and
+  `Raticode rem say --wait` waits for the reply to its own message.
+
+### Fixed
+
+- Raticode Mobile: Rem's chat no longer makes you wait for Rem's reply before
+  sending the next message. The message box empties as you tap **Send** and stays
+  free while Rem replies, so several messages go in a row, in order. As on the
+  desktop, they wait unread for the usual 10 seconds, then Rem reads them together
+  and answers them beside the reply it's still writing. Suggested replies and
+  **Share to Rem** don't wait for the reply either. A message still waiting on the
+  phone for its files stays first: one sent before it has gone comes back with the
+  reason instead of overtaking it.
+- Source Control: **Stage this change** and **Unstage this change** refuse a file in a
+  Git repository inside the open project's repository, such as a folder an agent
+  made its own repository. Writing that repository's index ran its own hooks as
+  you, outside every sandbox. Linked worktrees inside the project still work, and
+  so does a project that is itself a repository inside another one, such as a
+  home folder kept in Git.
+- The screenshot review no longer waits forever on a changed file a worker
+  replaced with a FIFO, and no longer follows a link the worker made. The
+  final screenshot is copied from the file that was checked, so one swapped
+  afterwards can't put a link or a larger file in the evidence folder.
+- Changes to the screenshot review's own code no longer count as a screen
+  change.
+- The screenshot review counts a screenshot the reviewer opened in any turn of
+  the review, including the reply that restates its verdict, even when the
+  provider numbers its tool calls afresh in each turn, as Antigravity does.
+- The screenshot review counts the screenshots a worker's result links wherever
+  they were saved, such as an emulator test's screenshots in `/var/tmp`, and a
+  copy the reviewer made of a screenshot it opened. Before, only the review's
+  own folders counted, so such work was sent back on every review and stopped
+  without landing. When the review never opens the worker's linked screenshots,
+  the work is no longer sent back for them: Raticode reviews it once more, then
+  stops and names them.
+- A reviewer that can't take its own screenshots, such as one checking a phone
+  change with no emulator where it runs, judges the screenshots the worker
+  linked and took during the task. Once it has opened them, the work lands.
+  Before, it sent the work back for screenshots the worker had already taken,
+  until the task stopped in **Needs you**. Work with no screenshots still goes
+  back.
+- The screenshot review counts a Read by an agent a Claude Code reviewer started.
+  When that Read arrived while the reviewer was still writing, it was dropped.
+  Asking an agent to look, searching for the file or listing it no longer counts
+  as a look.
+- A Python, Kotlin or Java file that only holds a page's HTML in a string no
+  longer counts as a screen change.
+- Copilot tasks and reviews finish again. Copilot 1.0.114 and later end their
+  output in a new way, which Raticode read as an unfinished turn.
+- Cursor, Copilot and OpenCode reviewers keep their shell inside the write limit,
+  so they can take their own screenshots, and a Copilot reviewer may open its
+  screenshot folder and the worker's evidence folder outside the project.
+- Unattended Cursor turns and reviews no longer fail writing their sandbox policy:
+  `~/.cursor/sandbox-policies` is a throwaway folder of the turn's own. Cursor's
+  and OpenCode's folders follow the XDG variables when they are set.
+- An unattended Cursor turn whose sign-in is in the keyring, and an Antigravity
+  turn whose agy says "authentication failed or timed out", show Blocked with
+  the sign-in to set up (`CURSOR_API_KEY`, or agy's API key).
+- When Raticode stops listening for phones, or stops listening on the
+  computer's old Tailscale address after it changes, it ends the phones'
+  open connections right away instead of waiting for each one to time out,
+  including a phone that connects just as it stops.
+- A browser extension removed and added again in a later session opens its
+  popup again instead of a blank sheet. The first start after this update
+  rebuilds the browser's saved extension details once (phone).
+- Rem's landing check no longer holds work back for a branch a task only read
+  or bookmarked, such as `git log`, `merge-tree` or a backup of `dev`. It
+  counts commits made inside a wrapped shell such as `bash -lc` again, reads a
+  folder with spaces whole, and lets go of a branch it wrongly saved as the
+  task's.
+- Running tasks are no longer stopped as outside the approved folders when the
+  window renews folder access late. The desktop renews it 5 minutes before it
+  runs out, on its own timer, so a busy or frozen window no longer misses it.
+  It takes effect once the app restarts.
+- When one of Raticode's own send-backs, such as a UI passed without a
+  screenshot it could show, comes back word for word after a repair, the task
+  stops in **Needs you** instead of repeating it. A reviewer's own findings
+  still get the usual two repairs.
+
+### Dependencies
+
+- Python: pypdf 7.1.1, pytest-asyncio 1.5.0, sherpa-onnx 2.0.3, typer 0.29.2
+  and watchdog 7.1.1. App: Vite 8.4.1, react-router-dom 7.18.7 and postcss
+  8.5.34. Phone: Android Gradle plugin 9.5.3, Gradle 9.9.3, CameraX 1.7.0 and
+  commonmark 0.33.0.
+
+### Security
+
+- The release npm audit gate passes again. The build tools now use minimatch
+  11.0.11 and tar 7.5.24, which fixes both minimatch advisories and one tar
+  advisory. Two new node-tar advisories reach only electron-builder and
+  node-gyp at build time and are fixed only in tar 8, which breaks node-gyp's
+  rebuild of the terminal, so they join the other tar advisories as reviewed
+  exceptions. Those exceptions now expire on 7 January.
+
 ## 0.7.1 - 2026-12-06
 
 Changes since the `v0.7.0` tag. Raticode Mobile 0.40.0 ships alongside it from

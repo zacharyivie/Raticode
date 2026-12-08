@@ -24,7 +24,6 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -70,7 +69,7 @@ class BrowserTopBarTest {
             browser.setEngine(BrowserRules.ENGINE_RATICODE)
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) { if (onBrowser) BrowserPage(client, null) {} else Text("Rem", Modifier.testTag("elsewhere")) }
                 Box(Modifier.fillMaxWidth().height(80.dp).testTag("raticodeBar"))
@@ -118,6 +117,9 @@ class BrowserTopBarTest {
         js(browser, "window.marker = 'before reload'")
         compose.onNodeWithTag("browserReload").performClick()
         compose.waitUntil(20000) { !browser.page.loading && js(browser, "String(window.marker)") == "undefined" }
+        // The reloaded page can show before Raticode hears it started loading. Until its parser is done it adds the
+        // page's own text back over the player's full-page button below, and the tap then lands on that text.
+        compose.waitUntil(20000) { js(browser, "document.readyState") == "complete" }
 
         // Sound: the page plays a looping tone after a real tap, as sites need.
         assertEquals("ready", js(browser, PLAYER))
@@ -157,7 +159,7 @@ class BrowserTopBarTest {
             browser.setEngine(BrowserRules.ENGINE_RATICODE)
             browser.tabs.map { it.id }.forEach(browser::close)
             browser.notice = null
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { BrowserPage(client, null) {} } }
             browser.go("https://example.com/")
         }

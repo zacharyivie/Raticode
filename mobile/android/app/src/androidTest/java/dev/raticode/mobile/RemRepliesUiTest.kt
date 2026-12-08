@@ -37,7 +37,7 @@ class RemRepliesUiTest {
     @Test fun repliesShowTheirMessageAndTheBoxSaysWhichOne() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val now = OffsetDateTime.now().toString()
         val original = RemMessage("rem-1", "rem", "The deploy failed on step three.", now, null, "")
         val filler = (0 until 30).map { RemMessage("f$it", if (it % 2 == 0) "user" else "rem", "Filler $it", now, null, "") }
@@ -79,7 +79,7 @@ class RemRepliesUiTest {
     @Test fun readingAGroupsRepliesInTheForegroundMarksItsThreadRead() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val now = OffsetDateTime.now().toString()
         val root = RemMessage("u-login", "user", "Fix the login", now, null, "", replies = RemReplies(2, listOf("login-1", "login-2")))
         val replies = listOf(RemMessage("login-1", "rem", "Looking at it.", now, null, "", replyRoot = "u-login"),
@@ -124,7 +124,7 @@ class RemRepliesUiTest {
     @Test fun aLongThreadClosesFromHideRepliesUnderItsLastReply() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val now = OffsetDateTime.now().toString()
         val ids = (1..8).map { "audit-$it" }
         val root = RemMessage("u-audit", "user", "Audit the CLI and fix what you find", now, null, "", replies = RemReplies(8, ids))
@@ -171,7 +171,7 @@ class RemRepliesUiTest {
     @Test fun anUnreadThreadsRepliesButtonHasADotAndSaysNew() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val now = OffsetDateTime.now().toString()
         val root = RemMessage("u-login", "user", "Fix the login", now, null, "", replies = RemReplies(3, listOf("login-1", "login-2", "login-3")))
         val replies = (1..3).map { RemMessage("login-$it", "rem", "Reply $it", now, null, "", replyRoot = "u-login") }

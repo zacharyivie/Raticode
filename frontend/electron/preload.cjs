@@ -229,13 +229,13 @@ contextBridge.exposeInMainWorld("goferDesktop", {
       getPathInfo(targetPath),
     gitRepoAction: (projectRoot, action, value) => invokeDesktop("gofer:git-repo-action", { projectRoot, action, value, grantId: grantForPath(projectRoot) }),
     gitFileAction: (projectRoot, relativePath, action) => invokeDesktop("gofer:git-file-action", { projectRoot, relativePath, action, grantId: grantForPath(projectRoot) }),
-    gitChangeAction: (targetPath, action, line) => invokeDesktop("gofer:git-change-action", { targetPath: typeof targetPath === "string" ? targetPath : "", action, line, grantId: grantForPath(targetPath) }),
+    gitChangeAction: (targetPath, action, line, projectRoot) => invokeDesktop("gofer:git-change-action", { targetPath: typeof targetPath === "string" ? targetPath : "", action, line, grantId: grantForPath(targetPath), ...openProject(projectRoot) }),
     gitSwitchBranch: (projectRoot, branch) => invokeDesktop("gofer:git-switch-branch", { projectRoot, branch, grantId: grantForPath(projectRoot) }),
     gitBranches: (projectRoot, force = false) => invokeDesktop("gofer:git-branches", { projectRoot, force, grantId: grantForPath(projectRoot) }),
     gitStatus: (projectRoot) =>
       gitStatus(projectRoot),
-    gitFileBaseline: (targetPath, group) =>
-      gitFileBaseline(targetPath, group),
+    gitFileBaseline: (targetPath, group, projectRoot) =>
+      gitFileBaseline(targetPath, group, projectRoot),
     gitHistory: (projectRoot, options) => gitHistory(projectRoot, options),
     gitWorktrees: (projectRoot) => gitWorktrees(projectRoot),
     addWorktree: (options = {}) => addWorktree(options),
@@ -603,12 +603,19 @@ function gitStatus(projectRoot) {
   });
 }
 
-function gitFileBaseline(targetPath, group) {
+function gitFileBaseline(targetPath, group, projectRoot) {
   return invokeDesktop("gofer:git-file-baseline", {
     group,
     grantId: grantForPath(targetPath),
     targetPath: typeof targetPath === "string" ? targetPath : "",
+    ...openProject(projectRoot),
   });
+}
+
+// The project open in the workspace a diff belongs to, with the grant that covers it.
+// Stage this change goes by it to tell the project's own repository from one nested inside.
+function openProject(projectRoot) {
+  return typeof projectRoot === "string" && projectRoot ? { projectRoot, projectGrantId: grantForPath(projectRoot) } : {};
 }
 
 function gitHistory(projectRoot, options = {}) {

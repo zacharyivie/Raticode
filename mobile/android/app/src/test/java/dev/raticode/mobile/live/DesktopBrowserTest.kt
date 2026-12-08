@@ -32,13 +32,6 @@ class DesktopBrowserTest {
         assertFalse(DesktopBrowser.parse(answer().put("engine", "gecko")).firefox)
     }
 
-    @Test fun saysWhenTheComputersTabsRunInEdge() {
-        val edge = DesktopBrowser.parse(answer().put("engine", "edge"))
-        assertFalse(edge.firefox); assertEquals("edge", edge.engine)
-        assertEquals("raticode", DesktopBrowser.parse(answer()).engine)
-        for (odd in listOf("Edge", "msedge", "chromium")) assertEquals(odd, "raticode", DesktopBrowser.parse(answer().put("engine", odd)).engine)
-    }
-
     @Test fun desktopSettingsOfferEveryEngineTheComputerLists() {
         // The Web browser switch shows the desktop's own choices, so a desktop that accepts Edge offers it and an older one doesn't.
         val settings = DesktopViews.parse("settings.get", JSONObject("""{"available":true,"pending":0,"values":{"browser.engine":"edge"},
@@ -49,23 +42,18 @@ class DesktopBrowserTest {
         assertEquals("Microsoft Edge", settings.items.single().options.last().second)
     }
 
-    @Test fun saysWhenTheComputersTabsRunInChromeAndUnknownEnginesMeanRaticode() {
+    @Test fun saysWhenTheComputersTabsRunInChromeOrEdgeAndUnknownEnginesMeanRaticode() {
         val chrome = DesktopBrowser.parse(answer().put("engine", "chrome"))
         assertEquals("chrome", chrome.engine); assertFalse(chrome.firefox)
-        assertEquals("Chrome", DesktopBrowser.NAMES[chrome.engine])
+        val edge = DesktopBrowser.parse(answer().put("engine", "edge"))
+        assertEquals("edge", edge.engine); assertFalse(edge.firefox)
         assertEquals("firefox", DesktopBrowser.parse(answer().put("engine", "firefox")).engine)
         // An older desktop says nothing; a value this phone doesn't know yet reads as Raticode's own engine.
-        for (engine in listOf(null, "", "raticode", "Chrome", "chromium", "gecko")) {
+        for (engine in listOf(null, "", "raticode", "Chrome", "chromium", "gecko", "Edge", "msedge")) {
             val json = answer().also { if (engine != null) it.put("engine", engine) }
             assertEquals(engine.toString(), "raticode", DesktopBrowser.parse(json).engine)
         }
-        assertEquals(null, DesktopBrowser.NAMES["raticode"])
-        // Desktop settings' Web browser switch lists Chrome when the computer offers it, and sends it like any other choice.
-        val settings = DesktopViews.parse("settings.get", JSONObject("""{"available":true,"pending":0,"values":{"browser.engine":"chrome"},
-            "settings":[{"key":"browser.engine","group":"Browser","label":"Web browser","kind":"choice",
-            "options":[["raticode","Raticode"],["firefox","Firefox"],["chrome","Chrome"],["edge","Microsoft Edge"]]}]}""")) as DesktopSettings
-        assertEquals("chrome", settings.values["browser.engine"])
-        assertEquals("chrome" to "Chrome", settings.items.single().options[2])
+        // Choosing an engine in desktop settings refreshes the settings view.
         assertEquals("settings.get", DesktopViews.key("settings.update", JSONObject().put("changes", JSONObject().put("browser.engine", "chrome"))))
     }
 

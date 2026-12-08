@@ -27,7 +27,7 @@ class ShareUiTest {
         assumeTrue("Share to Rem needs Android 10", Build.VERSION.SDK_INT >= 29)
         DeviceStore(app).reset()
         lateinit var client: LiveClient
-        instrumentation.runOnMainSync { client = LiveClient(app); LiveRuntime.install(client) }
+        instrumentation.runOnMainSync { client = TestClients.make(app); LiveRuntime.install(client) }
         compose.waitUntil(10000) { client.loaded }
     }
 

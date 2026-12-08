@@ -765,8 +765,8 @@ export async function cancelRemReply(messageId, remId = "") {
 }
 
 // Read now beside "Waiting for more messages" (POST /api/rem/read-now): Rem reads every unread
-// message at once, still together, instead of when the wait ends. While Rem replies the
-// backend changes nothing, since it reads them next anyway. Returns the messages read.
+// message at once, still together, instead of when the wait ends. While Rem replies, the
+// backend answers them in a reply of their own beside it. Returns the messages read.
 // The chat changes at once, before the backend is even asked: the waiting line becomes
 // "Reading your messages" and the messages Rem reads get their double check. A poll from
 // before the read can't bring the wait back (withReadingNow), and a refusal puts the chat

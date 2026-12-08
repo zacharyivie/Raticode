@@ -873,7 +873,8 @@ def unix_sockets_allowed(folder: Path) -> bool:
     return True
 
 
-def proxy_request(proxy: mcp_tool.HostProxy, request: bytes) -> bytes:
+def proxy_request(proxy: mcp_tool.HostProxy, request: bytes, *, until: bytes = b"") -> bytes:
+    """What the proxy answers, read until it closes or, with ``until``, until that arrives."""
     if proxy.unix_dir is not None:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         client.settimeout(10)
@@ -885,6 +886,8 @@ def proxy_request(proxy: mcp_tool.HostProxy, request: bytes) -> bytes:
     try:
         while chunk := client.recv(4096):
             data += chunk
+            if until and until in data:
+                break
     except TimeoutError:
         pass
     client.close()
@@ -918,7 +921,10 @@ def test_proxy_opens_only_listed_hosts(tmp_path: Path) -> None:
             proxy, f"GET http://localhost:{port}/ HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
         )
         assert b"hello from upstream" in allowed
-        tunnel = proxy_request(proxy, f"CONNECT localhost:{port} HTTP/1.1\r\n\r\n".encode())
+        # An open tunnel stays open, so stop at the end of its answer.
+        tunnel = proxy_request(
+            proxy, f"CONNECT localhost:{port} HTTP/1.1\r\n\r\n".encode(), until=b"\r\n\r\n"
+        )
         assert tunnel.startswith(b"HTTP/1.1 200")
         refused = proxy_request(
             proxy, f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: x\r\n\r\n".encode()

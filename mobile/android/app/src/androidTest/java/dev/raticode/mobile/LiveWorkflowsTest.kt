@@ -92,9 +92,8 @@ class LiveWorkflowsTest {
             compose.onNodeWithText("Stop run").performClick()
             waitFor("run stopped", client, 30000) { (client.desktopViews[key()] as? Workflow)?.let { it.activeRun == null && it.runs.firstOrNull()?.status == "stopped" } == true }
             compose.onNodeWithTag("workflowRun").assertIsDisplayed()
-            // Rattish runs can't be resumed; the desktop says so and the phone shows its reason.
-            compose.onNodeWithTag("workflowResume").assertIsNotEnabled()
-            compose.onNodeWithText("Resume: Resuming Rattish workflow runs is not supported yet. Start a new run instead.").assertIsDisplayed()
+            // A stopped Rattish run can be resumed from where it stopped; the desktop offers it and so does the phone.
+            compose.onNodeWithTag("workflowResume").assertIsEnabled()
             compose.onNodeWithText("Runs (1)").performClick()
             compose.onNodeWithTag("workflowRuns").assertIsDisplayed()
             screenshot("workflows-stopped.png")

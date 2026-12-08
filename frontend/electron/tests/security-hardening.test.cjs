@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
-const { createIpcSecurity } = require("../security.cjs");
+const { createIpcSecurity, isPathInside } = require("../security.cjs");
 const { inspectPath } = require("../path-info.cjs");
 const safeFiles = require("../safe-files.cjs");
 const { writeFileAtomicSync } = require("../atomic-file.cjs");
@@ -900,4 +900,47 @@ test("packaged builds ignore NODE_OPTIONS and --inspect so a local process can't
   assert.equal(build.electronFuses?.enableNodeCliInspectArguments, false);
   // The app loads its pages from file://, so that fuse must keep its default.
   assert.equal(build.electronFuses?.grantFileProtocolExtraPrivileges, undefined);
+});
+
+// Stage this change is scoped to the project open in the workspace: the renderer names
+// it, and it must sit inside a project grant and hold the file. Grants alone can't name
+// it, because a home folder kept in Git and a repository an agent nested inside the
+// project both get grants of their own. Without a project, the stricter rule applies.
+test("a file's diff names the project open in its workspace, checked against a project grant", async (t) => {
+  const { base, outside, security } = await fixture(t);
+  const home = path.join(base, "home");
+  const project = path.join(home, "Projects", "app");
+  await fsp.mkdir(path.join(project, "agent"), { recursive: true });
+  await fsp.writeFile(path.join(project, "app.js"), "app");
+  await fsp.writeFile(path.join(project, "agent", "f.txt"), "agent");
+  await fsp.writeFile(path.join(outside, "loose.txt"), "loose");
+  // A dotfile opened in the home folder, a Save export there, the project, and a file
+  // opened inside the agent's repository: all of them leave project grants.
+  const homeGrant = security.trustPath(home);
+  const trusted = security.trustPath(project);
+  const agentGrant = security.trustPath(path.join(project, "agent"));
+  const userGrant = security.grantUserPath(path.join(outside, "loose.txt"));
+  const context = { getIpcSecurity: () => security, isPathInside };
+  context.resolveExactPath = mainFunction("resolveExactPath", context);
+  const projectRoot = mainFunction("gitChangeProjectRoot", context);
+  const real = await fsp.realpath(project);
+  const own = path.join(real, "app.js");
+  const nested = path.join(real, "agent", "f.txt");
+  for (const projectGrantId of [trusted.grantId, homeGrant.grantId]) {
+    assert.equal(projectRoot(own, { projectRoot: project, projectGrantId }), real);
+    assert.equal(projectRoot(nested, { projectRoot: project, projectGrantId }), real, "the agent's own grant never makes it the project");
+  }
+  // The project must sit inside the grant sent with it, and hold the file.
+  assert.equal(projectRoot(own, { projectRoot: project, projectGrantId: agentGrant.grantId }), "");
+  assert.equal(projectRoot(own, { projectRoot: project, projectGrantId: userGrant.grantId }), "");
+  assert.equal(projectRoot(own, { projectRoot: project, projectGrantId: "unknown-grant" }), "");
+  assert.equal(projectRoot(own, { projectRoot: project }), "");
+  assert.equal(projectRoot(own, {}), "");
+  assert.equal(projectRoot(path.join(await fsp.realpath(outside), "loose.txt"), { projectRoot: project, projectGrantId: trusted.grantId }), "");
+  assert.equal(projectRoot(own, { projectRoot: path.join(base, "missing"), projectGrantId: trusted.grantId }), "");
+  // Both IPC handlers pass that project to the Git code, and the preload sends it.
+  assert.match(mainSource, /changeGitHunk\(targetPath, options\.action, options\.line, \{ projectRoot: gitChangeProjectRoot\(targetPath, options\) \}\)/);
+  assert.match(mainSource, /readGitFileBaseline\(targetPath, \{ group: options\.group, projectRoot: gitChangeProjectRoot\(targetPath, options\) \}\)/);
+  const preload = await fsp.readFile(path.join(__dirname, "../preload.cjs"), "utf8");
+  assert.match(preload, /projectRoot, projectGrantId: grantForPath\(projectRoot\)/);
 });

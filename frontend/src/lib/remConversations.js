@@ -45,6 +45,37 @@ export function groupConversationThreads(threads = []) {
   return groups;
 }
 
+// Whether you are in a thread: you started it or replied in it, read or not. The desktop
+// decides (involved); an older desktop sends no involved, so a thread it lists in For you or
+// one you started counts.
+export function threadIsMine(thread) {
+  if (typeof thread?.involved === "boolean") return thread.involved;
+  return Boolean(thread?.for_you) || thread?.started_by === "user";
+}
+
+// Whether the Rem [remId] started a thread or wrote in it.
+export const threadHasRem = (thread, remId) =>
+  thread?.started_by === remId || (Array.isArray(thread?.rems) && thread.rems.includes(remId));
+
+// The threads the pane lists: with [mine], only those you are in; with [remId] (a Rem picked at
+// the top of Rem's chat), only those that Rem started or wrote in. Both together narrow to both.
+// The sections (groupConversationThreads) then sort what is left.
+export function filterConversationThreads(threads = [], { mine = false, remId = null } = {}) {
+  return (threads || []).filter(thread => (!mine || threadIsMine(thread)) && (!remId || threadHasRem(thread, remId)));
+}
+
+// Whether Mine is on, kept on this computer so the pane comes back the way it was left.
+const MINE_KEY = "raticode.remConversations.mine";
+
+export function mineConversationsOnly(storage = globalThis.window?.localStorage) {
+  try { return storage?.getItem(MINE_KEY) === "true"; } catch { return false; }
+}
+
+export function saveMineConversationsOnly(on, storage = globalThis.window?.localStorage) {
+  try { storage?.setItem(MINE_KEY, on ? "true" : "false"); } catch { /* not kept: still filters */ }
+  return Boolean(on);
+}
+
 // Which sections of the Conversations pane are closed, by name ("pinned", "for-you", "unread",
 // "read"), kept on this computer so a closed one stays closed after the pane comes back.
 const COLLAPSED_KEY = "raticode.remConversations.collapsed";

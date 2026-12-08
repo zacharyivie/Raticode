@@ -38,10 +38,13 @@ const FRONTEND = path.join(__dirname, "..", "..");
 // never loaded; since 16 November its Firefox part takes about 20 s.
 const SEPARATE = [
   "electron/tests/chrome-signin.test.cjs", // 36 s
+  // Real git: 4 s alone, but 65 s inside the unit process on 5 December 2026.
+  "electron/tests/git-nested-repository-actions.test.cjs",
   "electron/git-efficiency.test.cjs", // git integration: 35 s
   "electron/tests/stream-tab-media.test.cjs", // media bar controls, three engines: 28 s
   "electron/tests/stream-agent-guards.test.cjs", // Firefox, Chrome and Edge tabs: about 26 s
   "electron/tests/stream-tab-sound.test.cjs", // media bar sound, three engines: 26 s
+  "electron/tests/gecko-rem-prefs.test.cjs", // real headless Firefox: 20 s
   "electron/tests/stream-agent-actions.test.cjs", // 17 s
   "electron/tests/firefox-browser.test.cjs", // 15 s
   "electron/tests/gecko-rem-control.test.cjs", // real windowed Firefox on its own Xvfb: 8 s
@@ -51,6 +54,9 @@ const SEPARATE = [
   "electron/tests/edge-browser.test.cjs", // 7 s
   "electron/tests/chrome-browser.test.cjs", // 6 s
   "electron/tests/git-watch.test.cjs", // 6 s
+  // Real git: 5 s alone, but 57 s inside the unit process when these were in App.test.mjs.
+  "electron/tests/git-repositories.test.cjs",
+  "electron/tests/startup-theme.test.cjs", // vite build and real Electron: 5 s
   "electron/tests/git-preview-security.test.cjs", // 3 s
   "electron/tests/terminal-find.test.cjs", // real Electron, xterm and search addon: 3 s
   "electron/tests/terminal-links.test.cjs", // real Electron and xterm, trusted mouse input: 3 s

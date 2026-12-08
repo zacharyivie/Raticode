@@ -98,10 +98,18 @@ class LiveRemMediaTest {
             // Viewing and playing never wrote a plaintext copy for another app.
             assertTrue(OpenedFiles.directory(app.cacheDir).listFiles().isNullOrEmpty())
 
-            // A file named like a picture that isn't one says so; Save and Open stay available.
-            compose.onNodeWithText("This phone can't preview this picture. Open it in another app instead.").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithContentDescription("Open Not a picture.png").assertExists()
+            // A file named like a picture that isn't one says so on its tile in the message's picture grid, and the
+            // viewer, stepped to it from the chart, still offers Save and Open for it.
+            compose.onNodeWithContentDescription("Not a picture.png, This phone can't preview this picture. Open it in another app instead.")
+                .performScrollTo().assertIsDisplayed()
             screenshot("rem-media-unsupported.png")
+            compose.onNodeWithContentDescription("Picture: Fixture chart.png").performScrollTo().performClick()
+            compose.onNodeWithTag("galleryNext").performClick()
+            compose.waitUntil(5000) { runCatching { compose.onNodeWithTag("galleryPosition").assertTextContains("2 of 2") }.isSuccess }
+            compose.onAllNodesWithText("Not a picture.png").assertCountEquals(2) // its tile in the chat and the viewer's title
+            assertTrue(compose.onAllNodesWithText("Save").fetchSemanticsNodes().isNotEmpty())
+            assertTrue(compose.onAllNodesWithText("Open").fetchSemanticsNodes().isNotEmpty())
+            compose.onNodeWithContentDescription("Close").performClick()
         } finally {
             compose.runOnUiThread { owners.clear() }
         }

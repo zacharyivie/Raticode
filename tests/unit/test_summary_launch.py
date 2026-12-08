@@ -41,6 +41,10 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     data = tmp_path / "data"
     (data / "devices").mkdir(parents=True)
     monkeypatch.setenv("GOFER_DATA_DIR", str(data))
+    # The provider folders in the test's home folder, not where this computer's XDG
+    # variables move them (credential_mask.StateFolder.xdg).
+    for name in credential_mask.XDG_DEFAULTS:
+        monkeypatch.delenv(name, raising=False)
     return data
 
 

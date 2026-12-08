@@ -23,10 +23,7 @@ class RemRichUiTest {
 
     private fun screenshot(name: String) {
         compose.waitForIdle()
-        Thread.sleep(600)
-        InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("screencap -p /data/local/tmp/raticode-$name").use {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
-        }
+        Screenshots.take("raticode-$name")
     }
 
     private val report = "/home/rem/brain/Reports/vector-search.html"
@@ -70,7 +67,7 @@ class RemRichUiTest {
     @Test fun cancelSitsBesideRemsProgressOnlyWhileTheDesktopCanStopTheReply() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val notice = "Rem timed out waiting for Claude Code. Retrying (attempt 2 of 3)"
         var state by mutableStateOf(home(replying = true).copy(turnLabel = notice, draftReply = "", cancelReply = "ask"))
         compose.setContent {
@@ -93,7 +90,7 @@ class RemRichUiTest {
     @Test fun readNowSitsBesideTheWaitingLineWithTheSecondsLeft() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         var state by mutableStateOf(home().copy(turnState = RemHome.WAITING, turnLabel = "Waiting for more messages",
             readNow = true, readDueAt = "2026-12-03T10:00:10+00:00", readIn = 7))
         compose.setContent {
@@ -121,7 +118,7 @@ class RemRichUiTest {
     @Test fun editAndTakeBackShowUnderAnUnreadMessageAndNeitherUnderARead() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val read = RemMessage("read", "user", "Rem read this one", now.minusMinutes(3).toString(), null, "", read = true)
         val unread = RemMessage("unread", "user", "Fix the login page", now.minusSeconds(5).toString(), null, RemRich.WAITING, canEdit = true)
         var state by mutableStateOf(home().copy(turnState = RemHome.WAITING, editUnread = true, messages = listOf(read, unread)))
@@ -151,7 +148,7 @@ class RemRichUiTest {
     @Test fun richReplyPartsWorkOnThePhone() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         lateinit var client: LiveClient
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = LiveClient(app) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { client = TestClients.make(app) }
         val suggested = mutableListOf<String>()
         val sent = mutableListOf<String>()
         val replied = mutableListOf<RemReference>()
@@ -192,7 +189,7 @@ class RemRichUiTest {
         compose.onNodeWithText("Why not Qdrant?").performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
         assertEquals(listOf("Why not Qdrant?"), sent)
         assertEquals(emptyList<String>(), suggested)
-        // When the phone can't send (offline, or Rem is replying), the chips stay visible but disabled.
+        // When the phone can't send (offline, or a message waits for its files), the chips stay visible but disabled.
         canSend = false
         compose.onNodeWithText("Set up the SQLite option").assertIsNotEnabled()
         canSend = true

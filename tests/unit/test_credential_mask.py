@@ -66,6 +66,12 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (data / "devices").mkdir(parents=True)
     monkeypatch.setenv("GOFER_DATA_DIR", str(data))
     monkeypatch.delenv("GROK_HOME", raising=False)
+    # The provider folders in the test's home folder, not where this computer's XDG
+    # variables move them (test_xdg_variables_move_a_providers_state_folder).
+    for name in credential_mask.XDG_DEFAULTS:
+        monkeypatch.delenv(name, raising=False)
+    # Whatever this computer's own Cursor sign-in is (cursor_sign_in_missing has its tests).
+    monkeypatch.setattr(keychain_sign_ins, "cursor_sign_in_missing", lambda env, home=None: False)
     return data
 
 
@@ -2115,3 +2121,163 @@ def test_other_agents_sign_ins_are_hidden_and_each_provider_keeps_its_own(
         assert own not in hidden, provider
         assert adb in hidden, provider
         assert {path for name, path in sign_ins.items() if name != provider} <= hidden, provider
+
+
+# --- Folders a CLI writes for one run, and XDG folders ----------------------------------
+
+
+def test_cursors_sandbox_policy_folder_is_the_turns_own(
+    tmp_path: Path, data_dir: Path, bubblewrap: None
+) -> None:
+    """cursor-agent 2026.11 writes its run's sandbox policy into ~/.cursor/sandbox-policies
+    as it starts. A turn sees that folder empty and writable, on a folder of its own, and
+    the real one stays out of its reach."""
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    work.mkdir()
+    limit = credential_mask.write_limit(
+        "cursor",
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    policies = home / ".cursor" / "sandbox-policies"
+    assert limit.private == (policies,) and policies.is_dir()
+    assert policies not in limit.read_only
+    args = credential_mask.write_limit_arguments(limit)
+    tmpfs = [Path(args[i + 1]) for i, arg in enumerate(args[:-1]) if arg == "--tmpfs"]
+    assert policies in tmpfs
+    # Over the writable state folder it is in, so it comes after that folder's bind.
+    bound = [Path(args[i + 2]) for i, arg in enumerate(args[:-2]) if arg == "--bind"]
+    assert (home / ".cursor") in bound
+    assert args.index(str(policies)) > args.index(str(home / ".cursor"))
+
+
+def test_a_turn_writes_its_sandbox_policy_but_never_the_real_folder(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real bubblewrap: the turn writes a policy in ~/.cursor/sandbox-policies, and the
+    folder on disk is still empty after it."""
+    if shutil.which("bwrap") is None:
+        pytest.skip("needs bubblewrap")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    work = tmp_path / "work"
+    work.mkdir()
+    limit = credential_mask.write_limit(
+        "cursor",
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    policies = home / ".cursor" / "sandbox-policies"
+    script = (
+        f"echo x > '{work}/ok' && echo WROTE-WORK; "
+        f"echo policy > '{policies}/sandbox-policy-1' && echo WROTE-POLICY"
+    )
+    command = credential_mask.masked_command(["true"], data_dir=data_dir, write_limit=limit)
+    result = subprocess.run(
+        [*command[: command.index("--") + 1], "sh", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=work,
+        timeout=60,
+    )
+    if "WROTE-WORK" not in result.stdout:
+        pytest.skip(f"bubblewrap can't start here: {result.stderr.strip()[:300]}")
+    assert "WROTE-POLICY" in result.stdout, result.stderr
+    assert list(policies.iterdir()) == []
+
+
+def test_a_linked_private_folder_refuses_the_write_limit(
+    tmp_path: Path, data_dir: Path, bubblewrap: None
+) -> None:
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (home / ".cursor").mkdir(parents=True)
+    (home / ".cursor" / "sandbox-policies").symlink_to(elsewhere)
+    with pytest.raises(credential_mask.WriteLimitUnavailable, match="sandbox-policies"):
+        credential_mask.write_limit(
+            "cursor",
+            writable=[tmp_path / "work"],
+            stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+            data_dir=data_dir,
+            env={},
+            home=home,
+        )
+
+
+def test_xdg_variables_move_a_providers_state_folder(tmp_path: Path) -> None:
+    """OpenCode and cursor-agent keep their folders where the XDG variables say: an
+    OpenCode turn in an app that set XDG_DATA_HOME failed to open its log, and Cursor's
+    sign-in file is in XDG_CONFIG_HOME/cursor."""
+    home = tmp_path / "home"
+    (home / ".config" / "opencode").mkdir(parents=True)
+    xdg = {
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_STATE_HOME": "relative/is/ignored",
+    }
+    folders = [
+        path for path, _files in credential_mask.provider_state_folders("opencode", xdg, home)
+    ]
+    assert tmp_path / "config" / "opencode" in folders
+    # The home folder's own copy, which is there, stays one too.
+    assert home / ".config" / "opencode" in folders
+    assert tmp_path / "data" / "opencode" in folders
+    assert home / ".local" / "share" / "opencode" not in folders
+    assert home / ".local" / "state" / "opencode" in folders
+    cursor = [path for path, _files in credential_mask.provider_state_folders("cursor", xdg, home)]
+    assert tmp_path / "config" / "cursor" in cursor
+    # A folder no XDG variable moves stays in the home folder.
+    assert home / ".cursor" in cursor
+    # Without the variables, nothing moves.
+    assert [path for path, _ in credential_mask.provider_state_folders("opencode", {}, home)] == [
+        home / ".config" / "opencode",
+        home / ".local" / "share" / "opencode",
+        home / ".cache" / "opencode",
+        home / ".local" / "state" / "opencode",
+    ]
+
+
+# --- Sign-ins a write-limited turn can't reach -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unattended_cursor_turn_with_a_keyring_sign_in_is_refused_before_it_starts(
+    tmp_path: Path,
+    data_dir: Path,
+    bubblewrap: None,
+    fake_transports: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cursor-agent 2026.11 keeps its sign-in in the keyring, which the turn can't reach:
+    it said only "Authentication required". The ticket shows Blocked with the reason."""
+    monkeypatch.setattr(
+        keychain_sign_ins,
+        "cursor_sign_in_missing",
+        lambda env, home=None: keychain_sign_ins.CURSOR_API_KEY_ENV not in env,
+    )
+    monkeypatch.delenv(keychain_sign_ins.CURSOR_API_KEY_ENV, raising=False)
+    _project, worktree = linked_worktree(tmp_path)
+    with pytest.raises(ChatProviderError) as raised:
+        await unattended_turn("cursor", worktree, data_dir, tmp_path / "scratch")
+    message = str(raised.value)
+    assert message.startswith(chat.SIGN_IN_BLOCKED) and "CURSOR_API_KEY" in message
+    assert fake_transports == []
+    # With an API key the turn starts.
+    monkeypatch.setenv(keychain_sign_ins.CURSOR_API_KEY_ENV, "key")
+    await unattended_turn("cursor", worktree, data_dir, tmp_path / "scratch")
+    assert fake_transports
+
+
+def test_antigravity_1_5_25s_sign_in_failure_names_the_sign_in() -> None:
+    """agy 1.5.25 no longer says keyring: only "authentication failed or timed out"."""
+    error = chat._antigravity_sign_in_error("authentication failed or timed out")
+    assert error.startswith(chat.SIGN_IN_BLOCKED) and "GEMINI_API_KEY" in error

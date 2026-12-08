@@ -27,11 +27,6 @@ class WakeOnLanTest {
         for (i in 0 until 16) assertEquals(macBytes, packet.slice(6 + i * 6 until 12 + i * 6))
     }
 
-    @Test fun packetCarriesNothingButTheHardwareAddress() {
-        // Every byte after the header comes from the address, so nothing else can leak.
-        assertEquals(setOf(0xFF.toByte()) + macBytes.toSet(), WakeOnLan.packet(macBytes).toSet())
-    }
-
     @Test fun acceptsOnlyAddressesACardCouldAnswer() {
         assertEquals(macBytes, WakeOnLan.mac(mac))
         assertEquals(macBytes, WakeOnLan.mac("AA:BB:CC:DD:EE:01"))

@@ -960,7 +960,9 @@ def test_a_sparse_loose_object_past_the_size_limit_is_refused_without_being_copi
     ]
     assert made == []
     assert _shared_files(common) == before
-    assert not (common / "objects" / "ab").exists()
+    # The repository's own commit lands in objects/ab about one run in 256; only the
+    # refused object must be absent.
+    assert not (common / "objects" / "ab" / name[2:]).exists()
     assert not quarantine.folder.exists()
 
 

@@ -2,7 +2,7 @@ package dev.raticode.mobile
 
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.live.*
-import dev.raticode.mobile.data.LocalVault
+import dev.raticode.mobile.data.FileMetadata
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,7 +19,7 @@ class LiveStorageTest {
         val file = id(); val thread = id(); val bytes = ByteArray(20000) { (it % 251).toByte() }
         fun event(type: String, payload: JSONObject) = JSONObject().put("type", type).put("thread_id", thread).put("payload", payload)
         transfers.receive(state, event("file.offer", JSONObject().put("file_id", file).put("name", "fixture.bin").put("mime", "application/octet-stream")
-            .put("size", bytes.size).put("sha256", LocalVault.digest(bytes)).put("expires_at", System.currentTimeMillis()/1000+600)))
+            .put("size", bytes.size).put("sha256", FileMetadata.digest(bytes)).put("expires_at", System.currentTimeMillis()/1000+600)))
         fun chunk(offset: Int, end: Int) = event("file.chunk", JSONObject().put("file_id", file).put("offset", offset)
             .put("data", Base64.getUrlEncoder().withoutPadding().encodeToString(bytes.copyOfRange(offset, end))).put("eof", end == bytes.size))
         transfers.receive(state, chunk(0, 16384)); store.save(state)

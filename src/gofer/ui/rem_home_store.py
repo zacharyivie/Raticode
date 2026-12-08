@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from gofer.core.sqlite_busy import BUSY_TIMEOUT, LOCK_WAIT, SLOW_WRITE, begin, log_long_write
 from gofer.core.sqlite_busy import database_busy as database_busy
-from gofer.ui import rem_chat_replies, rems
+from gofer.ui import rem_chat_replies, rem_reply_slots, rems
 from gofer.ui import rem_task_after as after_tasks
 from gofer.ui.rem_home_models import (
     ACTIVE,
@@ -122,6 +122,7 @@ RUN_INTERNALS = (
     "worker_result",
     "review_verdict",
     "previous_success",
+    "landing_evidence",
 )
 SUMMARY_RUN = "json_remove(body, " + ", ".join(f"'$.{key}'" for key in RUN_INTERNALS) + ")"
 # A finished one-time task leaves task lists, then is removed this long after its run finished.
@@ -495,6 +496,8 @@ def begin_cycle(
         review_refresh_count=0,
         review_receipt_retry=False,
         review_format_retry=False,
+        # The screenshot review's one more review (RemHome._acceptance).
+        ui_review_again=False,
         transient_retries=0,
         usage_limit_waits=0,
         not_before=None,
@@ -1150,6 +1153,9 @@ class RemHomeStore:
                     },
                     # Each added Rem's own reply, beside the default Rem's (rem_routing).
                     "lanes": lanes,
+                    # Each Rem's replies to batches read while its first reply ran, oldest
+                    # first, each with its rem_id and its own Cancel (rem_reply_slots).
+                    "other_replies": rem_reply_slots.shown(rem_reply_slots.every(db, None)),
                 },
                 "messages": with_references([m for m in messages if m["id"] not in hidden], known),
                 "earlier": earlier,

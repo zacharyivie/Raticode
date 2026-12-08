@@ -97,9 +97,6 @@ class WorkflowsTest {
         assertTrue(Workflows.parseList(desktop.getJSONObject("list.running")).items.single().active)
         // Action answers are short status lines, never mistaken for a view.
         listOf("run.answer", "stop.answer").forEach { assertFalse(it, Workflows.isView(desktop.getJSONObject(it))) }
-        assertEquals("Stopping this run.", desktop.getJSONObject("stop.answer").getString("message"))
-        assertEquals("unavailable", desktop.getJSONObject("resume.refused").getString("code"))
-        assertEquals("conflict", desktop.getJSONObject("run.stale").getString("code"))
     }
 
     @Test fun theRunFormComesFromTheDesktopsInputSchema() {

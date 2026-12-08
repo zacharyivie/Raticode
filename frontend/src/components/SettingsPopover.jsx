@@ -39,6 +39,7 @@ import { REM_SETTINGS_GROUPS, closedGroupsAround, rowsByGroup } from "../lib/set
 import ProviderSettings from "./ProviderSettings.jsx";
 import CommitMessageSettings from "./CommitMessageSettings.jsx";
 import LandingSettings from "./LandingSettings.jsx";
+import ScreenshotReviewSwitch from "./ScreenshotReviewSwitch.jsx";
 import VoiceTidySettings from "./VoiceTidySettings.jsx";
 import DictateAnywhereSettings from "./DictateAnywhereSettings.jsx";
 import WorkflowShortcutsSettings from "./WorkflowShortcutsSettings.jsx";
@@ -591,6 +592,7 @@ function assistantRows(settings, onChange, row, providerState, appControls) {
     inGroup("chat", { searchText: "Tidy voice messages dictation transcription speech punctuation model provider", element: <VoiceTidySettings key="voice-tidy" capabilities={capabilities} defaultProvider={provider?.id ?? settings.assistant.provider} /> }),
     inGroup("commits", { searchText: "Rem commit messages provider model auto commit changes template format remove co-authored-by co-author coauthor trailer attribution", element: <CommitMessageSettings key="commit-messages" capabilities={capabilities} /> }),
     inGroup("commits", { searchText: "Landing land branch dev main release merge fast-forward automatic worktree feature branch integration leave on branch", element: <LandingSettings key="landing" /> }),
+    inGroup("commits", row("screenshotReview", "Check UI changes from screenshots", "Develop and maintain work that changes what a user sees is checked from headless screenshots. Screens that look wrong send the work back, and an accepted change keeps its final screenshot as evidence.", <ScreenshotReviewSwitch />)),
     inGroup("advanced", row("commandSlots", "Queue tests and builds", "Tests, builds and browser test runs from all Rem tasks and threads wait for a free slot, so many agents can work at once without overloading this computer. On Linux, agents also get less CPU than your own apps when both are busy.", <SwitchControl checked={settings.assistant.commandSlotsEnabled} onChange={(value) => onChange("assistant.commandSlotsEnabled", value)} />)),
     ...(settings.assistant.commandSlotsEnabled ? [
       inGroup("advanced", row("testSlots", "Test runs at once", "0 picks a number from this computer's cores.", <NumberControl value={settings.assistant.testSlots} min={0} max={16} onCommit={(value) => onChange("assistant.testSlots", Math.round(value))} />)),
@@ -616,7 +618,7 @@ function remSettingsGroups(settings, providerState) {
   const summaries = {
     models: models.join(" · ") || "Providers, models and accounts for tasks, threads and Rem’s chat",
     chat: [scope && `Default scope: ${scope}`, "thread tools, Rem’s look, voice tidying"].filter(Boolean).join(" · "),
-    commits: "Who writes commit messages, and where finished work lands",
+    commits: "Who writes commit messages, screenshot review of UI changes, and where finished work lands",
     advanced: `Queue tests and builds: ${assistant.commandSlotsEnabled ? "On" : "Off"} · worker limit`,
   };
   return REM_SETTINGS_GROUPS.map((group) => ({ ...group, summary: summaries[group.id] }));
@@ -1439,7 +1441,7 @@ function categoryKeywords(category) {
     browser: "web browser default new tab raticode chromium engine system default browser default apps links from other apps open with xdg-settings mimeapps firefox gecko google chrome chromium microsoft edge msedge sync extensions add-ons addons import profile preferences about:config https-only tracking dns proxy homepage new tab search engine url web rem agent playwright chrome automation testing sign-in cookies sites allowlist blocklist downloads memory approval approve prompts full access permission scripts",
     terminal: "font line cursor blink scrollback shell",
     usage: "usage tokens allowance limits remaining quotas credits billing spend accounts providers history refresh",
-    assistant: "self-work self work idle away max threads backlog auto pull research report kanban commit messages auto commit template format default scope current directory global projects rem provider model effort chat faster speed codex claude conversation skills tools mcp servers resources rems add a rem objectives level of effort landing land branch models and accounts chat and threads commits and landing advanced queue tests and builds slots avatar animate thoughts tidy voice messages",
+    assistant: "self-work self work idle away max threads backlog auto pull research report kanban commit messages auto commit template format default scope current directory global projects rem provider model effort chat faster speed codex claude conversation skills tools mcp servers resources rems add a rem objectives level of effort landing land branch screenshot review screenshots ui changes models and accounts chat and threads commits and landing advanced queue tests and builds slots avatar animate thoughts tidy voice messages",
     memory: "rem memory conversation archive folder purge retention delete permanently git second brain knowledge notes reports html markdown",
     developer: "developer diagnostics application log logs logging errors warnings debug info filter connection data folder app data storage version backend restart tools feature preview experimental",
     layout: "width pane sidebar panel inspector arrangement preset position side left right swap mirror dock chat rem files explorer project activity bar terminal tab editor startup open hidden compact narrow reset",

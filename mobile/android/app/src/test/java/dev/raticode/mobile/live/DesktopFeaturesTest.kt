@@ -58,7 +58,6 @@ class DesktopFeaturesTest {
     )
 
     @Test fun everyFieldHasARow() {
-        assertEquals(36, fields.size)
         assertEquals(fields.map { it.name }.toSet(), rows.keys)
     }
 

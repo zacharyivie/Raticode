@@ -485,6 +485,10 @@ def test_stop_without_a_backend_writes_stop_markers(monkeypatch, tmp_path) -> No
     token.chmod(0o600)
     # Nothing listens on port 9, so the CLI falls back to this computer's run records.
     monkeypatch.setenv("RATICODE_URL", "http://127.0.0.1:9")
+    # Each refused call would otherwise wait out the client's retry backoff (1.5 s).
+    from gofer.cli.client import ApiClient
+
+    monkeypatch.setitem(ApiClient.__init__.__kwdefaults__, "retry_delay", 0.0)
     monkeypatch.setenv("RATICODE_TOKEN_FILE", str(token))
 
     idle = ok("rattish", "stop", workflow_id, "--data-dir", str(data))

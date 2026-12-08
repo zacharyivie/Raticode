@@ -107,7 +107,7 @@ def test_an_empty_board_fills_every_thread_with_research_at_fifteen_minutes(boar
     assert state["mode"] == "working" and state["active_threads"] == 3
     assert sorted(item["project"] for item in state["activity"]) == ["alpha", "beta", "project"]
     fake.hold.set()
-    wait_for(lambda: quiet(home) and home.self_work.view()["state"]["detail"].startswith("Out"), 8)
+    wait_for(lambda: quiet(home) and home.self_work.view()["state"]["detail"].startswith("Out"))
 
 
 def test_threads_stay_full_in_one_project_with_different_research(board):
@@ -118,7 +118,7 @@ def test_threads_stay_full_in_one_project_with_different_research(board):
     tick(home)
     assert len(activity(home)) == 3 and len(set(activity(home))) == 3
     fake.hold.set()
-    wait_for(lambda: quiet(home), 8)
+    wait_for(lambda: quiet(home))
     # Four angles in one project: the fourth starts once a thread is free.
     assert len(set(worker_titles(fake))) == 4
     for _ in range(3):
@@ -187,7 +187,7 @@ def test_a_quiet_session_with_nothing_found_still_says_so(board):
     home, fake, _ = board
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet(home) and home.self_work.view()["state"]["detail"].startswith("Out"), 8)
+    wait_for(lambda: quiet(home) and home.self_work.view()["state"]["detail"].startswith("Out"))
     assert "Started after 15 quiet minutes" in " ".join(
         n["text"] for n in home.self_work.view()["report"]["notes"]
     )
@@ -218,8 +218,8 @@ def test_new_ideas_wait_in_backlog_until_approved_then_go_to_todo(board):
     set_options(home, auto_pull_backlog=True)
     at(home, 15)
     tick(home)
-    wait_for(lambda: not tick(home) and ticket_or_none(home, "Voice shortcuts") is not None, 8)
-    wait_for(lambda: quiet(home), 8)
+    wait_for(lambda: not tick(home) and ticket_or_none(home, "Voice shortcuts") is not None)
+    wait_for(lambda: quiet(home))
     idea = ticket(home, "Voice shortcuts")
     assert idea["status"] == "backlog" and idea["proposed"] is True
     assert "Voice shortcuts" not in worker_titles(fake)
@@ -284,7 +284,7 @@ def test_a_ticket_that_no_longer_makes_sense_is_left_out_and_explained(board):
     at(home, 15)
     tick(home)
     settle(home, "Useful work")
-    wait_for(lambda: quiet(home), 8)
+    wait_for(lambda: quiet(home))
     left = ticket(home, "Port to the old API")
     assert left["status"] == "backlog" and left["skip_reason"] == "The old API was removed"
     assert "Port to the old API" not in worker_titles(fake)
@@ -415,12 +415,12 @@ def test_a_left_out_ticket_stays_out_when_its_ranking_expires_in_the_same_sessio
     fake.answers[RANK] = ranking((stale, 1, 1, True, "The old API was removed"))
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet_with_no_ranking(home), 8)
+    wait_for(lambda: quiet_with_no_ranking(home))
     assert len(ranker_prompts(fake)) == 1
     # Still no prompt: the same session runs on past the ranking's life, and is ranked again.
     at(home, past_ranking())
     tick(home)
-    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 2, 8)
+    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 2)
     left = ticket(home, "Port to the old API")
     assert left["status"] == "backlog" and left["skip_reason"] == "The old API was removed"
     assert "Port to the old API" not in worker_titles(fake)
@@ -433,11 +433,11 @@ def test_a_left_out_ticket_stays_out_if_the_next_ranking_fails(board):
     fake.answers[RANK] = ranking((stale, 1, 1, True, "The old API was removed"))
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet_with_no_ranking(home), 8)
+    wait_for(lambda: quiet_with_no_ranking(home))
     fake.answers[RANK] = "No JSON at all."
     at(home, past_ranking())
     # The unreadable ranking is sent back once before review, then stops.
-    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 3, 8)
+    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 3)
     for _ in range(3):
         tick(home)
     assert ticket(home, "Port to the old API")["status"] == "backlog"
@@ -451,7 +451,7 @@ def test_a_new_ranking_can_bring_a_left_out_ticket_back(board):
     fake.answers[RANK] = ranking((stale, 1, 1, True, "Not yet"))
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet_with_no_ranking(home), 8)
+    wait_for(lambda: quiet_with_no_ranking(home))
     fake.answers[RANK] = ranking((stale, 4, 4, False, "Needed now"))
     at(home, past_ranking())
     tick(home)
@@ -466,7 +466,7 @@ def test_a_failed_ranking_pulls_nothing_and_is_tried_again_later(board):
     created = add_backlog(home, "Unjudged", priority="critical")
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet_with_no_ranking(home), 8)
+    wait_for(lambda: quiet_with_no_ranking(home))
     for _ in range(4):
         tick(home)
     assert ticket(home, "Unjudged")["status"] == "backlog"
@@ -496,7 +496,7 @@ def test_tickets_past_what_one_ranking_can_read_get_their_own(board):
     fake.answers[RANK] = ranking((created[-1], 1, 1, True, "Not needed"))
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 2, 8)
+    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 2)
     first, second = ranker_prompts(fake)
     last = created[-1]["id"]
     assert last not in first and last in second and created[0]["id"] not in second
@@ -511,14 +511,14 @@ def test_a_ticket_added_mid_session_is_ranked_before_it_can_be_pulled(board):
     at(home, 15)
     tick(home)
     settle(home, "Early")
-    wait_for(lambda: quiet_with_no_ranking(home), 8)
+    wait_for(lambda: quiet_with_no_ranking(home))
     fake.hold.clear()
     late = add_backlog(home, "Late")
     fake.answers[RANK] = ranking((late, 1, 1, True, "Not needed"))
     tick(home)
     assert activity(home) == [RANK]
     fake.hold.set()
-    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 2, 8)
+    wait_for(lambda: quiet_with_no_ranking(home) and len(ranker_prompts(fake)) == 2)
     assert ticket(home, "Late")["status"] == "backlog"
     assert "Late" not in worker_titles(fake)
 
@@ -532,7 +532,7 @@ def test_a_ticket_the_ranking_left_unjudged_is_reported_and_not_pulled(board):
     at(home, 15)
     tick(home)
     settle(home, "Judged")
-    wait_for(lambda: quiet_with_no_ranking(home), 8)
+    wait_for(lambda: quiet_with_no_ranking(home))
     assert ticket(home, "Forgotten")["status"] == "backlog"
     assert "Forgotten" not in worker_titles(fake)
     summaries = [w["summary"] for w in home.self_work.view()["report"]["work_done"]]
@@ -544,7 +544,7 @@ def test_with_auto_pull_off_the_backlog_is_left_alone(board):
     add_backlog(home, "Not pulled")
     at(home, 15)
     tick(home)
-    wait_for(lambda: quiet(home), 8)
+    wait_for(lambda: quiet(home))
     assert ticket(home, "Not pulled")["status"] == "backlog"
     assert RANK not in worker_titles(fake) and "Not pulled" not in worker_titles(fake)
 

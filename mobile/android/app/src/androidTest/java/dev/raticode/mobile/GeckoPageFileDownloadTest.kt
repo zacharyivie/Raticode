@@ -18,7 +18,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.raticode.mobile.browser.BrowserRules
 import dev.raticode.mobile.browser.BrowserRuntime
 import dev.raticode.mobile.browser.GeckoBrowser
-import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.ui.BrowserPage
 import dev.raticode.mobile.ui.RaticodeTheme
 import org.junit.Assert.assertEquals
@@ -60,8 +59,12 @@ class GeckoPageFileDownloadTest {
             arrayOf(name, name.substringBeforeLast('.') + " (%)." + name.substringAfterLast('.')), "${MediaStore.Downloads.DATE_ADDED} DESC")?.use { cursor ->
             if (!cursor.moveToFirst()) return null
             val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(0))
-            // The row appears before its bytes are written; only a written file counts.
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }?.takeIf { it.isNotEmpty() } ?: return null
+            // The row appears before its file exists and before its bytes are written; only a written file counts.
+            val bytes = try {
+                resolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (_: java.io.FileNotFoundException) {
+                null
+            }?.takeIf { it.isNotEmpty() } ?: return null
             resolver.delete(uri, null, null)
             return bytes
         }
@@ -75,7 +78,7 @@ class GeckoPageFileDownloadTest {
             BrowserRuntime.get(app).setEngine(BrowserRules.ENGINE_GECKO)
             gecko = GeckoBrowser.get(app)
             gecko.tabs.map { it.id }.forEach(gecko::close)
-            val client = LiveClient(app)
+            val client = TestClients.make(app)
             compose.activity.setContent { RaticodeTheme { Box(Modifier.fillMaxSize()) { BrowserPage(client, null) {} } } }
         }
         waitFor({ "the Gecko page" }, 10000) { compose.onAllNodesWithTag("geckoPage").fetchSemanticsNodes().isNotEmpty() }
@@ -102,7 +105,7 @@ class GeckoPageFileDownloadTest {
             )
             val pages = cases.mapIndexed { index, (_, script) -> "/export$index" to "<!doctype html><title>Exporter</title><body style=margin:0><button id=b style='position:fixed;left:0;top:0;width:100vw;height:100vh;font-size:40px'>Export</button><script>b.onclick=function(){document.title='Clicked';$script}</script>" }.toMap() +
                 ("/file.html" to html) + ("/trap" to "<!doctype html><title>Start</title><script>setTimeout(function(){location.href='data:text/html,<title>Fake sign-in</title>'},300)</script>")
-            server = serve(pages)
+            server = servePages(pages)
             val base = "http://127.0.0.1:${server!!.localPort}"
             // Raticode's Gecko is HTTPS-only; the test's loopback page is plain HTTP, so allow it for this test only.
             compose.runOnUiThread { gecko.runtime.settings.setAllowInsecureConnections(GeckoRuntimeSettings.ALLOW_ALL) }
@@ -152,26 +155,4 @@ class GeckoPageFileDownloadTest {
 
     private var server: java.net.ServerSocket? = null
     private val notices = java.util.Collections.synchronizedList(ArrayList<String>())
-
-    /** A plain HTTP server on this phone's loopback address, so the test page has a real origin without the internet. */
-    private fun serve(pages: Map<String, String>): java.net.ServerSocket {
-        val socket = java.net.ServerSocket(0, 16, java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
-        Thread {
-            while (!socket.isClosed) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                runCatching {
-                    client.use {
-                        val path = it.getInputStream().bufferedReader().readLine().orEmpty().split(' ').getOrElse(1) { "/" }
-                        val body = (pages[path] ?: "").toByteArray()
-                        val status = if (pages.containsKey(path)) "200 OK" else "404 Not Found"
-                        it.getOutputStream().apply {
-                            write("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
-                            write(body); flush()
-                        }
-                    }
-                }
-            }
-        }.apply { isDaemon = true }.start()
-        return socket
-    }
 }

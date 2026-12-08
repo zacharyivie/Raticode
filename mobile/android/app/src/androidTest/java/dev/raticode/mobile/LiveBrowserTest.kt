@@ -86,7 +86,9 @@ class LiveBrowserTest {
             waitFor("computer tabs", client) { has("Fixture docs") }
             assertTrue(has("Rem's tab", substring = true))
             assertFalse("Previews stay on the computer", has("Local preview"))
-            compose.onNodeWithContentDescription("Tabs, 1 open").assertIsDisplayed()
+            // The count also holds tabs earlier tests left on this phone, so later checks count from here.
+            compose.onNodeWithTag("browserTabs").assertIsDisplayed()
+            val tabsBefore = openTabs()
             screenshot("browser-start.png")
 
             // Plain http is explained, not loaded, and offers the secure address.
@@ -105,8 +107,9 @@ class LiveBrowserTest {
             compose.onNodeWithTag("browserTabs").performClick()
             compose.onNodeWithText("Tabs on this phone").assertIsDisplayed()
             compose.onNode(hasText("Fixture docs") and hasAnyAncestor(hasTestTag("browserTabsSheet"))).performScrollTo().performClick()
-            compose.waitUntil(5000) { browser.tabs.size == 2 && browser.page.url == "https://example.com/" }
-            compose.onNodeWithContentDescription("Tabs, 2 open").assertIsDisplayed()
+            compose.waitUntil(5000) { browser.page.url == "https://example.com/" }
+            compose.waitUntil(5000) { openTabs() == tabsBefore + 1 }
+            compose.onNodeWithTag("browserTabs").assertIsDisplayed()
             compose.onNodeWithTag("browserAddress").assertTextContains("example.com", substring = true)
             val online = runCatching { compose.waitUntil(20000) { browser.page.title.contains("Example", ignoreCase = true) } }.isSuccess
             if (online) screenshot("browser-page.png")
@@ -115,7 +118,7 @@ class LiveBrowserTest {
             compose.onNodeWithTag("browserMenu").performClick()
             compose.onNodeWithText("Open on your computer").performScrollTo().performClick()
             waitFor("sent to computer", client) { client.desktopViews[DesktopBrowser.OPEN] is DesktopBrowser.Sent }
-            compose.waitUntil(5000) { has("Opens in a new tab", substring = true) }
+            compose.waitUntil(5000) { has("Opens in a new background tab", substring = true) }
             screenshot("browser-sent.png")
 
             // Ask Rem puts the page in Rem's message box and sends nothing.
@@ -136,4 +139,9 @@ class LiveBrowserTest {
             compose.runOnUiThread { owners.clear() }
         }
     }
+
+    /** The count the tab button says, as in "Tabs, 3 open". */
+    private fun openTabs(): Int = compose.onNodeWithTag("browserTabs").fetchSemanticsNode().config
+        .getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription) { null }.orEmpty()
+        .firstNotNullOfOrNull { Regex("Tabs, (\\d+) open").matchEntire(it)?.groupValues?.get(1)?.toInt() } ?: -1
 }

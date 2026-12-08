@@ -123,6 +123,12 @@ class RemAttachUiTest {
                 tapDescription("Shutter")
                 if (runCatching { tapDescription("Done", 8_000) }.isSuccess) break
             }
+            // It also ignores Done tapped before it has read the photo back (its log shows the tap, then nothing), so tap
+            // Done again while it is still showing.
+            for (attempt in 1..3) {
+                if (runCatching { compose.waitUntil(6_000) { picked.isNotEmpty() } }.isSuccess) break
+                runCatching { tapDescription("Done", 4_000) }
+            }
             compose.waitUntil(20_000) { picked.isNotEmpty() }
             assertTrue("The camera never offered Done", picked.isNotEmpty())
             val photo = picked.single()

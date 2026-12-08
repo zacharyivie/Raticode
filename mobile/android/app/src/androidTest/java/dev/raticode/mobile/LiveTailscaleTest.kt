@@ -98,7 +98,9 @@ class LiveTailscaleTest {
      */
     @Test fun olderDesktopRecoversOverWifiWhenTheSwitchIsTurnedOff() {
         val path = InstrumentationRegistry.getArguments().getString("deviceInvitationFile")
-        org.junit.Assume.assumeTrue("Requires a fresh disposable fixture", path != null)
+        // A current desktop answers the Tailscale request, so this needs one from before Tailscale support.
+        org.junit.Assume.assumeTrue("Requires a fresh fixture from a desktop without Tailscale support and -e olderDesktop true",
+            path != null && InstrumentationRegistry.getArguments().getString("olderDesktop") != null)
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         DeviceStore(app).reset()
         fun flagged(state: JSONObject) = (state.optJSONArray("outbox") ?: org.json.JSONArray()).let { outbox ->

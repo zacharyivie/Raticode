@@ -242,12 +242,14 @@ def test_rem_messages_are_idempotent_and_followups_stay_managed(api):
     message = {"request_id": "hello", "body": "Hello"}
     assert request("POST", "/api/rem/messages", body=message).status == 200
     assert request("POST", "/api/rem/messages", body=message).status == 200
-    # A message sent while Rem replies waits for its turn instead of being refused.
+    # A message ready while Rem replies gets a reply of its own beside the first.
     other = request("POST", "/api/rem/messages", body={"request_id": "other", "body": "More"})
-    assert other.status == 200 and other.json()["waiting"] is True
+    assert other.status == 200 and "waiting" not in other.json()
     conversation = request("GET", "/api/rem/conversation").json()
-    assert len(conversation["messages"]) == 1
-    assert [m["id"] for m in conversation["waiting"]] == ["other"]
+    assert [m["id"] for m in conversation["messages"]] == ["hello", "other"]
+    assert conversation["waiting"] == []
+    assert conversation["conversation"]["pending"] == "hello"
+    assert [r["pending"] for r in conversation["conversation"]["other_replies"]] == ["other"]
     task = request(
         "POST",
         "/api/rem/tasks",

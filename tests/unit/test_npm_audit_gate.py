@@ -113,6 +113,10 @@ FIXED_IN_LOCKFILE = [
     ("GHSA-c6wh-w8c3-cv3g", "glob", "0.0.0", "14.0.6"),
     ("GHSA-qxr8-q827-836c", "glob", "0.0.0", "14.0.6"),
     ("GHSA-3924-r96c-gp9w", "minimatch", "11.0.6", "11.0.10"),
+    # package.json overrides every minimatch from 7.0.0 up to 11.0.11.
+    ("GHSA-g3hv-75wg-m249", "minimatch", "7.0.0", "11.0.1"),
+    ("GHSA-c859-jr93-m5j4", "minimatch", "7.4.0", "11.0.8"),
+    ("GHSA-ph3c-p786-j4rp", "tar", "7.0.0", "7.5.24"),
 ]
 
 

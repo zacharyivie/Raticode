@@ -1546,6 +1546,17 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         # into its landing branch decision as the user's.
         return self.server.rem_home.change_landing(request.body or {})
 
+    @ROUTES.route("GET", "/api/rem/screenshot-review")
+    def _rem_screenshot_review(self, request: RouteRequest) -> Any:
+        # Whether reviews check changed UI from screenshots (rem_ui_review); off by default.
+        return self.server.rem_home.screenshot_review()
+
+    @ROUTES.route("PUT", "/api/rem/screenshot-review", body=0)
+    def _rem_change_screenshot_review(self, request: RouteRequest) -> Any:
+        # The user's change: agent tokens can't write Rem routes, so a worker can't turn
+        # off the review of its own work.
+        return self.server.rem_home.change_screenshot_review(request.body or {})
+
     @ROUTES.route("PUT", "/api/rem/memory-mode", body=0)
     def _rem_memory_mode(self, request: RouteRequest) -> Any:
         return self.server.rem_home.memory_mode(request.body or {})

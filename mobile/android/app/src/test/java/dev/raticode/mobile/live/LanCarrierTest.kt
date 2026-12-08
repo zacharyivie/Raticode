@@ -3,6 +3,7 @@ package dev.raticode.mobile.live
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -28,20 +29,26 @@ class LanCarrierTest {
     @Test fun delayedHeaderAndBodySurvivePollingTimeoutsWithoutLosingNextFrame() {
         ServerSocket(0).use { server ->
             val worker = Executors.newSingleThreadExecutor()
+            // The desktop sends each part only after the phone's read has timed out mid-frame, so each
+            // receive() below ends on a polling timeout at a known point instead of racing a sleep.
+            val headerStarted = CountDownLatch(1)
+            val bodyStarted = CountDownLatch(1)
             try {
                 val sent = worker.submit {
                     server.accept().use { socket ->
                         val output = socket.getOutputStream()
                         output.write(byteArrayOf(0)); output.flush()
-                        Thread.sleep(1300)
+                        check(headerStarted.await(10, TimeUnit.SECONDS))
                         output.write(byteArrayOf(0, 0, 3, 11)); output.flush()
-                        Thread.sleep(1300)
+                        check(bodyStarted.await(10, TimeUnit.SECONDS))
                         output.write(byteArrayOf(22, 33, 0, 0, 0, 1, 44)); output.flush()
                     }
                 }
                 LanCarrier("127.0.0.1", server.localPort) {}.use { carrier ->
                     assertNull(carrier.receive())
+                    headerStarted.countDown()
                     assertNull(carrier.receive())
+                    bodyStarted.countDown()
                     assertArrayEquals(byteArrayOf(11, 22, 33), carrier.receive())
                     assertArrayEquals(byteArrayOf(44), carrier.receive())
                 }

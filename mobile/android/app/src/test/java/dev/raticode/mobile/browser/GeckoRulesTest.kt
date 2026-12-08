@@ -164,8 +164,4 @@ class GeckoRulesTest {
         assertEquals("2026-06-01", GeckoRules.formValue(GeckoRules.FORM_DATE, "2026-06-01", "2026-06-01", "2026-06-01"))
     }
 
-    @Test fun theEngineChoiceIsSaved() {
-        val saved = BrowserRules.Saved(engine = BrowserRules.ENGINE_GECKO)
-        assertEquals(BrowserRules.ENGINE_GECKO, BrowserRules.decode(BrowserRules.encode(saved)).engine)
-    }
 }

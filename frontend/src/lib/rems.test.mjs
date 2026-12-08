@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { DEFAULT_REMS, belongsTo, completeMention, mentionAt, mentionMatches, pictureFilter, remById, replyingLanes, replyingRems, routedNote, sameRems, showsRemNames, startsRun, mentionKey, hasAddedRems, newRemName, pendingRems, waitingRems, pictureSkin, workingWords } from "./rems.js";
+import { DEFAULT_REMS, belongsTo, completeMention, mentionAt, mentionMatches, otherReplies, pictureFilter, remById, replyingLanes, replyingRems, routedNote, sameRems, showsRemNames, startsRun, mentionKey, hasAddedRems, newRemName, pendingRems, waitingRems, pictureSkin, workingWords } from "./rems.js";
 
 const REMS = [
   { id: "rem", name: "Rem", picture: "rem", default: true },
@@ -109,6 +109,18 @@ test("each added Rem replying in its own lane shows with its name", () => {
   assert.equal(lanes[0].lane.draft_reply, "On it");
   assert.deepEqual(replyingRems(conversation, REMS).map(rem => rem.name), ["Rem", "Pax"]);
   assert.deepEqual(replyingLanes(null, REMS), []);
+});
+
+test("Rem's replies beside its first keep it replying, only those still answering", () => {
+  const conversation = { turn_state: "idle", other_replies: [{ id: "a", turn_state: "replying", pending: "m2" }, { id: "b", turn_state: "idle" }, null] };
+  assert.deepEqual(otherReplies(conversation).map(reply => reply.id), ["a"]);
+  assert.deepEqual(replyingRems(conversation, REMS).map(rem => rem.name), ["Rem"]);
+  assert.deepEqual(otherReplies({ turn_state: "replying" }), []);
+  assert.deepEqual(otherReplies(null), []);
+  // A backend that names no Rem means the default Rem's; an added Rem's reply keeps its Rem.
+  assert.equal(otherReplies(conversation)[0].rem_id, "rem");
+  const pax = { turn_state: "idle", lanes: { "pax-9f00": { turn_state: "idle" } }, other_replies: [{ id: "c", rem_id: "pax-9f00", turn_state: "replying" }] };
+  assert.deepEqual(replyingRems(pax, REMS).map(rem => rem.name), ["Pax"]);
 });
 
 test("Settings › Rems shows a change still saving on its Rem, self-work switches in self_work", () => {

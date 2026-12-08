@@ -1000,6 +1000,8 @@ class TriggerEngine:
         self._lock = threading.RLock()
         self._file_lock = SchedulerLock(self.store.lock_path)
         self._is_owner = False
+        # Set once an owner has loaded its triggers and started watching their folders.
+        self._ready = threading.Event()
         self._started_at: datetime | None = None
         self._triggers: dict[str, TriggerRecord] = {}
         self._schedules: dict[str, CronTrigger] = {}
@@ -1046,6 +1048,14 @@ class TriggerEngine:
     @property
     def is_owner(self) -> bool:
         return self._is_owner
+
+    def wait_until_ready(self, timeout: float) -> bool:
+        """Whether this owner has loaded its triggers and watches their folders.
+
+        Ownership comes first, so a file created just after ``is_owner`` turns true can
+        still go unseen; wait for this before saying the triggers are running.
+        """
+        return self._ready.wait(timeout)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -1219,6 +1229,7 @@ class TriggerEngine:
         self._record_cant_start(now)
         if self._is_owner:
             self._publish(now, running=True)
+            self._ready.set()
 
     def _record_cant_start(self, now: datetime) -> None:
         """Give each trigger that is on but can't fire one failed entry per distinct reason.
@@ -2610,6 +2621,7 @@ class TriggerEngine:
             self._publish(self._clock(), running=False)
         finally:
             self._is_owner = False
+            self._ready.clear()
             self._file_lock.release()
 
     def _start_social_publisher(self) -> None:

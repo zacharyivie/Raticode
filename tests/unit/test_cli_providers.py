@@ -289,6 +289,76 @@ def test_explicit_read_only_allows_web_and_mcp_but_denies_native_commands_and_ed
             )
 
 
+@pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode"])
+def test_a_write_limited_read_only_turn_keeps_its_shell_but_not_its_edits(provider):
+    """A reviewer takes its own screenshots with its shell (rem_ui_review). Inside the write
+    limit the disk is read-only apart from its own folders, so its shell stays; its tools
+    that change files still go."""
+    with cli_invocation(
+        provider,
+        [provider],
+        brain_resources(shell=True, web=False),
+        second_brain_cli_path=Path(BRAIN_CLI),
+        read_only=True,
+        write_limited=True,
+    ) as (command, env):
+        if provider == "cursor":
+            root = Path(command[command.index("--plugin-dir") + 1])
+            config = json.loads((root / "config/cli-config.json").read_text())
+            assert "Shell(*)" in config["permissions"]["allow"]
+            assert "Write(*)" in config["permissions"]["deny"]
+            assert "Shell(*)" not in config["permissions"]["deny"]
+            native = command[command.index("--allowed-tools") + 1].split(",")
+            assert "shell_tool_call" in native
+            assert not {"edit_tool_call", "delete_tool_call"}.intersection(native)
+        elif provider == "copilot":
+            allow = [command[i + 1] for i, arg in enumerate(command) if arg == "--allow-tool"]
+            deny = [command[i + 1] for i, arg in enumerate(command) if arg == "--deny-tool"]
+            assert "shell" in allow and "write" in deny
+        else:
+            permission = json.loads(env["OPENCODE_PERMISSION"])
+            assert permission["bash"] == "allow" and permission["edit"] == "deny"
+    # A shell the user turned off stays off.
+    with cli_invocation(
+        provider,
+        [provider],
+        brain_resources(shell=False, web=False),
+        second_brain_cli_path=Path(BRAIN_CLI),
+        read_only=True,
+        write_limited=True,
+    ) as (command, env):
+        if provider == "copilot":
+            deny = [command[i + 1] for i, arg in enumerate(command) if arg == "--deny-tool"]
+            assert "shell" in deny
+        elif provider == "opencode":
+            assert json.loads(env["OPENCODE_PERMISSION"])["bash"] == "deny"
+
+
+def test_copilot_1_0_114_ends_its_json_output_with_a_result_record():
+    """Copilot 1.0.114 and later end with assistant.idle and a result record, not
+    session.idle; a turn that ended so used to fail as incomplete."""
+
+    def ended(*records: dict[str, Any]) -> CliOutput:
+        output = CliOutput("copilot", json_output=True)
+        output.feed("".join(json.dumps(r) + "\n" for r in records))
+        output.finish(0, "")
+        return output
+
+    message = {"type": "assistant.message", "data": {"messageId": "m", "content": "Red."}}
+    done = ended(
+        message,
+        {"type": "assistant.idle", "data": {}, "ephemeral": True},
+        {"type": "result", "sessionId": "s", "exitCode": 0, "usage": {"premiumRequests": 1}},
+    )
+    assert done.error is None and done.completed
+    assert ended(message, {"type": "result", "exitCode": 0}).completed
+    failed = ended(message, {"type": "result", "exitCode": 1})
+    assert not failed.completed and "exit code 1" in str(failed.error)
+    stopped = ended(message, {"type": "assistant.idle", "data": {"aborted": True}})
+    assert stopped.error == "Copilot turn cancelled"
+    assert not ended(message).completed
+
+
 def test_opencode_config_preserves_auth_environment_and_exact_tool_grants(monkeypatch):
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"theme": "custom"}))
     monkeypatch.setenv("EXAMPLE_AUTH_TOKEN", "test-value")

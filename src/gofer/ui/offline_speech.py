@@ -72,7 +72,7 @@ def import_sherpa_onnx(
     sherpa-onnx's native module imports ``onnxruntime.dll`` by name. Raticode also ships
     ONNX Runtime for its embeddings, as ``onnxruntime/capi/onnxruntime.dll``, and
     Windows binds a by-name import to any DLL of that name already in the process. The
-    two are different versions (sherpa-onnx 2.0.1 bundles 1.28.2, Raticode uses 1.30),
+    two are different versions (sherpa-onnx 2.0.3 bundles 1.28.2, Raticode uses 1.30),
     so sherpa-onnx's copy is loaded by its full path before the import. Raticode's
     embeddings don't load ``onnxruntime.dll`` by name (their Python module links ONNX
     Runtime statically), so the pinned copy is the only one the import can find.

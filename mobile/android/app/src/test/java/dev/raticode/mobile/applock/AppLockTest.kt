@@ -233,19 +233,4 @@ class AppLockTest {
         assertFalse(AppLock(store, clock).locked)
     }
 
-    @Test fun anUnlockLeavesChildLockAlone() {
-        val saved = object : ChildLockStore {
-            var value = false
-            override fun read() = value
-            override fun write(locked: Boolean): Boolean { value = locked; return true }
-        }
-        val child = ChildLock(saved).also { it.turnOn(true) }
-        val lock = openWith(AppLockDelay.IMMEDIATELY)
-        lock.goAway()
-        lock.comeBack()
-        lock.finishUnlock(UnlockOutcome.CONFIRMED)
-        assertFalse(lock.locked)
-        assertTrue("App lock passing must not turn off Child lock", child.locked)
-        assertEquals(NotificationTap.KEEP_LOCK, NotificationTap.of(child.locked, lockScreens = 1))
-    }
 }

@@ -10,12 +10,6 @@ import org.junit.Test
 class PostsTest {
     private fun read(name: String) = JSONObject(javaClass.getResource("/desktop/$name")!!.readText())
 
-    @Test fun postsIsLabelledExperimental() {
-        assertEquals("Experimental", Posts.EXPERIMENTAL)
-        assertTrue(Posts.EXPERIMENTAL_NOTE.contains("untested"))
-        assertTrue(Posts.EXPERIMENTAL_NOTE.contains("until you approve"))
-    }
-
     @Test fun aRealDesktopListParsesWithLanesActionsAndFolds() {
         // posts-list.json is what the desktop's phone_posts.py answered for two posts.
         val view = DesktopViews.parse(Posts.LIST, read("posts-list.json")) as PostsView

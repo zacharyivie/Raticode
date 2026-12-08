@@ -68,7 +68,7 @@ class LiveDeviceTest {
                 val fileId = UUID.randomUUID().toString()
                 val bytes = ByteArray(20000) { (it % 251).toByte() }
                 session.send(event("file.offer", 2, thread, JSONObject().put("file_id", fileId).put("name", "fixture.bin")
-                    .put("mime", "application/octet-stream").put("size", bytes.size).put("sha256", dev.raticode.mobile.data.LocalVault.digest(bytes))
+                    .put("mime", "application/octet-stream").put("size", bytes.size).put("sha256", dev.raticode.mobile.data.FileMetadata.digest(bytes))
                     .put("expires_at", System.currentTimeMillis()/1000+600)))
                 assertEquals("receiving", nextType("file.status").getJSONObject("payload").getString("state"))
                 for ((index, offset) in listOf(0, 16384).withIndex()) {

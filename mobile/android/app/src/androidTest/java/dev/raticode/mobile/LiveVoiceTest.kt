@@ -27,7 +27,11 @@ import java.io.File
  * message with "Fixture Rem reply". Covers a typed turn on the voice screen, a suggested follow-up, Raticode as the
  * emulator's digital assistant opened by the assist key and by holding Power, and the lock-screen gate. Each turn is
  * typed with Type instead, since the emulator has no microphone input; on-device listening needs a physical phone.
- * Restores Google as the assistant and removes the test PIN afterwards.
+ * Removes the test PIN afterwards.
+ *
+ * Run it with `scripts/run-voice-tests.sh`, which makes Raticode the assistant before the run and restores the phone's
+ * own choice after it. The test can't do either itself: when Raticode stops being the assistant, Android revokes the
+ * permissions the role gave it (texting) and ends its process, and with it this test.
  */
 class LiveVoiceTest {
     // No host activity: locking and unlocking would stop it under the rule. Voice mode brings its own windows.
@@ -68,19 +72,20 @@ class LiveVoiceTest {
 
     @Test fun voiceTurnsReachRemFromEveryEntryPoint() {
         val path = InstrumentationRegistry.getArguments().getString("voiceInvitationFile")
-        assumeTrue("Requires a fresh fixture with --workspace --remote --desktop", path != null)
+        assumeTrue("Requires a fresh fixture with --workspace --remote --desktop; run scripts/run-voice-tests.sh", path != null)
         assumeTrue("Voice mode needs Android 12", Build.VERSION.SDK_INT >= 31)
+        assumeTrue("Requires Raticode as the phone's assistant before the run; scripts/run-voice-tests.sh sets it",
+            shell("cmd role get-role-holders android.app.role.ASSISTANT").split(';').any { it.trim() == app.packageName })
         shell("input keyevent KEYCODE_WAKEUP"); shell("wm dismiss-keyguard")
         DeviceStore(app).reset()
         instrumentation.runOnMainSync {
-            client = LiveClient(app); LiveRuntime.install(client)
+            client = TestClients.make(app); LiveRuntime.install(client)
             client.preview(File(path!!).readText()); client.pair()
         }
         VoicePrefs.setWhileLocked(app, false); VoicePrefs.setSpeak(app, true)
         waitFor("desktop control", 30000) { client.connected && client.desktopControl }
         // Like a closed app: nothing keeps the connection open except voice mode.
         instrumentation.runOnMainSync { client.background() }
-        val previous = shell("cmd role get-role-holders android.app.role.ASSISTANT").trim()
         try {
             // 1. The voice screen, as the tile, shortcut and notification open it.
             app.startActivity(VoiceActivity.intent(app).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -98,7 +103,6 @@ class LiveVoiceTest {
             closePanel()
 
             // 2. Raticode as the digital assistant: the assist key with the app's screens closed.
-            shell("cmd role add-role-holder android.app.role.ASSISTANT ${app.packageName}")
             waitFor("assistant role", 15000) { shell("settings get secure voice_interaction_service").contains(app.packageName) }
             shell("input keyevent KEYCODE_ASSIST")
             waitFor("assistant overlay", 15000) { shown("voicePanel") }
@@ -160,10 +164,7 @@ class LiveVoiceTest {
         } finally {
             shell("locksettings clear --old 1111")
             shell("input keyevent KEYCODE_WAKEUP"); shell("wm dismiss-keyguard")
-            shell("cmd role remove-role-holder android.app.role.ASSISTANT ${app.packageName}")
-            previous.split(';').filter { it.isNotBlank() }.forEach { shell("cmd role add-role-holder android.app.role.ASSISTANT $it") }
             instrumentation.runOnMainSync { client.disconnect() }
         }
-        assertTrue(shell("cmd role get-role-holders android.app.role.ASSISTANT").trim() == previous)
     }
 }

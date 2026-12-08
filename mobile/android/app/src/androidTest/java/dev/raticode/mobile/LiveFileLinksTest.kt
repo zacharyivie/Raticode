@@ -35,8 +35,15 @@ class LiveFileLinksTest {
         compose.onNodeWithContentDescription(target).performClick()
     }
 
-    /** Taps a link in Rem's chat after scrolling it into view; the message's file tiles can push it off screen. */
+    /**
+     * Taps a link in Rem's chat after scrolling it into view; the message's file tiles can push it off screen, and
+     * earlier long replies fold to a preview, so those are opened first for the tap to reach the link, not the fold.
+     */
     private fun tapLink(text: String) {
+        repeat(5) {
+            val folded = compose.onAllNodesWithText("Show more").fetchSemanticsNodes()
+            if (folded.isNotEmpty()) compose.onAllNodesWithText("Show more").onFirst().performScrollTo().performClick()
+        }
         compose.onNodeWithTag("remMessages").performScrollToNode(hasText(text))
         compose.onNodeWithText(text).performClick()
     }
@@ -88,6 +95,18 @@ class LiveFileLinksTest {
     }
 
     private fun foreground(): String? = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow?.packageName?.toString()
+
+    private fun shell(command: String): String = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
+        .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).bufferedReader().readText() }
+
+    private fun resumed(): String = shell("dumpsys activity activities").lineSequence().firstOrNull { "topResumedActivity" in it }.orEmpty()
+
+    /** Waits for Raticode's own file viewer to come to the front, then goes back to the chat. */
+    private fun openedInOwnViewer() {
+        compose.waitUntil(20000) { "OpenFileActivity" in resumed() }
+        shell("input keyevent KEYCODE_BACK")
+        compose.waitUntil(10000) { "OpenFileActivity" !in resumed() }
+    }
 
     /** The default app for [type], asked through the shell because package visibility hides it from this app. */
     private fun defaultViewer(type: String): String? = InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -164,13 +183,13 @@ class LiveFileLinksTest {
             screenshot("link-rendering.png")
             tapLink("the fixture report")
             waitFor("downloaded report", client) { client.files.any { it.name == "Fixture report.md" && it.state == "available" } }
-            // Markdown has no viewer here, so it opens as plain text (in Android's own app chooser when several apps can).
-            leftForViewer(screenshot = "link-file-opened-report.png")
+            // Raticode is the phone's default app for Markdown, so the report opens in Raticode's own file viewer.
+            openedInOwnViewer()
             assertNull(client.linkFetch)
             assertEquals("# Fixture report\n\nNo failed runs.\n".length.toLong(), client.files.single { it.name == "Fixture report.md" }.size)
             // Tapping it again opens the same download instead of asking for another copy.
             tapLink("the fixture report")
-            leftForViewer()
+            openedInOwnViewer()
             assertEquals(1, client.files.count { it.name == "Fixture report.md" })
 
             // A picture opens in the phone's default photo viewer.
@@ -218,7 +237,7 @@ class LiveFileLinksTest {
             compose.onNodeWithText("the thread notes").performClick()
             waitFor("downloaded thread notes", client) { client.files.any { it.name == "thread notes.md" && it.state == "available" } }
             assertEquals(client.threads.single().first, client.files.single { it.name == "thread notes.md" }.thread)
-            leftForViewer(screenshot = "link-file-thread.png")
+            openedInOwnViewer()
         } finally {
             compose.runOnUiThread { owners.clear() }
         }
