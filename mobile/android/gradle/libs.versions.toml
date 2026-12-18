@@ -1,7 +1,7 @@
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
-composeBom = "2026.09.00"
+kotlin = "2.5.0"
+composeBom = "2026.12.00"
 core = "1.19.1"
 activity = "1.13.0"
 lifecycle = "2.10.0"
@@ -30,7 +30,7 @@ androidx-camera-core = { module = "androidx.camera:camera-core", version.ref = "
 androidx-camera-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camerax" }
 androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camerax" }
 androidx-camera-compose = { module = "androidx.camera:camera-compose", version.ref = "camerax" }
-json = { module = "org.json:json", version = "20260814" }
+json = { module = "org.json:json", version = "20261213" }
 androidx-core = { module = "androidx.core:core-ktx", version.ref = "core" }
 androidx-activity = { module = "androidx.activity:activity-compose", version.ref = "activity" }
 androidx-viewmodel = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
