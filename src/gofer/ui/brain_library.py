@@ -86,6 +86,7 @@ from gofer.ui.brain_summaries import (
 from gofer.ui.report_links import LinkCheck
 from gofer.utils.atomic_output import atomic_binary_output, open_binary_input
 from gofer.utils.git_pointer import gitfile_folder
+from gofer.utils.instants import stored_instant
 from gofer.utils.logging import RepeatingFailure
 from gofer.utils.paths import restrict_to_owner
 from gofer.utils.sql_ids import rows_for_ids
@@ -141,13 +142,9 @@ def appeared_at(dates: Mapping[str, Any] | None) -> datetime | None:
     times = []
     for key in ("added", "modified"):
         value = (dates or {}).get(key)
-        if not isinstance(value, str) or not value:
-            continue
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        times.append(parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC))
+        parsed = stored_instant(value) if isinstance(value, str) else None
+        if parsed:
+            times.append(parsed)
     return min(times) if times else None
 
 

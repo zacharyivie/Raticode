@@ -49,7 +49,7 @@ and never blocks publication or a run.
 | `RATTISH_DUPLICATE_PROVIDER_FALLBACK` | warning | A `fallback` entry repeats a provider, profile, model and effort the step already tries, so switching to it can't help. |
 | `RATTISH_BLANK_AGENT_PROMPT` | warning | An Agent has neither meaningful inline prompt text nor a prompt path. |
 | `RATTISH_JEV_CRITERIA_MISSING` | warning | A yes-no `jev` node has no `criteria` describing what counts as yes and no. |
-| `RATTISH_SUSPECTED_PLAINTEXT_SECRET` | warning | A credential-shaped field contains plaintext. The source remains legal. |
+| `RATTISH_SUSPECTED_PLAINTEXT_SECRET` | warning | A credential-shaped field contains plaintext. Text holding a `{{name}}` placeholder is filled at run time and does not count. The source remains legal. |
 | `RATTISH_PATH_OUTSIDE_PROJECT` | error | A filesystem path is absolute, traverses upward, or escapes the workflow root through an intermediate symlink. |
 
 ## Contract-authoring codes
@@ -99,12 +99,13 @@ point into a `.rattish` file.
 | `RATTISH_INCOMPATIBLE_ACTIVATION_LINEAGE` | error | A producer and consumer can run only in disjoint loop lineages. |
 | `RATTISH_DUPLICATE_ROUTE` | error | Two routes have the same source, target, and condition. |
 | `RATTISH_CONTRADICTORY_ROUTE` | error | An unconditional and `otherwise` route contradict each other. |
-| `RATTISH_UNREACHABLE_FAILURE_ROUTE` | error | `when failed` appears on a node that cannot tolerate failure. |
+| `RATTISH_UNREACHABLE_FAILURE_ROUTE` | error | `when failed`, or a comparison of the node's own status that failure can satisfy, appears on a node that cannot tolerate failure. |
 | `RATTISH_PREDICATE_TYPE_MISMATCH` | error | Predicate operands whose types the compiler knows do not support the selected operator. An operand with no known type is checked at run time. |
 | `RATTISH_APPROVAL_CHOICE_UNKNOWN` | error | A route compares an approval gate's `output.choice` with a String that isn't one of the gate's `options`, or the gate has no options. |
 | `RATTISH_INVALID_REGEX` | error | The right side of `matches` is not a valid regular expression. |
 | `RATTISH_INVALID_START_ASSERTION` | error | `start: true` appears with `needs`. |
 | `RATTISH_ROUTE_TARGET_AUTO_STARTS` | warning | A route target without `needs` or `start: true` also runs at workflow start. Routes that loop back to the node do not trigger it. |
+| `RATTISH_APPROVAL_ROUTE_IGNORES_ANSWER` | warning | A route from an approval gate has no condition, a `when` that does not read the gate's own `output`, or an `otherwise` with no route before it that does, so it also runs after a rejection or timeout. `when failed` routes are exempt. The suggestion is `TARGET when node.GATE.output.approved`. |
 | `RATTISH_LOOP_BODY_CONCURRENCY_LIMITED` | warning | A loop allows more overlapping iterations than a direct body node's own `max-concurrency`, so the body runs fewer iterations at once than the loop limit suggests. |
 | `RATTISH_BINDING_LITERAL_LOOKS_LIKE_REFERENCE` | warning | A bare binding value starts like a reference (`node.`, `input.`, …) but does not parse as one, so it lowers to literal text. |
 | `RATTISH_INVALID_TERMINAL` | error | A terminal conflicts with routes or failure policy. |

@@ -63,6 +63,10 @@ ALLOWED: dict[str, str] = {
         "the whole staging, so git sees the write as locked; replace_file's temporary "
         "name holds no git lock"
     ),
+    "utils/git_quarantine.py::_publish_task_commit": (
+        "installs Git's prepared index while index.lock holds the original inode for "
+        "rollback. A failed ref update must restore that inode without another data write"
+    ),
     "rattish/formatter.py::_replace_text": (
         "rewrites a workflow file in the user's own project, which must keep its mode "
         "instead of becoming 0600"

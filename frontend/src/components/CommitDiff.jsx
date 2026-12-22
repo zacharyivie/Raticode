@@ -2,6 +2,7 @@ import { memo, useDeferredValue, useEffect, useId, useMemo, useRef, useState } f
 import { Search, X, ListFilter, RotateCcw, ChevronUp, ChevronDown, MessageSquarePlus, Trash2 } from "lucide-react";
 import { languageForPath } from "../lib/editorLanguage.js";
 import { filterCommitFiles, indexCommitMatches, searchCommitFiles } from "../lib/commitDiff.js";
+import { lastCommitDiff, loadCommitDiff } from "../lib/detailPrefetch.js";
 
 const STATUS_LABELS = { A: "Added", D: "Deleted", M: "Modified", R: "Renamed", C: "Copied", T: "Type changed" };
 const DEFAULT_EDITOR_SETTINGS = {};
@@ -302,7 +303,7 @@ function MatchOverview({ matches, activeMatch, registry, scrollRef, contentRef }
 // A commit from Source Control, or a ticket's patch given as ``payload`` (the same file
 // list). With ``onComment``, line numbers and each file's Comment button add line comments.
 export default function CommitDiff({ projectRoot, hash = "", theme, editorSettings = DEFAULT_EDITOR_SETTINGS, payload = null, heading = "", subheading = "", label = "", comments = EMPTY_COMMENTS, onComment = null, onRemoveComment = null }) {
-  const [result, setResult] = useState(null);
+  const [result, setResult] = useState(() => payload || lastCommitDiff(projectRoot, hash));
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [query, setQuery] = useState("");
@@ -376,13 +377,14 @@ export default function CommitDiff({ projectRoot, hash = "", theme, editorSettin
 
   useEffect(() => {
     let cancelled = false;
-    setResult(payload);
+    // A commit opened before, or prefetched when its menu opened, shows at once.
+    const known = payload || lastCommitDiff(projectRoot, hash);
+    setResult(known);
     setError("");
-    if (payload) return undefined;
+    if (known) return undefined;
     async function load() {
       try {
-        const payload = await window.goferDesktop?.workspace?.gitRepoAction?.(projectRoot, "commit-diff", { hash });
-        if (!payload || payload.error) throw new Error(payload?.error || "Commit diffs require the desktop app.");
+        const payload = await loadCommitDiff(projectRoot, hash);
         if (!cancelled) setResult(payload);
       } catch (cause) {
         if (!cancelled) setError(cause.message || "Unable to load commit diff.");

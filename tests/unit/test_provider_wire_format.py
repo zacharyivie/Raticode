@@ -21,16 +21,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import threading
+import time
 import tomllib
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from gofer.core import codex_config_check
 from gofer.core.agent import Agent, AgentConfig
 from gofer.core.provider_capabilities import PROVIDER_BINARIES
 from gofer.core.provider_profiles import resolve_provider_settings
@@ -39,6 +43,8 @@ from gofer.ui import chat
 from gofer.ui import rem_home_provider as provider_module
 from gofer.ui.rem_home_provider import CHAT_IMAGE_PROVIDERS, ChatImage, PromptBlocks
 from gofer.ui.rem_reply_prompt import reply_prompt
+from gofer.utils.process import GIT_PUSH_BLOCKED_HELPER
+from tests.helpers.git import git
 
 HELPER = Path(__file__).resolve().parents[1] / "helpers" / "fake_provider_cli.py"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
@@ -51,6 +57,8 @@ ANSWER = {"reply": "wire ok", "marker": True, "rules": True, "images": 0}
 @pytest.fixture
 def wire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Install the fake CLIs first on PATH; returns the file each call is logged to."""
+    # Codex turns ask the fake codex which -c settings it knows, as they would a real one.
+    monkeypatch.setattr(codex_config_check, "PROBES_ENABLED", True)
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir()
     for name in PROVIDER_BINARIES.values():
@@ -144,11 +152,9 @@ def test_rem_chat_images_reach_each_provider_that_takes_them(
     only_call(wire)
 
 
-@pytest.mark.parametrize("provider", ALL)
-def test_rem_decisions_through_rem_home_reach_each_provider(
-    wire: Path, tmp_path: Path, provider: str
-) -> None:
-    """Self-work, stop conditions, task updates and worker answers all call _generate."""
+@contextmanager
+def wired_rem_home(tmp_path: Path) -> Iterator[Any]:
+    """A RemHome whose calls reach the fake CLIs, closed afterwards."""
     from gofer.ui.chat_jobs import ChatJobs
     from gofer.ui.chat_steering import ChatSteering
     from gofer.ui.rem_home import RemHome
@@ -168,6 +174,19 @@ def test_rem_decisions_through_rem_home_reach_each_provider(
         quiet_seconds=0,
     )
     try:
+        yield home
+    finally:
+        home.close()
+        home.jobs.close()
+        home.steering.close()
+
+
+@pytest.mark.parametrize("provider", ALL)
+def test_rem_decisions_through_rem_home_reach_each_provider(
+    wire: Path, tmp_path: Path, provider: str
+) -> None:
+    """Self-work, stop conditions, task updates and worker answers all call _generate."""
+    with wired_rem_home(tmp_path) as home:
         decision = home._generate(
             "Plan the next step: WIRE-MARKER",
             {"provider": provider, "model": "cli-default"},
@@ -175,10 +194,6 @@ def test_rem_decisions_through_rem_home_reach_each_provider(
             system="WIRE-RULES: reply as JSON.",
             call="self_work_plan",
         )
-    finally:
-        home.close()
-        home.jobs.close()
-        home.steering.close()
     assert decision == ANSWER
     only_call(wire)
 
@@ -305,6 +320,119 @@ async def test_thread_turns_reach_each_provider(
 
 
 @pytest.mark.asyncio
+async def test_opencode_computer_tool_names_fit_64_characters(wire: Path, tmp_path: Path) -> None:
+    from gofer.core.prompt_envelope import AgentResources, McpReference, with_computer
+    from gofer.subscriptions.cli_providers import cli_invocation, stream_cli
+    from gofer.ui.computer_tools import TOOLS
+
+    computer = McpReference(
+        name="computer",
+        type="stdio",
+        command=str(tmp_path / "Raticode"),
+        args=["ui", "computer", "--capability-file", str(tmp_path / "grant.json")],
+    )
+    inherited = {"docs": {"type": "remote", "url": "https://example.org/mcp"}}
+    config = {"OPENCODE_CONFIG_CONTENT": json.dumps({"mcp": inherited})}
+    command = ["opencode", "run", "--format", "json"]
+    off = with_computer(AgentResources(), computer)
+    with cli_invocation("opencode", command, off, env=config) as (_, env):
+        assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["mcp"] == inherited
+        baseline = json.loads(env["OPENCODE_PERMISSION"])
+        assert baseline["*"] == "deny"
+        assert not any("computer" in key or key.endswith("_*") for key in baseline)
+
+    on = with_computer(AgentResources(computer=True), computer)
+
+    async def invoke(folder: Path | None = None, *, resume: bool = False) -> str:
+        args = [*command, "--session", "s-1"] if resume else command
+        with cli_invocation("opencode", args, on, env=config, session_dir=folder) as (cmd, env):
+            servers = json.loads(env["OPENCODE_CONFIG_CONTENT"])["mcp"]
+            [alias] = servers.keys() - inherited.keys()
+            assert servers == {
+                **inherited,
+                alias: {"type": "local", "command": [computer.command, *computer.args]},
+            }
+            events = [
+                event
+                async for event in stream_cli(cmd, "opencode", cwd=tmp_path, env=env, stdin=b"Look")
+            ]
+            assert events[-1]["type"] == "final", events[-1]
+            call = calls(wire)[-1]
+            names = {f"{alias}_{tool['name']}" for tool in TOOLS}
+            assert len(names) == len(TOOLS) == 6 and all(len(name) <= 64 for name in names)
+            assert set(call["computer_tools"]) == names
+            assert call["tools"]["permission"] == {**baseline, f"{alias}_*": "allow"}
+            return str(alias)
+
+    assert await invoke() != await invoke()
+    session = tmp_path / ("a" * 32)
+    first = await invoke(session)
+    assert await invoke(session, resume=True) == first
+    assert await invoke(tmp_path / ("a" * 31 + "b")) != first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode", "antigravity", "grok"])
+async def test_unattended_turns_without_a_sandbox_can_commit_but_not_push(
+    wire: Path,
+    thread_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """remBlockGitPush, set on self-work and phone turns, used to reach only Claude Code
+    and Codex: the other providers' shells could push. Their push now goes to a
+    transport git doesn't have, after the GIT_CONFIG pairs they inherit."""
+
+    async def identity(*args: Any) -> str:
+        return "test-version"
+
+    # Grok's identity check asks for help texts this fake doesn't give (test_acp_providers).
+    monkeypatch.setattr("gofer.subscriptions.acp_providers.grok_build_version", identity)
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(thread_env, "init", "-q")
+    git(thread_env, "remote", "add", "origin", str(remote))
+    git(thread_env, "commit", "-q", "--allow-empty", "-m", "start")
+    # Outside the turn the same push works.
+    git(thread_env, "push", "-q", "origin", "HEAD:refs/heads/start")
+    monkeypatch.setenv("FAKE_PROVIDER_GIT_PROBE", str(thread_env))
+    # A pair Raticode itself was started with, which keeps its place.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "raticode.inherited")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "kept")
+    workflow = {
+        "remResources": {"shell": True},
+        "remManagedTask": {"readOnly": False, "unattended": True, "writeLimit": True},
+        "remBlockGitPush": True,
+        "remUnattended": True,
+    }
+    events = [
+        event
+        async for event in chat.stream_workflow_chat(
+            provider,
+            "cli-default",
+            [{"role": "user", "body": "Commit, then push: WIRE-MARKER"}],
+            workflow,
+            working_dir=thread_env,
+            data_dir=tmp_path / "data",
+            permission_mode="cli-managed" if provider in {"antigravity", "grok"} else None,
+        )
+    ]
+    assert events[-1]["type"] == "final", events[-1]
+    probe = only_call(wire)["git"]
+    assert probe["config"] == [
+        ["raticode.inherited", "kept"],
+        [f"url.{GIT_PUSH_BLOCKED_HELPER}://.pushInsteadOf", ""],
+    ]
+    assert probe["commit"]["code"] == 0, probe
+    assert probe["push"]["code"] != 0, probe
+    assert GIT_PUSH_BLOCKED_HELPER in probe["push"]["stderr"], probe
+    assert git(thread_env, "log", "-1", "--format=%s") == "made in the turn"
+    assert git(remote, "for-each-ref", "--format=%(refname)") == "refs/heads/start"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider", SUBPROCESS_TURNS)
 async def test_thread_errors_reach_people_without_terminal_codes(
     wire: Path, thread_env: Path, tmp_path: Path, provider: str
@@ -319,6 +447,64 @@ async def test_thread_errors_reach_people_without_terminal_codes(
     assert "\x1b" not in error and "[31m" not in error
 
 
+@pytest.mark.asyncio
+async def test_a_claude_turn_ends_with_its_result_when_a_background_command_keeps_it_open(
+    wire: Path,
+    thread_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Claude Code stays open while a Bash command it started in the background runs.
+    Quiet after its result, it is stopped, the command with it, and the turn answers."""
+    # Not raising, so the turn without this grace shows how it fails.
+    monkeypatch.setattr(chat, "CLAUDE_RESULT_GRACE_SECONDS", 2.0, raising=False)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger=chat.log.name):
+        events = await asyncio.wait_for(
+            thread_turn(
+                "claude_code", thread_env, tmp_path / "data", "STAY-OPEN-AFTER-RESULT WIRE-MARKER"
+            ),
+            timeout=90,
+        )
+    assert time.monotonic() - started < 90
+    assert not [event for event in events if event["type"] == "error"], events
+    final = events[-1]
+    assert final["type"] == "final", final
+    assert json.loads(final["message"]["body"]) == ANSWER
+    assert any(
+        "after its result; Raticode stopped it" in record.getMessage() for record in caplog.records
+    )
+    child = int((wire.parent / "child.pid").read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 10
+    while process_running(child) and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+    assert not process_running(child)
+
+
+@pytest.mark.asyncio
+async def test_a_claude_turn_that_starts_again_in_its_grace_period_answers_with_the_last_result(
+    wire: Path, thread_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chat, "CLAUDE_RESULT_GRACE_SECONDS", 5.0)
+    events = await thread_turn(
+        "claude_code", thread_env, tmp_path / "data", "SECOND-RESULT-IN-GRACE WIRE-MARKER"
+    )
+    assert not [event for event in events if event["type"] == "error"], events
+    final = events[-1]
+    assert final["type"] == "final", final
+    assert final["message"]["body"] == "second answer"
+
+
+def process_running(pid: int) -> bool:
+    """Whether ``pid`` is a live process, not one that has exited and awaits its reaper."""
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return status.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 def test_rem_chat_errors_reach_people_without_terminal_codes(wire: Path, tmp_path: Path) -> None:
     for provider in ALL:
         with pytest.raises(provider_module.ProviderFailure) as failed:
@@ -329,6 +515,96 @@ def test_rem_chat_errors_reach_people_without_terminal_codes(wire: Path, tmp_pat
                 tmp_path / "data",
             )
         assert "overloaded" in str(failed.value) and "\x1b" not in str(failed.value)
+
+
+# --- Stalled chat replies ----------------------------------------------------------------
+
+# The stall limit in these tests: past the fake CLI's start even on a loaded machine.
+TEST_STALL_SECONDS = 2
+
+
+def test_a_stalled_chat_reply_is_stopped_and_asked_again_at_once(
+    wire: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import gofer.ui.rem_home as rem_home_module
+
+    monkeypatch.setattr(provider_module, "CHAT_STALL_SECONDS", TEST_STALL_SECONDS)
+    # A wait before the retry would show here as a minute.
+    monkeypatch.setattr(rem_home_module, "CHAT_TIMEOUT_RETRY_SECONDS", (60, 60))
+    started = time.monotonic()
+    with wired_rem_home(tmp_path) as home, caplog.at_level(logging.DEBUG, logger="gofer"):
+        # Only the chat reply being written streams its text, and only it can stall.
+        home._drafting.sink = lambda text: None
+        decision = home._generate(
+            "STALL-ONCE WIRE-MARKER",
+            {"provider": "claude_code", "model": "sonnet", "effort": "medium"},
+            threading.Event(),
+            system="WIRE-RULES: reply as JSON.",
+            call="chat_reply",
+        )
+    assert time.monotonic() - started < 60
+    # The retry's answer is the one used.
+    assert decision == ANSWER
+    assert len(calls(wire)) == 2
+    messages = [record.getMessage() for record in caplog.records]
+    [stalled] = [message for message in messages if "call stalled after" in message]
+    assert "model sonnet, effort medium" in stalled
+    assert "last record stream_event/content_block_delta/thinking_delta" in stalled
+    assert "fake claude: still waiting for the API" in stalled
+    assert "WIRE-MARKER" not in stalled and "WIRE-RULES" not in stalled
+    assert any(
+        f"stalled {TEST_STALL_SECONDS} s without output; retrying now (rule: stalled)" in message
+        for message in messages
+    )
+    # Each call says which model and effort its command line passed.
+    called = "Rem's Claude Code call: model sonnet, effort medium"
+    assert sum(called in message for message in messages) == 2
+
+
+def test_a_slow_chat_reply_that_keeps_streaming_is_not_stopped(
+    wire: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(provider_module, "CHAT_STALL_SECONDS", TEST_STALL_SECONDS)
+    with caplog.at_level(logging.WARNING, logger=provider_module.log.name):
+        decision = provider_module.generate_decision(
+            chat_prompt("SLOW-STREAM WIRE-MARKER"),
+            {"provider": "claude_code", "model": "cli-default"},
+            threading.Event(),
+            tmp_path / "data",
+            lambda text: None,
+            system_prompt="WIRE-RULES",
+        )
+    assert decision == ANSWER
+    only_call(wire)
+    assert not caplog.records
+
+
+def test_a_chat_reply_keeps_its_answer_when_claude_stays_open_after_it(
+    wire: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(provider_module, "CHAT_STALL_SECONDS", TEST_STALL_SECONDS)
+    decision = provider_module.generate_decision(
+        chat_prompt("STAY-OPEN-AFTER-RESULT WIRE-MARKER"),
+        {"provider": "claude_code", "model": "cli-default"},
+        threading.Event(),
+        tmp_path / "data",
+        lambda text: None,
+        system_prompt="WIRE-RULES",
+    )
+    assert decision == ANSWER
+    only_call(wire)
+    # Stopping the quiet CLI stopped the command it left running too.
+    child = int((wire.parent / "child.pid").read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 10
+    while process_running(child) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not process_running(child)
 
 
 # --- Chat compaction ---------------------------------------------------------------------

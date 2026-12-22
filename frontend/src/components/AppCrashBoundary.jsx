@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -15,6 +15,7 @@ import { useRouteError } from "react-router-dom";
 import packageMetadata from "../../package.json";
 import RaticodeMark from "./RaticodeMark.jsx";
 import { newIssueUrl } from "../lib/issueReport.js";
+import { useCopied } from "../lib/useCopied.js";
 
 const THEME_STORAGE_KEY = "gofer-ui-theme";
 const SUPPORT_EMAIL = packageMetadata.bugs.email;
@@ -116,24 +117,6 @@ function initialTheme() {
   return "light";
 }
 
-async function copyText(text) {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  if (typeof document === "undefined") throw new Error("Clipboard access is unavailable.");
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.select();
-  const copied = document.execCommand("copy");
-  textarea.remove();
-  if (!copied) throw new Error("Clipboard access was rejected.");
-}
-
 export class AppCrashBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -206,24 +189,18 @@ export class ViewCrashBoundary extends React.Component {
   }
 }
 
-function ViewCrashFallback({ className = "", crash, name, onReload, style }) {
-  const [copyState, setCopyState] = useState("idle");
-  const copyTimerRef = useRef(null);
+// The crash pages' Copy button: "Copied" for a moment, "Copy failed" until the next try.
+function useCrashReportCopy(crash) {
+  const { copied, copy } = useCopied();
+  const [copyFailed, setCopyFailed] = useState(false);
   const report = useMemo(() => formatCrashReport(crash), [crash]);
   const issueUrl = useMemo(() => issueUrlForCrash(crash), [crash]);
+  const handleCopy = async () => setCopyFailed(!(await copy(report)));
+  return { copyState: copied ? "copied" : copyFailed ? "failed" : "idle", handleCopy, report, issueUrl };
+}
 
-  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
-
-  const handleCopy = async () => {
-    try {
-      await copyText(report);
-      setCopyState("copied");
-    } catch {
-      setCopyState("failed");
-    }
-    window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopyState("idle"), 1800);
-  };
+function ViewCrashFallback({ className = "", crash, name, onReload, style }) {
+  const { copyState, handleCopy, issueUrl } = useCrashReportCopy(crash);
 
   const titleId = `view-crash-${String(name).toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
   const secondary = "inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-white px-3 text-[12px] font-semibold text-ink transition-colors hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand";
@@ -278,11 +255,8 @@ export function RouteCrashPage() {
 
 export function AppCrashPage({ crash }) {
   const [theme, setTheme] = useState(initialTheme);
-  const [copyState, setCopyState] = useState("idle");
   const [reloading, setReloading] = useState(false);
-  const copyTimerRef = useRef(null);
-  const report = useMemo(() => formatCrashReport(crash), [crash]);
-  const issueUrl = useMemo(() => issueUrlForCrash(crash), [crash]);
+  const { copyState, handleCopy, report, issueUrl } = useCrashReportCopy(crash);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -292,19 +266,6 @@ export function AppCrashPage({ crash }) {
       // Keep the selected theme for this session when storage is unavailable.
     }
   }, [theme]);
-
-  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
-
-  const handleCopy = async () => {
-    try {
-      await copyText(report);
-      setCopyState("copied");
-    } catch {
-      setCopyState("failed");
-    }
-    window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopyState("idle"), 1800);
-  };
 
   const handleReload = () => {
     setReloading(true);

@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from gofer.core import repository_fingerprint
+from gofer.core.provider_groups import provider_label
 
 # The catalog a desktop shared with this computer (gofer.devices.application).
 SHARED = "shared"
@@ -72,12 +73,6 @@ class Eligibility:
     # The project there that matched the start's, when one did.
     project_id: str | None = None
     project_name: str | None = None
-
-
-def provider_label(provider: str) -> str:
-    from gofer.core.provider_usage import PROVIDER_LABELS
-
-    return PROVIDER_LABELS.get(provider, provider)
 
 
 def desktop_reason(reading: Mapping[str, Any]) -> str | None:

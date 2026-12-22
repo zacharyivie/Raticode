@@ -1,13 +1,14 @@
 """Remove Co-authored-by lines from a commit message, and nothing else.
 
 Standard library only: git runs ``Raticode git-hook commit-msg FILE`` for every
-commit while Settings > Rem > Remove Co-authored-by lines is on, so this module
-has to load fast.
+commit, and ``Raticode git-hook pre-push REMOTE URL`` for every push, while
+Settings > Rem > Remove Co-authored-by lines is on, so this module has to load fast.
 """
 
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -58,14 +59,93 @@ def strip_file(path: Path) -> bool:
     return True
 
 
-def hook_main(argv: list[str]) -> int:
-    """``Raticode git-hook commit-msg FILE``: git's commit-msg hook.
+def has_co_author_line(message: str) -> bool:
+    return any(is_co_author_line(line) for line in message.split("\n"))
 
-    A message file it can't read or write stops the commit (exit 1), so a commit
-    never goes through unchecked while the setting is on.
+
+_NO_COMMIT = re.compile(r"0+")
+# Pushed commits named in the refusal; the rest are counted.
+_SHOWN = 10
+
+
+def pushed_co_author_commits(updates: str, git: str = "git") -> list[tuple[str, str]]:
+    """(commit, subject) of each commit a push would send that has a Co-authored-by line.
+
+    ``updates`` is what git gives a pre-push hook on stdin: one ``LOCAL_REF LOCAL_OID
+    REMOTE_REF REMOTE_OID`` line per ref. A commit counts as sent when neither the ref's
+    old commit on the remote nor any remote-tracking branch already has it. Raises
+    ``OSError`` when git can't list them.
     """
+    tips: list[str] = []
+    known: list[str] = []
+    for line in updates.splitlines():
+        parts = line.split()
+        if len(parts) != 4 or _NO_COMMIT.fullmatch(parts[1]):
+            continue  # A deleted ref sends nothing.
+        tips.append(parts[1])
+        if not _NO_COMMIT.fullmatch(parts[3]):
+            known.append(parts[3])
+    if not tips:
+        return []
+    listed = subprocess.run(
+        # --ignore-missing: the remote's old commit may not be in this repository.
+        [git, "log", "-z", "--format=%H%n%B", "--ignore-missing", *tips, "--not", *known]
+        + ["--remotes"],
+        capture_output=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        raise OSError(listed.stderr.decode("utf-8", errors="replace").strip() or "git log failed")
+    found: list[tuple[str, str]] = []
+    for record in listed.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        commit, _, message = record.strip("\n").partition("\n")
+        if commit and has_co_author_line(message):
+            found.append((commit, message.strip().split("\n", 1)[0]))
+    return found
+
+
+def _pre_push(updates: str) -> int:
+    try:
+        found = pushed_co_author_commits(updates)
+    except OSError as exc:
+        print(
+            f"Raticode stopped this push: it couldn't check the pushed commits for "
+            f"Co-authored-by lines: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    if not found:
+        return 0
+    shown = "\n".join(f"  {commit[:12]} {subject}" for commit, subject in found[:_SHOWN])
+    more = f"\n  and {len(found) - _SHOWN} more" if len(found) > _SHOWN else ""
+    print(
+        "Raticode stopped this push: Settings > Rem > Remove Co-authored-by lines is on, "
+        f"and {len(found)} pushed commit(s) still have a Co-authored-by line:\n"
+        f"{shown}{more}\n"
+        "Reword them without that line (for example with git commit --amend or "
+        "git rebase -i), then push again.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def hook_main(argv: list[str]) -> int:
+    """``Raticode git-hook commit-msg FILE`` and ``Raticode git-hook pre-push REMOTE URL``.
+
+    commit-msg removes the lines. A message file it can't read or write stops the
+    commit (exit 1), so a commit never goes through unchecked while the setting is on.
+    pre-push stops a push that would send a commit still holding one: commits made
+    with ``git commit-tree``, ``cherry-pick``, ``rebase`` or ``--no-verify`` never ran
+    commit-msg.
+    """
+    if len(argv) == 3 and argv[0] == "pre-push":
+        return _pre_push(sys.stdin.read())
     if len(argv) != 2 or argv[0] != "commit-msg":
-        print("usage: Raticode git-hook commit-msg MESSAGE_FILE", file=sys.stderr)
+        print(
+            "usage: Raticode git-hook commit-msg MESSAGE_FILE\n"
+            "       Raticode git-hook pre-push REMOTE URL",
+            file=sys.stderr,
+        )
         return 2
     try:
         strip_file(Path(argv[1]))

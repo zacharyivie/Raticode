@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -29,14 +28,9 @@ import gofer
 import gofer.ui.api as api
 from gofer.rattish.run_service import run_stop_marker
 from gofer.rattish.workspaces import create_registered_workflow
+from tests.helpers.stand_ins import free_port
 
 CLI = "from gofer.cli.main import app; app()"
-
-
-def _unused_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 def _wait(read: Callable[[], Any], timeout: float = 30, interval: float = 0.05) -> Any:
@@ -86,7 +80,7 @@ def scheduler(tmp_path: Path) -> Iterator[dict[str, Any]]:
             [str(Path(gofer.__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")]
         ),
         # Nothing listens here, so the CLI finds no backend.
-        "RATICODE_URL": f"http://127.0.0.1:{_unused_port()}",
+        "RATICODE_URL": f"http://127.0.0.1:{free_port()}",
     }
 
     def cli(*args: str) -> subprocess.CompletedProcess[str]:

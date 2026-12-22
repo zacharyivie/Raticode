@@ -16,6 +16,7 @@
 // - "unsupported": anything else.
 
 const { toAccelerator } = require("./global-dictation.cjs");
+const { linuxSession } = require("./linux-session.cjs");
 
 // Rem's chat accepts images of up to 5 MB (rem_home.CHAT_IMAGE_LIMIT); stay under it.
 const MAX_BYTES = 4_800_000;
@@ -27,13 +28,11 @@ const MAX_NAME = 80;
 
 const MAC_PRIVACY_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
-function captureSupport({ platform = process.platform, env = process.env, ozonePlatform = "" } = {}) {
+function captureSupport({ platform = process.platform, env = process.env, ozone = "" } = {}) {
   if (platform === "win32" || platform === "darwin") return { kind: "list" };
   if (platform !== "linux") return { kind: "unsupported" };
-  const wayland = Boolean(env.WAYLAND_DISPLAY) || env.XDG_SESSION_TYPE === "wayland";
+  const { wayland, x11 } = linuxSession({ env, ozone });
   if (!wayland) return { kind: "list" };
-  const hint = String(env.ELECTRON_OZONE_PLATFORM_HINT || "").toLowerCase();
-  const x11 = ozonePlatform === "x11" || (!ozonePlatform && hint === "x11");
   return x11 ? { kind: "xwayland" } : { kind: "portal" };
 }
 

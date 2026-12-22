@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request as remRequest } from "./remHomeStore.js";
 import { startPolling } from "./refresh.js";
+import { plural } from "./numbers.js";
+import { andList } from "./listText.js";
+import { apiUrl } from "./api.js";
 
 // The global Kanban board of Rem's tickets. The backend owns the tickets and the rules;
 // this only shows them and asks for changes.
@@ -127,6 +130,23 @@ export function filterTickets(tickets = [], { owner = "all", query = "", closed 
   });
 }
 
+// The board's Proposed view: every proposal still waiting for the user, newest first, whatever
+// the board's filters. The phone lists the same ones in the same order.
+export function proposalTickets(board) {
+  return (board?.tickets || []).filter(ticket => ticket.proposed && ticket.status !== "cancelled")
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || String(a.ticket_id).localeCompare(String(b.ticket_id)));
+}
+
+// The ticket a proposal might repeat, from its duplicate_of: a ticket on the board by id or key,
+// or a bare key the board doesn't hold. An id the board doesn't hold says nothing useful.
+export function duplicateTarget(ticket, board) {
+  const value = String(ticket?.duplicate_of || "").trim();
+  if (!value) return null;
+  const found = (board?.tickets || []).find(item => item.ticket_id === value || item.key === value);
+  if (found) return { key: found.key, ticket: found };
+  return /^[A-Z][A-Z0-9]*-\d+$/.test(value) ? { key: value, ticket: null } : null;
+}
+
 // Tickets by column. In Backlog: proposals, then Rem's ranking with left-out tickets last.
 // Everything else goes by priority and then newest.
 export function columnTickets(tickets = []) {
@@ -143,6 +163,30 @@ export function columnTickets(tickets = []) {
       || String(b.created_at).localeCompare(String(a.created_at)));
   }
   return grouped;
+}
+
+// The ticket a key moves keyboard focus to on the board, or "" when the key isn't one of these.
+// `columns` holds each column's ticket ids in order. Up and Down stay in the column, Left and Right
+// go to the ticket at the nearest height (`heightOf(id)`, its middle on screen) in the next column
+// that has tickets, Home and End to the column's first and last, and with Ctrl to the board's.
+// At an edge the focused ticket stays.
+export function boardStep(columns, id, key, { ctrl = false, heightOf = () => 0 } = {}) {
+  const filled = columns.filter(list => list.length);
+  const at = filled.findIndex(list => list.includes(id));
+  if (at < 0) return "";
+  const list = filled[at];
+  const row = list.indexOf(id);
+  if (key === "Home") return ctrl ? filled[0][0] : list[0];
+  if (key === "End") return ctrl ? filled.at(-1).at(-1) : list.at(-1);
+  if (ctrl) return "";
+  if (key === "ArrowUp") return list[Math.max(0, row - 1)];
+  if (key === "ArrowDown") return list[Math.min(list.length - 1, row + 1)];
+  if (key !== "ArrowLeft" && key !== "ArrowRight") return "";
+  const next = filled[at + (key === "ArrowRight" ? 1 : -1)];
+  if (!next) return id;
+  const height = heightOf(id);
+  const gap = item => Math.abs(heightOf(item) - height);
+  return next.reduce((best, item) => (gap(item) < gap(best) ? item : best));
 }
 
 // One line per thing Rem is working on by itself, research and ranking included.
@@ -173,10 +217,9 @@ export function usageSentence(usage) {
   if (!usage) return "";
   const calls = usage.calls || 0;
   if (!calls) return "No model calls yet.";
-  const plural = n => `${n} model ${n === 1 ? "call" : "calls"}`;
   const unknown = (usage.unknown_calls || 0) + (usage.partial_calls || 0);
-  if (usage.total_tokens == null) return `Unknown: the provider didn't report usage for ${calls === 1 ? "its" : "any of its"} ${plural(calls)}.`;
-  const total = `${usage.total_tokens.toLocaleString("en-US")} tokens over ${plural(calls)}`;
+  if (usage.total_tokens == null) return `Unknown: the provider didn't report usage for ${calls === 1 ? "its" : "any of its"} ${plural(calls, "model call")}.`;
+  const total = `${usage.total_tokens.toLocaleString("en-US")} tokens over ${plural(calls, "model call")}`;
   if (!unknown) return `${total}.`;
   return `${total}. ${unknown === calls ? "All" : unknown} of them ${unknown === 1 ? "was" : "were"} not fully reported, so the real total is higher.`;
 }
@@ -325,7 +368,7 @@ export function lastStopLine(last) {
 // keepTime is set, and clears it otherwise. day is "", today, tonight or tomorrow.
 export function stopPayload(stop, { condition, time, day, keepTime }) {
   const payload = { condition: String(condition || "").trim().slice(0, 500) };
-  if (stop && Number.isInteger(stop.revision) && stop.revision > 0) payload.expected_revision = stop.revision;
+  if (stop && Number.isInteger(stop.revision) && stop.revision >= 0) payload.expected_revision = stop.revision;
   const clock = String(time || "").trim();
   if (clock) payload.no_later_than = { time: clock, ...(["today", "tonight", "tomorrow"].includes(day) ? { day } : {}) };
   else if (!keepTime) payload.no_later_than = null;
@@ -381,6 +424,16 @@ export function autoPullHint(view) {
   return view?.settings?.auto_pull_backlog
     ? "After its to-dos, Rem takes the highest-impact backlog tickets and leaves out any that no longer make sense. Spare threads research new ideas for your approval."
     : "After its to-dos, Rem leaves the backlog alone and researches new ideas for your approval.";
+}
+
+// Whether this desktop has the "Retry blocked tasks" switch. Older backends don't send it.
+export const hasRetryBlocked = view => typeof view?.settings?.retry_blocked === "boolean";
+
+// What the "Retry blocked tasks" switch does now, in one sentence under it.
+export function retryBlockedHint(view, name = "Rem") {
+  return view?.settings?.retry_blocked === false
+    ? `Off: ${name} leaves its blocked tasks as they are until you move them or reply in their thread.`
+    : `${name} picks its own tasks back up when they were blocked in the last 24 hours, at most twice each. Older ones stay blocked.`;
 }
 
 // Whether this desktop lets self-work approve its own tickets. Older backends don't send it.
@@ -531,7 +584,56 @@ const saveSelfWork = (change, query = "") => post("/settings", "PUT", change, qu
 // Ends a running self-work window now (its report is posted) or drops one that hasn't started.
 export const cancelSelfWorkWindow = (windowId, query = "") => post("/window", "POST", { action: "cancel", window_id: windowId }, query);
 export const saveSelfWorkStop = (change, query = "") => post("/stop", "POST", change, query);
+// Starts one Rem's self-work now, as the side pane's Start now does (turning it on if it is
+// off), which is also the go-ahead to try a provider that stopped it again. It reads the
+// settings' revision first, so it never undoes a change made elsewhere.
+export async function startSelfWorkNow(remId = "rem") {
+  const query = selfWorkQuery(remId);
+  const view = await remRequest(`/kanban${query}`);
+  const result = await saveSelfWork(forRem(remId, { start_now: true, expected_revision: view?.self_work?.settings?.revision }), query);
+  remember(result, remId);
+  return result;
+}
 export const markReportSeen = updatedAt => post("/report/seen", "POST", { updated_at: updatedAt || undefined });
+
+// What happened to a ticket in self-work's report, in the phone's words (reportStatus in
+// KanbanScreens.kt, where blocked falls back to the run state's "Needs you"). glyph is the
+// run state whose icon it shows, so the words and an icon say it, never colour alone.
+export const REPORT_OUTCOMES = Object.freeze({
+  done: { label: "Done", tone: "success", glyph: "succeeded" },
+  researched: { label: "Researched", tone: "success", glyph: "succeeded" },
+  ranked: { label: "Ranked", tone: "success", glyph: "succeeded" },
+  unblocked: { label: "Picked back up", tone: "active", glyph: "queued" },
+  still_blocked: { label: "Still needs you", tone: "attention", glyph: "blocked" },
+  blocked: { label: "Needs you", tone: "attention", glyph: "blocked" },
+});
+export const reportOutcome = state => REPORT_OUTCOMES[state] || null;
+
+// A ticket may change threads. A thread without a ticket has its own ID space.
+export const reportWorkKey = item => item.ticket_id ? `ticket:${item.ticket_id}` : item.thread_id ? `thread:${item.thread_id}` : "";
+
+// The tickets self-work's report says need the user, newest first: each ticket's latest
+// entry, so one picked back up or finished since isn't listed.
+export function reportNeedsYou(report) {
+  const latest = new Map();
+  for (const item of report?.work_done || []) {
+    const key = reportWorkKey(item);
+    if (!key) continue;
+    latest.delete(key);
+    latest.set(key, item);
+  }
+  return [...latest.values()].filter(item => item.state === "blocked" || item.state === "still_blocked").reverse();
+}
+
+// The ticket ids a report row can open: the board's tickets while the board is on, else none.
+export const reportTicketIds = (board, view) => (boardOn(view) && board ? new Set(board.tickets.map(ticket => ticket.ticket_id)) : new Set());
+
+// Where a report row opens: its ticket when it's on the board, else the thread that worked it.
+export function reportTarget(item, ticketIds) {
+  if (item?.ticket_id && ticketIds?.has(item.ticket_id)) return { ticket_id: item.ticket_id };
+  if (item?.thread_id) return { thread_id: item.thread_id };
+  return null;
+}
 
 // The global board's tickets, read once, for quick open.
 export async function readBoardTickets() {
@@ -558,19 +660,83 @@ const remember = (result, remId = "rem") => {
   lastSelfWork.set(remId || "rem", { board: { participants: result.board?.participants || [], projects: result.board?.projects || [] }, self_work: result.self_work });
 };
 
+// The last whole board any view got, so Kanban opens on the board it showed last time and
+// refreshes behind it instead of starting empty. It is kept for the session, by window, and
+// on this computer for the next start, unless it is too big to keep there. Each copy names the
+// data it came from, so a start against another data folder or backend never shows it.
+const BOARD_STORAGE_KEY = "raticode.kanban.lastBoard";
+const BOARD_STORAGE_MAX_CHARS = 1_000_000;
+const lastBoards = new WeakMap();
+
+// The desktop names its data folder (the backend's port changes every start); a browser
+// page has only the API address.
+function kanbanBoardSource(win = globalThis.window) {
+  const folder = win?.goferDataFolderKey;
+  return typeof folder === "string" && folder ? `data:${folder}` : `api:${apiUrl("/")}`;
+}
+
+function lastKanbanBoard(win = globalThis.window) {
+  if (!win) return null;
+  const source = kanbanBoardSource(win);
+  const kept = lastBoards.get(win);
+  if (kept && kept.source === source) return kept.board;
+  let saved;
+  try { saved = JSON.parse(win.localStorage?.getItem(BOARD_STORAGE_KEY) || "null"); } catch { saved = null; }
+  // A copy from an earlier start is marked saved until the desktop answers.
+  const usable = saved?.source === source && Array.isArray(saved?.result?.board?.tickets);
+  const board = usable ? { ...saved.result, saved: true } : null;
+  lastBoards.set(win, { source, board });
+  return board;
+}
+
+const withoutSaved = result => {
+  const copy = { ...result };
+  delete copy.saved;
+  return copy;
+};
+
+function keepBoard(board, win = globalThis.window) {
+  if (win) lastBoards.set(win, { source: kanbanBoardSource(win), board });
+}
+
+function rememberBoard(result, win = globalThis.window) {
+  if (!win || !Array.isArray(result?.board?.tickets)) return;
+  const board = withoutSaved(result);
+  keepBoard(board, win);
+  try {
+    const text = JSON.stringify({ source: kanbanBoardSource(win), result: board });
+    if (text.length > BOARD_STORAGE_MAX_CHARS) win.localStorage?.removeItem(BOARD_STORAGE_KEY);
+    else win.localStorage?.setItem(BOARD_STORAGE_KEY, text);
+  } catch { win.localStorage?.removeItem?.(BOARD_STORAGE_KEY); }
+}
+
 export function useKanban(active = true, interval = 4000, { only = "", remId = "rem" } = {}) {
   const selfWorkOnly = only === "self_work";
-  const [data, setData] = useState(() => (selfWorkOnly ? lastSelfWork.get(remId || "rem") || null : null));
+  const [data, setData] = useState(() => (selfWorkOnly ? lastSelfWork.get(remId || "rem") || null : lastKanbanBoard()));
   const [error, setError] = useState("");
-  const version = useRef("");
+  // A read of the board failed while the copy from an earlier start was showing.
+  const [savedUnread, setSavedUnread] = useState(false);
+  // The last board's version goes with the first poll, which answers unchanged when it still holds.
+  const version = useRef(data?.version || "");
   const latest = useRef(data);
   // Counts saves started and answered: a poll that was out across one has an older answer.
   const writes = useRef(0);
   const apply = useCallback(result => {
-    if (!result || result.unchanged) return;
+    if (!result) return;
+    setSavedUnread(false);
+    if (result.unchanged) {
+      // The copy from an earlier start is current after all.
+      if (latest.current?.saved) {
+        latest.current = withoutSaved(latest.current);
+        if (!selfWorkOnly) keepBoard(latest.current);
+        setData(latest.current);
+      }
+      return;
+    }
     version.current = result.version || "";
     latest.current = result;
     if (selfWorkOnly) remember(result, remId);
+    else rememberBoard(result);
     setData(result);
     setError("");
   }, [selfWorkOnly, remId]);
@@ -579,17 +745,21 @@ export function useKanban(active = true, interval = 4000, { only = "", remId = "
     try {
       const result = await remRequest(`/kanban${selfWorkOnly ? selfWorkQuery(remId) : ""}`, { known: version.current });
       if (writes.current === before) apply(result);
-    } catch (failure) { if (writes.current === before) setError(failure.message); }
+    } catch (failure) {
+      if (writes.current !== before) return;
+      setError(failure.message);
+      if (latest.current?.saved) setSavedUnread(true);
+    }
   }, [apply, selfWorkOnly, remId]);
   useEffect(() => {
     if (!active) return undefined;
     return startPolling(refresh, { interval, immediate: true, label: "the Kanban board" });
   }, [active, interval, refresh]);
   // Every change returns the new board, so the screen doesn't wait for the next poll.
-  const run = useCallback(async action => {
+  const run = useCallback(async (action, onError = setError) => {
     writes.current += 1;
     try { const result = await action(); writes.current += 1; version.current = ""; apply(result); return true; }
-    catch (failure) { writes.current += 1; setError(failure.message); return false; }
+    catch (failure) { writes.current += 1; onError(failure.message); return false; }
   }, [apply]);
   // A change answered with its one ticket (ONLY_TICKET): that ticket replaces its old copy, or
   // leaves the board when the answer is null. The next poll reads the whole board again.
@@ -612,7 +782,10 @@ export function useKanban(active = true, interval = 4000, { only = "", remId = "
   }, [apply]);
   // The newest answer, read when a queued save is sent rather than when it was asked for.
   const current = useCallback(() => latest.current, []);
-  return { board: data?.board || null, selfWork: data?.self_work || null, error, setError, refresh, run, runTicket, current };
+  // saved: the board is the copy from an earlier start, shown while the first poll is out;
+  // savedUnread: a read of it failed, so the copy may be out of date until one answers.
+  const saved = Boolean(data?.saved);
+  return { board: data?.board || null, selfWork: data?.self_work || null, saved, savedUnread: saved && savedUnread, error, setError, refresh, run, runTicket, current };
 }
 
 const projectName = root => (root ? String(root).split(/[\\/]/).filter(Boolean).at(-1) || root : "");
@@ -676,7 +849,9 @@ export function useTicketChanges(kanban) {
   // Per ticket, the newest change a refused save took back with it.
   const dropped = useRef(new Map());
   const waiting = useRef(0);
-  const send = useCallback((ticket, values) => {
+  // onRefused, when given, gets { label, message } for a refused save instead of the board's
+  // message, so several changes made at once can be named in one.
+  const send = useCallback((ticket, values, onRefused = null) => {
     const id = ++pendingCount;
     const ticketId = ticket.ticket_id;
     setPending(list => [...list, { id, ticket_id: ticketId, preview: changePreview(values) }]);
@@ -689,7 +864,9 @@ export function useTicketChanges(kanban) {
         return answer?.ticket || { ...now, ...changePreview(values) };
       } catch (failure) {
         dropped.current.set(ticketId, pendingCount);
-        setFailure(`Couldn't ${changeLabel(ticket, values, current()?.board?.participants)}, so it's back as it was. ${failure.message}`);
+        const refusal = { label: changeLabel(ticket, values, current()?.board?.participants), message: failure.message };
+        if (onRefused) onRefused(refusal);
+        else setFailure(refusedNotice([refusal]));
         return null;
       }
     }).finally(() => {
@@ -699,7 +876,134 @@ export function useTicketChanges(kanban) {
     });
   }, [current, refresh, runTicket]);
   const shown = useMemo(() => pendingTickets(board, pending), [board, pending]);
-  return { board: shown, send, failure, dismissFailure: useCallback(() => setFailure(""), []) };
+  return { board: shown, send, failure, setFailure, dismissFailure: useCallback(() => setFailure(""), []) };
+}
+
+// What didn't save, for the board's message: "Couldn't cancel REM-4, so it's back as it was. …"
+export function refusedNotice(refusals) {
+  if (refusals.length === 1) return `Couldn't ${refusals[0].label}, so it's back as it was. ${refusals[0].message}`;
+  const reasons = [...new Set(refusals.map(item => item.message))].join(" ");
+  return `Couldn't ${andList(refusals.map(item => item.label))}, so they're back as they were. ${reasons}`;
+}
+
+// Several tickets at once: the board's selection bar, and a drag of a selected card. An action
+// changes the tickets it can and skips the rest, and one notice names both.
+
+// The selection bar's moves, as the open ticket's Move buttons offer them.
+const BULK_MOVES = Object.freeze([["todo", "To do"], ["backlog", "Backlog"], ["done", "Mark done"], ["cancelled", "Cancel tickets"]]);
+
+// Whether a move applies to a ticket, as its sheet's Move section allows it: nothing moves a
+// proposal or a running ticket, a paused one only resumes, a cancelled one only goes back to
+// Backlog, and Mark done and Cancel are for Rem's tickets.
+function canMoveTo(ticket, column) {
+  if (!ticket || ticket.proposed || ticket.running) return false;
+  if (ticket.status === "cancelled") return column === "backlog" && !ticket.paused;
+  if (column === "cancelled") return ticket.scope === "rem" && !ticket.paused && ticket.status !== "done";
+  if (column === "done" && ticket.scope !== "rem") return false;
+  return canDropOn(ticket, column);
+}
+
+const TICKET_MOVES = Object.freeze([["todo", "To do"], ["in_progress", "Start now"], ["backlog", "Backlog"], ["done", "Mark done"], ["cancelled", "Cancel ticket"]]);
+
+// The open ticket's Move buttons, by the same rule as the selection bar: [{ column, label }].
+// A cancelled ticket's only move reads Restore to Backlog.
+export function ticketMoves(ticket) {
+  return TICKET_MOVES.filter(([column]) => canMoveTo(ticket, column)).map(([column, label]) => ({
+    column, label: column === "backlog" && ticket.status === "cancelled" ? "Restore to Backlog" : label,
+  }));
+}
+
+// What one ticket gets from an action ({ kind: "move", column }, approve, decline,
+// { kind: "priority", value } or { kind: "assign", value }), or null when the action skips it.
+function bulkChange(ticket, action) {
+  if (action.kind === "move") return canMoveTo(ticket, action.column) ? { action: "move", column: action.column } : null;
+  if (action.kind === "approve" || action.kind === "decline") return ticket.proposed ? { action: action.kind } : null;
+  if (action.kind === "priority") return canEditTicket(ticket) && ticket.priority !== action.value ? { action: "edit", priority: action.value } : null;
+  if (action.kind === "assign") {
+    return ticket.scope === "rem" && !assigneeChoices(ticket).locked && ticketRem(ticket) !== action.value ? { action: "assign", assignee_id: action.value } : null;
+  }
+  return null;
+}
+
+const priorityName = value => PRIORITIES.find(([key]) => key === value)?.[1] || value;
+const remName = (participants, id) => participants.find(person => person.participant_id === id)?.name || "Rem";
+
+// Why an action skips a ticket, in a word or two: "running", "already in To do", "In review".
+function skipReason(ticket, action, participants) {
+  if (ticket.running) return "running";
+  if (ticket.paused) return "paused";
+  if (action.kind === "approve" || action.kind === "decline") return "not a proposal";
+  if (ticket.proposed) return "waiting for your approval";
+  if (action.kind === "move" && ticket.status === action.column) return `already in ${STATUS_LABELS[ticket.status]}`;
+  if (action.kind === "priority" && ticket.priority === action.value) return `already ${priorityName(action.value)}`;
+  if (action.kind === "assign" && ticketRem(ticket) === action.value) return `already ${remName(participants, action.value)}'s`;
+  return STATUS_LABELS[ticket.status] || ticket.status;
+}
+
+// The tickets an action changes, each with its change, and the ones it skips, each with why.
+export function bulkPlan(tickets, action, participants = []) {
+  const apply = [];
+  const skipped = [];
+  for (const ticket of tickets) {
+    const values = bulkChange(ticket, action);
+    if (values) apply.push({ ticket, values });
+    else skipped.push({ ticket, reason: skipReason(ticket, action, participants) });
+  }
+  return { apply, skipped };
+}
+
+// What the selection bar offers: each move at least one selected ticket can make (Backlog reads
+// Restore to Backlog when only cancelled tickets would go), Approve and Decline when every one
+// is a proposal, Priority when one can be edited and Assignee when one can change hands.
+export function bulkActions(tickets, participants = []) {
+  const proposals = tickets.length > 0 && tickets.every(ticket => ticket.proposed);
+  const moves = proposals ? [] : BULK_MOVES.filter(([column]) => tickets.some(ticket => canMoveTo(ticket, column))).map(([column, label]) => ({
+    kind: "move", column,
+    label: column === "backlog" && tickets.filter(ticket => canMoveTo(ticket, column)).every(ticket => ticket.status === "cancelled") ? "Restore to Backlog" : label,
+  }));
+  const rems = assigneeChoices(null, participants).options;
+  return {
+    moves, decide: proposals, rems: rems.length > 1 ? rems : [],
+    priority: tickets.some(ticket => canEditTicket(ticket)),
+    assign: rems.length > 1 && tickets.some(ticket => ticket.scope === "rem" && !assigneeChoices(ticket).locked),
+  };
+}
+
+function bulkVerb(action, participants) {
+  if (action.kind === "approve") return "approved for To do";
+  if (action.kind === "decline") return "declined";
+  if (action.kind === "priority") return `set to ${priorityName(action.value)} priority`;
+  if (action.kind === "assign") return `assigned to ${remName(participants, action.value)}`;
+  if (action.column === "cancelled") return "cancelled";
+  if (action.column === "in_progress") return "started";
+  return `moved to ${STATUS_LABELS[action.column] || action.column}`;
+}
+
+// The one notice for an action: "3 tickets moved to To do. Skipped REM-4 (running)." A single
+// move reads as it always has, such as "REM-12 moved to Backlog."
+export function bulkNotice(action, changed, skipped = [], participants = []) {
+  const head = !changed.length ? "Nothing changed."
+    : changed.length === 1 && action.kind === "move" ? moveNotice(changed[0], action.column)
+      : `${changed.length === 1 ? changed[0].key : `${changed.length} tickets`} ${bulkVerb(action, participants)}.`;
+  if (!skipped.length) return head;
+  const named = skipped.slice(0, 4).map(({ ticket, reason }) => `${ticket.key} (${reason})`);
+  return `${head} Skipped ${andList(skipped.length > 4 ? [...named, `${skipped.length - 4} more`] : named)}.`;
+}
+
+// What Undo did, given the tickets as they were before the move: "REM-12 moved back to Backlog."
+export function bulkUndoNotice(tickets) {
+  const from = new Set(tickets.map(ticket => ticket.status));
+  const where = from.size === 1 ? ` to ${STATUS_LABELS[tickets[0].status] || tickets[0].status}` : "";
+  return `${tickets.length === 1 ? tickets[0].key : `${tickets.length} tickets`} moved back${where}.`;
+}
+
+// Shift-click: the ids from one ticket to another in a column's order, both included.
+export function ticketRange(list, from, to) {
+  const ids = list.map(ticket => ticket.ticket_id);
+  const start = ids.indexOf(from);
+  const end = ids.indexOf(to);
+  if (start < 0 || end < 0) return [to];
+  return ids.slice(Math.min(start, end), Math.max(start, end) + 1);
 }
 
 // Changes Settings > Rem sends without the board's tickets, and what a pending one looks like.
@@ -757,10 +1061,10 @@ export function useSelfWorkSettings(remId = "rem", interval = 5000) {
   const queue = useRef(null);
   queue.current ??= saveQueue();
   const query = selfWorkQuery(remId);
-  const send = useCallback((entry, request) => {
+  const send = useCallback((entry, request, onError) => {
     const id = ++pendingCount;
     setPending(list => [...list, { id, ...entry }]);
-    return queue.current(() => run(() => request(current()))).finally(() => setPending(list => list.filter(item => item.id !== id)));
+    return queue.current(() => run(() => request(current()), onError)).finally(() => setPending(list => list.filter(item => item.id !== id)));
   }, [run, current]);
   const save = useCallback(change => send({ settings: change },
     now => saveSelfWork(forRem(remId, { ...change, expected_revision: now?.self_work?.settings?.revision }), query)), [send, query, remId]);
@@ -769,7 +1073,7 @@ export function useSelfWorkSettings(remId = "rem", interval = 5000) {
     return saveParticipant(rem, withProject(rem.projects, root, on), query);
   }), [send, query, remId]);
   // Other self-work changes (a window, when to stop): queued the same way, shown when answered.
-  const act = useCallback(request => send({}, () => request(query)), [send, query]);
+  const act = useCallback((request, onError) => send({}, () => request(query), onError), [send, query]);
   return { board: pendingBoard(board, pending, remId), selfWork: pendingSelfWork(selfWork, pending), error, setError, refresh, save, setProject, act };
 }
 

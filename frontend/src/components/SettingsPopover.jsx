@@ -6,8 +6,9 @@ FIRST VIEWPORT: A searchable two-column dropdown with categories left and dense 
 FORM: Operate-mode app popover extending the existing studio chrome.
 */
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { apiUrl } from "../lib/api";
+import { useProviderAccountReads } from "../lib/useProviderAccountList.js";
 import {
+  AlertTriangle,
   Bot,
   Brain,
   ChartNoAxesCombined,
@@ -15,6 +16,7 @@ import {
   Command,
   Globe2,
   GripVertical,
+  KeyRound,
   LayoutPanelLeft,
   MonitorCog,
   Palette,
@@ -29,39 +31,49 @@ import {
   X,
 } from "lucide-react";
 
-import DeveloperSettings, { RemMemorySettings } from "./DeveloperSettings.jsx";
-import RemResources from "./RemResources.jsx";
+import { GENERATION_TEXT, REPORT_THEME_TEXT, reportOutputDescription } from "./ReportThemeSettings.jsx";
+import { LOG_TEXT } from "./AppLogViewer.jsx";
+import DeveloperSettings, { ARCHIVE_TEXT, BRAIN_TEXT, DIAGNOSTIC_ACTIONS, RemMemorySettings } from "./DeveloperSettings.jsx";
+import RemResources, { RESOURCE_TEXT } from "./RemResources.jsx";
 import { NumberControl, SettingRowContext, SwitchControl, useSettingRowName } from "./SettingControls.jsx";
-import RemsSettings from "./RemsSettings.jsx";
+import RemsSettings, { REMS_TEXT } from "./RemsSettings.jsx";
 import { openSelfWorkSettings } from "../lib/remKanban.js";
 import { SettingsGroup, SettingsGroupsProvider, useSettingsGroupsState } from "./SettingsGroup.jsx";
 import { REM_SETTINGS_GROUPS, closedGroupsAround, rowsByGroup } from "../lib/settingsGroups.js";
-import ProviderSettings from "./ProviderSettings.jsx";
-import CommitMessageSettings from "./CommitMessageSettings.jsx";
-import LandingSettings from "./LandingSettings.jsx";
+import ProviderSettings, { PROVIDER_TEXT, providerSearchSections } from "./ProviderSettings.jsx";
+import CommitMessageSettings, { COMMIT_MESSAGE_TEXT } from "./CommitMessageSettings.jsx";
+import LandingSettings, { LANDING_TEXT } from "./LandingSettings.jsx";
 import ScreenshotReviewSwitch from "./ScreenshotReviewSwitch.jsx";
-import VoiceTidySettings from "./VoiceTidySettings.jsx";
-import DictateAnywhereSettings from "./DictateAnywhereSettings.jsx";
-import WorkflowShortcutsSettings from "./WorkflowShortcutsSettings.jsx";
-import ScreenContextSettings from "./ScreenContextSettings.jsx";
-import SpeechEngineSettings from "./SpeechEngineSettings.jsx";
-import UsageDashboard from "./UsageDashboard.jsx";
-import PairedDevices from "./PairedDevices.jsx";
-import ComputersSettings from "./ComputersSettings.jsx";
+import VoiceTidySettings, { VOICE_TIDY_TEXT } from "./VoiceTidySettings.jsx";
+import DictateAnywhereSettings, { DICTATE_ANYWHERE_LABEL, dictationDescription } from "./DictateAnywhereSettings.jsx";
+import WorkflowShortcutsSettings, { WORKFLOW_SHORTCUTS_TEXT } from "./WorkflowShortcutsSettings.jsx";
+import ScreenContextSettings, { SCREEN_CONTEXT_TEXT } from "./ScreenContextSettings.jsx";
+import SpeechEngineSettings, { SPEECH_TEXT } from "./SpeechEngineSettings.jsx";
+import UsageDashboard, { USAGE_SECTIONS, USAGE_TEXT } from "./UsageDashboard.jsx";
+import PairedDevices, { DESKTOP_WORK_TEXT, PAIRED_DEVICES_TEXT, PAIRING_CONTROLS, PAIRING_SETUP_TEXT, PEER_TEXT, TAILSCALE_TEXT } from "./PairedDevices.jsx";
+import ComputersSettings, { COMPUTERS_TEXT, workerLimitDescription } from "./ComputersSettings.jsx";
+import { SECRETS_TEXT, WorkflowSecretsSection } from "./WorkflowSecretsSection.jsx";
+import { needsPermissionChoice } from "../lib/providerPermissions.js";
+import { useComputerPreview } from "../lib/useComputerPreview.js";
 import { FEATURE_PREVIEWS } from "../lib/featurePreview.js";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
 import FirefoxSettings from "./FirefoxSettings.jsx";
+import ComputerActionLimit, { ACTION_LIMIT_TEXT } from "./ComputerActionLimit.jsx";
+import { COMPUTER_QUIET_OPTIONS, COMPUTER_QUIET_TEXT } from "../lib/computerQuiet.js";
+import { WAKE_WORD_TEXT, wakeWordTokens, wakeWordValue } from "../lib/wakeWord.js";
 import ChromiumBrowserSettings, { CHROMIUM_BROWSERS } from "./ChromiumBrowserSettings.jsx";
 import { WEB_BROWSER_OPTIONS } from "../lib/browserEngines.js";
 import GeckoSettings from "./GeckoSettings.jsx";
-import DefaultBrowserSettings from "./DefaultBrowserSettings.jsx";
+import DefaultBrowserSettings, { DEFAULT_BROWSER_TEXT } from "./DefaultBrowserSettings.jsx";
 import { EXTERNAL_ENGINE_OPTIONS } from "../lib/externalOpens.js";
 import "./SettingsPopover.css";
+import { useConfirm } from "./ConfirmDialog.jsx";
+import { confirmTerminalMove } from "../lib/terminalWorkspace.js";
 import { PLUGIN_ICONS } from "./pluginIcons.js";
-import { useProviderSettingsCapabilities } from "../lib/useProviderSettingsCapabilities.js";
-import { PROVIDER_PROBLEM_LABELS, providerName, providerProblem, providerUsable } from "../lib/remProviderStatus.js";
+import { providerPickerState, useProviderSettingsCapabilities } from "../lib/useProviderSettingsCapabilities.js";
+import { PROVIDER_PROBLEM_LABELS, REM_MODEL_FIELDS, providerName, providerProblem, providerSettingsTarget, providerUsable, remProviderSwitchChanges } from "../lib/remProviderStatus.js";
 import { ARCHIVE_RETENTION_OPTIONS } from "../lib/threadActivity.js";
-import { audioInputConstraints, createSilenceWatch, listAudioInputDevices, silentInputMessage } from "../lib/audioDevices.js";
+import { audioInputConstraints, createSilenceWatch, listAudioInputDevices, silentInputMessage, watchForMicrophone } from "../lib/audioDevices.js";
 import { DICTATION_MODES } from "../lib/voiceShortcut.js";
 import {
   ASSISTANT_PANE_CONTENT_OPTIONS,
@@ -79,8 +91,8 @@ import {
   eventToKeybinding,
   formatKeybinding,
   keybindingConflictIds,
-  saveAppSettings,
   settingBinding,
+  siteListError,
 } from "../lib/settings.js";
 import {
   DEFAULT_PLUGIN_SETTINGS,
@@ -96,14 +108,15 @@ import {
   withPluginEnabled,
   withPluginPreview,
 } from "../lib/plugins.js";
-import { menuModels } from "../lib/providerModels.js";
+import { menuModels, modelForSelection, supportedEffort } from "../lib/providerModels.js";
+import { CLI_PROVIDER_IDS, PROVIDER_NAMES as PROVIDER_NAME_TABLE } from "../lib/providerNames.js";
 import { SETTINGS_SECTIONS } from "../lib/settingsSections.js";
 
 const INITIAL_ACTIVITY_IDS = ["rem", "workflows", "files", "search", "source-control", "kanban", "posts", "second-brain"];
 
 const SECTION_ICONS = {
   general: MonitorCog, devices: PcCase, computers: Server, appearance: Palette, editor: Code2, browser: Globe2, terminal: Terminal,
-  providers: PlugZap, usage: ChartNoAxesCombined, assistant: Bot, memory: Brain, developer: Wrench,
+  providers: PlugZap, secrets: KeyRound, usage: ChartNoAxesCombined, assistant: Bot, memory: Brain, developer: Wrench,
   layout: LayoutPanelLeft, plugins: Puzzle, keybindings: Command,
 };
 // How many 50 ms looks a Change link's setting gets before Settings settles for its fallback.
@@ -124,19 +137,24 @@ export default function SettingsPopover({
   onChooseDataDirectory,
   onClose,
   onResetAll,
+  onSave,
   open,
+  saveFailures = 0,
   settings,
 }) {
   const panelRef = useRef(null);
   const searchRef = useRef(null);
+  const resultsRef = useRef(null);
   const onCloseRef = useRef(onClose);
   const [category, setCategory] = useState(initialCategory);
   // Help › Keyboard Shortcuts asks for Keybindings while Settings may already be open.
   useEffect(() => { setQuery(""); setCategory(initialCategory); }, [initialCategory, categoryRequest]);
   const [query, setQuery] = useState("");
+  const [pairingAvailable, setPairingAvailable] = useState(true);
   const providerState = useProviderSettingsCapabilities(open);
-  // A setting another category's link asked for, such as a Change link in Settings >
-  // Providers: { category, selectors }, tried in order until one is on the page.
+  const computerPreview = useComputerPreview(open);
+  // A link asks for selectors in order, or a provider whose account picker can
+  // take longer than the selector timeout to appear if the read needs a retry.
   const [reveal, setReveal] = useState(() => (initialReveal?.length ? { selectors: initialReveal } : null));
   // Folded groups, such as Settings › Rem's Self-work. A link into one opens it first.
   const groups = useSettingsGroupsState();
@@ -144,16 +162,18 @@ export default function SettingsPopover({
   const openSetting = useCallback((target) => {
     setQuery("");
     setCategory(target.category);
-    setReveal({ selectors: target.selectors ?? [] });
-  }, []);
+    if (target.accountProvider) openGroups(["models"]);
+    setReveal(target);
+  }, [openGroups]);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return undefined;
     const focusFrame = window.requestAnimationFrame(() => searchRef.current?.focus());
     // Menus opened from Settings (such as the Developer log's) render outside the
-    // panel and handle their own Escape; they mark themselves to keep it open.
-    const keepsOpen = (target) => Boolean(target?.closest?.("[data-settings-keep-open]"));
+    // panel and handle their own Escape; they mark themselves to keep it open. A
+    // confirm dialog asked from Settings closes on its own Escape too.
+    const keepsOpen = (target) => Boolean(target?.closest?.('[data-settings-keep-open], [aria-modal="true"]'));
     function handlePointerDown(event) {
       if (!panelRef.current?.contains(event.target) && !keepsOpen(event.target)) onCloseRef.current?.();
     }
@@ -161,11 +181,12 @@ export default function SettingsPopover({
       if (event.key === "Escape" && !keepsOpen(event.target)) onCloseRef.current?.();
     }
     window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown, true);
+    // Let the focused control consume Escape to cancel its edit first.
+    window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.cancelAnimationFrame(focusFrame);
       window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("keydown", handleKeyDown);
     };
   }, [open]);
 
@@ -183,7 +204,7 @@ export default function SettingsPopover({
   }, [category, open]);
 
   useEffect(() => {
-    if (!open || !reveal) return undefined;
+    if (!open || !reveal?.selectors) return undefined;
     // Parts of a category load their settings first (Self-work does), so look for a
     // moment. The exact control wins; a broader fallback is used only at the end.
     let tries = 0;
@@ -210,11 +231,13 @@ export default function SettingsPopover({
     return () => window.clearTimeout(timer);
   }, [open, reveal, openGroups]);
 
-  const matchingCategories = useMemo(
-    () => settingsCategoriesForQuery(query, providerState.capabilities),
-    [query, providerState.capabilities],
-  );
   if (!open) return null;
+  const searching = Boolean(query.trim());
+  const results = settingsCategoriesForQuery(query, {
+    category, settings, onChange, onSave, providerState, browserSection: initialBrowserSection,
+    dataDir, onChooseDataDirectory, openSetting, accountProvider: reveal?.accountProvider,
+    computerPreview, pairingAvailable: !searching || pairingAvailable, setPairingAvailable,
+  });
 
   return (
     <section
@@ -226,12 +249,12 @@ export default function SettingsPopover({
       <aside className="flex w-44 shrink-0 flex-col border-r border-line bg-slate-50 p-2 max-[600px]:w-full max-[600px]:border-r-0 max-[600px]:border-b">
         <div className="px-2 pb-2 pt-1 max-[600px]:hidden">
           <p className="text-sm font-semibold">Settings</p>
-          <p className="mt-0.5 text-[10px] text-muted">Saved on this device</p>
+          <p className="mt-0.5 text-[10px] text-muted">{saveFailures ? "Unsaved changes" : "Saved on this device"}</p>
         </div>
         <nav aria-label="Settings categories" className="min-h-0 overflow-y-auto space-y-0.5 max-[600px]:flex max-[600px]:gap-1 max-[600px]:space-y-0 max-[600px]:overflow-x-auto">
           {CATEGORIES.map((item) => {
             const Icon = item.icon;
-            const active = item.id === category;
+            const active = !searching && item.id === category;
             return (
               <button
                 key={item.id}
@@ -241,6 +264,7 @@ export default function SettingsPopover({
                 }`}
                 type="button"
                 onClick={() => {
+                  setReveal(null);
                   setCategory(item.id);
                   setQuery("");
                 }}
@@ -272,7 +296,11 @@ export default function SettingsPopover({
             className="studio-search-input min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-muted"
             placeholder="Search settings"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              resultsRef.current.scrollTop = 0;
+              setReveal(null);
+              setQuery(event.target.value);
+            }}
           />
           <button
             aria-label="Close settings"
@@ -282,37 +310,24 @@ export default function SettingsPopover({
           ><X aria-hidden="true" size={14} /></button>
         </div>
 
+        {saveFailures > 0 && (
+          <div className="ui-notice ui-notice--banner flex shrink-0 items-center gap-3 px-4 py-2 text-xs" data-tone="warning" role="alert">
+            <AlertTriangle aria-hidden="true" className="ui-notice-icon shrink-0" size={16} />
+            <div className="min-w-0 flex-1">
+              <p className="ui-notice-title">{saveFailures === 1 ? "Couldn’t save settings" : "Still unable to save settings"}</p>
+              <p>Your changes apply only to this session.</p>
+            </div>
+            <button type="button" className="ui-button ui-button--sm" onClick={onSave}>Retry</button>
+          </div>
+        )}
+
         {/* The panel clips instead of hiding overflow, so focus can never scroll it
             and leave half of Settings empty. Positioned content scrolls with this list. */}
-        <div className="workflow-scrollbar relative min-h-0 flex-1 overflow-y-auto px-5 pb-8 pt-4 max-[600px]:px-3">
-          <SettingsGroupsProvider value={groups} searching={Boolean(query.trim())}>
-          {query ? (
-            matchingCategories.length ? matchingCategories.map((categoryId) => (
-              <SettingsCategory
-                key={categoryId}
-                browserSection={initialBrowserSection}
-                category={categoryId}
-                query={query}
-                providerState={providerState}
-                openSetting={openSetting}
-                settings={settings}
-                dataDir={dataDir}
-                onChange={onChange}
-                onChooseDataDirectory={onChooseDataDirectory}
-              />
-            )) : <EmptySettingsSearch query={query} />
-          ) : (
-            <SettingsCategory
-              browserSection={initialBrowserSection}
-              category={category}
-              providerState={providerState}
-              openSetting={openSetting}
-              settings={settings}
-              dataDir={dataDir}
-              onChange={onChange}
-              onChooseDataDirectory={onChooseDataDirectory}
-            />
-          )}
+        <div ref={resultsRef} className="workflow-scrollbar relative min-h-0 flex-1 overflow-y-auto px-5 pb-8 pt-4 max-[600px]:px-3">
+          <SettingsGroupsProvider value={groups} searching={searching}>
+            {results.length ? results.map(({ id, label, rows, groups }) => (
+              <SettingsCategory key={id} heading={label} rows={rows} groups={groups} searching={searching} />
+            )) : <EmptySettingsSearch />}
           </SettingsGroupsProvider>
         </div>
       </div>
@@ -320,28 +335,39 @@ export default function SettingsPopover({
   );
 }
 
-function SettingsCategory({ browserSection = "", category, dataDir, onChange, onChooseDataDirectory, openSetting, providerState, query = "", settings }) {
-  const heading = CATEGORIES.find((item) => item.id === category)?.label ?? "Settings";
-  const rows = categoryRows(category, settings, onChange, providerState, {
-    browserSection,
-    dataDir,
-    onChooseDataDirectory,
-    openSetting,
-  });
-  const groups = category === "assistant" ? remSettingsGroups(settings, providerState) : [];
-  const groupTitles = new Map(groups.map((group) => [group.id, group.title]));
-  const normalizedQuery = query.trim().toLowerCase();
-  // A group's title finds its rows too, so searching "Advanced" shows what's in it.
-  const visibleRows = normalizedQuery
-    ? rows.filter((row) => `${row.searchText} ${groupTitles.get(row.group) ?? ""}`.toLowerCase().includes(normalizedQuery))
-    : rows;
-  if (!visibleRows.length) return null;
+// Build the results from the same rows we render. Conditional settings only
+// participate when their controls are available.
+export function settingsCategoriesForQuery(query, {
+  category, settings = DEFAULT_APP_SETTINGS, onChange, providerState = { capabilities: [] }, ...appControls
+} = {}) {
+  const normalize = text => text.toLowerCase().replaceAll("’", "'");
+  const input = normalize(String(query ?? "").trim());
+  // Counts in group headings depend on the devices currently paired.
+  const title = input.replace(/ \(\d+\)$/, "");
+  const term = [DESKTOP_WORK_TEXT.conversations.title, PEER_TEXT.revoked.title].some(label => title === normalize(label)) ? title : input;
+  const matches = text => normalize(text).includes(term);
+  const results = [];
+  for (const { id, label } of CATEGORIES) {
+    if (!term && category && id !== category) continue;
+    const groups = id === "assistant" ? remSettingsGroups(settings, providerState) : [];
+    const filtering = Boolean(term) && !matches(label);
+    let rows = categoryRows(id, settings, onChange, providerState, appControls, filtering ? matches : null, filtering ? term : "");
+    if (filtering) {
+      const matchingGroups = groups.filter(group => matches(group.title)).map(group => group.id);
+      rows = rows.filter(row => matchingGroups.includes(row.group) || matches(row.searchText));
+    }
+    if (rows.length) results.push({ id, label, groups, rows });
+  }
+  return results;
+}
+
+function SettingsCategory({ heading, rows, groups, searching }) {
   return (
-    <section className={query ? "mb-7" : ""}>
+    <section className={searching ? "mb-7" : ""}>
       <h2 className="mb-1 text-sm font-semibold">{heading}</h2>
       {groups.length ? (
         <div className="settings-groups">
-          {rowsByGroup(visibleRows, groups).map(({ group, rows: inGroup }) => (group ? (
+          {rowsByGroup(rows, groups).map(({ group, rows: inGroup }) => (group ? (
             <SettingsGroup key={group.id} id={group.id} title={group.title} summary={group.summary} sectionId={`settings-rem-${group.id}`}>
               <div className="divide-y divide-line">{inGroup.map((row) => row.element)}</div>
             </SettingsGroup>
@@ -349,32 +375,107 @@ function SettingsCategory({ browserSection = "", category, dataDir, onChange, on
         </div>
       ) : (
         <div className="divide-y divide-line">
-          {visibleRows.map((row) => row.element)}
+          {rows.map((row) => row.element)}
         </div>
       )}
     </section>
   );
 }
 
-function categoryRows(category, settings, onChange, providerState, appControls) {
+// Custom sections own their labels and help text. Search those same strings
+// alongside any aliases, without mounting unrelated sections or fetching their data.
+function sectionText(...parts) {
+  return parts.flatMap(part => typeof part === "string" ? part : Object.values(part)).join("\n");
+}
+
+// A mention in help text shouldn't open another section when a control matches
+// exactly (e.g. Reconnect in the Revoke description). Keep other matching labels.
+const PAIRING_HELP = new Set(["description", "hint", "guide", "instructions", "confirmHelp", "prerequisite"]);
+
+function pairedDevicesRow(appControls, matches, term) {
+  const pairing = sectionText(PAIRED_DEVICES_TEXT, TAILSCALE_TEXT, ...Object.values(PAIRING_CONTROLS), "mobile desktop pairing trust");
+  const sections = [PAIRING_SETUP_TEXT, DESKTOP_WORK_TEXT, PEER_TEXT];
+  const searches = sections.map(() => ({}));
+  const [setupSearch, workSearch, peerSearch] = searches;
+  if (matches) {
+    const groups = sections.flatMap((section, index) => Object.entries(section).map(([key, labels]) => ({
+      search: searches[index], key, labels: Object.entries(labels),
+    })));
+    const exact = groups.some(group => group.labels.some(([field, label]) => !PAIRING_HELP.has(field) && label.toLowerCase() === term));
+    for (const { search, key, labels } of groups) {
+      if (!labels.some(([field, label]) => (!exact || !PAIRING_HELP.has(field)) && matches(label))) continue;
+      search[key] = term;
+      search.query = term;
+    }
+    if (matches(PAIRING_SETUP_TEXT.common.cancel)) setupSearch.cancel = term;
+    const matched = searches.filter(search => search.query);
+    const generalMatch = exact ? Object.values(PAIRING_CONTROLS).some(control => matches(control.title)) : matches(pairing);
+    if (matched.length === 1 && !generalMatch) matched[0].only = true;
+  }
+  return {
+    searchText: sectionText(pairing, ...sections.flatMap(section => Object.values(section))),
+    element: <PairedDevices key="paired-devices" onAvailabilityChange={appControls.setPairingAvailable}
+      setupSearch={setupSearch} workSearch={workSearch} peerSearch={peerSearch}
+      tailscaleSearch={matches?.(sectionText(TAILSCALE_TEXT, PAIRING_CONTROLS.tailscale)) && !matches(PAIRED_DEVICES_TEXT.enable) ? term : ""} />,
+  };
+}
+
+function categoryRows(category, settings, onChange, providerState, appControls, matches, term) {
   const row = (key, label, description, element, options = {}) => ({
     element: <SettingRow key={key} rowKey={key} label={label} description={description} stacked={options.stacked}>{element}</SettingRow>,
-    searchText: `${label} ${description}`,
+    searchText: `${label} ${description} ${ROW_ALIASES[category]?.[key] ?? ""}`,
   });
-  if (category === "providers") return [{ searchText: providerSearchText(providerState.capabilities), element: <ProviderSettings key="providers" providerState={providerState} remAccounts={settings.assistant.providerAccounts} onOpenSetting={appControls.openSetting} /> }];
+  if (category === "providers") {
+    const capabilities = providerState.capabilities ?? [];
+    const sections = providerSearchSections(providerNames(capabilities));
+    const reveal = {};
+    if (matches) {
+      for (const [id, text] of Object.entries(sections)) if (matches(text)) reveal[id] = term;
+      if (capabilities.some(provider => provider.discoveryStatus === "missing" && matches(provider.displayName || provider.id))) reveal.missing = term;
+    }
+    return [{
+      searchText: providerSearchText(capabilities, sections),
+      element: <ProviderSettings key="providers" reveal={reveal} providerState={providerState} remAccounts={settings.assistant.providerAccounts} onOpenSetting={appControls.openSetting} />,
+    }];
+  }
   if (category === "computers") return [{
-    searchText: `Computers ${categoryKeywords("computers")}`,
+    searchText: sectionText(COMPUTERS_TEXT, workerLimitDescription(), WORKER_LIMIT_SEARCH, "paired desktops running room load pressure order move up down placement strategy fill one computer then the next overflow spread evenly balanced only computers i pick manual shared rem"),
     element: <ComputersSettings key="computers" maxWorkers={settings.assistant.maxWorkers} onMaxWorkers={(value) => onChange("assistant.maxWorkers", value)} />,
   }];
-  if (category === "usage") return [{ searchText: "Usage tokens allowance limits remaining quotas credits billing spend accounts providers history refresh alerts notifications", element: <UsageDashboard key="usage" /> }];
+  if (category === "secrets") return [{ searchText: sectionText(SECRETS_TEXT, "workflow secrets key keys API key token access token password credential keychain replace remove MCP servers local model server headless secrets folder environment variable"), element: <WorkflowSecretsSection key="secrets" placement="settings" /> }];
+  if (category === "usage") {
+    const alerts = matches?.(USAGE_SECTIONS.alerts);
+    const allowance = matches?.(USAGE_SECTIONS.allowance);
+    const showCustom = !allowance && matches?.(USAGE_SECTIONS.custom);
+    const tokens = showCustom || matches?.(USAGE_SECTIONS.tokens);
+    const reporting = matches?.(USAGE_SECTIONS.reporting) && !alerts && !allowance && !tokens;
+    const searchView = reporting || alerts || (allowance && !tokens) ? "allowance" : tokens ? "tokens" : null;
+    return [{
+      searchText: sectionText(USAGE_TEXT, USAGE_SECTIONS),
+      element: <UsageDashboard key="usage" search={term} searchView={searchView} showCustom={showCustom}
+        reportingOnly={reporting} alertsOnly={alerts && !allowance && !tokens} />,
+    }];
+  }
   if (category === "developer") return [
-    { searchText: "Developer diagnostics application log logs logging errors warnings debug info filter connection data folder app data storage version backend restart tools", element: <DeveloperSettings key="developer" /> },
+    { searchText: sectionText(LOG_TEXT, ...DIAGNOSTIC_ACTIONS.map(([, label]) => label), "Developer diagnostics logs logging errors warnings debug info filter connection data folder app data storage version backend desktop settings and chat history electron / node platform search the log search messages"), element: <DeveloperSettings key="developer" /> },
     {
-      searchText: `Feature Preview experimental preview try turn on enable ${FEATURE_PREVIEWS.map((feature) => feature.label).join(" ")}`,
-      element: <FeaturePreviewSettings key="feature-preview" settings={settings} onChange={onChange} />,
+      searchText: sectionText(FEATURE_PREVIEW_TEXT, "experimental preview try turn on enable auto mode manual permissions remember KDE access always accept forget screen sharing", ACTION_LIMIT_TEXT.title, ACTION_LIMIT_TEXT.count, COMPUTER_QUIET_TEXT.title, COMPUTER_QUIET_TEXT.label, "silence quiet timeout sleep idle", WAKE_WORD_TEXT.title, WAKE_WORD_TEXT.label, WAKE_WORD_TEXT.field, "hotword always listening", ...FEATURE_PREVIEWS.flatMap(feature => [feature.label, feature.description])),
+      element: <FeaturePreviewSettings key="feature-preview" settings={settings} onChange={onChange} onSave={appControls.onSave} onPairingChange={appControls.setPairingAvailable} />,
     },
   ];
-  if (category === "memory") return [{ searchText: "Rem memory conversation archive folder purge retention delete permanently Git Second Brain knowledge notes reports HTML Markdown theme gallery generation provider model effort screenshot", element: <RemMemorySettings audioInputDeviceId={settings.devices.audioInputId} key="memory" value={settings.memory} onChange={onChange} providerState={providerState} /> }];
+  if (category === "memory") {
+    // The three sections share a save state and confirmation dialog.
+    const sections = {
+      archive: sectionText(ARCHIVE_TEXT, "Rem memory retention Git"),
+      brain: sectionText(BRAIN_TEXT, "Rem memory"),
+      themes: sectionText(REPORT_THEME_TEXT, GENERATION_TEXT, reportOutputDescription(settings.memory), "HTML Markdown slides PDF import theme export theme report output format report theme gallery previous report themes next report themes screenshot"),
+    };
+    const visible = matches ? Object.keys(sections).filter(key => matches(sections[key])) : undefined;
+    return [{
+      searchText: sectionText(sections),
+      element: <RemMemorySettings key="memory" revealGeneration={Boolean(matches?.(sectionText(GENERATION_TEXT)))} visible={visible} audioInputDeviceId={settings.devices.audioInputId} value={settings.memory} onChange={onChange} providerState={providerState} />,
+    }];
+  }
   if (category === "general") return [
     row("dataDir", "Data folder", "Stores global Raticode state, run artifacts, and registries.", (
       <PathControl value={appControls.dataDir} onChoose={appControls.onChooseDataDirectory} />
@@ -388,7 +489,7 @@ function categoryRows(category, settings, onChange, providerState, appControls) 
     row("updates", "Check for updates", "Look for a new release on startup and every 10 minutes, and remind you once a day when you aren't on the newest version.", (
       <SwitchControl checked={settings.general.checkForUpdates} onChange={(value) => onChange("general.checkForUpdates", value)} />
     )),
-    row("backgroundNotices", "Notify me when Raticode is in the background", "Show a desktop notification when a thread's turn ends, Rem replies, Rem waits on your approval in a tab or a Rem task finishes. It names the thread or tab, not what was said; click it to open that place.", (
+    row("backgroundNotices", "Notify me when Raticode is in the background", "Show a desktop notification when a thread's turn ends, Rem replies, Rem waits on your approval in a tab, a Rem task finishes or a trigger stops starting. It names the thread, tab or workflow, not what was said; click it to open that place.", (
       <SwitchControl label="Notify me when Raticode is in the background" checked={settings.general.backgroundNotices} onChange={(value) => onChange("general.backgroundNotices", value)} />
     )),
     row("appIconBadge", "Show what needs you on the app icon", "Put the number of things that need you, as Rem's side pane counts them, on Raticode's dock or taskbar icon. Rem's button in the sidebar shows it either way.", (
@@ -420,24 +521,21 @@ function categoryRows(category, settings, onChange, providerState, appControls) 
       <SwitchControl label="Send after dictation" checked={settings.devices.dictationAutoSend} onChange={(value) => onChange("devices.dictationAutoSend", value)} />
     )),
     {
-      searchText: "Dictate to Rem from any app global system-wide shortcut hotkey background minimized unfocused voice assistant listen Wayland portal",
+      searchText: sectionText(DICTATE_ANYWHERE_LABEL, dictationDescription(settingBinding(settings, "voice.dictateAnywhere")), "global system-wide shortcut hotkey background minimized unfocused voice assistant listen Wayland portal"),
       element: <DictateAnywhereSettings key="dictate-anywhere" enabled={settings.devices.dictateAnywhere} binding={settingBinding(settings, "voice.dictateAnywhere")} onChange={onChange} />,
     },
     {
-      searchText: "Show Rem your screen screenshot screen capture window focused ask about my screen share display privacy Wayland portal macOS screen recording",
+      searchText: sectionText(SCREEN_CONTEXT_TEXT, "screen capture focused ask about my screen share display privacy Wayland portal macOS screen recording"),
       element: <ScreenContextSettings key="screen-context" enabled={settings.devices.screenContext} anywhere={settings.devices.dictateAnywhere} binding={settingBinding(settings, "voice.askAboutScreen")} onChange={onChange} />,
     },
     {
-      searchText: "Workflow shortcuts global system-wide hotkey run workflow from any app keyboard key clipboard Run sheet",
+      searchText: sectionText(WORKFLOW_SHORTCUTS_TEXT, "global system-wide hotkey run workflow from any app keyboard key clipboard Run sheet"),
       element: <WorkflowShortcutsSettings key="workflow-shortcuts" settings={settings} />,
     },
     row("speech", "Speech recognition", "Turns dictation into text on this computer, using the speech recognizer built into the operating system where there is one.", (
       <SpeechEngineSettings />
     ), { stacked: true }),
-    {
-      searchText: "Devices paired devices phone mobile desktop pairing QR trust revoke",
-      element: <PairedDevices key="paired-devices" />,
-    },
+    ...(appControls.pairingAvailable === false ? [] : [pairedDevicesRow(appControls, matches, term)]),
   ];
   if (category === "editor") return [
     row("fontSize", "Font size", "Text size in Rattish and regular code editors.", <NumberControl value={settings.editor.fontSize} min={10} max={24} suffix="px" onCommit={(value) => onChange("editor.fontSize", value)} />),
@@ -457,9 +555,9 @@ function categoryRows(category, settings, onChange, providerState, appControls) 
     row("homepage", "Home page", "Address loaded when you open a new integrated browser tab.", <TextControl value={settings.browser.homepage} placeholder={DEFAULT_APP_SETTINGS.browser.homepage} onCommit={(value) => onChange("browser.homepage", value)} />),
     row("search", "Search URL", "Use {query} where the encoded search terms belong.", <TextControl value={settings.browser.searchUrl} placeholder="https://www.google.com/search?q={query}" onCommit={(value) => onChange("browser.searchUrl", value)} />),
     row("agentBrowser", "Rem's browser", "Where Rem opens pages when its Browser tool is on. Raticode tabs open in the background, so you keep your place, and several tasks can work side by side, using the default browser chosen above. External browsers use Playwright and need Node.js.", <SelectControl value={settings.browser.agentBrowser} onChange={(value) => onChange("browser.agentBrowser", value)} options={[["raticode", "Raticode browser tabs"], ["external", "External browser window"], ["external-headless", "External browser, hidden"]]} />),
-    row("remSignInSites", "Sites where Rem uses your sign-ins", "Rem browses in its own profile and is signed out everywhere. List sites, such as github.com, whose sign-ins Rem may use. Rem asks before clicking submit or Send-style buttons or running scripts on them, and on the parent domain whose sign-in they share.", <TextControl value={settings.browser.remSignInSites.join(", ")} placeholder="None" onCommit={(value) => onChange("browser.remSignInSites", value)} />),
-    row("remAllowedSites", "Sites Rem may open", "Leave empty to let Rem open any site. Subdomains are included.", <TextControl value={settings.browser.remAllowedSites.join(", ")} placeholder="Any site" onCommit={(value) => onChange("browser.remAllowedSites", value)} />),
-    row("remBlockedSites", "Sites Rem may not open", "Always blocked, even when listed above.", <TextControl value={settings.browser.remBlockedSites.join(", ")} placeholder="None" onCommit={(value) => onChange("browser.remBlockedSites", value)} />),
+    row("remSignInSites", "Sites where Rem uses your sign-ins", "Rem browses in its own profile and starts signed out everywhere: Raticode empties that profile when it starts and whenever Rem's browser access has ended and none of Rem's tabs is open. List sites, such as github.com, whose sign-ins Rem may use; they come back after each emptying. Rem asks before clicking submit or Send-style buttons or running scripts on them, and on the parent domain whose sign-in they share.", <TextControl validate={siteListError} value={settings.browser.remSignInSites.join(", ")} placeholder="None" onCommit={(value) => onChange("browser.remSignInSites", value)} />),
+    row("remAllowedSites", "Sites Rem may open", "Leave empty to let Rem open any site. Subdomains are included.", <TextControl validate={siteListError} value={settings.browser.remAllowedSites.join(", ")} placeholder="Any site" onCommit={(value) => onChange("browser.remAllowedSites", value)} />),
+    row("remBlockedSites", "Sites Rem may not open", "Always blocked, even when listed above.", <TextControl validate={siteListError} value={settings.browser.remBlockedSites.join(", ")} placeholder="None" onCommit={(value) => onChange("browser.remBlockedSites", value)} />),
     row("remConfirm", "Approve Rem's browser actions", "Whether Rem must ask before it clicks a form's submit button or buttons such as Send or Delete, uploads files or runs page scripts. Pressing Enter or other keys never asks. Full access lets Rem act without approval prompts.", <SelectControl value={settings.browser.remConfirm} onChange={(value) => onChange("browser.remConfirm", value)} options={[["signed-in", "Ask on signed-in and shared tabs"], ["always", "Ask on every site"], ["never", "Full access, never ask"]]} />),
     row("remEvaluate", "Let Rem run page scripts", "Allows browser_evaluate. Turn off to limit Rem to reading, clicking and typing.", <SwitchControl checked={settings.browser.remEvaluate} onChange={(value) => onChange("browser.remEvaluate", value)} />),
     row("remDownloads", "Downloads started by Rem", "Blocked downloads are reported to Rem instead of saved.", <SelectControl value={settings.browser.remDownloads} onChange={(value) => onChange("browser.remDownloads", value)} options={[["block", "Block"], ["allow", "Save to Downloads"]]} />),
@@ -480,26 +578,44 @@ function categoryRows(category, settings, onChange, providerState, appControls) 
       <SwitchControl checked={settings.plugins.locked} onChange={(value) => onChange("plugins.locked", value)} />
     )),
     {
-      searchText: `Plugins sidebar order drag reorder show hide enable disable ${listedPlugins(settings.plugins).map((plugin) => plugin.label).join(" ")}`,
+      searchText: sectionText(PLUGIN_TEXT, "rail activity bar icons order reorder show hide enable disable", ...listedPlugins(settings.plugins).flatMap(plugin => [plugin.label, plugin.description])),
       element: <PluginSettings key="plugin-list" value={settings.plugins} onChange={onChange} />,
     },
   ];
-  if (category === "keybindings") return keybindingRows(settings, onChange);
+  if (category === "keybindings") return keybindingRows(settings, onChange, appControls.computerPreview);
   return [];
 }
 
-// Settings > Rem > account: one picker per provider that supports accounts.
-function ProviderAccountSelects({ value, onChange }) {
-  const [overview, setOverview] = useState(null);
+function validAccountLists({ providers, accounts }, focusProvider) {
+  const text = value => typeof value === "string" && value.trim().length > 0;
+  return Array.isArray(providers) && providers.length > 0
+    && providers.every(provider => text(provider?.id) && text(provider.label))
+    && (!focusProvider || providers.some(provider => provider.id === focusProvider))
+    && Array.isArray(accounts) && accounts.every(account => text(account?.name) && text(account.label)
+      && providers.some(provider => provider.id === account.provider));
+}
+
+// Settings > Rem > Accounts. Change in Providers focuses Retry on failure, then
+// the requested picker when it mounts, even after repeated attempts.
+function ProviderAccountSelects({ value, onChange, focusProvider }) {
+  const [{ loading, overview }, setRead] = useState({ loading: true });
+  const onRead = useCallback(overview => setRead({ overview }), []);
+  const onError = useCallback(() => setRead({ overview: null }), []);
+  const { load } = useProviderAccountReads({ onRead, onError, setup: false });
+  const target = useRef(null);
   useEffect(() => {
-    let live = true;
-    fetch(apiUrl("/provider/accounts")).then((response) => response.json()).then((payload) => {
-      if (live) setOverview({ providers: payload.providers ?? [], accounts: payload.accounts ?? [] });
-    }).catch(() => { if (live) setOverview({ providers: [], accounts: [] }); });
-    return () => { live = false; };
-  }, []);
+    if (focusProvider && !loading) target.current?.focus();
+  }, [focusProvider, loading, overview]);
+  function retry() {
+    setRead({ loading: true });
+    void load();
+  }
+  if (loading) return <p role="status" className="flex min-h-7 items-center text-xs text-muted">Loading accounts…</p>;
+  if (!overview || !validAccountLists(overview, focusProvider)) return <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-danger">
+    <span>Could not load accounts.</span>
+    <button ref={target} type="button" className="ui-button ui-button--sm" onClick={retry}>Retry</button>
+  </div>;
   const chosen = value && typeof value === "object" ? value : {};
-  if (!overview) return <SelectControl disabled value="" onChange={() => {}} options={[["", "Default sign-in"]]} />;
   return <div className="space-y-2">
     {overview.providers.map((provider) => {
       const current = chosen[provider.id] || "";
@@ -507,18 +623,22 @@ function ProviderAccountSelects({ value, onChange }) {
         ...overview.accounts.filter((account) => account.provider === provider.id)
           .map((account) => [account.name, `${account.label}${account.needs_sign_in ? " (needs sign-in)" : ""}`])];
       if (current && !options.some(([id]) => id === current)) options.push([current, `${current} (removed)`]);
-      return <div key={provider.id} className="space-y-1 text-xs text-muted" data-provider-account={provider.id}>
-        <span aria-hidden="true">{provider.label} account</span>
-        <SelectControl label={`${provider.label} account`} value={current} onChange={(next) => onChange({ ...chosen, [provider.id]: next })} options={options} />
+      return <div key={provider.id} className="space-y-1.5 text-xs text-muted" data-provider-account={provider.id}>
+        <span className="block" aria-hidden="true">{provider.label} account</span>
+        <SelectControl label={`${provider.label} account`} selectRef={focusProvider === provider.id ? target : null}
+          value={current} onChange={(next) => onChange({ ...chosen, [provider.id]: next })} options={options} />
       </div>;
     })}
   </div>;
 }
 
 function assistantRows(settings, onChange, row, providerState, appControls) {
-  const { capabilities, loading } = providerState;
+  const { capabilities } = providerPickerState(providerState);
   const availableProviders = capabilities.filter(providerUsable);
-  const providerOptions = availableProviders.map((item) => [item.id, item.displayName ?? item.id]);
+  const providerOptions = availableProviders.map(item => {
+    const name = item.displayName ?? item.id;
+    return [item.id, item.refreshing ? `${name} (checking…)` : name];
+  });
   // A saved app that can't run here stays chosen, labeled with why, so the select never
   // shows a different app than the one Rem really uses.
   const withSaved = (id) => (!id || providerOptions.some(([option]) => option === id) ? providerOptions : [
@@ -526,72 +646,55 @@ function assistantRows(settings, onChange, row, providerState, appControls) {
     [id, savedProviderLabel(capabilities, id)],
   ]);
   const savedProvider = settings.assistant.provider;
-  const providerIssue = providerProblem(capabilities, savedProvider);
-  const provider = availableProviders.find((item) => item.id === savedProvider)
-    ?? (savedProvider ? capabilities.find((item) => item.id === savedProvider) : availableProviders[0]);
-  const models = provider?.models ?? [];
-  const model = models.find((item) => item.id === settings.assistant.model)
-    ?? models.find((item) => item.id === provider?.defaultModel)
-    ?? models[0];
-  const savedChatProvider = settings.assistant.chatProvider;
-  const chatProviderIssue = providerProblem(capabilities, savedChatProvider);
-  const chatProvider = availableProviders.find((item) => item.id === savedChatProvider);
-  // An app that isn't installed is listed under Not installed; a turned-off one has its own row.
-  const openProviders = (id, problem) => appControls.openSetting?.({ category: "providers", selectors: [
-    problem?.kind === "missing" ? '[data-provider-group="missing"] button' : `[data-provider="${id}"] button`,
-    '[data-provider-part="coding-apps"]',
-  ] });
-  const chatModels = chatProvider?.models ?? [];
-  const chatModel = chatModels.find((item) => item.id === settings.assistant.chatModel)
-    ?? chatModels.find((item) => item.id === chatProvider?.defaultModel)
-    ?? chatModels[0];
+  const provider = savedProvider ? capabilities.find(item => item.id === savedProvider) : availableProviders[0];
+  function modelRow(field, title, hint) {
+    const label = field === "provider" ? "Default" : title;
+    const voice = field === "computerProvider";
+    const saved = settings.assistant[field];
+    const inherited = field !== "provider" && !saved;
+    const id = saved || savedProvider || provider?.id || "codex";
+    const capability = capabilities.find(item => item.id === id);
+    const problem = providerProblem(capabilities, voice ? id : saved);
+    const options = withSaved(saved).filter(([key]) =>
+      !voice || key === saved || !needsPermissionChoice(key, capabilities.find(item => item.id === key)));
+    const needsChoice = voice && needsPermissionChoice(id, capability);
+    const note = needsChoice ? <p role="status" className="text-xs leading-4 text-amber-700 dark:text-amber-300">
+      {providerName(capabilities, id)} needs a permission choice in a thread. Choose another provider for background voice.
+    </p> : voice && problem?.kind === "sign_in" ? <p role="status" className="text-xs leading-4 text-amber-700 dark:text-amber-300">
+      Sign in to {problem.name} in Settings › Providers or choose another provider for background voice.
+    </p> : <ProviderProblemNote problem={problem?.kind === "sign_in" ? null : problem} noneUsable={!availableProviders.length}
+      onOpen={() => appControls.openSetting?.(providerSettingsTarget(id, problem))} />;
+    return {
+      group: "models",
+      searchText: sectionText(title, hint, `${label} provider ${label} model ${label} reasoning effort ${label} effort`,
+        "Automatic Fast mode Ultrafast speed", field === "provider" ? "" : "Same as tasks and threads", ROW_ALIASES.assistant[field] ?? ""),
+      element: <RemModelRow key={field} field={field} title={title} label={label} hint={hint}
+        provider={capability} options={options} assistant={settings.assistant} onChange={onChange}
+        inherited={inherited} blocked={needsChoice || !providerUsable(capability) || (voice && !!problem)}
+        providerDisabled={voice ? !options.length : !availableProviders.length} note={note} />,
+    };
+  }
   const inGroup = (group, item) => ({ ...item, group });
   return [
-    { searchText: "Rems add a Rem name picture default Rem several Rems", element: <RemsSettings key="rems" providerState={providerState} /> },
-    { searchText: REM_SETTINGS_PANE_SEARCH, element: <RemSettingsPointer key="rem-settings-pane" /> },
-    inGroup("models", row("provider", "Default provider", "Used for new tasks and threads, and for Rem’s chat unless it has its own provider below.", (
-      <div className="space-y-1">
-        <SelectControl label="Default provider" disabled={loading || !availableProviders.length} value={savedProvider || provider?.id || ""} onChange={(value) => onChange("assistant.provider", value)} options={withSaved(savedProvider)} />
-        <ProviderProblemNote problem={providerIssue?.kind === "sign_in" ? null : providerIssue} onOpen={() => openProviders(savedProvider, providerIssue)} />
-      </div>
-    ))),
-    inGroup("models", row("model", "Default model", "Used for new tasks and threads. Automatic follows the app’s Default model in Settings › Providers. Existing task and thread selections stay unchanged.", (
-      <RemModelSelect provider={provider} value={settings.assistant.model} onChange={(value) => onChange("assistant.model", value)} />
-    ))),
-    inGroup("models", row("effort", "Default reasoning effort", "Reasoning level for new tasks and threads.", (
-      <SelectControl disabled={!model?.efforts?.length} value={settings.assistant.effort || model?.defaultEffort || ""} onChange={(value) => onChange("assistant.effort", value)} options={(model?.efforts ?? []).map((item) => [item.id, item.displayName ?? item.id])} />
-    ))),
-    inGroup("models", row("chatProvider", "Rem chat provider", "Who writes Rem’s replies in its chat. A faster model or lower effort here makes chat quicker, while tasks and threads keep the defaults above.", (
-      <div className="space-y-1">
-        <SelectControl
-          label="Rem chat provider"
-          disabled={loading || !availableProviders.length}
-          value={savedChatProvider || ""}
-          onChange={(value) => { onChange("assistant.chatProvider", value); onChange("assistant.chatModel", ""); onChange("assistant.chatEffort", ""); }}
-          options={[["", "Same as tasks and threads"], ...withSaved(savedChatProvider)]}
-        />
-        <ProviderProblemNote problem={chatProviderIssue?.kind === "sign_in" ? null : chatProviderIssue} onOpen={() => openProviders(savedChatProvider, chatProviderIssue)} />
-      </div>
-    ))),
-    ...(chatProvider ? [
-      inGroup("models", row("chatModel", "Rem chat model", "Model for Rem’s chat replies.", (
-        <RemModelSelect provider={chatProvider} value={settings.assistant.chatModel} onChange={(value) => { onChange("assistant.chatModel", value); onChange("assistant.chatEffort", ""); }} />
-      ))),
-      inGroup("models", row("chatEffort", "Rem chat reasoning effort", "Low or medium keeps chat replies quick.", (
-        <SelectControl disabled={!chatModel?.efforts?.length} value={settings.assistant.chatEffort || chatModel?.defaultEffort || ""} onChange={(value) => onChange("assistant.chatEffort", value)} options={(chatModel?.efforts ?? []).map((item) => [item.id, item.displayName ?? item.id])} />
-      ))),
+    { searchText: sectionText(REMS_TEXT, "name picture default Rem several Rems"), element: <RemsSettings key="rems" providerState={providerState} /> },
+    { searchText: sectionText(REM_SETTINGS_POINTER.start + REM_SETTINGS_POINTER.link + REM_SETTINGS_POINTER.end, REM_SETTINGS_PANE_SEARCH), element: <RemSettingsPointer key="rem-settings-pane" /> },
+    modelRow("provider", "New tasks and threads", "Automatic uses the provider’s default model."),
+    modelRow("chatProvider", "Rem chat", "Lower effort can speed up replies."),
+    ...(appControls.computerPreview ? [
+      modelRow("computerProvider", "RT Computer Use", "Live voice from Rem or the keyboard shortcut."),
     ] : []),
     inGroup("models", row("providerAccounts", "Accounts", "Which account each provider’s threads, tasks and Rem’s replies use, such as your Claude Code or Codex account. Choose by usage picks the signed-in account with the most room left when a thread or task starts, and keeps it there. Add accounts in Settings › Providers.", (
-      <ProviderAccountSelects value={settings.assistant.providerAccounts} onChange={(value) => onChange("assistant.providerAccounts", value)} />
+      <ProviderAccountSelects value={settings.assistant.providerAccounts} focusProvider={appControls.accountProvider}
+        onChange={(value) => onChange("assistant.providerAccounts", value)} />
     ), { stacked: true })),
     inGroup("chat", row("defaultScope", "Default scope", "Start threads in the current directory or let Rem choose from open projects.", <SelectControl value={settings.assistant.defaultScope} onChange={(value) => onChange("assistant.defaultScope", value)} options={DEFAULT_SCOPE_OPTIONS} />)),
     inGroup("chat", row("resources", "Rem resources", "Defaults copied into new threads. Each thread can change its own selection.", <RemResources value={settings.assistant.resources} memory={settings.memory} onChange={(value) => onChange("assistant.resources", value)} />, { stacked: true })),
     inGroup("chat", row("autoHideThoughts", "Auto-hide thoughts", "Collapse thoughts when Rem replies. You can reopen them at any time.", <SwitchControl checked={settings.assistant.autoHideThoughts} onChange={(value) => onChange("assistant.autoHideThoughts", value)} />)),
     inGroup("chat", row("avatar", "Show Rem avatar", "Show Rem on the welcome screen of Rem’s home.", <SwitchControl checked={settings.assistant.avatarEnabled} onChange={(value) => onChange("assistant.avatarEnabled", value)} />)),
     inGroup("chat", row("avatarAnimation", "Animate Rem", "Greet you when Rem’s home opens, then blink while seated. Respects reduced motion.", <SwitchControl checked={settings.assistant.avatarAnimated} onChange={(value) => onChange("assistant.avatarAnimated", value)} />)),
-    inGroup("chat", { searchText: "Tidy voice messages dictation transcription speech punctuation model provider", element: <VoiceTidySettings key="voice-tidy" capabilities={capabilities} defaultProvider={provider?.id ?? settings.assistant.provider} /> }),
-    inGroup("commits", { searchText: "Rem commit messages provider model auto commit changes template format remove co-authored-by co-author coauthor trailer attribution", element: <CommitMessageSettings key="commit-messages" capabilities={capabilities} /> }),
-    inGroup("commits", { searchText: "Landing land branch dev main release merge fast-forward automatic worktree feature branch integration leave on branch", element: <LandingSettings key="landing" /> }),
+    inGroup("chat", { searchText: sectionText(VOICE_TIDY_TEXT, "dictation transcription speech voice tidy model voice tidy provider"), element: <VoiceTidySettings key="voice-tidy" capabilities={capabilities} defaultProvider={provider?.id ?? settings.assistant.provider} /> }),
+    inGroup("commits", { searchText: sectionText(COMMIT_MESSAGE_TEXT, "Rem commit messages commit message provider commit message model commit message template format co-author coauthor trailer attribution"), element: <CommitMessageSettings key="commit-messages" capabilities={capabilities} /> }),
+    inGroup("commits", { searchText: sectionText(LANDING_TEXT, "land branch dev main release merge fast-forward feature branch integration leave on branch"), element: <LandingSettings key="landing" /> }),
     inGroup("commits", row("screenshotReview", "Check UI changes from screenshots", "Develop and maintain work that changes what a user sees is checked from headless screenshots. Screens that look wrong send the work back, and an accepted change keeps its final screenshot as evidence.", <ScreenshotReviewSwitch />)),
     inGroup("advanced", row("commandSlots", "Queue tests and builds", "Tests, builds and browser test runs from all Rem tasks and threads wait for a free slot, so many agents can work at once without overloading this computer. On Linux, agents also get less CPU than your own apps when both are busy.", <SwitchControl checked={settings.assistant.commandSlotsEnabled} onChange={(value) => onChange("assistant.commandSlotsEnabled", value)} />)),
     ...(settings.assistant.commandSlotsEnabled ? [
@@ -599,7 +702,7 @@ function assistantRows(settings, onChange, row, providerState, appControls) {
       inGroup("advanced", row("buildSlots", "Builds at once", "0 picks a number from this computer's cores.", <NumberControl value={settings.assistant.buildSlots} min={0} max={16} onCommit={(value) => onChange("assistant.buildSlots", Math.round(value))} />)),
       inGroup("advanced", row("browserSlots", "Browser test runs at once", "0 runs one at a time.", <NumberControl value={settings.assistant.browserSlots} min={0} max={16} onCommit={(value) => onChange("assistant.browserSlots", Math.round(value))} />)),
     ] : []),
-    inGroup("advanced", { searchText: WORKER_LIMIT_SEARCH, element: <WorkerLimitPointer key="workerLimit" onOpen={appControls.openSetting} /> }),
+    inGroup("advanced", { searchText: WORKER_LIMIT_POINTER.start + WORKER_LIMIT_POINTER.link + ".", element: <WorkerLimitPointer key="workerLimit" onOpen={appControls.openSetting} /> }),
   ];
 }
 
@@ -645,8 +748,8 @@ function layoutRows(settings, onChange, row) {
     row("assistantPaneContent", "Rem pane shows", "Show your threads, or Rem's own chat and tasks. With Rem here, opening the Rem plugin moves its chat into the editor area and puts your threads back in this pane.", (
       <SelectControl label="Rem pane shows" value={layout.assistantPaneContent} onChange={change("assistantPaneContent")} options={ASSISTANT_PANE_CONTENT_OPTIONS} />
     )),
-    row("terminalLocation", "Terminal location", "Open terminals in the bottom panel, or in one editor tab you can split and drag beside your files. Switching closes open terminals.", (
-      <SelectControl label="Terminal location" value={layout.terminalLocation} onChange={change("terminalLocation")} options={TERMINAL_LOCATION_OPTIONS} />
+    row("terminalLocation", "Terminal location", "Open terminals in the bottom panel, or in one editor tab you can split and drag beside your files. Switching moves your terminals there, each with a new shell.", (
+      <TerminalLocationSelect value={layout.terminalLocation} onChange={change("terminalLocation")} />
     )),
     row("projectPaneAtStartup", "Show project pane at startup", "When off, Raticode starts with only the activity bar. Toggle the pane from the View menu or the keyboard.", (
       <SwitchControl label="Show project pane at startup" checked={layout.projectPaneAtStartup} onChange={change("projectPaneAtStartup")} />
@@ -665,16 +768,46 @@ function layoutRows(settings, onChange, row) {
     row("bottomPanel", "Bottom panel height", "Height used for Problems, Run Timeline, Runs, and Terminal.", <NumberControl value={layout.bottomPanelHeight} min={140} max={480} suffix="px" onCommit={change("bottomPanelHeight")} />),
     row("inspector", "Graph inspector width", "Width of the node and workflow inspector.", <NumberControl value={layout.graphInspectorWidth} min={280} max={520} suffix="px" onCommit={change("graphInspectorWidth")} />),
     row("resetLayout", "Reset layout", "Restore every layout setting on this page to its default.", (
+      <ResetLayoutButton layout={layout} onChange={onChange} />
+    )),
+  ];
+}
+
+// Moving terminals ends their shells, so a busy terminal asks first. Cancel keeps the
+// setting as it was.
+function TerminalLocationSelect({ onChange, value }) {
+  const [confirm, confirmDialog] = useConfirm();
+  async function choose(next) {
+    if (next !== value && await confirmTerminalMove(confirm, next)) onChange(next);
+  }
+  return (
+    <>
+      <SelectControl label="Terminal location" value={value} onChange={choose} options={TERMINAL_LOCATION_OPTIONS} />
+      {confirmDialog}
+    </>
+  );
+}
+
+function ResetLayoutButton({ layout, onChange }) {
+  const [confirm, confirmDialog] = useConfirm();
+  async function reset() {
+    const defaults = DEFAULT_APP_SETTINGS.layout;
+    if (layout.terminalLocation !== defaults.terminalLocation && !await confirmTerminalMove(confirm, defaults.terminalLocation)) return;
+    Object.keys(defaults).forEach((key) => onChange(`layout.${key}`, defaults[key]));
+  }
+  return (
+    <>
       <button
         className="flex h-8 w-full items-center justify-center gap-2 rounded-md border border-line bg-white text-xs text-ink transition hover:bg-slate-50"
         type="button"
-        onClick={() => Object.keys(DEFAULT_APP_SETTINGS.layout).forEach((key) => onChange(`layout.${key}`, DEFAULT_APP_SETTINGS.layout[key]))}
+        onClick={reset}
       >
         <RotateCcw aria-hidden="true" size={13} />
         Reset layout
       </button>
-    )),
-  ];
+      {confirmDialog}
+    </>
+  );
 }
 
 // Thumbnails draw each arrangement with the same rules the workspace uses.
@@ -717,23 +850,21 @@ function LayoutPresetPicker({ layout, onChange }) {
   );
 }
 
-function keybindingRows(settings, onChange) {
-  return KEYBINDING_COMMANDS.map((command) => {
-    const conflicts = keybindingConflictIds(settings, command.id)
-      .map((commandId) => KEYBINDING_COMMANDS.find((item) => item.id === commandId)?.label)
-      .filter(Boolean);
+function keybindingRows(settings, onChange, computerPreview) {
+  return KEYBINDING_COMMANDS.filter(command => computerPreview || command.id !== "voice.computer").map((command) => {
+    const description = `${command.group} · ${scopeLabel(command.scope)}`;
     return {
       element: (
-        <SettingRow key={command.id} label={command.label} description={`${command.group} · ${scopeLabel(command.scope)}`}>
+        <SettingRow key={command.id} label={command.label} description={description}>
           <KeybindingControl
             binding={settings.keybindings[command.id]}
             command={command}
-            conflict={conflicts.join(", ")}
+            settings={settings}
             onChange={(binding) => onChange(`keybindings.${command.id}`, binding)}
           />
         </SettingRow>
       ),
-      searchText: `${command.label} ${command.group} ${scopeLabel(command.scope)} ${formatKeybinding(settings.keybindings[command.id])}`,
+      searchText: `${command.label} ${description} ${formatKeybinding(settings.keybindings[command.id])}`,
     };
   });
 }
@@ -773,13 +904,14 @@ function savedProviderLabel(capabilities, id) {
   return problem ? `${name} (${PROVIDER_PROBLEM_LABELS[problem.kind]})` : name;
 }
 
-// The warning under a Rem provider select when the saved app can't run here.
-function ProviderProblemNote({ problem, onOpen }) {
+// The warning under a Rem provider select when the saved app can't run here. With no usable
+// app there's nothing else to choose, so it only points to Settings › Providers.
+function ProviderProblemNote({ problem, noneUsable = false, onOpen }) {
   if (!problem) return null;
   const why = problem.kind === "off" ? "is turned off" : "isn't installed on this computer";
   return (
     <p className="text-[10px] leading-4 text-amber-700" data-provider-problem={problem.kind}>
-      {problem.name} {why}, so Rem can’t use it. Choose another app or set it up in <button type="button" className="font-semibold text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={onOpen}>Settings › Providers</button>.
+      {problem.name} {why}, so Rem can’t use it. {noneUsable ? "Set it up in" : "Choose another app or set it up in"} <button type="button" className="font-semibold text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={onOpen}>Settings › Providers</button>.
     </p>
   );
 }
@@ -787,10 +919,20 @@ function ProviderProblemNote({ problem, onOpen }) {
 // The worker limit is per computer, so it lives on this computer's row in Settings > Computers.
 // Each Rem's own settings live beside its chat in the Rem plugin, not here: one line that
 // opens them, so a search for "self-work" or "max threads" still finds where they went.
+const REM_SETTINGS_POINTER = {
+  start: "Each Rem’s self-work, projects, max threads, limits, allowance use, fallback providers and models are in ",
+  link: "its settings in the Rem plugin",
+  end: ": the gear at the top of Rem’s chat. Objectives are in the Rem plugin’s side pane.",
+};
+const WORKER_LIMIT_POINTER = {
+  start: "How many workers run at once is the ",
+  link: "Worker limit in Settings › Computers",
+};
+
 function RemSettingsPointer() {
   return (
     <p className="py-3 text-[11px] text-muted" data-setting-row="remSettingsPane">
-      Each Rem&rsquo;s self-work, projects, max threads, limits, allowance use and models are in <button type="button" className="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={() => openSelfWorkSettings()}>its settings in the Rem plugin</button>: the gear at the top of Rem&rsquo;s chat. Objectives are in the Rem plugin&rsquo;s side pane.
+      {REM_SETTINGS_POINTER.start}<button type="button" className="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={() => openSelfWorkSettings()}>{REM_SETTINGS_POINTER.link}</button>{REM_SETTINGS_POINTER.end}
     </p>
   );
 }
@@ -799,7 +941,7 @@ function WorkerLimitPointer({ onOpen }) {
   const open = () => onOpen?.({ category: "computers", selectors: ['[data-setting-row="maxWorkers"] input', '[data-testid="computers-settings"]'] });
   return (
     <p className="py-3 text-[11px] text-muted" data-setting-row="workerLimit">
-      How many workers run at once is the <button type="button" className="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={open}>Worker limit in Settings › Computers</button>.
+      {WORKER_LIMIT_POINTER.start}<button type="button" className="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500" onClick={open}>{WORKER_LIMIT_POINTER.link}</button>.
     </p>
   );
 }
@@ -825,6 +967,7 @@ function PathControl({ onChoose, value }) {
 
 // Settings for one browser at a time: the default one, or the one a tab's menu
 // asked for. Tabs run in any browser, so every browser's settings stay reachable.
+const BROWSER_SECTION_LABEL = "Show settings for";
 const ENGINE_SECTIONS = [["gecko", "Raticode (gecko)"], ["firefox", "Firefox"], ["chrome", "Chrome"], ["edge", "Edge"]];
 const isEngineSection = (value) => ENGINE_SECTIONS.some(([id]) => id === value);
 
@@ -839,7 +982,7 @@ function BrowserEngineSections({ defaultEngine, requested = "" }) {
   }, [defaultEngine]);
   return (
     <div className="grid gap-3" data-testid="browser-engine-sections">
-      <SelectControl label="Show settings for" value={section} onChange={setSection} options={[["", "Choose a browser"], ...ENGINE_SECTIONS]} />
+      <SelectControl label={BROWSER_SECTION_LABEL} value={section} onChange={setSection} options={[["", "Choose a browser"], ...ENGINE_SECTIONS]} />
       {section === "gecko" ? <GeckoSettings /> : null}
       {section === "firefox" ? <FirefoxSettings /> : null}
       {Object.hasOwn(CHROMIUM_BROWSERS, section) ? <ChromiumBrowserSettings key={section} browser={CHROMIUM_BROWSERS[section]} /> : null}
@@ -896,31 +1039,97 @@ function WebBrowserControl({ onChange, value }) {
   );
 }
 
+function RemModelRow({ field, title, label, hint, provider, options, assistant, onChange, inherited, blocked, providerDisabled, note }) {
+  const titleId = useId();
+  const [modelKey, effortKey] = REM_MODEL_FIELDS[field];
+  const model = inherited ? assistant.model : assistant[modelKey];
+  const effort = inherited ? assistant.effort : assistant[effortKey];
+  const selected = modelForSelection(provider, model);
+  const efforts = selected?.efforts ?? [];
+  const chosen = supportedEffort(selected, effort);
+  const base = selected?.baseModel || selected?.id;
+  const speeds = base && provider.id !== "cursor"
+    ? provider.models.filter(item => item.baseModel === base && item.speed) : [];
+  const fallback = efforts.find(item => item.id === selected?.defaultEffort);
+  const defaultLabel = fallback ? `Default (${fallback.displayName || fallback.id})` : "Default";
+  const disabled = inherited || blocked;
+  const changeProvider = id => {
+    for (const [path, value] of remProviderSwitchChanges(field, id)) onChange(path, value);
+  };
+  const changeModel = value => {
+    onChange(`assistant.${modelKey}`, value);
+    onChange(`assistant.${effortKey}`, field === "computerProvider" ? supportedEffort(modelForSelection(provider, value), effort) : "");
+  };
+  return <div className="rem-model-row space-y-1.5 py-3" role="group" aria-labelledby={titleId} data-setting-row={field}>
+    <div className="flex flex-wrap items-baseline gap-x-2">
+      <p id={titleId} className="text-xs font-semibold text-ink">{title}</p>
+      <p className="text-[11px] leading-4 text-muted">{hint}</p>
+    </div>
+    <div className="rem-model-fields text-[11px] text-muted">
+      <label>Provider
+        <SelectControl label={`${label} provider`} value={field === "provider" ? assistant[field] || provider?.id || "" : assistant[field]}
+          disabled={providerDisabled} onChange={changeProvider}
+          options={field === "provider" ? options : [["", "Same as tasks and threads"], ...options]} />
+      </label>
+      <label>Model
+        <RemModelSelect label={`${label} model`} disabled={disabled} provider={provider} value={model} onChange={changeModel} />
+      </label>
+      <label>Effort
+        <SelectControl label={`${label} reasoning effort`} disabled={disabled || !efforts.length} value={chosen}
+          onChange={value => onChange(`assistant.${effortKey}`, value)}
+          options={[["", !selected ? "Unavailable" : !efforts.length ? "Not supported" : defaultLabel],
+            ...efforts.map(item => [item.id, item.displayName || item.id])]} />
+      </label>
+    </div>
+    {speeds.length > 0 && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
+      <span>Speed</span>
+      <div role="group" aria-label={`${label} speed`} className="inline-flex flex-wrap gap-0.5 rounded-lg border border-line bg-canvas p-0.5">
+        {[[base, "Provider default"], ...speeds.map(item => [item.id, item.speed === "fast" ? "Fast" : "Ultrafast"])].map(([id, name]) =>
+          <button type="button" key={id} disabled={disabled} aria-pressed={selected.id === id}
+            aria-label={`${label} speed: ${name}`}
+            className={`rounded-md px-2.5 py-1 font-medium disabled:opacity-70 ${selected.id === id ? "bg-brand-solid text-on-brand" : "text-ink hover:bg-white"}`}
+            onClick={() => onChange(`assistant.${modelKey}`, id)}>{name}</button>)}
+      </div>
+      <span>{provider.id === "claude_code" ? "Fast uses paid credits." : "Higher speeds can use more credits."}</span>
+    </div>}
+    {note}
+    {!disabled && effort && !chosen && efforts.length > 0 ? <p className="text-xs text-muted" role="status">
+      The saved effort is unavailable. This model will use its default.
+    </p> : null}
+  </div>;
+}
+
 // Rem's model menus. The empty first choice stores "" and runs the app's own Default
 // model from Settings › Providers, so the menu names what really runs.
-export function RemModelSelect({ label, onChange, provider, value = "" }) {
-  const chosen = value === "cli-default" ? "" : value;
-  const listed = menuModels(provider, chosen);
+export function RemModelSelect({ disabled, label, onChange, provider, value = "" }) {
+  // Codex and Claude speed choices have their own control below this row.
+  const selected = provider?.models?.find(item => item.id === value);
+  const separateSpeed = provider?.id !== "cursor";
+  const chosen = value === "cli-default" ? "" : (separateSpeed && selected?.baseModel) || value;
+  const listed = menuModels(provider, chosen).filter(item => !separateSpeed || !item.speed);
   const missing = chosen && !listed.some((item) => item.id === chosen);
   return <SelectControl
-    disabled={!listed.length}
+    disabled={disabled || !listed.length}
     label={label}
+    title={chosen ? listed.find(item => item.id === chosen)?.displayName || chosen : provider?.defaultModel}
     value={chosen}
     onChange={onChange}
     options={[
       ["", `Automatic${provider?.defaultModel ? ` (${provider.defaultModel})` : ""}`],
       // Before the app's models load, a saved choice shows as it is.
-      ...(missing ? [[chosen, listed.length ? `${chosen} (unavailable)` : chosen]] : []),
+      ...(missing ? [[chosen, listed.length && !provider.refreshing ? `${chosen} (unavailable)` : chosen]] : []),
       ...listed.map((item) => [item.id, item.displayName ?? item.id]),
     ]}
   />;
 }
 
-function SelectControl({ disabled = false, label, onChange, options, value }) {
+function SelectControl({ disabled = false, label, onChange, options, selectRef, title, value }) {
   const name = useSettingRowName(label);
   return (
     <select
       {...name}
+      ref={selectRef}
+      title={title}
       className="h-8 w-full rounded-md border border-line bg-white px-2 text-xs text-ink outline-none transition focus:border-brand disabled:cursor-not-allowed disabled:opacity-50"
       disabled={disabled}
       value={value}
@@ -930,6 +1139,15 @@ function SelectControl({ disabled = false, label, onChange, options, value }) {
     </select>
   );
 }
+
+const MICROPHONE_TEXT = {
+  device: "Microphone input device",
+  start: "Test input",
+  stop: "Stop test",
+  testLabel: "Test microphone",
+  stopLabel: "Stop microphone test",
+  level: "Microphone input level",
+};
 
 function MicrophoneControl({ onChange, value }) {
   const [devices, setDevices] = useState([]);
@@ -982,6 +1200,14 @@ function MicrophoneControl({ onChange, value }) {
   useEffect(() => {
     if (testRef.current) stopTest();
   }, [stopTest, value]);
+
+  // The chosen microphone stays chosen while it is away (a KVM switch gave it to another
+  // computer, or it was unplugged); the menu shows it again by name once it is back.
+  const missing = value !== "default" && !devices.some((device) => device.id === value);
+  useEffect(() => {
+    if (!missing) return undefined;
+    return watchForMicrophone({ deviceId: value, onBack: () => { void refreshDevices(); } });
+  }, [missing, refreshDevices, value]);
 
   async function startTest() {
     const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
@@ -1038,14 +1264,14 @@ function MicrophoneControl({ onChange, value }) {
     ["default", "System default"],
     ...devices.filter((device) => device.id !== "default").map((device) => [device.id, device.label]),
   ];
-  if (value !== "default" && !devices.some((device) => device.id === value)) {
+  if (missing) {
     options.push([value, "Unavailable microphone"]);
   }
 
   return (
     <div className="space-y-2">
       <select
-        aria-label="Microphone input device"
+        aria-label={MICROPHONE_TEXT.device}
         className="h-8 w-full rounded-md border border-line bg-white px-2 text-xs text-ink outline-none transition focus:border-brand"
         value={value}
         onChange={(event) => onChange(event.target.value)}
@@ -1056,7 +1282,7 @@ function MicrophoneControl({ onChange, value }) {
       </select>
       <div className="flex items-center gap-2">
         <button
-          aria-label={testing ? "Stop microphone test" : "Test microphone"}
+          aria-label={testing ? MICROPHONE_TEXT.stopLabel : MICROPHONE_TEXT.testLabel}
           className={`h-7 shrink-0 rounded-md border px-2 text-[10px] font-semibold transition ${
             testing
               ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
@@ -1065,10 +1291,10 @@ function MicrophoneControl({ onChange, value }) {
           type="button"
           onClick={testing ? stopTest : startTest}
         >
-          {testing ? "Stop test" : "Test input"}
+          {testing ? MICROPHONE_TEXT.stop : MICROPHONE_TEXT.start}
         </button>
         <div
-          aria-label="Microphone input level"
+          aria-label={MICROPHONE_TEXT.level}
           aria-valuemax={100}
           aria-valuemin={0}
           aria-valuenow={Math.round(level * 100)}
@@ -1106,9 +1332,14 @@ function deviceErrorMessage(error) {
 }
 
 
+const FEATURE_PREVIEW_TEXT = {
+  title: "Feature Preview",
+  description: "Try features that are still in development. A feature that is off is hidden everywhere in Raticode.",
+};
+
 // Every experimental feature has a switch here, and only here. Backend
 // features need the desktop app, which restarts the backend to apply them.
-function FeaturePreviewSettings({ onChange, settings }) {
+function FeaturePreviewSettings({ onChange, onPairingChange, onSave, settings }) {
   const bridge = globalThis.window?.goferDesktop?.features;
   const [backend, setBackend] = useState(null);
   const [busy, setBusy] = useState("");
@@ -1123,44 +1354,113 @@ function FeaturePreviewSettings({ onChange, settings }) {
 
   async function change(feature, next) {
     setError("");
-    const preview = feature.plugin ? withPluginPreview(settings.plugins, feature.plugin, next) : settings.plugins.preview;
-    if (!restarts(feature)) { onChange("plugins.preview", preview); return; }
-    // A restart reloads this window, so store the plugin choice first. Live
-    // settings change only once the backend agrees.
-    saveAppSettings({ ...settings, plugins: { ...settings.plugins, preview } });
+    if (feature.plugin && !restarts(feature)) {
+      onChange("plugins.preview", withPluginPreview(settings.plugins, feature.plugin, next));
+      return;
+    }
+    // Pairing lives on the backend. It can reopen this window on a new port,
+    // so flush local edits now. Cancelling must leave any later edits alone.
+    if (restarts(feature)) onSave?.();
     setBusy(feature.id);
     try {
       const result = await bridge.set(feature.id, next);
       setBackend(result.features);
-      if (result.cancelled) saveAppSettings(settings);
-      else onChange("plugins.preview", preview);
+      if (result.revoked === false) setError("Raticode forgot access locally. The desktop portal couldn’t confirm removal of its saved permission.");
+      if (!result.cancelled && feature.id === "device-network") onPairingChange(result.features[feature.id]);
     } catch (cause) {
-      saveAppSettings(settings);
       setError(cause.message);
     } finally { setBusy(""); }
   }
 
   return (
     <div className="py-3">
-      <p className="text-xs font-semibold text-ink">Feature Preview</p>
+      <p className="text-xs font-semibold text-ink">{FEATURE_PREVIEW_TEXT.title}</p>
       <p className="mt-1 max-w-[54ch] text-[10px] leading-4 text-muted">
-        Try features that are still in development. A feature that is off is hidden everywhere in Raticode.
+        {FEATURE_PREVIEW_TEXT.description}
       </p>
-      <ul aria-label="Feature Preview" className="mt-3 divide-y divide-line rounded-lg border border-line">
+      <ul aria-label={FEATURE_PREVIEW_TEXT.title} className="mt-3 divide-y divide-line rounded-lg border border-line">
         {features.map((feature) => (
-          <li key={feature.id} className="flex items-center gap-2.5 px-3 py-2">
-            <div className="min-w-0 flex-1">
-              <p className="text-xs font-semibold text-ink">{feature.label}{feature.badge ? <span className="ui-badge ml-1.5 align-middle" data-tone="warning">{feature.badge}</span> : null}</p>
-              <p className="mt-0.5 text-[10px] leading-4 text-muted">
-                {feature.description}{restarts(feature) ? " Changing this restarts the backend." : ""}
-              </p>
+          <li key={feature.id} className="px-3 py-2">
+            <div className="flex items-center gap-2.5">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-ink">{feature.label}{feature.badge ? <span className="ui-badge ml-1.5 align-middle" data-tone="warning">{feature.badge}</span> : null}</p>
+                <p className="mt-0.5 text-[10px] leading-4 text-muted">
+                  {feature.description}{restarts(feature) ? " Changing this restarts the backend." : ""}
+                </p>
+              </div>
+              <SwitchControl
+                checked={enabled(feature)}
+                disabled={Boolean(busy) || (restarts(feature) && !backend)}
+                label={`Preview ${feature.label}`}
+                onChange={(next) => void change(feature, next)}
+              />
             </div>
-            <SwitchControl
-              checked={enabled(feature)}
-              disabled={Boolean(busy) || (restarts(feature) && !backend)}
-              label={`Preview ${feature.label}`}
-              onChange={(next) => void change(feature, next)}
-            />
+            {feature.id === "computer-use" && enabled(feature) ? (<>
+              <div className="mt-2 flex items-center gap-2.5 border-l-2 border-line pl-3">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-ink">Auto mode</p>
+                  <p className="mt-0.5 text-[10px] leading-4 text-muted">
+                    {backend["computer-auto"] !== false
+                      ? "Let Rem open apps, paste, send, delete and make purchases. Suspicious requests still need your approval."
+                      : "Manual mode asks before using an app, pasting your clipboard or taking sensitive actions."}
+                    {" "}Changes apply next session.
+                  </p>
+                </div>
+                <SwitchControl checked={backend["computer-auto"] !== false} disabled={Boolean(busy)}
+                  label="RT Computer Use Auto mode" onChange={next => void change({ id: "computer-auto" }, next)} />
+              </div>
+              <ComputerActionLimit disabled={Boolean(busy)} value={backend["computer-action-limit"]}
+                onChange={next => void change({ id: "computer-action-limit" }, next)} />
+              <div className="mt-2 flex items-center gap-2.5 border-l-2 border-line pl-3">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-ink">{COMPUTER_QUIET_TEXT.title}</p>
+                  <p className="mt-0.5 text-[10px] leading-4 text-muted">
+                    {settings.assistant.computerQuiet === "never" ? COMPUTER_QUIET_TEXT.never : COMPUTER_QUIET_TEXT.description}
+                  </p>
+                </div>
+                <div className="w-28 flex-none">
+                  <SelectControl label={COMPUTER_QUIET_TEXT.label} value={settings.assistant.computerQuiet}
+                    options={COMPUTER_QUIET_OPTIONS} onChange={value => onChange("assistant.computerQuiet", value)} />
+                </div>
+              </div>
+              <div className="mt-2 border-l-2 border-line pl-3" data-setting-row="computerWakeWord">
+                <div className="flex items-center gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-ink">{WAKE_WORD_TEXT.title}</p>
+                    <p className="mt-0.5 text-[10px] leading-4 text-muted">
+                      {settings.assistant.computerWakeWordOn ? WAKE_WORD_TEXT.on : WAKE_WORD_TEXT.description}
+                    </p>
+                  </div>
+                  <SwitchControl checked={settings.assistant.computerWakeWordOn} label={WAKE_WORD_TEXT.label}
+                    onChange={next => onChange("assistant.computerWakeWordOn", next)} />
+                </div>
+                {settings.assistant.computerWakeWordOn ? <div className="mt-1.5 flex items-start gap-2 text-[10px] text-muted">
+                  <span className="shrink-0 leading-8" aria-hidden="true">{WAKE_WORD_TEXT.field}</span>
+                  <div className="w-40">
+                    <TextControl label={WAKE_WORD_TEXT.field} value={settings.assistant.computerWakeWord}
+                      validate={value => wakeWordTokens(value).length ? "" : WAKE_WORD_TEXT.empty}
+                      onCommit={value => onChange("assistant.computerWakeWord", wakeWordValue(value))} />
+                  </div>
+                </div> : null}
+              </div>
+              {typeof backend["computer-kde"] === "boolean" ? (
+                <div className="mt-2 flex items-center gap-2.5 border-l-2 border-line pl-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-ink">Remember KDE access</p>
+                    <p className="mt-0.5 text-[10px] leading-4 text-muted">
+                      {!backend["computer-kde"]
+                        ? "With your approval, KDE can share all screens and allow keyboard and mouse control across turns and restarts."
+                        : backend["computer-kde-saved"]
+                          ? "Permission saved on this computer. KDE may still ask again."
+                          : "No permission saved yet. In KDE’s prompt, check the option to allow access without asking next time if available."}
+                      {backend["computer-kde"] ? " Turn off to stop Rem and forget access." : ""}
+                    </p>
+                  </div>
+                  <SwitchControl checked={backend["computer-kde"]} disabled={Boolean(busy)}
+                    label="Remember KDE access" onChange={next => void change({ id: "computer-kde" }, next)} />
+                </div>
+              ) : null}
+            </>) : null}
           </li>
         ))}
       </ul>
@@ -1168,6 +1468,12 @@ function FeaturePreviewSettings({ onChange, settings }) {
     </div>
   );
 }
+
+const PLUGIN_TEXT = {
+  title: "Sidebar plugins",
+  description: "Choose which plugins appear in the left sidebar and drag them into order. File explorer is always shown.",
+  restore: "Restore defaults",
+};
 
 function PluginSettings({ onChange, value }) {
   const [drag, setDrag] = useState(null);
@@ -1187,9 +1493,9 @@ function PluginSettings({ onChange, value }) {
     <div className="py-3">
       <div className="flex items-start gap-5">
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold text-ink">Sidebar plugins</p>
+          <p className="text-xs font-semibold text-ink">{PLUGIN_TEXT.title}</p>
           <p className="mt-1 max-w-[54ch] text-[10px] leading-4 text-muted">
-            Choose which plugins appear in the left sidebar and drag them into order. File explorer is always shown.
+            {PLUGIN_TEXT.description}
           </p>
         </div>
         <button
@@ -1200,9 +1506,9 @@ function PluginSettings({ onChange, value }) {
             onChange("plugins.order", DEFAULT_PLUGIN_SETTINGS.order);
             onChange("plugins.enabled", {});
           }}
-        >Restore defaults</button>
+        >{PLUGIN_TEXT.restore}</button>
       </div>
-      <ol ref={listRef} aria-label="Sidebar plugins" className="mt-3 divide-y divide-line rounded-lg border border-line">
+      <ol ref={listRef} aria-label={PLUGIN_TEXT.title} className="mt-3 divide-y divide-line rounded-lg border border-line">
         {plugins.map((plugin) => {
           const Icon = PLUGIN_ICONS[plugin.id];
           const enabled = pluginEnabled(value, plugin.id);
@@ -1272,38 +1578,61 @@ function PluginSettings({ onChange, value }) {
 }
 
 
-function TextControl({ onCommit, placeholder, value }) {
-  const name = useSettingRowName("");
-  const [draft, setDraft] = useState(value);
-  const focusedRef = useRef(false);
-  useEffect(() => {
-    if (!focusedRef.current) setDraft(value);
-  }, [value]);
+function TextControl({ label = "", onCommit, placeholder, validate, value }) {
+  const name = useSettingRowName(label);
+  const errorId = useId();
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState(null);
+  const cancelled = useRef(false);
+
+  function commit() {
+    if (cancelled.current || draft === null) return;
+    const problem = validate?.(draft);
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    setDraft(null);
+    onCommit(draft);
+  }
+
   return (
-    <input
-      {...name}
-      className="h-8 w-full rounded-md border border-line bg-white px-2 text-xs text-ink outline-none transition placeholder:text-muted focus:border-brand"
-      placeholder={placeholder}
-      spellCheck={false}
-      value={draft}
-      onBlur={() => {
-        focusedRef.current = false;
-        onCommit(draft);
-      }}
-      onChange={(event) => setDraft(event.target.value)}
-      onFocus={() => { focusedRef.current = true; }}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") event.currentTarget.blur();
-        if (event.key === "Escape") {
-          setDraft(value);
-          event.currentTarget.blur();
-        }
-      }}
-    />
+    <>
+      <input
+        {...name}
+        aria-describedby={[name["aria-describedby"], error && errorId].filter(Boolean).join(" ") || undefined}
+        aria-invalid={error ? true : undefined}
+        className={`h-8 w-full rounded-md border ${error ? "border-red-600" : "border-line"} bg-white px-2 text-xs text-ink outline-none transition placeholder:text-muted focus:border-brand`}
+        placeholder={placeholder}
+        spellCheck={false}
+        value={draft ?? value}
+        onBlur={commit}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setError("");
+        }}
+        onFocus={() => { cancelled.current = false; }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            cancelled.current = true;
+            setDraft(null);
+            setError("");
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {error ? <p id={errorId} role="alert" className="mt-1 text-[11px] leading-4 text-red-700">{error}</p> : null}
+    </>
   );
 }
 
-function KeybindingControl({ binding, command, conflict = "", onChange }) {
+function KeybindingControl({ binding, command, settings, onChange }) {
+  const conflict = keybindingConflictIds(settings, command.id)
+    .map((commandId) => KEYBINDING_COMMANDS.find((item) => item.id === commandId)?.label)
+    .filter(Boolean).join(", ");
   const [recording, setRecording] = useState(false);
   const [pendingChord, setPendingChord] = useState("");
   const chordTimeoutRef = useRef(null);
@@ -1390,67 +1719,84 @@ function KeybindingControl({ binding, command, conflict = "", onChange }) {
   );
 }
 
-function EmptySettingsSearch({ query }) {
+function EmptySettingsSearch() {
   return (
-    <div className="grid min-h-64 place-items-center text-center">
+    <div role="status" className="grid min-h-64 place-items-center text-center">
       <div>
         <p className="text-sm font-semibold">No settings found</p>
-        <p className="mt-1 text-xs text-muted">Nothing matches “{query}”.</p>
+        <p className="mt-1 text-xs text-muted">Try a different name or clear the search.</p>
       </div>
     </div>
   );
 }
 
 // Every coding app Raticode knows, so searching one by name finds Settings > Providers before
-// the list loads. Names the provider list reports are added on top.
-const PROVIDER_NAMES = "Claude Code Codex Cursor GitHub Copilot OpenCode Antigravity xAI Grok";
+// the list loads, and xAI, Grok's maker, so searching it still does. Names the provider list
+// reports are added on top.
+const PROVIDER_NAMES = [...CLI_PROVIDER_IDS.map((id) => PROVIDER_NAME_TABLE[id]), "xAI"].join(" ");
 const PROVIDER_TERMS = "Providers coding apps for workflows only enabled disabled executable app location override version coding harness path accounts add account sign in signed in sign-in sign out skills setup folder models allowed denied default model effort reasoning effort classification classifier Jev TypeSafe API key local model server Ollama llama.cpp LM Studio";
 
-/** Search text for Settings > Providers: its terms plus each provider's display name. */
-export function providerSearchText(capabilities = []) {
-  const names = (capabilities ?? []).map((provider) => provider.displayName || provider.id).filter(Boolean);
-  return [PROVIDER_TERMS, PROVIDER_NAMES, ...names].join(" ");
+function providerNames(capabilities) {
+  return (capabilities ?? []).map(provider => provider.displayName || provider.id).filter(Boolean);
 }
 
-export function settingsCategoriesForQuery(query, capabilities = []) {
-  const normalized = String(query ?? "").trim().toLowerCase();
-  if (!normalized) return CATEGORIES.map((category) => category.id);
-  return CATEGORIES.filter((category) => {
-    if (category.label.toLowerCase().includes(normalized)) return true;
-    if (category.id === "keybindings") {
-      return KEYBINDING_COMMANDS.some((command) => `${command.label} ${command.group}`.toLowerCase().includes(normalized));
-    }
-    if (category.id === "providers") return providerSearchText(capabilities).toLowerCase().includes(normalized);
-    return categoryKeywords(category.id).toLowerCase().includes(normalized);
-  }).map((category) => category.id);
+export function providerSearchText(capabilities = [], sections = providerSearchSections(providerNames(capabilities))) {
+  return sectionText(PROVIDER_TEXT, sections, PROVIDER_TERMS, PROVIDER_NAMES, ...providerNames(capabilities));
 }
 
 // Search words for the Worker limit row on this computer in Settings > Computers. The
 // old name stays here only, so settings search still finds the row under it. Keep them
 // to words that name this limit: broad ones such as "phone" belong to other sections.
-const WORKER_LIMIT_SEARCH = "Worker limit Rem task workers max workers workers at once";
-const REM_SETTINGS_PANE_SEARCH = "Self-work self work idle quiet away minutes max threads backlog auto pull tickets approve projects objectives level of effort kanban board limits tokens rate limit allowance pace accounts windows stop models Rem settings gear";
+const WORKER_LIMIT_SEARCH = "Rem task workers max workers workers at once";
+const REM_SETTINGS_PANE_SEARCH = "Self-work self work idle quiet away minutes max threads backlog auto pull tickets approve projects objectives level of effort kanban board limits tokens rate limit allowance use pace accounts windows stop models fallback providers Rem settings gear research report";
 
-function categoryKeywords(category) {
-  return {
-    general: "startup default workspace update data folder data directory storage artifacts autosave files archived threads delete cleanup retention notifications notify background unfocused desktop notice alert",
-    devices: "microphone mic audio input device recording transcription dictation speech recognition recognizer offline model macOS Windows Linux test signal level paired devices phone mobile desktop pairing qr trust revoke workflow shortcuts global hotkey run workflow from any app",
-    computers: `computers paired desktops ${WORKER_LIMIT_SEARCH} running room load pressure order move up down where work runs placement strategy fill one computer then the next overflow spread evenly balanced only computers i pick manual shared rem`,
-    appearance: "theme dark light system motion animation",
-    editor: "font line tab wrap minimap autosave markdown html preview code",
-    browser: "web browser default new tab raticode chromium engine system default browser default apps links from other apps open with xdg-settings mimeapps firefox gecko google chrome chromium microsoft edge msedge sync extensions add-ons addons import profile preferences about:config https-only tracking dns proxy homepage new tab search engine url web rem agent playwright chrome automation testing sign-in cookies sites allowlist blocklist downloads memory approval approve prompts full access permission scripts",
-    terminal: "font line cursor blink scrollback shell",
-    usage: "usage tokens allowance limits remaining quotas credits billing spend accounts providers history refresh",
-    assistant: "self-work self work idle away max threads backlog auto pull research report kanban commit messages auto commit template format default scope current directory global projects rem provider model effort chat faster speed codex claude conversation skills tools mcp servers resources rems add a rem objectives level of effort landing land branch screenshot review screenshots ui changes models and accounts chat and threads commits and landing advanced queue tests and builds slots avatar animate thoughts tidy voice messages",
-    memory: "rem memory conversation archive folder purge retention delete permanently git second brain knowledge notes reports html markdown",
-    developer: "developer diagnostics application log logs logging errors warnings debug info filter connection data folder app data storage version backend restart tools feature preview experimental",
-    layout: "width pane sidebar panel inspector arrangement preset position side left right swap mirror dock chat rem files explorer project activity bar terminal tab editor startup open hidden compact narrow reset",
-    plugins: "plugins sidebar rail activity bar icons order reorder drag lock unlock show hide enable disable",
-  }[category] ?? "";
-}
+// Aliases belong to individual controls. A category name or group title
+// is the only shortcut that should show all its rows.
+const ROW_ALIASES = {
+  general: {
+    dataDir: "data directory storage",
+    initialActivity: "startup default workspace",
+    archivedThreadRetention: "cleanup retention",
+    backgroundNotices: "notifications unfocused desktop notice alert",
+  },
+  appearance: { theme: "dark light system", motion: "animation" },
+  devices: {
+    microphone: sectionText(MICROPHONE_TEXT, "audio input device test"),
+    speech: sectionText(SPEECH_TEXT, "offline model macOS Windows Linux"),
+  },
+  editor: { markdown: "preview", html: "preview" },
+  browser: {
+    engine: "engine new tab",
+    defaultBrowser: sectionText(DEFAULT_BROWSER_TEXT, "system default browser default apps open with xdg-settings mimeapps"),
+    engineSettings: sectionText(BROWSER_SECTION_LABEL, "google chrome msedge sync add-ons addons preferences about:config https-only tracking dns proxy"),
+    homepage: "homepage",
+    search: "search engine",
+    agentBrowser: "agent automation testing",
+    remSignInSites: "cookies",
+    remAllowedSites: "allowlist",
+    remBlockedSites: "blocklist",
+    remConfirm: "permission",
+  },
+  assistant: {
+    defaultScope: "global",
+    chatProvider: "speed",
+    computerProvider: "screenshots background voice",
+    resources: sectionText(RESOURCE_TEXT, "conversation built-in skills tools mcp servers add skill add server filter skills and MCP servers"),
+    screenshotReview: "screenshot review",
+    commandSlots: "slots",
+  },
+  layout: {
+    arrangement: sectionText("preset position swap mirror", ...LAYOUT_PRESETS.flatMap(preset => [preset.label, preset.description])),
+    projectPaneSide: "sidebar",
+    projectPaneAtStartup: "hidden",
+  },
+  plugins: { pluginLock: "unlock" },
+};
 
 function scopeLabel(scope) {
   if (scope === "system") return "Works in every app when turned on in Devices";
+  if (scope === "search") return "While Search has results";
+  if (scope === "browser") return "Outside the code editor";
   return scope === "global" ? "Works anywhere" : `When ${scope} is focused`;
 }
 

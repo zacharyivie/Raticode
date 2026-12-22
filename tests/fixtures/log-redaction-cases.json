@@ -1,0 +1,215 @@
+{
+  "about": "Log redaction cases read by tests/unit/test_device_developer_log.py and frontend/electron/tests/log-redaction-cases.test.cjs, so app_log.py redact and app-log.cjs redactLog give the same result. Group 'round 16 probe' holds the 14 shapes the probe found kept at dev 81a4a7c2; 'kept' cases must come out unchanged. Every value is fake; the Stripe ones spell their first underscore as \\u005f so GitHub's push protection doesn't take it for a real key.",
+  "cases": [
+    {
+      "name": "Google API key",
+      "group": "round 16 probe",
+      "input": "geocode failed with AIzaSyFAKE00000000000000000000000000000 in the body",
+      "expected": "geocode failed with [redacted] in the body"
+    },
+    {
+      "name": "xAI key",
+      "group": "round 16 probe",
+      "input": "grok request failed with xai-FAKE00000000000000000000000000000000000000000000000000000000000000000000000000000000 in the body",
+      "expected": "grok request failed with [redacted] in the body"
+    },
+    {
+      "name": "Stripe secret key",
+      "group": "round 16 probe",
+      "input": "charge failed with sk\u005flive_FAKE00000000000000000000 in the body",
+      "expected": "charge failed with [redacted] in the body"
+    },
+    {
+      "name": "GitLab personal access token",
+      "group": "round 16 probe",
+      "input": "clone failed with glpat-FAKE0000000000000000 in the body",
+      "expected": "clone failed with [redacted] in the body"
+    },
+    {
+      "name": "npm token",
+      "group": "round 16 probe",
+      "input": "publish failed with npm_FAKE00000000000000000000000000000000 in the body",
+      "expected": "publish failed with [redacted] in the body"
+    },
+    {
+      "name": "Hugging Face token",
+      "group": "round 16 probe",
+      "input": "download failed with hf_FAKE000000000000000000000000000000 in the body",
+      "expected": "download failed with [redacted] in the body"
+    },
+    {
+      "name": "JSON Web Token",
+      "group": "round 16 probe",
+      "input": "sign-in failed for eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJGQUtFIn0.FAKE00000000000000000000 (expired)",
+      "expected": "sign-in failed for [redacted] (expired)"
+    },
+    {
+      "name": "Cookie header",
+      "group": "round 16 probe",
+      "input": "request headers: Cookie: session=FAKE0000; theme=dark",
+      "expected": "request headers: Cookie: [redacted]"
+    },
+    {
+      "name": "Set-Cookie header",
+      "group": "round 16 probe",
+      "input": "response 302 Set-Cookie: sid=FAKE0000; Path=/; HttpOnly",
+      "expected": "response 302 Set-Cookie: [redacted]"
+    },
+    {
+      "name": "private_key field",
+      "group": "round 16 probe",
+      "input": "{\"client_email\": \"bot@example.test\", \"private_key\": \"FAKE not a key\", \"type\": \"service_account\"}",
+      "expected": "{\"client_email\": \"bot@example.test\", \"private_key\": [redacted], \"type\": \"service_account\"}"
+    },
+    {
+      "name": "passwd field",
+      "group": "round 16 probe",
+      "input": "database refused passwd=FAKE0000 host=db.example.test",
+      "expected": "database refused passwd=[redacted] host=db.example.test"
+    },
+    {
+      "name": "PEM private key block",
+      "group": "round 16 probe",
+      "input": "loaded -----BEGIN RSA PRIVATE KEY-----\nFAKEFAKEFAKE\nFAKEFAKEFAKE\n-----END RSA PRIVATE KEY-----\nthen failed",
+      "expected": "loaded [redacted private key]\nthen failed"
+    },
+    {
+      "name": "Signed URL",
+      "group": "round 16 probe",
+      "input": "download failed https://storage.example.test/a.zip?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=FAKE000000000000&X-Goog-Expires=900 status=403",
+      "expected": "download failed https://storage.example.test/a.zip?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=[redacted]&X-Goog-Expires=900 status=403"
+    },
+    {
+      "name": "OAuth code in a URL",
+      "group": "round 16 probe",
+      "input": "callback http://127.0.0.1:8765/cb?code=FAKE0000&state=ready returned 400",
+      "expected": "callback http://127.0.0.1:8765/cb?code=[redacted]&state=ready returned 400"
+    },
+    {
+      "name": "Stripe restricted test key",
+      "group": "redacted",
+      "input": "rk\u005ftest_FAKE00000000000000000000",
+      "expected": "[redacted]"
+    },
+    {
+      "name": "AWS signed URL",
+      "group": "redacted",
+      "input": "GET https://bucket.example.test/x?X-Amz-Signature=FAKE0000&X-Amz-Date=20261210T000000Z failed",
+      "expected": "GET https://bucket.example.test/x?X-Amz-Signature=[redacted]&X-Amz-Date=20261210T000000Z failed"
+    },
+    {
+      "name": "Signature in a URL fragment",
+      "group": "redacted",
+      "input": "opened https://example.test/cb#sig=FAKE0000&next=1",
+      "expected": "opened https://example.test/cb#sig=[redacted]&next=1"
+    },
+    {
+      "name": "credentials field",
+      "group": "redacted",
+      "input": "credentials: FAKE0000 rejected",
+      "expected": "credentials: [redacted] rejected"
+    },
+    {
+      "name": "pwd and session fields",
+      "group": "redacted",
+      "input": "login pwd=FAKE0000 session=FAKE1111 ok",
+      "expected": "login pwd=[redacted] session=[redacted] ok"
+    },
+    {
+      "name": "cookie field",
+      "group": "redacted",
+      "input": "{\"cookie\": \"sid=FAKE0000; theme=dark\", \"status\": 401}",
+      "expected": "{\"cookie\": [redacted], \"status\": 401}"
+    },
+    {
+      "name": "PEM block cut off by the log",
+      "group": "redacted",
+      "input": "key -----BEGIN PRIVATE KEY-----\nFAKEFAKEFAKE",
+      "expected": "key [redacted private key]"
+    },
+    {
+      "name": "JSON-escaped PEM block",
+      "group": "redacted",
+      "input": "{\"key\": \"-----BEGIN EC PRIVATE KEY-----\\nFAKEFAKE\\n-----END EC PRIVATE KEY-----\\n\"}",
+      "expected": "{\"key\": \"[redacted private key]\\n\"}"
+    },
+    {
+      "name": "Bearer token",
+      "group": "redacted",
+      "input": "Authorization: Bearer FAKE.token-123 failed",
+      "expected": "Authorization: [redacted] [redacted] failed"
+    },
+    {
+      "name": "token field and URL userinfo",
+      "group": "redacted",
+      "input": "token=FAKE0000 https://me:FAKE@example.test/x",
+      "expected": "token=[redacted] https://[redacted]@example.test/x"
+    },
+    {
+      "name": "Raticode agent token",
+      "group": "redacted",
+      "input": "rtk_agent_FAKE00000000000000000000",
+      "expected": "[redacted]"
+    },
+    {
+      "name": "Pairing invitation",
+      "group": "redacted",
+      "input": "raticode://pair?s=FAKE0000",
+      "expected": "raticode://pair?[redacted]"
+    },
+    {
+      "name": "exit code outside a URL",
+      "group": "kept",
+      "input": "exit code=1",
+      "expected": "exit code=1"
+    },
+    {
+      "name": "process exit status",
+      "group": "kept",
+      "input": "backend exited with code=1 signal=null",
+      "expected": "backend exited with code=1 signal=null"
+    },
+    {
+      "name": "npm config variable",
+      "group": "kept",
+      "input": "npm_config_cache=/home/user/.npm",
+      "expected": "npm_config_cache=/home/user/.npm"
+    },
+    {
+      "name": "Hugging Face function name",
+      "group": "kept",
+      "input": "hf_hub_download failed",
+      "expected": "hf_hub_download failed"
+    },
+    {
+      "name": "xAI model name",
+      "group": "kept",
+      "input": "model xai-grok-4 ready",
+      "expected": "model xai-grok-4 ready"
+    },
+    {
+      "name": "cookie in prose",
+      "group": "kept",
+      "input": "Set cookie failed for example.test",
+      "expected": "Set cookie failed for example.test"
+    },
+    {
+      "name": "session ID name",
+      "group": "kept",
+      "input": "session_id unknown",
+      "expected": "session_id unknown"
+    },
+    {
+      "name": "signature word",
+      "group": "kept",
+      "input": "verify signature=ok",
+      "expected": "verify signature=ok"
+    },
+    {
+      "name": "Other prefixes",
+      "group": "kept",
+      "input": "task-123 failed, sk-learn import, ghost_town",
+      "expected": "task-123 failed, sk-learn import, ghost_town"
+    }
+  ]
+}

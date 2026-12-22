@@ -147,7 +147,7 @@ def _read(path: Path) -> tuple[str | None, str | None]:
     return digest, text if len(text) <= MAX_FILE_TEXT_CHARS else None
 
 
-def _is_dynamic(node: Mapping[str, Any], field_name: str) -> bool:
+def is_dynamic(node: Mapping[str, Any], field_name: str) -> bool:
     """Whether a field's value is only known at run time."""
     binding = field_name.replace("_", "-")
     if any(item.get("name") == binding for item in node.get("bindings") or []):
@@ -181,7 +181,7 @@ class _Collector:
             configuration = node.get("configuration") or {}
             for name, role in _CODE_FIELDS.items():
                 value = configuration.get(name)
-                if isinstance(value, str) and value and not _is_dynamic(node, name):
+                if isinstance(value, str) and value and not is_dynamic(node, name):
                     self.add(project_path(root, value), role)
             if node.get("type") == "workflow" and depth < MAX_CHILD_DEPTH:
                 self.child(node, root, depth)
@@ -240,7 +240,9 @@ class _Collector:
         except (KeyError, OSError, RattishWorkspaceError):
             return
         if not self.add(child_path, "child_workflow"):
-            return  # Already read, so a workflow that calls itself stops here.
+            # Already read: two steps call the same child. A child that calls its caller
+            # never gets here, as the caller then doesn't compile.
+            return
         try:
             child = compile_rattish_file(
                 child_path,

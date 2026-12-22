@@ -400,8 +400,11 @@ def test_a_sleeping_run_holds_no_self_work_thread(home: RemHome, tmp_path: Path)
 
     sleepy_source(home, [])
     home.create_task({"request_id": "create", **recipe(tmp_path)})
+    # Wait before opening the read: a read takes its snapshot as it opens, so one opened
+    # first would still show the run from before it fell asleep.
+    asleep = until_state(home, sleeping.asleep)["id"]
     with home.store.read() as db:
-        run = home.store.get(db, "runs", until_state(home, sleeping.asleep)["id"])
+        run = home.store.get(db, "runs", asleep)
     assert _holds_thread(run, datetime.now(UTC)) is False
     # Once its check time comes, it needs a worker again.
     assert _holds_thread({**run, "not_before": datetime.now(UTC).isoformat()}, datetime.now(UTC))

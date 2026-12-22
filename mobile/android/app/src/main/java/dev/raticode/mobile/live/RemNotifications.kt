@@ -40,12 +40,12 @@ object RemNotifications {
     private const val TAG = "rem"
     private const val SHORTCUT = "rem-chat"
     /** Workflow messages: one alert each, told apart by their notice ID, in one group per workflow under a summary alert. */
-    private const val WORKFLOW_TAG = "rem-workflow"
+    internal const val WORKFLOW_TAG = "rem-workflow"
     private const val WORKFLOW_SUMMARY_TAG = "rem-workflow-group"
     /** Rem's questions: one alert each, told apart by their decision ID, which opens Decisions on it. */
     private const val DECISION_TAG = "rem-decision"
     /** What a workflow message's alert carries for its group's summary to count it. */
-    private const val KEY_EXTRA = "dev.raticode.mobile.workflow_key"
+    internal const val KEY_EXTRA = "dev.raticode.mobile.workflow_key"
     private const val MORE_EXTRA = "dev.raticode.mobile.workflow_more"
     private const val MISSED_KEY = "rem-workflow-missed"
     private const val PREFS = "rem-notifications"
@@ -143,7 +143,7 @@ object RemNotifications {
 
     /**
      * One workflow message, in its workflow's group. It leaves the sound to the group's summary. A tap opens its run in
-     * Workflows; the lock screen only ever says a workflow sent a message.
+     * Workflows, or Posts for a Posts message; the lock screen only ever says a workflow sent a message or a post needs you.
      */
     private fun notifyWorkflow(context: Context, manager: NotificationManager, group: String, alert: RemAlertRules.WorkflowAlert, silent: Boolean) {
         val id = alert.key.hashCode()
@@ -153,7 +153,7 @@ object RemNotifications {
             .setContentIntent(openRun(context, id, alert.target)).setAutoCancel(true).setSilent(silent)
             .setGroup(group).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
             .addExtras(android.os.Bundle().apply { putString(KEY_EXTRA, alert.key); putInt(MORE_EXTRA, alert.more) })
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(workflowPublic(context, RemAlertRules.WORKFLOW_GENERIC)).build())
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(workflowPublic(context, RemAlertRules.lockScreenText(alert.target))).build())
     }
 
     /** The group's summary, which carries the one sound for the group; its tap opens the newest run. */
@@ -164,7 +164,7 @@ object RemNotifications {
             .setWhen(summary.at).setShowWhen(true).setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(openRun(context, id, summary.target)).setAutoCancel(true).setSilent(silent)
             .setGroup(summary.key).setGroupSummary(true).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(workflowPublic(context, RemAlertRules.WORKFLOW_GENERIC)).build())
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(workflowPublic(context, RemAlertRules.lockScreenText(summary.target))).build())
     }
 
     /**

@@ -6,9 +6,11 @@ import { startPolling } from "./refresh.js";
 import { conversationRepository } from "./conversationRepository.js";
 import { mergeInServerOrder } from "./conversationCache.js";
 import { mergeTaskThreadMetadata, threadIndexEntry } from "./threadActivity.js";
+import { dropIndexEntries, putIndexEntries, readThreadIndex, readThreadMeta, removeThreadMeta, threadMetaKey, writeThreadMeta } from "./threadStorage.js";
 import { NO_OBJECTIVES, OBJECTIVES_PAGE, applyObjectiveChange, previewObjectiveChange, sameObjectives, withProjectPage } from "./remObjectives.js";
 import { CONFLICT_MESSAGE, GONE_MESSAGE, NO_DECISIONS, applyDecisionChange, sameDecisions, scanSummary, settleEditLocally } from "./remDecisions.js";
 import { DEFAULT_REMS, sameRems } from "./rems.js";
+import { sameFallbacks } from "./providerFallbacks.js";
 import { backgroundNoticesAllowed, remReplyNotices, showBackgroundNotice } from "./backgroundNotices.js";
 
 // Shared state for the Rem sidebar and conversation. The backend control service
@@ -16,6 +18,12 @@ import { backgroundNoticesAllowed, remReplyNotices, showBackgroundNotice } from 
 // renders what the server reports. It never launches work or decides completion.
 
 const NO_TICKETS = Object.freeze({});
+// Archived tasks (rem_task_archive): every poll counts them by Rem id; the tasks themselves
+// load a page at a time once the user opens the group. `rem` is the Rem the items were read
+// for (null: every Rem), `wanted` how many the user has asked to see, `tickets` the board
+// tickets the loaded ones name, and `undo` the tasks Archive all just moved, for Undo.
+const NO_ARCHIVED = Object.freeze({ counts: NO_TICKETS, items: [], total: 0, rem: null, wanted: 0, loading: false, error: "", tickets: NO_TICKETS, undo: null });
+export const ARCHIVED_PAGE = 50;
 
 // The ticket index from a poll, or the one already held when nothing in it changed, so
 // chat rows that show pills re-render only when a ticket they name changes.
@@ -32,13 +40,141 @@ function initialState() {
   // the stored messages before the first one shown; olderTickets are the pages' tickets.
   // replyExtras: roots and replies of the groups shown that aren't among messages
   // (rem_chat_replies), from the window and the pages, so each group is whole.
-  return { status: "loading", error: "", contextIssue: "", conversation: null, messages: [], older: [], replyExtras: [], conversationThreads: [], earlier: 0, loadingEarlier: false, tasks: [], objectives: NO_OBJECTIVES, decisions: NO_DECISIONS, decisionsLoaded: false, chatTickets: NO_TICKETS, taskTickets: NO_TICKETS, olderTickets: NO_TICKETS, fixture: false, resetting: false, notice: "", sideNotice: "", sheet: null, composerRequest: null, messageRequest: null, groupRequest: null, rems: DEFAULT_REMS, remsFormer: {}, remFilter: null };
+  // cached: what shows came from this computer's copy of the last chat (restoreRemHomeCache)
+  // and the backend hasn't answered yet. cancelling: messages whose reply Cancel is stopping.
+  return { status: "loading", cached: false, error: "", contextIssue: "", conversation: null, messages: [], older: [], replyExtras: [], conversationThreads: [], earlier: 0, loadingEarlier: false, tasks: [], archived: NO_ARCHIVED, objectives: NO_OBJECTIVES, decisions: NO_DECISIONS, decisionsLoaded: false, chatTickets: NO_TICKETS, taskTickets: NO_TICKETS, olderTickets: NO_TICKETS, fixture: false, resetting: false, notice: "", sideNotice: "", sheet: null, composerRequest: null, messageRequest: null, groupRequest: null, rems: DEFAULT_REMS, remsFormer: {}, remFilter: null, previousRemFilter: null, cancelling: [], providerFallbacks: [] };
+}
+
+// This computer's copy of the chat as the backend last sent it: the newest window, its
+// tasks, decisions and Rems. The chat shows it the moment the window opens, before the
+// backend has answered, and every answer replaces it. Only what the backend sent goes in:
+// no unsent messages, no pages read with Show earlier messages, nothing Rem was doing.
+export const REM_HOME_CACHE_KEY = "gofer-flow-rem-home-cache";
+const CACHE_VERSION = 1;
+// Characters at most, so a long chat can't crowd the threads' copies out of storage.
+export const REM_HOME_CACHE_LIMIT = 1_500_000;
+const CACHE_SAVE_DELAY_MS = 1500;
+// How long a command made before the first read waits for it before giving up.
+const FIRST_READ_WAIT_MS = 20000;
+// What Rem was doing when the copy was saved isn't true later, so a copy never shows Rem replying.
+const LIVE_CONVERSATION_FIELDS = ["draft_reply", "turn_label", "read_due_at", "pending", "processed", "acting_on", "other_replies", "lanes", "waiting_for"];
+function restingConversation(conversation) {
+  if (!conversation || typeof conversation !== "object") return null;
+  const resting = { ...conversation, turn_state: "idle" };
+  for (const field of LIVE_CONVERSATION_FIELDS) delete resting[field];
+  return resting;
+}
+function storage() {
+  try { return globalThis.window?.localStorage ?? null; } catch { return null; }
+}
+// The copy to save from the state now, or null when there's nothing worth saving.
+function remHomeCacheEntry(current = state) {
+  if (!current.conversation?.id) return null;
+  const listed = new Set(serverWindow.map(message => message.id));
+  // The server's window and the messages waiting for Rem to read them, as the server sent them.
+  const messages = current.messages.filter(message => listed.has(message.id) || (message.waiting && message.unread))
+    .map(message => { const copy = { ...message }; delete copy.screen; return copy; });
+  const entry = {
+    version: CACHE_VERSION, saved_at: new Date().toISOString(),
+    conversation: restingConversation(current.conversation), messages, earlier: serverEarlier,
+    replyExtras: serverWindowExtras, conversationThreads: serverThreads, tasks: current.tasks,
+    decisions: current.decisionsLoaded ? current.decisions : null, chatTickets: current.chatTickets,
+    taskTickets: current.taskTickets, rems: current.rems, remsFormer: current.remsFormer,
+  };
+  let text = JSON.stringify(entry);
+  if (text.length <= REM_HOME_CACHE_LIMIT) return text;
+  // Too long: keep only the tasks the chat's cards name, then fewer messages, newest kept.
+  const named = new Set(messages.map(message => message.work?.task_id).filter(Boolean));
+  entry.tasks = entry.tasks.filter(task => named.has(task.id));
+  while (entry.messages.length > 1) {
+    text = JSON.stringify(entry);
+    if (text.length <= REM_HOME_CACHE_LIMIT) return text;
+    const drop = Math.ceil(entry.messages.length / 2);
+    entry.earlier += entry.messages.filter((message, index) => index < drop && !message.waiting).length;
+    entry.messages = entry.messages.slice(drop);
+  }
+  text = JSON.stringify(entry);
+  return text.length <= REM_HOME_CACHE_LIMIT ? text : null;
+}
+// The save waiting to run: the window it was scheduled in and that window's storage, so
+// it saves there and is cancelled there even when another window has taken over since.
+let cacheTimer = null;
+function saveRemHomeCacheSoon() {
+  if (cacheTimer || state.fixture) return;
+  const host = globalThis.window;
+  if (!host?.setTimeout) return;
+  const generation = historyGeneration;
+  const store = storage();
+  const pending = { host, id: null };
+  pending.id = host.setTimeout(() => {
+    if (cacheTimer === pending) cacheTimer = null;
+    if (generation === historyGeneration) saveRemHomeCache(store);
+  }, CACHE_SAVE_DELAY_MS);
+  cacheTimer = pending;
+}
+function cancelRemHomeCacheSave() {
+  if (cacheTimer) cacheTimer.host.clearTimeout?.(cacheTimer.id);
+  cacheTimer = null;
+}
+export function saveRemHomeCache(store = storage()) {
+  if (state.fixture || state.resetting || pendingClear || state.status !== "ready") return false;
+  if (!store) return false;
+  try {
+    const text = remHomeCacheEntry();
+    if (text) store.setItem(REM_HOME_CACHE_KEY, text);
+    else store.removeItem(REM_HOME_CACHE_KEY);
+    return Boolean(text);
+  } catch (error) {
+    // Storage full: the chat still works, it just opens empty next time.
+    console.warn(`Rem couldn't keep a copy of its chat on this computer: ${error?.message || error}`);
+    return false;
+  }
+}
+function forgetRemHomeCache() {
+  cancelRemHomeCacheSave();
+  try { storage()?.removeItem(REM_HOME_CACHE_KEY); } catch { /* nothing to forget */ }
+}
+// Shows the chat as it was last time, until the backend's first answer replaces it. Only
+// a window that hasn't read anything yet uses it. Returns whether it showed anything.
+export function restoreRemHomeCache() {
+  if (state.status !== "loading" || state.fixture || state.resetting || state.conversation || state.messages.length) return false;
+  let cached;
+  try { cached = JSON.parse(storage()?.getItem(REM_HOME_CACHE_KEY) || "null"); } catch { cached = null; }
+  if (cached?.version !== CACHE_VERSION || !cached.conversation?.id || !Array.isArray(cached.messages)) return false;
+  const list = value => (Array.isArray(value) ? value : []);
+  const index = value => (value && typeof value === "object" && Object.keys(value).length ? value : NO_TICKETS);
+  serverWindow = list(cached.messages).filter(message => !message.waiting);
+  serverWindowExtras = list(cached.replyExtras);
+  serverThreads = list(cached.conversationThreads);
+  serverEarlier = Number(cached.earlier) || 0;
+  const decisions = cached.decisions && Array.isArray(cached.decisions.items) ? cached.decisions : null;
+  set({
+    cached: true, conversation: restingConversation(cached.conversation), messages: list(cached.messages),
+    earlier: serverEarlier, replyExtras: serverWindowExtras, conversationThreads: serverThreads, tasks: list(cached.tasks),
+    ...(decisions ? { decisions, decisionsLoaded: true } : {}), chatTickets: index(cached.chatTickets), taskTickets: index(cached.taskTickets),
+    rems: Array.isArray(cached.rems) && cached.rems.length ? cached.rems : DEFAULT_REMS,
+    remsFormer: cached.remsFormer && typeof cached.remsFormer === "object" ? cached.remsFormer : {},
+  });
+  return true;
+}
+// Resolves once the first read has answered, or after FIRST_READ_WAIT_MS.
+function firstRead() {
+  if (state.status !== "loading" || state.fixture) return Promise.resolve();
+  return new Promise(resolve => {
+    let timer = null;
+    const done = () => { if (timer) globalThis.window?.clearTimeout?.(timer); listeners.delete(listener); resolve(); };
+    const listener = () => { if (state.status !== "loading" || state.resetting) done(); };
+    listeners.add(listener);
+    timer = globalThis.window?.setTimeout?.(done, FIRST_READ_WAIT_MS) ?? null;
+  });
 }
 
 // Files attached in Rem's chat upload to this chat attachment thread.
 const REM_ATTACHMENT_THREAD = "rem-home";
 const REPLY_WAIT_MS = 10 * 60 * 1000;
 const REPLY_POLL_MS = 1500;
+// How long live voice waits for Rem's reply to show it on RT Computer Use's bar.
+const VOICE_REPLY_MS = 90 * 1000;
 let sendQueue = Promise.resolve();
 let state = initialState();
 let stopPolling = null;
@@ -86,8 +222,12 @@ let versions = { conversation: "", tasks: "", decisions: "" };
 // When the window moves on while earlier pages are loaded, the messages it let go of
 // join `older`, so no gap opens between the pages and the window.
 let serverWindow = [];
+// How many stored messages come before that window, as the server last said.
+let serverEarlier = 0;
 // Roots and replies the pages read so far brought with them (the window's come with each poll).
 let pageExtras = [];
+// Board tickets the conversation threads read by ID name, kept across polls like the pages' are.
+let threadTickets = NO_TICKETS;
 let serverWindowExtras = [];
 // The reply extras the chat holds: the pages', then the window's, once each. The list kept
 // when nothing in it changed, so the chat doesn't redraw its groups for nothing.
@@ -104,10 +244,7 @@ const threadVersions = new Map();
 // thread again. `savedVersionsLoaded` names the threads already looked up; a thread with
 // no meta entry has no local copy and is read in full.
 const savedVersionsLoaded = new Set();
-const metaKeyFor = id => `gofer-flow-chat-thread-meta:${id}`;
-function savedMeta(id) {
-  try { return JSON.parse(window.localStorage.getItem(metaKeyFor(id)) || "null"); } catch { return null; }
-}
+const savedMeta = id => readThreadMeta(window.localStorage, id);
 function loadSavedVersions(id) {
   if (savedVersionsLoaded.has(id)) return;
   savedVersionsLoaded.add(id);
@@ -190,10 +327,26 @@ export function setRemHomeContext(factory) {
   if (factory) stopContextPolling = startPolling(syncContext, { interval: 60000, immediate: true, documentTarget: null });
 }
 
+// Context uploads still out. Reads and commands never wait for one, except a message to Rem
+// before any context has been sent (whenContextSent).
+let contextRunning = 0;
+// Starts sending the context when none has been sent and none is on its way.
+function startContextIfMissing() {
+  if (!configuredContext && !contextRunning) void syncContext();
+}
+// Before a message to Rem: the upload on its way, or the first one, so Rem reads the message
+// with the user's projects and settings. Once sent, nothing is rebuilt or waited for; the
+// context goes again when its inputs change (setRemHomeContext) and once a minute.
+async function whenContextSent() {
+  await contextPending.catch(() => {});
+  if (!configuredContext) await syncContext();
+}
+
 async function syncContext() {
   if (!contextFactory || state.fixture || state.resetting || pendingClear) return;
   const factory = contextFactory;
   const generation = historyGeneration;
+  contextRunning += 1;
   const job = contextPending.catch(() => {}).then(async () => {
     if (factory !== contextFactory || generation !== historyGeneration || state.resetting) return;
     const context = await factory();
@@ -208,7 +361,7 @@ async function syncContext() {
     // Rem keeps working with the context it last received. The reason is shown
     // instead of blocking the conversation and every task command.
     if (factory === contextFactory && generation === historyGeneration && !unavailable(error)) setContextIssue(`Rem couldn't load your projects and settings. ${error.message}`);
-  });
+  }).finally(() => { contextRunning -= 1; });
   contextPending = job;
   return job;
 }
@@ -230,18 +383,11 @@ export function syncRemThread(threadId, { poll = false, run, index } = {}) {
   return result;
 }
 
-const THREAD_INDEX_KEY = "gofer-flow-chat-threads";
-// Puts `entries` (id -> index entry, oldest sync first) at the front of the thread index
-// with one read and one write. Threads whose meta entry is gone meanwhile stay out.
+// Puts `entries` (id -> index entry) in the thread index with one read and one write.
+// Threads whose meta entry is gone meanwhile stay out.
 function writeThreadIndex(entries) {
   const storage = window.localStorage;
-  const fresh = [...entries].filter(([id]) => storage.getItem(metaKeyFor(id)) !== null).map(([, entry]) => entry).reverse();
-  if (!fresh.length) return;
-  let index;
-  try { index = JSON.parse(storage.getItem(THREAD_INDEX_KEY) || "[]"); } catch { index = []; }
-  if (!Array.isArray(index)) index = [];
-  const ids = new Set(fresh.map(entry => entry.id));
-  storage.setItem(THREAD_INDEX_KEY, JSON.stringify([...fresh, ...index.filter(item => !ids.has(item?.id))]));
+  putIndexEntries(storage, [...entries].filter(([id]) => storage.getItem(threadMetaKey(id)) !== null).map(([, entry]) => entry));
 }
 // Index entries polls have collected but not written yet; a history reset looks here too.
 const pendingIndexEntries = new Set();
@@ -253,7 +399,7 @@ function saveThreadVersions(threadId, run) {
   if (!meta) return;
   const next = savedVersions(threadVersions.get(threadId), run === undefined ? meta.remVersions?.run : run);
   if (JSON.stringify(meta.remVersions) === JSON.stringify(next)) return;
-  window.localStorage.setItem(metaKeyFor(threadId), JSON.stringify(withSavedVersions(meta, next)));
+  writeThreadMeta(window.localStorage, threadId, withSavedVersions(meta, next));
 }
 
 async function syncThreadSnapshot(threadId, { poll, run, index }) {
@@ -265,7 +411,6 @@ async function syncThreadSnapshot(threadId, { poll, run, index }) {
   if (!remote.metadata) return null;
   const fingerprint = JSON.stringify(remote);
   const storage = window.localStorage;
-  const metaKey = metaKeyFor(threadId);
   const saved = () => savedMeta(threadId);
   if (mirroredThreads.get(threadId) === fingerprint) {
     if (version) threadVersions.set(threadId, version);
@@ -303,7 +448,7 @@ async function syncThreadSnapshot(threadId, { poll, run, index }) {
   // The versions go in the same write as the metadata, after the messages are saved.
   const versions = savedVersions(version, run === undefined ? local?.remVersions?.run : run);
   const metadata = withSavedVersions(mergeTaskThreadMetadata(local, remote.metadata, { activity: added.length > 0, completed }), versions);
-  storage.setItem(metaKey, JSON.stringify(metadata));
+  writeThreadMeta(storage, threadId, metadata);
   const entry = threadIndexEntry(metadata);
   if (index) { index.delete(threadId); index.set(threadId, entry); }
   else writeThreadIndex([[threadId, entry]]);
@@ -321,9 +466,10 @@ export async function refreshRemHome() {
   if (state.fixture || state.resetting || pendingClear) return;
   const generation = historyGeneration;
   try {
-    // Context is sent when it changes, once a minute, and before each command,
-    // not on every poll.
-    if (!configuredContext) await syncContext();
+    // Context is sent when it changes and once a minute, beside the reads, never in front of
+    // them: building it asks the desktop about every recent project. The backend reads without
+    // it, and a backend that lost it says so (context_ready below).
+    startContextIfMissing();
     // Decisions are read on their own: an older backend without them (or a failed read)
     // leaves the chat and tasks working.
     const [conversation, tasks, decisions] = await Promise.all([
@@ -341,34 +487,41 @@ export async function refreshRemHome() {
     // Once read, the list stays loaded through a failed poll, so chat cards don't flicker.
     const decisionsLoaded = state.decisionsLoaded || Boolean(decisions && (decisions.unchanged || Array.isArray(decisions.items)));
     const nextDecisions = decisions && !decisions.unchanged ? sameDecisions(decisions, state.decisions) : state.decisions;
-    if (nextDecisions !== state.decisions || decisionsLoaded !== state.decisionsLoaded) set({ decisions: nextDecisions, decisionsLoaded });
+    if (nextDecisions !== state.decisions || decisionsLoaded !== state.decisionsLoaded) { set({ decisions: nextDecisions, decisionsLoaded }); saveRemHomeCacheSoon(); }
     if (conversation.unchanged && tasks.unchanged) {
       // Nothing re-renders unless an earlier failed poll needs clearing.
-      if (state.status !== "ready" || state.error) set({ status: "ready", error: "" });
+      if (state.status !== "ready" || state.error || state.cached) set({ status: "ready", cached: false, error: "" });
     } else {
       // Read now pressed meanwhile: a poll that still has Rem waiting shows it reading.
       set(current => withReadingNow({
         ...current,
         status: "ready",
+        cached: false,
         error: "",
         ...(conversation.unchanged ? {} : {
           conversation: conversation.conversation ?? current.conversation,
           // Every Rem, the default first; an older backend sends none and only Rem shows.
           rems: sameRems(conversation.rems, current.rems),
           remsFormer: conversation.rems_former && typeof conversation.rems_former === "object" ? conversation.rems_former : current.remsFormer,
+          // Each Rem's fallback provider standing in now, or why its self-work stopped.
+          providerFallbacks: sameFallbacks(conversation.provider_fallbacks, current.providerFallbacks),
           ...windowedMessages(conversation, current),
           // The Conversations pane's list, newest activity first, with changes not yet sent.
           conversationThreads: withThreadChanges(serverThreads = conversation.conversation_threads ?? serverThreads),
           chatTickets: sameTickets(conversation.tickets, current.chatTickets),
         }),
-        ...(tasks.unchanged ? {} : { tasks: withDismissals(mergeTasks(tasks.tasks ?? [], current.tasks), { settle: true }), taskTickets: sameTickets(tasks.tickets, current.taskTickets), objectives: shownObjectives(tasks.objectives) }),
+        ...(tasks.unchanged ? {} : { tasks: withTaskEdits(withArchiving(withDismissals(mergeTasks(tasks.tasks ?? [], current.tasks), { settle: true }), { settle: true })), taskTickets: sameTickets(tasks.tickets, current.taskTickets), objectives: shownObjectives(tasks.objectives), archived: polledArchive(tasks, current.archived) }),
       }));
+      // Archived tasks the user has open follow a changed count.
+      if (!tasks.unchanged && state.archived.wanted && !state.archived.loading && archivedTotal(state.archived.counts, state.archived.rem) !== state.archived.total) void loadArchivedTasks(state.archived.rem);
       // The poll sends the first page; a changed list reloads as many as the user had loaded.
       if (!tasks.unchanged && loadedObjectives > OBJECTIVES_PAGE && state.objectives.items.length < Math.min(loadedObjectives, state.objectives.total ?? Infinity)) void loadRemObjectives(loadedObjectives);
       if (!tasks.unchanged) reloadProjectObjectives();
       if (!tasks.unchanged) notifyFinishedRuns(previousTasks, tasks.tasks ?? [], state.messages);
       if (!conversation.unchanged) notifyRemReply(previousMessages, conversation.messages ?? []);
+      saveRemHomeCacheSoon();
     }
+    settleCancelling();
     // Include finished runs so the final reply and unread state reach the
     // thread list even when a run completes between polls. Runs come newest
     // first, and a thread reused by a later run keeps that run's version, so an
@@ -407,7 +560,8 @@ export async function refreshRemHome() {
       const outcome = outcomes[index];
       if (outcome.status !== "rejected") { threadSyncFailures.delete(id); return; }
       const error = outcome.reason;
-      if (error?.name === "AbortError" || unavailable(error)) return;
+      // A busy database (503) is asked again on the next poll, like a missing backend.
+      if (error?.name === "AbortError" || unavailable(error) || error?.status === 503) return;
       const message = error?.message || String(error);
       if (threadSyncFailures.get(id) === message) return;
       threadSyncFailures.set(id, message);
@@ -415,6 +569,8 @@ export async function refreshRemHome() {
     });
   } catch (error) {
     if (state.fixture || state.resetting || generation !== historyGeneration) return;
+    // A busy database (503) clears in seconds: keep what's shown and ask on the next poll.
+    if (error?.status === 503) return;
     set(unavailable(error) ? { status: "offline", error: "" } : { status: state.status === "loading" ? "error" : state.status, error: error.message });
   }
 }
@@ -469,25 +625,45 @@ function windowedMessages(conversation, current) {
     }
   }
   serverWindow = window;
+  serverEarlier = Number(conversation.earlier) || 0;
   serverWindowExtras = conversation.reply_extras ?? [];
   // Keep optimistic messages until the server reports their request. Messages Rem hasn't
   // read yet, from here or a phone, wait on the server: `unread` tells them apart from a
   // message this window hasn't delivered, and they show as sent but not read.
   const server = [...older, ...window, ...(conversation.waiting ?? []).map(message => ({ ...message, pending: true, waiting: true, unread: true }))];
-  if (cleared) pageExtras = [];
-  return { older, earlier, messages: mergeMessages(server, current.messages), replyExtras: mergedExtras(conversation.reply_extras, current.replyExtras), ...(older.length ? {} : { olderTickets: NO_TICKETS }) };
+  if (cleared) { pageExtras = []; threadTickets = NO_TICKETS; }
+  return { older, earlier, messages: withoutTakenBack(mergeMessages(server, current.messages)), replyExtras: mergedExtras(conversation.reply_extras, current.replyExtras), ...(older.length ? {} : { olderTickets: threadTickets }) };
 }
+
+// A jump can arrive while a page is on its way. The latest target determines
+// whether we need another page, and the jump waits for the same load to finish.
+let earlierLoad = null;
 
 // Reads the page of Rem's chat before the oldest message shown (GET /api/rem/history,
 // the desktop's side of the phone's rem.history). With `through`, pages back until that
 // message is shown, such as a search result. Returns whether anything was added.
-export async function loadEarlierRemMessages({ through = null } = {}) {
-  if (state.fixture || state.resetting || state.loadingEarlier || !state.earlier) return false;
+export async function loadEarlierRemMessages({ through = null, notifyOnError = true } = {}) {
+  if (state.fixture || state.resetting || !state.earlier) return false;
+  if (state.loadingEarlier) {
+    if (!through) return false;
+    earlierLoad.through = through;
+    earlierLoad.notifyOnError = notifyOnError;
+    return earlierLoad.done;
+  }
+  const load = { through, notifyOnError };
+  earlierLoad = load;
+  load.done = readEarlierPages(load);
+  return load.done;
+}
+
+async function readEarlierPages(load) {
   const generation = historyGeneration;
   set({ loadingEarlier: true });
   let added = 0;
   try {
-    while (state.earlier > 0 && !(through && state.messages.some(message => message.id === through))) {
+    while (state.earlier > 0) {
+      const { through } = load;
+      if (through && state.messages.some(message => message.id === through)) break;
       const first = state.messages.find(message => !message.pending && !message.failed);
       if (!first) break;
       const params = new URLSearchParams({ before: first.id });
@@ -506,14 +682,46 @@ export async function loadEarlierRemMessages({ through = null } = {}) {
         olderTickets: page.tickets && Object.keys(page.tickets).length ? { ...current.olderTickets, ...page.tickets } : current.olderTickets,
       }));
       // A page that adds nothing would ask for the same page again.
-      if (!through || !fresh.length) break;
+      if (!load.through || !fresh.length) break;
     }
   } catch (error) {
-    if (generation === historyGeneration) notify(error.status === 404 ? "That part of Rem's chat is no longer stored." : `Couldn't load earlier messages. ${error.message}`);
+    if (generation === historyGeneration && load.notifyOnError) notify(error.status === 404 ? "That part of Rem's chat is no longer stored." : `Couldn't load earlier messages. ${error.message}`);
   } finally {
+    if (earlierLoad === load) earlierLoad = null;
     if (generation === historyGeneration) set({ loadingEarlier: false });
   }
   return added > 0;
+}
+
+// Settings can receive a newly posted report before the chat's next poll. Check the
+// newest window first, then page back. The summary shows its own unavailable notice.
+export async function loadSelfWorkReportMessage(id) {
+  const loaded = () => state.messages.some(message => message.id === id);
+  if (!loaded()) await refreshRemHome();
+  if (!loaded()) await loadEarlierRemMessages({ through: id, notifyOnError: false });
+  return loaded();
+}
+
+// Reads one conversation thread by its first message (GET /api/rem/conversation-threads/{id})
+// for the Conversations pane, so an older thread opens without paging back through the
+// whole chat. Its messages join the groups kept from outside the chat's window, as an
+// earlier page's do. Returns whether the thread was read; throws when it couldn't be.
+export async function loadConversationThread(rootId) {
+  if (!rootId || state.fixture || state.resetting) return false;
+  const generation = historyGeneration;
+  const page = await request(`/conversation-threads/${encodeURIComponent(rootId)}`);
+  if (generation !== historyGeneration || state.resetting) return false;
+  const read = page.messages ?? [];
+  const ids = new Set(read.map(message => message.id));
+  // The fresh copy goes last, so it wins over an older one of the same message.
+  pageExtras = [...pageExtras.filter(message => !ids.has(message.id)), ...read];
+  if (page.tickets && Object.keys(page.tickets).length) threadTickets = { ...threadTickets, ...page.tickets };
+  set(current => ({
+    ...current,
+    replyExtras: mergedExtras(serverWindowExtras, current.replyExtras),
+    olderTickets: { ...current.olderTickets, ...threadTickets },
+  }));
+  return read.length > 0;
 }
 
 function mergeMessages(server, current) {
@@ -533,6 +741,8 @@ function mergeMessages(server, current) {
 // without changing callers.
 export function connectRemHome() {
   connections += 1;
+  // After Exit on a preview, the chat as it was last time shows again while the reads go.
+  restoreRemHomeCache();
   if (!stopPolling && !state.fixture) stopPolling = startPolling(refreshRemHome, { interval: 2500, immediate: true });
   return () => {
     connections -= 1;
@@ -550,10 +760,24 @@ export function dismissNotice() { set({ notice: "" }); }
 export function openTaskSheet(taskId) { set({ sheet: { mode: "task", taskId } }); announceTaskSheet(); }
 export function openNewTask() { set({ sheet: { mode: "new" } }); announceTaskSheet(); }
 function announceTaskSheet() { globalThis.window?.dispatchEvent?.(new CustomEvent("gofer:rem-task-sheet")); }
-// Scrolls Rem's chat to a message, showing the chat first when it is hidden.
-// The picture clicked at the top of Rem's chat: the chat and the side pane show only that
-// Rem's messages and objectives. null shows every Rem.
-export function setRemFilter(remId) { set({ remFilter: remId || null }); }
+// "Stop using fallback model": the Rem's work goes back to its own provider. The banner goes
+// at once; a refused stop shows its reason and the next poll brings the banner back.
+export async function stopUsingFallback(remId) {
+  set(current => ({ ...current, providerFallbacks: current.providerFallbacks.filter(item => !(item.rem_id === remId && item.kind === "fallback")) }));
+  try {
+    await request(`/rems/${encodeURIComponent(remId)}`, { method: "PATCH", body: { stop_fallback: true } });
+    return true;
+  } catch (failure) {
+    set({ notice: failure.message || "Couldn't stop using the fallback model." });
+    return false;
+  } finally { void refreshRemHome(); }
+}
+
+// The chat and side pane share the filter. A search jump can offer a way back.
+// Any explicit choice, including one in the side pane, replaces that offer.
+export function setRemFilter(remId, previousRemFilter = null) {
+  set({ remFilter: remId || null, previousRemFilter });
+}
 
 // An added Rem's objectives, read and changed with its id. The default Rem's go through the
 // side pane's own list above (changeRemObjectives), which shows changes at once.
@@ -566,9 +790,9 @@ export async function changeObjectivesOf(remId, change, revision) {
 
 // Scrolls Rem's chat to a message where it shows, without bringing the chat forward in
 // place of what the main area shows (a task clicked in the side pane).
-export function scrollRemChatTo(id) { set({ messageRequest: { id, seq: ++sequence } }); }
-export function showRemMessage(id) {
-  scrollRemChatTo(id);
+export function scrollRemChatTo(id, { reveal = false } = {}) { set({ messageRequest: { id, seq: ++sequence, reveal } }); }
+export function showRemMessage(id, options) {
+  scrollRemChatTo(id, options);
   globalThis.window?.dispatchEvent?.(new CustomEvent("gofer:rem-show-message", { detail: { id } }));
 }
 // Words to find in Rem's whole saved chat, newest first. The desktop searches its own
@@ -578,6 +802,17 @@ export async function searchRemHistory(query, { before = null, limit = 50 } = {}
   if (before != null) params.set("before", String(before));
   return request(`/search?${params}`);
 }
+// Only names, over all saved conversation threads. Each cursor belongs to these filters.
+export async function searchConversationNames(query, { mine, remId, before }) {
+  const params = new URLSearchParams({ scope: "conversations", q: query });
+  if (mine) params.set("mine", "1");
+  if (remId) params.set("rem_id", remId);
+  if (before != null) params.set("before", String(before));
+  const page = await request(`/search?${params}`);
+  if (!Array.isArray(page.conversation_threads)) throw new Error("Conversation search unavailable");
+  return page;
+}
+
 export function closeTaskSheet() { set({ sheet: null }); }
 // The tray's Open what needs you: the side pane's task list, scrolled to one group.
 // The group settles the request once it has shown itself, or the side pane does when
@@ -585,7 +820,7 @@ export function closeTaskSheet() { set({ sheet: null }); }
 export function showRemGroup(id) { set({ sheet: null, groupRequest: { id, seq: ++sequence } }); }
 export function settleRemGroup(seq) { if (state.groupRequest?.seq === seq) set({ groupRequest: null }); }
 export function suggestMessage(text) { set({ composerRequest: { text, id: ++sequence } }); }
-// Pin, rename or mark read one conversation thread (the Conversations pane). The list shows
+// Pin or mark read one conversation thread (the Conversations pane). The list shows
 // the change at once; a refusal puts it back and says why in the side pane.
 const threadChanges = new Map();
 let serverThreads = [];
@@ -596,25 +831,103 @@ function withThreadChanges(threads) {
     if (!change) return thread;
     const next = { ...thread };
     if ("pinned" in change) next.pinned = change.pinned;
-    if ("title" in change) { next.renamed = Boolean(change.title); if (change.title) next.title = change.title; }
-    if ("read" in change) next.unread = !change.read;
+    // A poll can bring a new reply before the previous read finishes.
+    if ("read" in change && !(change.read && thread.seq > change.read_seq)) next.unread = !change.read;
     return next;
   });
 }
-export async function changeConversationThread(id, change) {
+// Apply the whole selection together. A later change to a row owns its pending state.
+async function saveThreadChanges(changes, send) {
   if (state.fixture) serverThreads = state.conversationThreads;
-  threadChanges.set(id, { ...threadChanges.get(id), ...change });
+  const generation = historyGeneration;
+  const pending = changes.map(([id, change]) => {
+    const next = { ...threadChanges.get(id), ...change };
+    threadChanges.set(id, next);
+    return [id, next];
+  });
   set({ conversationThreads: withThreadChanges(serverThreads) });
-  if (state.fixture) { serverThreads = state.conversationThreads; threadChanges.delete(id); return; }
   try {
-    await request(`/conversation-threads/${encodeURIComponent(id)}`, { method: "POST", body: change });
-    await refreshRemHome();
+    if (state.fixture) serverThreads = state.conversationThreads;
+    else await send();
+    return generation === historyGeneration;
   } catch (failure) {
-    tellSidePane(`Couldn't change that conversation thread: ${failure.message}`);
+    if (generation === historyGeneration) tellSidePane(`Couldn't change that conversation thread: ${failure.message}`);
   } finally {
-    threadChanges.delete(id);
-    set({ conversationThreads: withThreadChanges(serverThreads) });
+    for (const [id, change] of pending) {
+      if (threadChanges.get(id) === change) threadChanges.delete(id);
+    }
+    if (generation === historyGeneration) set({ conversationThreads: withThreadChanges(serverThreads) });
   }
+}
+function postThreadChange(id, body) {
+  return request(`/conversation-threads/${encodeURIComponent(id)}`, { method: "POST", body });
+}
+// The editor owns the draft until its own request succeeds. Polls keep showing the
+// saved name, including a change from another device while the editor is open.
+export async function renameConversationThread(id, title, expectedTitle) {
+  if (state.fixture) {
+    set({ conversationThreads: state.conversationThreads.map(thread => thread.id === id
+      ? { ...thread, title: title || thread.title, renamed: Boolean(title) } : thread) });
+    return;
+  }
+  try {
+    await postThreadChange(id, { title, expected_title: expectedTitle });
+  } finally {
+    await refreshRemHome();
+  }
+}
+export function changeConversationThread({ id, seq }, change) {
+  // Use the thread the user saw, even if a newer snapshot has arrived since.
+  if (change.read && seq != null) change = { ...change, read_seq: seq };
+  return saveThreadChanges([[id, change]], async () => {
+    await postThreadChange(id, change);
+    await refreshRemHome();
+  });
+}
+export async function markConversationThreadsRead(threads) {
+  if (!threads.length) return;
+  const generation = historyGeneration;
+  const changes = threads.map(({ id, seq }) => [id, { read: true, read_seq: seq }]);
+  await saveThreadChanges(changes, async () => {
+    const reads = changes.map(([root_id, { read_seq }]) => ({ root_id, read_seq }));
+    if (reads.every(item => item.read_seq != null)) {
+      try {
+        const before = serverThreads;
+        const result = await request("/conversation-threads", { method: "POST", body: { reads } });
+        if (generation !== historyGeneration) return;
+        if (serverThreads === before) {
+          serverThreads = result.conversation_threads;
+        } else {
+          // A poll replaced the list during the request. Keep its rows and order.
+          // Read marks can change without a new message, even on an unrelated pin.
+          const selected = new Map(reads.map(item => [item.root_id, item.read_seq]));
+          const returned = new Map(result.conversation_threads.map(thread => [thread.id, thread]));
+          serverThreads = serverThreads.map(thread => {
+            const readSeq = selected.get(thread.id);
+            if (thread.pinned || readSeq == null) return thread;
+            const answer = returned.get(thread.id);
+            if (!answer || answer.seq < thread.seq) return thread;
+            if (answer.seq > thread.seq) return answer;
+            // For the same reply, only apply the read mark the user requested.
+            if (thread.seq !== readSeq || answer.unread) return thread;
+            return { ...thread, unread: false, for_you: false };
+          });
+        }
+        // This refreshed the list without reading the rest of the chat. The old
+        // poll version no longer describes what we show.
+        versions.conversation = "";
+        saveRemHomeCacheSoon();
+        return;
+      } catch (failure) {
+        if (failure.status !== 404 && failure.status !== 501) throw failure;
+      }
+    }
+    // An older backend takes individual changes. Refresh once even if a thread disappeared.
+    const results = await settleInTurns(changes, THREAD_SYNC_LIMIT, ([id, change]) => postThreadChange(id, change));
+    await refreshRemHome();
+    const failed = results.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
+  });
 }
 export function focusRemComposer() { set({ composerRequest: { id: ++sequence } }); }
 function notify(message) { set({ notice: message }); }
@@ -623,18 +936,27 @@ function notify(message) { set({ notice: message }); }
 export function tellSidePane(message) { set({ sideNotice: message }); }
 export function dismissSideNotice() { set({ sideNotice: "" }); }
 
-// `conflict` explains a 409 for commands that send the revision they edited.
-async function command(run, failure, conflict = "") {
-  if (state.resetting) return null;
-  if (state.status !== "ready" && !state.fixture) { notify("Rem's task service isn't connected, so nothing changed."); return null; }
+// `conflict` explains a 409 for commands that send the revision they edited. A command made
+// before the first read waits for it. The context isn't rebuilt first: a message to Rem waits
+// only for an upload still on its way (`context`). A command that changed the screen before
+// asking (`undo` puts it back when the request fails) doesn't wait for the refresh that follows,
+// nor does one marked `background`; any other waits for it, so its button never shows the old
+// state again. `refreshed` runs once that refresh has finished.
+async function command(run, failure, conflict = "", { context = false, undo = null, refreshed = null, background = Boolean(undo) } = {}) {
+  const refused = message => { undo?.(); notify(message); return null; };
+  if (state.resetting) { undo?.(); return null; }
+  if (state.status === "loading" && !state.fixture) await firstRead();
+  if (state.resetting) { undo?.(); return null; }
+  if (state.status !== "ready" && !state.fixture) return refused("Rem's task service isn't connected, so nothing changed.");
   try {
-    await syncContext();
+    if (context) await whenContextSent();
     const result = await run();
-    if (!state.fixture) await refreshRemHome();
+    if (state.fixture) { refreshed?.(result); return result ?? true; }
+    const refreshing = refreshRemHome().catch(() => {}).finally(() => refreshed?.(result));
+    if (!background) await refreshing;
     return result ?? true;
   } catch (error) {
-    notify(error.status === 409 && conflict ? conflict : `${failure} ${error.message}`);
-    return null;
+    return refused(error.status === 409 && conflict ? conflict : `${failure} ${error.message}`);
   }
 }
 
@@ -645,16 +967,24 @@ async function command(run, failure, conflict = "") {
 // `replaces` is the ID of the user's message this one edits. One Rem hasn't read yet is swapped
 // for the edit where it stands. One whose reply they cancelled leaves the chat with Rem's
 // "Cancelled." note, and this one takes their place at the end.
-export async function sendRemMessage(body, attachments = [], retryId = null, reference = null, screen = null, replaces = null) {
+// [voice]: words said aloud through RT Computer Use's live voice (sendRemVoiceMessage): true,
+// or { session } naming the live voice session, whose phrases Rem keeps in one conversation.
+export async function sendRemMessage(body, attachments = [], retryId = null, reference = null, screen = null, replaces = null, retryUnreadEdit = false, voice = false) {
   const text = body.trim();
   if (!text && !attachments.length && !screen) return false;
   const id = retryId || requestId("rem-msg");
   const link = reference?.id ? { refers_to: reference.id, referenced: reference } : {};
   const shown = screen ? { screen, screen_capture: screen.name } : {};
   const edit = replaces ? { replaces } : {};
-  const pending = { id, request_id: id, role: "user", body: text, created_at: new Date().toISOString(), pending: true, ...(attachments.length ? { attachments } : {}), ...shown, ...link, ...edit };
-  const replaced = replaces ? new Set([replaces, `reply-${replaces}`]) : null;
-  const unread = replaces && state.messages.some(message => message.id === replaces && message.unread);
+  const beforeSend = state.conversation;
+  const unread = replaces && state.messages.find(message => message.id === replaces && message.unread);
+  // A retry still edits the same unread message even if Rem has since read it.
+  const unreadEdit = Boolean(unread || retryUnreadEdit);
+  const pending = {
+    id, request_id: id, role: "user", body: text, created_at: new Date().toISOString(), pending: true,
+    ...(attachments.length ? { attachments } : {}), ...shown, ...link, ...edit, unreadEdit,
+  };
+  const replaced = replaces && !unreadEdit ? new Set([replaces, `reply-${replaces}`]) : null;
   set(current => ({ ...current, messages: unread ? current.messages.map(message => message.id === replaces ? pending : message)
     : [...(replaced ? current.messages.filter(message => !replaced.has(message.id)) : current.messages), pending] }));
   if (state.fixture) {
@@ -671,17 +1001,74 @@ export async function sendRemMessage(body, attachments = [], retryId = null, ref
     // Uploaded references replace local files, so a retry doesn't upload them again.
     const uploaded = await uploadChatAttachments(attachments, REM_ATTACHMENT_THREAD);
     if (uploaded !== attachments) patchMessage(id, { attachments: uploaded });
-    const payload = { request_id: id, body: text, ...(uploaded.length ? { attachments: uploaded } : {}), ...(link.refers_to ? { refers_to: link.refers_to } : {}), ...edit, ...(screen ? { screen_image: await encodeScreen(screen) } : {}) };
+    const said = voice ? { voice: true, ...(voice.session ? { voice_session: voice.session } : {}),
+      ...(voice.session && voice.interruption > 0 ? { voice_interruption: voice.interruption } : {}) } : {};
+    const payload = { request_id: id, body: text, ...said, ...(uploaded.length ? { attachments: uploaded } : {}), ...(link.refers_to ? { refers_to: link.refers_to } : {}), ...edit, ...(screen ? { screen_image: await encodeScreen(screen) } : {}) };
     // An edit isn't held back: a refusal (Rem read the message meanwhile) won't change by waiting.
     const send = () => request("/messages", { method: "POST", body: payload });
     return replaces ? send() : whenRemIsFree(id, send);
-  }, "Rem didn't get that."));
+  }, "Rem didn't get that.", "", { context: true, background: true }));
   sendQueue = turn.catch(() => {});
   const result = await turn;
-  if (!result) patchMessage(id, { pending: false, waiting: false, failed: true });
+  if (!result) {
+    // Undo the swap unless a newer conversation already tells us what Rem has read.
+    set(current => ({ ...current, messages: current.messages.flatMap(message => {
+      if (message.id !== id || !message.pending || message.unread) return message;
+      const failed = { ...message, pending: false, waiting: false, failed: true };
+      return unread && current.conversation === beforeSend ? [unread, failed] : failed;
+    }) }));
+  }
   // Rem has the picture now; this window lets go of it.
   else if (screen) patchMessage(id, { screen: null });
   return Boolean(result);
+}
+
+// Rem's reply to the message [id]: the default Rem's, an added Rem's or a later part of it.
+function remReplyTo(messages, id) {
+  const reply = messages.find(message => message.role === "rem" && !message.pending
+    && (message.id === `reply-${id}` || String(message.id).startsWith(`reply-${id}@`)));
+  return typeof reply?.body === "string" ? reply.body : null;
+}
+
+// Words the user said aloud to Rem through RT Computer Use's live voice. Rem reads them at
+// once (source "voice" in rem_home), hands what is for the screen to RT Computer Use and
+// starts tasks as for a typed message, but they can't approve setup or change decisions or
+// landing. Resolves with Rem's reply once it arrives, "" if none came within
+// [replyTimeoutMs], or false when Rem didn't get the words. [session] names the live voice
+// session: Rem keeps all of its phrases in one conversation, which a new session doesn't join.
+// [onSent] is called once Rem has the words, before its reply (live voice's phrase trace).
+// [interruption]: the session's count of takeovers and questions when the words were heard;
+// Rem tags reads it makes early for them with it.
+// Live voice or the wake word "started" or "stopped" in any window, for its [session]: Rem
+// warms its reads at the start and drops reads made early for the session at the end.
+export function noteLiveVoice(voice, session) {
+  if (!session || state.fixture) return;
+  void request("/typing", { method: "POST", body: { voice, voice_session: session } }).catch(() => {});
+}
+
+export async function sendRemVoiceMessage(text, { replyTimeoutMs = VOICE_REPLY_MS, session = "", onSent = null, interruption = 0 } = {}) {
+  const id = requestId("rem-msg");
+  let stop = () => {};
+  const replied = new Promise(resolve => {
+    const check = () => {
+      const body = remReplyTo(state.messages, id);
+      if (body !== null) finish(body);
+    };
+    const timer = window.setTimeout(() => finish(""), replyTimeoutMs);
+    const unsubscribe = subscribe(check);
+    function finish(body) {
+      window.clearTimeout(timer);
+      unsubscribe();
+      resolve(body);
+    }
+    stop = () => finish(false);
+  });
+  if (!await sendRemMessage(text, [], id, null, null, null, false, session ? { session, interruption } : true)) {
+    stop();
+    return false;
+  }
+  onSent?.();
+  return replied;
 }
 
 function patchMessage(id, patch) { set(current => ({ ...current, messages: current.messages.map(message => message.id === id ? { ...message, ...patch } : message) })); }
@@ -712,14 +1099,19 @@ export function retryRemMessage(id) {
   const message = state.messages.find(item => item.id === id);
   if (!message) return;
   set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id) }));
-  void sendRemMessage(message.body, message.attachments || [], message.request_id || message.id, message.referenced, message.screen || null, message.replaces || null);
+  void sendRemMessage(message.body, message.attachments || [], message.request_id || message.id,
+    message.referenced, message.screen || null, message.replaces || null, message.unreadEdit);
 }
 
 // Moves an unsent message back into the composer to change it before sending.
 export function editRemMessage(id) {
   const message = state.messages.find(item => item.id === id);
   if (!message) return;
-  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest: { text: message.body, attachments: message.attachments || [], replyTo: message.referenced || null, screen: message.screen || null, replaces: message.replaces || null, id: ++sequence } }));
+  const composerRequest = {
+    text: message.body, attachments: message.attachments || [], replyTo: message.referenced || null,
+    screen: message.screen || null, replaces: message.replaces || null, unreadEdit: message.unreadEdit, id: ++sequence,
+  };
+  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest }));
 }
 
 // Edit on the user's last message after they cancelled Rem's reply to it: the message goes back
@@ -743,25 +1135,88 @@ export function editUnreadRemMessage(id) {
 // Take back under a message Rem hasn't read yet (POST /api/rem/messages/<id>/take-back): Rem
 // never reads it, and its words, files and quote go back in the message box, after anything
 // typed there, so nothing is lost. Once Rem has read it the backend refuses and says why.
-export async function takeBackRemMessage(id) {
-  const message = state.messages.find(item => item.id === id);
-  if (!message || state.fixture) return false;
-  const result = await command(() => request(`/messages/${encodeURIComponent(id)}/take-back`, { method: "POST", body: {} }), "Couldn't take the message back.");
-  if (!result) return false;
-  const taken = result.taken_back || message;
-  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest: { text: taken.body || "", attachments: message.attachments || [], replyTo: message.referenced || null, keep: true, id: ++sequence } }));
-  return true;
+// The message leaves the chat and its words go in the box at once, before the backend is
+// asked. A refusal puts the message back where it was, takes its words out of the box again
+// when nothing was typed there meanwhile (restoreComposer), and says why.
+export async function takeBackRemMessage(id, { restoreComposer = null } = {}) {
+  const index = state.messages.findIndex(item => item.id === id);
+  const message = state.messages[index];
+  if (!message || state.fixture || takingBack.has(id)) return false;
+  takingBack.add(id);
+  const back = { text: message.body || "", attachments: message.attachments || [], replyTo: message.referenced || null, keep: true, id: ++sequence };
+  set(current => ({ ...current, messages: current.messages.filter(item => item.id !== id), composerRequest: back }));
+  const undo = () => {
+    takingBack.delete(id);
+    set(current => {
+      // A box that hasn't taken the words yet never will.
+      const composerRequest = current.composerRequest === back ? null : current.composerRequest;
+      if (current.messages.some(item => item.id === id)) return { ...current, composerRequest };
+      const messages = [...current.messages];
+      messages.splice(Math.min(index, messages.length), 0, message);
+      return { ...current, messages, composerRequest };
+    });
+    restoreComposer?.(back);
+  };
+  const result = await command(() => request(`/messages/${encodeURIComponent(id)}/take-back`, { method: "POST", body: {} }), "Couldn't take the message back.", "", { undo });
+  // Taken back for good: the id stays hidden, so a poll from before can't bring it back.
+  return Boolean(result);
+}
+// Messages taken back, or on their way back, by id. A poll never shows them again.
+const takingBack = new Set();
+function withoutTakenBack(messages) {
+  return takingBack.size && messages.some(message => takingBack.has(message.id)) ? messages.filter(message => !takingBack.has(message.id)) : messages;
+}
+
+// Send to… beside "Auto-routed to Hamtaro" under the user's message (POST
+// /api/rem/messages/<id>/route): the Rem they chose answers it instead, and the line reads "Sent to
+// Pax by you". A reply the first Rem is writing keeps going; its own Cancel stops it.
+// The line changes at once; a refusal puts it back as it was and says why.
+export async function sendRemMessageTo(id, remId) {
+  if (!id || !remId || state.fixture) return false;
+  const before = state.messages.find(message => message.id === id);
+  if (!before) return false;
+  const routed = { routed_to: [remId], sent_by_you: true, auto_routed: false, route_guess: false };
+  patchMessage(id, routed);
+  const undo = () => set(current => ({ ...current, messages: current.messages.map(message => {
+    if (message.id !== id || !Object.keys(routed).every(key => JSON.stringify(message[key]) === JSON.stringify(routed[key]))) return message;
+    const restored = { ...message };
+    for (const key of Object.keys(routed)) { if (key in before) restored[key] = before[key]; else delete restored[key]; }
+    return restored;
+  }) }));
+  const result = await command(() => request(`/messages/${encodeURIComponent(id)}/route`, { method: "POST", body: { rem_id: remId } }), "Couldn't send the message to that Rem.", "", { undo });
+  return Boolean(result);
 }
 
 // Cancel beside Rem's progress line (POST /api/rem/reply/cancel). It names the message the
 // user saw, so a newer reply is never stopped. A reply that finished or started acting on its
 // decision meanwhile is left alone; either way the refresh shows the chat as it is now.
+// The progress line shows "Cancelling…" from the store at once (state.cancelling), and keeps
+// showing it until the refresh after the answer shows the chat as it is now. A refusal shows
+// Cancel again and says why.
 export async function cancelRemReply(messageId, remId = "") {
-  if (!messageId || state.fixture) return false;
+  if (!messageId || state.fixture || state.cancelling.includes(messageId)) return false;
+  set(current => ({ ...current, cancelling: [...current.cancelling, messageId] }));
+  const stop = () => set(current => ({ ...current, cancelling: current.cancelling.filter(id => id !== messageId) }));
   // An added Rem's reply is cancelled in that Rem's own lane.
   const body = remId && remId !== "rem" ? { message_id: messageId, rem_id: remId } : { message_id: messageId };
-  const result = await command(() => request("/reply/cancel", { method: "POST", body }), "Couldn't cancel the reply.");
+  const result = await command(() => request("/reply/cancel", { method: "POST", body }), "Couldn't cancel the reply.", "", { undo: stop, refreshed: stop });
   return Boolean(result?.cancelled);
+}
+// The message a reply's Cancel names, as cancellableReply (remRich.js) finds it, which stays
+// out of the app's first chunk.
+function cancellablePending(reply) {
+  if (reply?.turn_state !== "replying" || !reply.pending || reply.pending === reply.processed || reply.pending === reply.acting_on) return "";
+  return String(reply.pending);
+}
+// A Cancel whose reply no longer shows a Cancel (it stopped, finished or is acting) is done.
+function settleCancelling() {
+  if (!state.cancelling.length) return;
+  const conversation = state.conversation;
+  const shown = new Set([conversation, ...(Array.isArray(conversation?.other_replies) ? conversation.other_replies : []),
+    ...Object.values(conversation?.lanes && typeof conversation.lanes === "object" ? conversation.lanes : {}).flatMap(lane => [lane, ...(Array.isArray(lane?.other_replies) ? lane.other_replies : [])])]
+    .map(cancellablePending).filter(Boolean));
+  const still = state.cancelling.filter(id => shown.has(id));
+  if (still.length !== state.cancelling.length) set({ cancelling: still });
 }
 
 // Read now beside "Waiting for more messages" (POST /api/rem/read-now): Rem reads every unread
@@ -863,7 +1318,7 @@ function resetTypingNote() {
 }
 
 export async function sendManagedRemInstruction(threadId, body) {
-  await syncContext();
+  await whenContextSent();
   const result = await request(`/threads/${encodeURIComponent(threadId)}/messages`, {
     method: "POST", body: { request_id: requestId("rem-instruction"), body },
   });
@@ -893,9 +1348,54 @@ export async function loadRemTask(taskId) {
   }
 }
 
+// The task shows the edit at once; a refusal puts it back and says why, and the sheet keeps
+// the edits so nothing typed is lost.
 export function updateRemTask(task, patch, { applyTo = "current_and_future" } = {}) {
-  if (state.fixture) { localTask(task.id, { ...patch, ...(patch.acceptance_criteria ? { acceptance_criteria: patch.acceptance_criteria.map(item => ({ id: item.id || requestId("criterion"), ...item })) } : {}) }); return Promise.resolve(true); }
-  return command(() => request(`/tasks/${encodeURIComponent(task.id)}`, { method: "PATCH", body: { request_id: requestId("task-edit"), expected_revision: task.revision, apply_to: applyTo, ...patch } }), "Couldn't save your changes.", "Someone changed this first. Your edits are still here.");
+  const shown = { ...patch, ...(patch.acceptance_criteria ? { acceptance_criteria: patch.acceptance_criteria.map(item => ({ id: item.id || requestId("criterion"), ...item })) } : {}) };
+  if (state.fixture) {
+    localTask(task.id, shown);
+    return Promise.resolve({ task: state.tasks.find(item => item.id === task.id) });
+  }
+  return editTask(task, shown, () => request(`/tasks/${encodeURIComponent(task.id)}`, { method: "PATCH", body: { request_id: requestId("task-edit"), expected_revision: task.revision, apply_to: applyTo, ...patch } }), "Couldn't save your changes.", "Someone changed this first. Your edits are still here.");
+}
+
+// Task edits on their way, by task id, oldest first: each laid over the task the server
+// sends for that revision, so an older poll cannot undo the edit on screen.
+const taskEdits = new Map();
+function withTaskEdits(tasks) {
+  if (!taskEdits.size) return tasks;
+  return tasks.map(task => {
+    // An optimistic change must never hide a newer revision from the editor.
+    const edits = taskEdits.get(task.id)?.filter(edit => task.revision <= edit.revision);
+    if (!edits?.length) return task;
+    const next = Object.assign({ ...task }, ...edits.map(edit => edit.patch));
+    return JSON.stringify(next) === JSON.stringify(task) ? task : next;
+  });
+}
+// A task command that shows its change at once. The revision isn't changed, so the next edit
+// still sends the one the server has.
+function editTask(task, patch, run, failure, conflict = "") {
+  const edit = { patch, revision: task.revision };
+  const settle = () => {
+    const edits = (taskEdits.get(task.id) || []).filter(item => item !== edit);
+    if (edits.length) taskEdits.set(task.id, edits);
+    else taskEdits.delete(task.id);
+  };
+  const before = state.tasks.find(item => item.id === task.id);
+  taskEdits.set(task.id, [...(taskEdits.get(task.id) || []), edit]);
+  set(current => ({ ...current, tasks: withTaskEdits(current.tasks) }));
+  const undo = () => {
+    settle();
+    // The fields this edit changed go back to what they were; a poll meanwhile may have
+    // brought newer values for the rest. Any other edit still on its way stays laid over it.
+    if (before) set(current => ({ ...current, tasks: withTaskEdits(current.tasks.map(item => {
+      if (item.id !== task.id || item.revision > task.revision) return item;
+      const restored = { ...item };
+      for (const key of Object.keys(patch)) { if (key in before) restored[key] = before[key]; else delete restored[key]; }
+      return restored;
+    })) }));
+  };
+  return command(run, failure, conflict, { undo, refreshed: settle });
 }
 
 // How many objectives the side pane has asked for: the first page, plus one more page each
@@ -1164,12 +1664,12 @@ export function retryRemReview(run) {
 
 export function pauseRemTask(task) {
   if (state.fixture) { localTask(task.id, { state: "paused" }); return Promise.resolve(true); }
-  return command(() => request(`/tasks/${encodeURIComponent(task.id)}/pause`, { method: "POST", body: { request_id: requestId("task-pause"), cancel_current: false } }), "Couldn't pause the task.");
+  return editTask(task, { state: "paused" }, () => request(`/tasks/${encodeURIComponent(task.id)}/pause`, { method: "POST", body: { request_id: requestId("task-pause"), cancel_current: false } }), "Couldn't pause the task.");
 }
 
 export function resumeRemTask(task) {
   if (state.fixture) { localTask(task.id, { state: "enabled" }); return Promise.resolve(true); }
-  return command(() => request(`/tasks/${encodeURIComponent(task.id)}`, { method: "PATCH", body: { request_id: requestId("task-resume"), expected_revision: task.revision, enabled: true } }), "Couldn't resume the task.", "This task changed just now. Try resuming it again.");
+  return editTask(task, { state: "enabled" }, () => request(`/tasks/${encodeURIComponent(task.id)}`, { method: "PATCH", body: { request_id: requestId("task-resume"), expected_revision: task.revision, enabled: true } }), "Couldn't resume the task.", "This task changed just now. Try resuming it again.");
 }
 
 // Make it a workflow: a new Rem task drafts a workflow from this repeating task's runs.
@@ -1187,7 +1687,8 @@ export function previewRemWorkflowSwitch(task) {
 // trigger and pauses the task's schedule. Errors reach the review, which shows them.
 export async function switchRemWorkflow(task, fingerprint, { acceptUnseen = false } = {}) {
   const result = await request(`/tasks/${encodeURIComponent(task.id)}/workflow`, { method: "POST", body: { action: "switch", fingerprint, accept_unseen: acceptUnseen } });
-  await refreshRemHome();
+  // The review closes on the answer; the task's card catches up with the refresh.
+  void refreshRemHome().catch(() => {});
   return result;
 }
 
@@ -1310,6 +1811,174 @@ export function acknowledgeAllRemRuns(tasks) {
   return dismissRuns(runs, ids => request("/runs/acknowledge", { method: "POST", body: { request_id: requestId("run-ack-all"), run_ids: ids } }), "Couldn't dismiss the updates.");
 }
 
+// Tasks on their way to Archived tasks: "sending" while the request is out, then "sent"
+// until a poll leaves them out. They leave Done at once (Archive all, Archive).
+const archiving = new Map();
+
+// The task list without the tasks being archived. With `settle`, `tasks` is what the
+// server just sent: a sent task it no longer lists is archived, and one it lists with
+// `archived_at` ran again since, so neither needs hiding any more.
+function withArchiving(tasks, { settle = false } = {}) {
+  if (!archiving.size) return tasks;
+  if (settle) {
+    const listed = new Map(tasks.map(task => [task.id, task]));
+    for (const [id, stage] of archiving) if (stage === "sent" && (!listed.has(id) || listed.get(id).archived_at)) archiving.delete(id);
+  }
+  return tasks.filter(task => !archiving.has(task.id));
+}
+
+const remOfTask = task => task.rem_id || "rem";
+// How many archived tasks the Rem [rem] has (null: every Rem's).
+export function archivedTotal(counts, rem = null) {
+  if (rem) return Number(counts?.[rem]) || 0;
+  return Object.values(counts || {}).reduce((sum, count) => sum + (Number(count) || 0), 0);
+}
+function addCounts(counts, tasks, sign) {
+  const next = { ...counts };
+  for (const task of tasks) next[remOfTask(task)] = Math.max(0, (Number(next[remOfTask(task)]) || 0) + sign);
+  return next;
+}
+// A poll's archived counts; loaded archived tasks the list shows again (they ran again or
+// were moved back) leave the archived ones.
+function polledArchive(tasks, current) {
+  const counts = tasks.archived?.counts && typeof tasks.archived.counts === "object" ? tasks.archived.counts : NO_TICKETS;
+  const listed = new Set((tasks.tasks ?? []).map(task => task.id));
+  const items = current.items.some(task => listed.has(task.id)) ? current.items.filter(task => !listed.has(task.id)) : current.items;
+  return JSON.stringify(counts) === JSON.stringify(current.counts) && items === current.items ? current : { ...current, counts, items };
+}
+// A task as the list shows it once it is back in Done.
+function withoutArchiveMark(task) {
+  const rest = { ...task };
+  delete rest.archived_at;
+  delete rest.archived_by;
+  return rest;
+}
+// The sample scene's archived tasks, which the fixture pages through instead of the backend.
+let fixtureArchived = [];
+
+// Archive all and Archive: the tasks leave Done at once and count under Archived tasks, and
+// the request goes in the background. Nothing is deleted. Tasks the backend didn't archive
+// (one started again meanwhile) come back with the next read; a refusal says why.
+export function archiveRemTasks(tasks) {
+  const fresh = tasks.filter(task => task?.id && !archiving.has(task.id));
+  if (!fresh.length) return Promise.resolve(false);
+  if (state.resetting) return Promise.resolve(null);
+  if (state.status !== "ready" && !state.fixture) { tellSidePane("Rem's task service isn't connected, so nothing changed."); return Promise.resolve(null); }
+  const ids = fresh.map(task => task.id);
+  if (state.fixture) {
+    const now = new Date().toISOString();
+    fixtureArchived = [...fresh.map(task => ({ ...task, archived_at: now, archived_by: "user" })), ...fixtureArchived];
+    set(current => ({ ...current, tasks: current.tasks.filter(task => !ids.includes(task.id)), archived: { ...current.archived, counts: addCounts(current.archived.counts, fresh, 1), undo: { ids } } }));
+    if (state.archived.wanted) void loadArchivedTasks(state.archived.rem);
+    return Promise.resolve(true);
+  }
+  for (const id of ids) archiving.set(id, "sending");
+  set(current => ({ ...current, tasks: withArchiving(current.tasks), archived: { ...current.archived, counts: addCounts(current.archived.counts, fresh, 1), undo: null } }));
+  const generation = historyGeneration;
+  return (async () => {
+    try {
+      const result = await request("/tasks/archive", { method: "POST", body: { request_id: requestId("task-archive"), task_ids: ids } });
+      if (generation !== historyGeneration) return null;
+      const done = new Set(Array.isArray(result?.archived) ? result.archived : ids);
+      for (const id of ids) if (archiving.has(id)) { if (done.has(id)) archiving.set(id, "sent"); else archiving.delete(id); }
+      set(current => ({ ...current, archived: { ...current.archived, undo: done.size ? { ids: ids.filter(id => done.has(id)) } : null } }));
+      // A task left in Done comes back with a full read of the list.
+      if (done.size < ids.length) versions.tasks = "";
+      void refreshRemHome();
+      return true;
+    } catch (error) {
+      if (generation !== historyGeneration) return null;
+      for (const id of ids) archiving.delete(id);
+      versions.tasks = "";
+      tellSidePane(`Couldn't archive ${ids.length === 1 ? "that task" : "those tasks"}. ${error.message}`);
+      void refreshRemHome();
+      return null;
+    }
+  })();
+}
+
+// Move back to Done, and Undo after Archive all: clears the tasks' archive mark. A task that
+// finished more than a week ago stays in Archived tasks.
+export async function restoreRemTasks(ids) {
+  const wanted = (ids || []).filter(Boolean);
+  if (!wanted.length) return false;
+  if (state.status !== "ready" && !state.fixture) { tellSidePane("Rem's task service isn't connected, so nothing changed."); return null; }
+  const leaving = state.archived.items.filter(task => wanted.includes(task.id));
+  set(current => ({ ...current, archived: { ...current.archived, items: current.archived.items.filter(task => !wanted.includes(task.id)), undo: null } }));
+  if (state.fixture) {
+    const back = fixtureArchived.filter(task => wanted.includes(task.id) && task.archived_by === "user");
+    fixtureArchived = fixtureArchived.filter(task => !back.includes(task));
+    set(current => ({ ...current, tasks: [...back.map(withoutArchiveMark), ...current.tasks], archived: { ...current.archived, counts: addCounts(current.archived.counts, back, -1) } }));
+    if (state.archived.wanted) void loadArchivedTasks(state.archived.rem);
+    return true;
+  }
+  for (const id of wanted) archiving.delete(id);
+  let moved = true;
+  try {
+    await request("/tasks/archive", { method: "POST", body: { request_id: requestId("task-restore"), task_ids: wanted, archived: false } });
+  } catch (error) {
+    moved = null;
+    tellSidePane(`Couldn't move ${wanted.length === 1 ? "that task" : "those tasks"} back to Done. ${error.message}`);
+    if (leaving.length) set(current => ({ ...current, archived: { ...current.archived, items: [...leaving, ...current.archived.items.filter(task => !wanted.includes(task.id))] } }));
+  }
+  versions.tasks = "";
+  await refreshRemHome();
+  if (state.archived.wanted) void loadArchivedTasks(state.archived.rem);
+  return moved;
+}
+
+// Opening Archived tasks, and Show more in it: reads the archived tasks of [rem] (null:
+// every Rem's), newest first. With `more` the next page joins those loaded; otherwise as
+// many as the user had loaded are read again.
+let archivedRead = 0;
+export async function loadArchivedTasks(rem = null, { more = false } = {}) {
+  const current = state.archived;
+  const same = current.rem === rem;
+  const offset = more && same ? current.items.length : 0;
+  const limit = more && same ? ARCHIVED_PAGE : Math.max(same ? current.wanted : 0, ARCHIVED_PAGE);
+  const read = ++archivedRead;
+  set(next => ({ ...next, archived: { ...next.archived, rem, wanted: offset + limit, loading: true, error: "", items: same ? next.archived.items : [], tickets: same ? next.archived.tickets : NO_TICKETS } }));
+  try {
+    const pages = [];
+    let total = 0;
+    let tickets = {};
+    if (state.fixture) {
+      const mine = fixtureArchived.filter(task => !rem || remOfTask(task) === rem);
+      pages.push(...mine.slice(offset, offset + limit));
+      total = mine.length;
+    } else {
+      // At most 200 a request, as the backend pages them.
+      for (let at = offset; at < offset + limit;) {
+        const size = Math.min(200, offset + limit - at);
+        const query = `archived=1&offset=${at}&limit=${size}${rem ? `&rem_id=${encodeURIComponent(rem)}` : ""}`;
+        const page = await request(`/tasks?${query}`);
+        pages.push(...(page.tasks ?? []));
+        total = Number(page.total) || 0;
+        tickets = { ...tickets, ...(page.tickets || {}) };
+        if ((page.tasks ?? []).length < size) break;
+        at += size;
+      }
+    }
+    if (read !== archivedRead) return;
+    set(next => ({ ...next, archived: { ...next.archived, items: offset ? [...next.archived.items.slice(0, offset), ...pages] : pages, total, loading: false, tickets: offset ? { ...next.archived.tickets, ...tickets } : sameTickets(tickets, next.archived.tickets) } }));
+  } catch (error) {
+    if (read !== archivedRead) return;
+    set(next => ({ ...next, archived: { ...next.archived, loading: false, error: `Couldn't load archived tasks. ${error.message}` } }));
+  }
+}
+
+// Closing Archived tasks forgets what it loaded, so the list holds no archived task while
+// the group is shut. Undo stays.
+export function closeArchivedTasks() {
+  ++archivedRead;
+  set(current => ({ ...current, archived: { ...NO_ARCHIVED, counts: current.archived.counts, undo: current.archived.undo } }));
+}
+
+// Undo after Archive all goes after a while, or once used.
+export function forgetArchiveUndo() {
+  if (state.archived.undo) set(current => ({ ...current, archived: { ...current.archived, undo: null } }));
+}
+
 export function deleteRemTask(task) {
   if (state.fixture) { set(current => ({ ...current, tasks: current.tasks.filter(item => item.id !== task.id) })); return Promise.resolve(true); }
   return command(() => request(`/tasks/${encodeURIComponent(task.id)}?request_id=${encodeURIComponent(requestId("task-delete"))}`, { method: "DELETE" }), "Couldn't delete the task.");
@@ -1321,8 +1990,9 @@ export async function clearRemHistory() {
   if (state.resetting || !state.conversation) return false;
   const conversationId = state.conversation.id;
   ++historyGeneration;
-  set({ resetting: true, notice: "" });
+  set({ resetting: true, loadingEarlier: false, notice: "" });
   try {
+    forgetRemHomeCache();
     const storage = window.localStorage;
     pendingClear ||= JSON.parse(storage.getItem("gofer-flow-rem-reset-pending") || "null") || { payload: { request_id: requestId("rem-reset"), conversation_id: conversationId, confirm: true } };
     storage.setItem("gofer-flow-rem-reset-pending", JSON.stringify(pendingClear));
@@ -1330,13 +2000,12 @@ export async function clearRemHistory() {
       : await request("/reset", { method: "POST", body: pendingClear.payload }));
     pendingClear.result = result;
     storage.setItem("gofer-flow-rem-reset-pending", JSON.stringify(pendingClear));
-    const index = JSON.parse(storage.getItem(THREAD_INDEX_KEY) || "[]");
+    const index = readThreadIndex(storage);
     const removed = new Set(result.removed_thread_ids || []);
     // A poll still running may have saved threads it hasn't added to the index yet.
     const unindexed = [...pendingIndexEntries].flatMap(entries => [...entries.keys()]).map(id => ({ id }));
     for (const entry of [...index, ...unindexed]) {
-      const metadata = JSON.parse(storage.getItem(`gofer-flow-chat-thread-meta:${entry.id}`) || "null");
-      if (metadata?.managedRunId) removed.add(entry.id);
+      if (readThreadMeta(storage, entry.id)?.managedRunId) removed.add(entry.id);
     }
     const ids = [...removed];
     for (const id of ids) clearedThreads.add(id);
@@ -1346,7 +2015,7 @@ export async function clearRemHistory() {
     for (const id of ids) {
       await repository.remove(id);
       // The meta entry holds the thread's saved versions, so they go with it.
-      storage.removeItem(metaKeyFor(id));
+      removeThreadMeta(storage, id);
       mirroredThreads.delete(id);
       threadVersions.delete(id);
       finishedThreadVersions.delete(id);
@@ -1354,15 +2023,15 @@ export async function clearRemHistory() {
       runningThreads.delete(id);
       window.dispatchEvent(new CustomEvent("gofer:device-thread-deleted", { detail: { id } }));
     }
-    storage.setItem(THREAD_INDEX_KEY, JSON.stringify(index.filter(entry => !removed.has(entry.id))));
+    dropIndexEntries(storage, removed);
     configuredContext = "";
     versions = { conversation: "", tasks: "", decisions: "" };
-    serverWindow = []; serverWindowExtras = []; pageExtras = []; serverThreads = [];
+    serverWindow = []; serverWindowExtras = []; pageExtras = []; threadTickets = NO_TICKETS; serverThreads = [];
     contextPending = Promise.resolve();
     pendingClear = null;
     storage.removeItem("gofer-flow-rem-reset-pending");
     set({ ...initialState(), status: "ready", fixture: state.fixture, conversation: result.conversation, composerRequest: { text: "", replyTo: null, id: ++sequence } });
-    await syncContext();
+    void syncContext();
     return true;
   } catch (error) {
     // Polling stays paused only while a confirmed reset still needs local
@@ -1387,14 +2056,20 @@ export async function openRemThread(threadId) {
   window.dispatchEvent(new CustomEvent("gofer:rem-open-thread", { detail: { threadId } }));
 }
 
-export function resetRemHomeStore() { ++historyGeneration; resetTypingNote(); serverObjectives = NO_OBJECTIVES; for (const entry of pendingObjectives.splice(0)) entry.settle(null); sendingObjectives = null; dismissing.clear(); readingNow = null; stopPolling?.(); stopPolling = null; state = initialState(); configuredContext = ""; versions = { conversation: "", tasks: "", decisions: "" }; serverWindow = []; serverWindowExtras = []; pageExtras = []; serverThreads = []; threadVersions.clear(); savedVersionsLoaded.clear(); mirroredThreads.clear(); finishedThreadVersions.clear(); runningThreads.clear(); clearedThreads.clear(); pendingClear = null; loadedObjectives = OBJECTIVES_PAGE; loadingObjectives = null; loadedProjectObjectives.clear(); loadingProjectObjectives.clear(); emit(); }
+export function resetRemHomeStore() { ++historyGeneration; resetTypingNote(); serverObjectives = NO_OBJECTIVES; for (const entry of pendingObjectives.splice(0)) entry.settle(null); sendingObjectives = null; dismissing.clear(); archiving.clear(); archivedRead++; fixtureArchived = []; taskEdits.clear(); takingBack.clear(); cancelRemHomeCacheSave(); contextRunning = 0; readingNow = null; stopPolling?.(); stopPolling = null; state = initialState(); configuredContext = ""; versions = { conversation: "", tasks: "", decisions: "" }; serverEarlier = 0; serverWindow = []; serverWindowExtras = []; pageExtras = []; threadTickets = NO_TICKETS; serverThreads = []; threadVersions.clear(); savedVersionsLoaded.clear(); mirroredThreads.clear(); finishedThreadVersions.clear(); runningThreads.clear(); clearedThreads.clear(); pendingClear = null; loadedObjectives = OBJECTIVES_PAGE; loadingObjectives = null; loadedProjectObjectives.clear(); loadingProjectObjectives.clear(); emit(); }
 // Explicit fixtures for tests, the visual harness and development previews.
 // Production never seeds sample tasks or messages.
 export async function loadRemHomeFixture(scene = "busy") {
   stopPolling?.();
   stopPolling = null;
   versions = { conversation: "", tasks: "", decisions: "" };
-  serverWindow = []; serverWindowExtras = []; pageExtras = []; serverThreads = [];
+  serverWindow = []; serverWindowExtras = []; pageExtras = []; threadTickets = NO_TICKETS; serverThreads = [];
   const sample = await import("./remHomeSample.js");
-  set({ ...initialState(), status: "ready", fixture: true, decisionsLoaded: true, ...sample.remHomeScene(scene) });
+  const { archivedTasks = [], ...shown } = sample.remHomeScene(scene);
+  fixtureArchived = archivedTasks;
+  set({ ...initialState(), status: "ready", fixture: true, decisionsLoaded: true, ...shown, archived: { ...NO_ARCHIVED, counts: addCounts({}, archivedTasks, 1) } });
 }
+
+// The window opens on the chat as it was last time, before the first read or the context
+// upload has answered.
+restoreRemHomeCache();

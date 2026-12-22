@@ -11,6 +11,13 @@
       "action": "add",
       "name": "Hamtaro",
       "picture": "amber",
+      "picture_parts": {
+        "version": 1,
+        "face": "curious",
+        "ears": "folded",
+        "fur": "amber",
+        "background": "sky"
+      },
       "instructions": "Security reviews",
       "projects": [
         "project-1"

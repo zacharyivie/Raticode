@@ -27,6 +27,7 @@ Raticode has no account, no sign-up and no Raticode server. Neither this website
 - [Social posts](./advanced/posts.md) send a post to Discord, X, LinkedIn, Facebook or YouTube only after you approve it, under your account on that platform and its terms. Account logins stay in your system keychain.
 - Dictation records only after you press the microphone button or a dictation shortcut, including **Dictate to Rem from any app** (off by default), and a listening panel or the message box shows while it records. Speech is recognized on your computer; audio and the words heard are never logged. [Dictation](./rem/attachments.md#dictate-a-message) explains where the words go.
 - **Show Rem your screen** (off by default) takes one screenshot only when you click the screen button in Rem's message box or press its shortcut, and shows it there so you can remove it before sending. It goes to Rem's chat provider for that one reply, isn't saved or logged, and the chat keeps only the screen's or window's name. Raticode never captures your screen in the background. See [Show Rem your screen](./rem/attachments.md#show-rem-your-screen).
+- **RT Computer Use** (a Feature Preview, off by default) sends window details and visible controls in the focused, permitted window to the thread's provider. Control text excludes password controls and field values, but labels can contain private information. Rem also gets screenshots on request, for visual content or when the scan is incomplete or lacks useful labels. Setting `screenshot: false` keeps that call text-only. Screenshots can show typed text. Raticode blacks out blocked windows, including its own, and doesn't save screenshots. Its local action log records actions, app names, warning categories and decisions. With its **Wake word** on, the microphone stays on and the last 10 seconds of sound stay in memory, never on disk. Speech goes only to Raticode's offline speech model on this computer until it hears the wake word; see [Use a wake word](./rem/computer-use.md#use-a-wake-word). Muting live voice stops it listening: the microphone turns off, or with the wake word on, only the wake word and *"unmute"* are checked; see [Mute live voice](./rem/computer-use.md#mute-live-voice). See [RT Computer Use](./rem/computer-use.md#privacy).
 - When the app crashes, it shows the crash report on screen. **Open an issue** opens a pre-filled GitHub issue in your browser for you to read and edit, and nothing is sent unless you submit it. The issue shows your home folder as `~` and the app's own files from `app.asar/`, so it doesn't name your account; **Copy error details** keeps the full paths. **Help › Report a Problem** also opens a new issue for you to edit and submit, filled in with only the Raticode version, operating system, architecture and Electron version.
 
 ## Raticode Mobile
@@ -37,10 +38,12 @@ The app has no account, ads, analytics, crash reporting or Raticode server. Its 
 
 ### What goes to your paired computer
 
-Only what you send, and only after you tap send:
+What your phone sends depends on the feature you use.
 
 - Chat messages, and files you attach or share to Rem (pictures, videos, PDFs, text; up to 10 MB each).
-- The words voice mode heard. Speech is recognized on the phone; audio is never stored or sent.
+- Voice mode and dictation recognize speech on your phone. When you send a message this way, your computer receives the words. The audio stays on your phone.
+- **[RT Computer Use](./rem/computer-use.md#talk-to-rem-from-your-phone)** (Feature Preview, new in Raticode 0.8.0 and Raticode Mobile 0.42.0) uses the microphone differently. Tap **Talk to Rem** on its card to stream audio over the encrypted connection to your paired computer. Its offline speech model recognizes your words. Neither device saves this audio.
+- If you turn on **Listen for** on that card, your phone sends bursts of sound so your computer can check for the wake word. Nearby conversations can reach the computer even if nobody says the word. The microphone can stay on while you use another app. Tap **Stop** in the microphone notification to turn it off.
 - With **Let Rem read your screen** turned on (off by default), the text of the app on screen, only for the message where you tap the screen button. Password fields and the lock screen are skipped.
 - A page's title, address and selected text when you use **Ask Rem** in the browser.
 - A random ID for the phone, made at pairing. No name, number, location, contacts or device model.
@@ -59,12 +62,12 @@ What your computer does next, such as passing your words to an AI provider, foll
 | Permission | Used for |
 | --- | --- |
 | Camera | Scanning the pairing QR code. Chat photos come from your camera app |
-| Microphone | Voice mode and dictation, recognized on the phone; web pages ask each time |
+| Microphone | Voice mode and dictation on the phone, and RT Computer Use live voice and wake word detection on your paired computer. Web pages ask each time |
 | Phone and SMS | Calls and texts you dictate to people you saved, after a countdown you can cancel. Texts go directly only while Raticode is your digital assistant; otherwise a draft opens. Raticode never reads texts, call logs or contacts |
 | Notifications | Rem's replies, alerts and task progress, and at most one update reminder a day |
 | Install unknown apps (from Raticode Mobile 0.35.0) | **Update Raticode** hands the verified update to Android's installer, which asks you to confirm. Android asks you to allow it first. The Google Play build doesn't have it |
 | Biometrics | App lock and child lock ask Android to confirm it's you. Raticode only gets yes or no |
-| Network and foreground services | Syncing with your computer while you choose, and keeping browser audio playing |
+| Network and foreground services | Syncing with your computer, keeping browser audio playing and keeping the microphone on for RT Computer Use when you choose |
 
 The app has no location permission, and web pages asking for your location are refused.
 

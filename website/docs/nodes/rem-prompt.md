@@ -41,7 +41,7 @@ Node save:
   needs: ask
 ```
 
-`prompt` is required and may use `{{name}}` placeholders filled from `with` bindings. A bound `prompt` port replaces the authored text.
+`prompt` is required and may use <span v-pre>`{{name}}`</span> placeholders filled from `with` bindings. A bound `prompt` port replaces the authored text.
 
 ## What Rem may do
 

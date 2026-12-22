@@ -241,6 +241,132 @@ def test_rem_worktree_add_and_release_run_no_planted_filter(tmp_path):
     assert "b.txt" in run(repo, "show", "--name-only", "--format=", "rem/task-run")
 
 
+def test_automatic_project_reads_never_fetch_but_worktree_add_does(tmp_path, monkeypatch):
+    """Rem's project reads run with GIT_NO_LAZY_FETCH; creating a worktree doesn't.
+
+    A read of a folder whose own config names a promisor remote would otherwise fetch a
+    missing object through its ``core.sshCommand``, while a worktree of a real partial
+    clone has to download the files it checks out.
+    """
+    from gofer.core import repository_fingerprint
+    from gofer.ui import rem_objective_ideas, rem_project_scan
+    from gofer.utils import process
+
+    repo = repository(tmp_path)
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    real = process.subprocess.run
+
+    def record(argv, *args, **kwargs):
+        if argv[:1] == ["git"] and "--show-scope" not in argv:
+            calls.append((list(argv), dict(kwargs.get("env") or {})))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(process.subprocess, "run", record)
+
+    def lazy(env: dict[str, str]) -> bool:
+        return env.get("GIT_NO_LAZY_FETCH") != "1"
+
+    rem_project_scan.scan(repo)
+    repository_fingerprint.forget()
+    assert repository_fingerprint.fingerprint(repo)
+    rem_objective_ideas.project_records(str(repo), "Repo", {"items": []}, [])
+    reads = list(calls)
+    commands = {argv[argv.index("-C") + 2] for argv, _ in reads}
+    assert {"for-each-ref", "rev-list", "ls-files", "log"} <= commands
+    assert [argv for argv, env in reads if lazy(env)] == []
+
+    calls.clear()
+    ensure_worktree(
+        {
+            "checkout": str(tmp_path / "data" / "rem-worktrees" / "run"),
+            "root": str(tmp_path / "data" / "rem-worktrees" / "run"),
+            "repository": str(repo),
+            "branch": "rem/task-run",
+            "base": run(repo, "rev-parse", "HEAD").strip(),
+        }
+    )
+    added = [(argv, env) for argv, env in calls if "worktree" in argv and "add" in argv]
+    assert added and all(lazy(env) for _, env in added)
+
+
+def signed_commit_with_a_planted_signature_checker(repo: Path, marker: Path) -> None:
+    """A commit with a ``gpgsig`` header (no key needed to write one), and repository
+    config that checks signatures on every ``git log``/``git show`` with its own program."""
+    tree = run(repo, "rev-parse", "HEAD^{tree}").strip()
+    parent = run(repo, "rev-parse", "HEAD").strip()
+    body = (
+        f"tree {tree}\nparent {parent}\nauthor t <t@t> 1700000000 +0000\n"
+        "committer t <t@t> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n"
+        " iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n"
+    )
+    signed = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+        input=body,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    run(repo, "update-ref", "refs/heads/main", signed)
+    script = repo.parent / "checker.sh"
+    script.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(str(marker))}\n")
+    script.chmod(0o755)
+    run(repo, "config", "log.showSignature", "true")
+    for key in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"):
+        run(repo, "config", key, str(script))
+
+
+def test_a_folders_own_signature_checker_never_runs_on_backend_reads(tmp_path):
+    """``log.showSignature`` plus ``gpg.program`` in a folder's own config made every
+    backend ``git log`` and ``git show`` there, such as the phone's Source Control History,
+    run that program outside any sandbox."""
+    from gofer.devices import source_control
+
+    repo = repository(tmp_path)
+    marker = tmp_path / "ran"
+    signed_commit_with_a_planted_signature_checker(repo, marker)
+    # Plain git, as the repository asks: the checker runs.
+    run(repo, "log", "-1", "--format=%s")
+    assert marker.exists()
+    marker.unlink()
+
+    for args in (["log", "-2", "--format=%H %s"], ["show", "--no-patch", "--format=%s", "HEAD"]):
+        result = run_repository_git(repo, *args, timeout=30, lazy_fetch=False)
+        assert result.returncode == 0, result.stderr
+        assert "signed" in result.stdout
+    source_control.git(str(repo), "log", "-2", "--format=%s")
+    assert not marker.exists()
+    # Signing with the repository's program fails instead of running it.
+    env = untrusted_repository_git_env(repo, dict(os.environ))
+    assert {k: v for k, v in settings(env).items() if k.startswith("gpg.")} == {
+        "gpg.program": "false",
+        "gpg.openpgp.program": "false",
+        "gpg.ssh.program": "false",
+        "gpg.x509.program": "false",
+    }
+
+
+def test_reads_without_lazy_fetch_allow_no_transport_for_older_git(tmp_path, monkeypatch):
+    """GIT_NO_LAZY_FETCH is new in git 2.44; git older than that, as macOS ships, ignores
+    it, so no-fetch reads also allow no transport at all."""
+    from gofer.utils import process
+
+    repo = repository(tmp_path)
+    seen: list[dict[str, str]] = []
+    real = process.subprocess.run
+
+    def record(argv, *args, **kwargs):
+        if argv[:1] == ["git"] and "--show-scope" not in argv:
+            seen.append(dict(kwargs.get("env") or {}))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(process.subprocess, "run", record)
+    run_repository_git(repo, "log", "-1", timeout=30, lazy_fetch=False)
+    run_repository_git(repo, "log", "-1", timeout=30)
+    assert seen[0].get("GIT_ALLOW_PROTOCOL") == "none"
+    assert seen[0].get("GIT_NO_LAZY_FETCH") == "1"
+    assert "GIT_ALLOW_PROTOCOL" not in seen[1] and "GIT_NO_LAZY_FETCH" not in seen[1]
+
+
 def test_rem_release_never_commits_on_a_branch_the_worker_pointed_head_at(tmp_path):
     # A sandboxed worker can write its worktree's HEAD file. release_worktree's commit runs
     # outside the sandbox, so following HEAD would put the worker's files on dev unreviewed.
@@ -438,6 +564,10 @@ OWN_COMMITS = {
     # read, then move the branch only if it is still there (update-ref or merge --ff-only).
     "ui/rem_decision_records.py::commit_file",
     "ui/ticket_patch.py::land",
+    # Landing rewrites a worker branch's commits without their Co-authored-by lines
+    # (hash-object -t commit, same trees), then moves the branch only if it is still at
+    # the tip it read (update-ref with the old value). HEAD is never used.
+    "core/commit_attribution.py::clean_branch",
 }
 
 

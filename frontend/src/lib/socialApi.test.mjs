@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  accountNotice, bulkApprovable, fillBlanks, foldText, slotLabel, templateBlanks, templateBody, templateDraft, timeTargets, charCounter, countChars, duplicateDraft, durationLabel, fromLocalInput, groupPosts, laneFor, lineDiff, linkParts, undeletedCopies,
+  accountNotice, bulkApprovable, fillBlanks, foldText, slotLabel, templateBlanks, templateBody, templateDraft, timeTargets, charCounter, countChars, duplicateDraft, durationLabel, fromLocalInput, groupPosts, laneFor, lineDiff, linkParts, postsNeedYouCount, undeletedCopies,
   normalizeDomain, optionLines, quickTimes, sourceLabel, timeZoneChoices, toLocalInput, variantActions, weekStrip, zonedInput, zonedToIso,
 } from "./socialApi.js";
 import {
@@ -21,6 +21,18 @@ test("posts land in the lane their state calls for", () => {
   for (const state of ["failed", "missed", "needs_attention", "partly_published"]) assert.equal(laneFor(post(state)), "problems");
   for (const variant of ["failed", "missed", "needs_reconnect", "outcome_unknown", "held"]) assert.equal(laneFor(post("scheduled", [{ state: variant }])), "problems");
   for (const state of ["declined", "cancelled", "expired"]) assert.equal(laneFor(post(state)), "closed");
+});
+
+test("posts need the user when proposed, due or in Problems, not as drafts or with changes requested", () => {
+  const posts = [
+    post("proposed"), post("draft"), post("changes_requested"),
+    post("due", [{ state: "due" }]), post("scheduled", [{ state: "scheduled" }, { state: "due" }]),
+    post("failed"), post("scheduled", [{ state: "held" }]),
+    post("scheduled", [{ state: "scheduled" }]), post("published", [{ state: "published" }]), post("declined"),
+  ];
+  assert.equal(postsNeedYouCount(posts), 5);
+  assert.equal(postsNeedYouCount([]), 0);
+  assert.equal(postsNeedYouCount(undefined), 0);
 });
 
 test("a platform copy Raticode couldn't delete puts the post in Problems", () => {

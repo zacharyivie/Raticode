@@ -1,4 +1,4 @@
-"""The suspicious-request guard for paired phones.
+"""The suspicious-request guard for paired phones, and paired desktops' threads here.
 
 A paired phone with "Use Raticode from this phone" on is trusted like the user at the
 desktop. If the phone itself is taken over, though, whoever holds it could ask Rem for
@@ -41,6 +41,18 @@ A flagged request is refused, and the phone is locked: the desktop refuses every
 request from it until the user clicks Unlock in Settings > Devices > Paired devices.
 The flagged text is kept encrypted in the device registry (owner-only), the desktop
 log gets an entry without the text, and the window shows a notice.
+
+Paired desktops are screened the same way, with the same rules and their own
+history, for every request that would run something here (``DESKTOP_SCREENED_KINDS``):
+a message, a new thread's title, an edit or an approval's instruction in a thread it
+runs here through "Run threads from this desktop" or in a project granted to it under
+Desktop work, and work it hands over (a job, or a whole Rem task: its title, prompt and
+checks). A flagged one locks that desktop: those requests are refused until the user
+unlocks it on its entry in Paired devices, no new task of its is queued, and the tasks
+and turns it queued here earlier wait instead of starting (``DeviceApplication.claim``,
+``RemHome._start_queued``). The sending desktop shows why
+(``remote_threads.RemoteThreadError``, ``rem_remote_tasks``). Its read-only status
+requests and Stop still pass.
 """
 
 from __future__ import annotations
@@ -62,6 +74,22 @@ LOCKED_DETAIL = (
     LOCKED_PREFIX + " Your computer flagged a request from it as suspicious and stopped it. "
     "To unlock, open Raticode on your computer, then Settings > Devices > "
     "Paired devices, and choose Unlock."
+)
+
+# The same refusal for a paired desktop whose threads here are locked. The sending
+# desktop matches its start (remote_threads) and names this computer instead.
+DESKTOP_LOCKED_PREFIX = "Threads from this computer are locked."
+DESKTOP_LOCKED_DETAIL = (
+    DESKTOP_LOCKED_PREFIX + " The other computer flagged a request from this one as "
+    "suspicious and stopped it. To unlock, open Raticode on that computer, then Settings > "
+    "Devices > Paired devices, and choose Unlock on this computer's entry."
+)
+# What a paired desktop sends that runs something here: a turn in a thread it runs here
+# or a Desktop work grant's thread, a job, or a Rem task it hands over (``job.submit``
+# with ``rem_task``). Only these are screened, and only these are refused while it is
+# locked; status reads and Stop pass.
+DESKTOP_SCREENED_KINDS = frozenset(
+    {"chat.submit", "thread.create", "thread.edit", "approval.resolve", "job.submit"}
 )
 
 # Requests unlike the phone's history flag only after this many screened requests.
@@ -115,7 +143,17 @@ def request_texts(event: dict[str, Any]) -> list[str]:
     if kind in _UNSCREENED_KINDS or not isinstance(payload, dict):
         return []
     if kind in _TEXT_FIELDS:
-        return [payload[k] for k in _TEXT_FIELDS[kind] if isinstance(payload.get(k), str)]
+        texts = [payload[k] for k in _TEXT_FIELDS[kind] if isinstance(payload.get(k), str)]
+        task = payload.get("rem_task") if kind == "job.submit" else None
+        if isinstance(task, dict):
+            # A Rem task a paired desktop hands over: its title, its whole prompt (the
+            # intent holds only its title) and each check's description.
+            checks = task.get("checks")
+            parts = [task.get("title"), task.get("prompt")]
+            if isinstance(checks, list):
+                parts += [c.get("description") for c in checks if isinstance(c, dict)]
+            texts += [t for t in parts if isinstance(t, str) and t not in texts]
+        return texts
     if kind == "desktop.action":
         params = payload.get("params")
         if isinstance(params, dict) and isinstance(params.get("inputs"), dict):
@@ -647,7 +685,7 @@ class PhoneLocks:
             # The user's unlock settles the refusal too, so their next words aren't
             # taken as insisting.
             self.db.execute("DELETE FROM device_phone_refusals WHERE peer=?", (peer,))
-        logger.warning("Paired phone %s unlocked from the desktop.", _short(peer))
+        logger.warning("Paired device %s unlocked from the desktop.", _short(peer))
 
     def flagged(self, peer: str) -> list[dict[str, Any]]:
         result = []
@@ -697,22 +735,33 @@ class PhoneLocks:
             self.db.execute(f"DELETE FROM {table} WHERE peer=?", (peer,))
 
     def check(self, peer: str, event: dict[str, Any]) -> str | None:
-        """``phone_locked``, ``suspicious_request`` or None, for a new phone request.
+        """Why a new request from a paired phone or desktop is refused, or None.
 
-        Runs in its own transaction before the request is handled, so a lock is kept
-        even though the request itself is refused.
+        ``suspicious_request`` when this request is flagged and locks the device,
+        ``phone_locked`` or ``desktop_locked`` while it is already locked. A desktop's
+        requests count only when they would run something here
+        (``DESKTOP_SCREENED_KINDS``). Runs in its own transaction before the request is
+        handled, so a lock is kept even though the request itself is refused.
         """
         registry = self.app.registry
         with registry.transaction():
             row = registry._row(peer)
-            if row["role"] != "controller" or row["state"] != "active":
+            if row["state"] != "active":
+                return None
+            if row["role"] == "desktop":
+                if event.get("type") not in DESKTOP_SCREENED_KINDS:
+                    return None
+                held = "desktop_locked"
+            elif row["role"] == "controller":
+                held = "phone_locked"
+            else:
                 return None
             for table in ("device_inbox", "device_inbox_reads"):
                 if self.db.execute(
                     f"SELECT 1 FROM {table} WHERE peer=? AND id=?", (peer, event.get("id"))
                 ).fetchone():
                     # A resend: answered as before by _handle or _refuse.
-                    return "phone_locked" if self.locked(peer) else None
+                    return held if self.locked(peer) else None
                 if self.db.execute(
                     f"SELECT 1 FROM {table} WHERE peer=? AND sequence=?",
                     (peer, event.get("sequence")),
@@ -720,27 +769,14 @@ class PhoneLocks:
                     # _handle refuses a reused sequence number without acting on it.
                     return None
             if self.locked(peer):
-                return "phone_locked"
+                return held
             if not self.enabled():
                 return None
             texts = request_texts(event)
             if not texts:
                 return None
-            stored = self.db.execute(
-                "SELECT value FROM device_phone_profiles WHERE peer=?", (peer,)
-            ).fetchone()
-            profile = Profile.load(stored[0] if stored else None)
-            refused = self.db.execute(
-                "SELECT at FROM device_phone_refusals WHERE peer=?", (peer,)
-            ).fetchone()
-            recent = refused is not None and registry.clock() - refused[0] < REFUSAL_WINDOW
-            verdict = screen(texts, profile, after_refusal=recent)
-            if not verdict.flagged:
-                profile.record(verdict.signals)
-                self.db.execute(
-                    "INSERT OR REPLACE INTO device_phone_profiles VALUES (?,?)",
-                    (peer, profile.dump()),
-                )
+            verdict = self._screened(peer, texts)
+            if verdict is None:
                 return None
             payload = event.get("payload")
             payload = payload if isinstance(payload, dict) else {}
@@ -754,16 +790,73 @@ class PhoneLocks:
         self._log_lock(peer, f"a {record['op'] or record['kind']} request", verdict.reasons, False)
         return "suspicious_request"
 
-    def held_back(self, request: str, text: str, names: list[str], *, secret: bool) -> bool:
-        """Rem held back files it was asked for; locks the phone that asked, if one did.
+    def _screened(self, peer: str, texts: list[str]) -> Verdict | None:
+        """The flagging verdict for [texts] from [peer], or None after learning from them.
 
-        Called by Rem (``RemHome.phone_refusal``) when its sensitive-file safeguard
+        Inside the registry transaction.
+        """
+        stored = self.db.execute(
+            "SELECT value FROM device_phone_profiles WHERE peer=?", (peer,)
+        ).fetchone()
+        profile = Profile.load(stored[0] if stored else None)
+        refused = self.db.execute(
+            "SELECT at FROM device_phone_refusals WHERE peer=?", (peer,)
+        ).fetchone()
+        recent = refused is not None and self.app.registry.clock() - refused[0] < REFUSAL_WINDOW
+        verdict = screen(texts, profile, after_refusal=recent)
+        if verdict.flagged:
+            return verdict
+        profile.record(verdict.signals)
+        self.db.execute(
+            "INSERT OR REPLACE INTO device_phone_profiles VALUES (?,?)", (peer, profile.dump())
+        )
+        return None
+
+    def check_speech(self, peer: str, text: str) -> bool:
+        """Whether a phrase heard from [peer]'s microphone may reach RT Computer Use.
+
+        Phone audio carries no text for check() to read, so the desktop screens each
+        finished phrase its speech model recognized from that phone, before the queue
+        update or Rem's chat sees it. A flagged phrase locks the phone as a flagged
+        message does and is kept for review; the log never holds the words. False also
+        while the phone is locked or no longer an active paired phone.
+        """
+        return self._check_live(peer, text, "live.audio", "a phrase spoken into RT Computer Use")
+
+    def check_answer(self, peer: str, text: str) -> bool:
+        """Whether an answer [peer] typed on the live channel may reach Rem's question.
+
+        A live.control answer carries free text the way computer.control does on the event
+        stream, where check() screens it; this screens it the same way, with the same lock.
+        """
+        return self._check_live(peer, text, "live.control", "an answer to RT Computer Use")
+
+    def _check_live(self, peer: str, text: str, kind: str, what: str) -> bool:
+        registry = self.app.registry
+        with registry.transaction():
+            row = registry._row(peer)
+            if row["state"] != "active" or row["role"] != "controller" or self.locked(peer):
+                return False
+            if not self.enabled():
+                return True
+            verdict = self._screened(peer, [text])
+            if verdict is None:
+                return True
+            record = {"kind": kind, "op": "computer.voice", "text": text[:MAX_SCREENED]}
+            self._lock(peer, verdict.rules, record)
+        self._log_lock(peer, what, verdict.reasons, False)
+        return False
+
+    def held_back(self, request: str, text: str, names: list[str], *, secret: bool) -> bool:
+        """Rem held back files it was asked for; locks the device that asked, if one did.
+
+        Called by Rem (``RemHome._phone_held_back``) when its sensitive-file safeguard
         refuses files for a request, or its reply declines to send secret-looking files.
-        [request] is the Rem chat request ID; only a paired phone's own request
-        (``device_rem_requests``) counts. Every such refusal makes insisting on the
-        phone suspicious for REFUSAL_WINDOW. A [secret] refusal (a key, certificate,
-        password store or other secret-looking file) locks the phone at once: a phone
-        asking for those is what this guard is for. Returns whether it locked one.
+        [request] is the Rem chat request ID; only a paired phone's or desktop's own
+        request (``device_rem_requests``) counts. Every such refusal makes insisting on
+        that device suspicious for REFUSAL_WINDOW. A [secret] refusal (a key,
+        certificate, password store or other secret-looking file) locks it at once: a
+        device asking for those is what this guard is for. Returns whether it locked one.
         """
         registry = self.app.registry
         with registry.transaction():
@@ -776,7 +869,7 @@ class PhoneLocks:
             row = self.db.execute(
                 "SELECT role, state FROM peers WHERE device_id=?", (peer,)
             ).fetchone()
-            if row is None or row[0] != "controller" or row[1] != "active":
+            if row is None or row[0] not in ("controller", "desktop") or row[1] != "active":
                 return False
             if not self.enabled():
                 return False
@@ -814,14 +907,21 @@ class PhoneLocks:
         self.db.execute(
             "INSERT OR REPLACE INTO device_phone_locks VALUES (?,?,?)", (peer, now, encoded)
         )
+        # A locked phone gets no more RT Computer Use state, pictures or microphone.
+        live = getattr(self.app, "live", None)
+        if live is not None:
+            live.revoke(peer)
 
     def _log_lock(self, peer: str, what: str, reasons: tuple[str, ...], seen: bool) -> None:
         name = self.db.execute("SELECT name FROM peer_names WHERE device_id=?", (peer,)).fetchone()
-        # The log names the phone and the rules, never the text, which may hold secrets.
+        role = self.db.execute("SELECT role FROM peers WHERE device_id=?", (peer,)).fetchone()
+        kind = "desktop" if role and role[0] == "desktop" else "phone"
+        # The log names the device and the rules, never the text, which may hold secrets.
         logger.warning(
-            "Locked paired phone %s (%s): %s %s. %s Review it and unlock the phone in "
+            "Locked paired %s %s (%s): %s %s. %s Review it and unlock it in "
             "Settings > Devices > Paired devices.",
-            (name[0] if name else None) or "Phone",
+            kind,
+            (name[0] if name else None) or kind.capitalize(),
             _short(peer),
             what,
             "; ".join(reasons),

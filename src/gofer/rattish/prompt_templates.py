@@ -132,7 +132,8 @@ def _parse_expression(expression: str) -> PromptPlaceholder:
             if close < 0:
                 raise PromptTemplateError(f"Invalid prompt placeholder {expression!r}.")
             raw = expression[cursor + 1 : close]
-            if raw.isdigit():
+            # isdigit alone accepts "²" (int() then raises) and "٣" (int() reads it as 3).
+            if raw.isascii() and raw.isdigit():
                 selectors.append(int(raw))
             else:
                 try:

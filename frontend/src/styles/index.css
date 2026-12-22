@@ -1194,6 +1194,9 @@ text column is still too narrow, the ID and its counts move below together, neve
 */
 .scm-history-meta { display: flex; flex-wrap: wrap; align-items: center; column-gap: 4px; min-width: 0; }
 .scm-history-author { flex: 1 1 0; min-width: 2em; max-width: max-content; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The Rem whose task made the commit, from Raticode's own records. */
+.scm-history-rem { flex: none; max-width: 8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 4px; padding: 0 4px; font-weight: 600; background: #ecebfa; color: #4a4597; }
+.dark .scm-history-rem { background: #2c2a52; color: #c4c0f5; }
 .scm-history-when, .scm-history-id, .scm-history-stats { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
 .scm-history-id, .scm-history-stats { flex-wrap: wrap; max-width: 100%; }
 .scm-history-binary { display: inline-flex; align-items: center; gap: 1px; }
@@ -1282,3 +1285,38 @@ text column is still too narrow, the ID and its counts move below together, neve
 .app-log-note { border-radius: 6px; padding: 4px 8px; font-size: 11px; color: rgb(var(--color-warning)); background: rgb(var(--color-warning-soft)); }
 .app-log-about code { font-size: 10px; overflow-wrap: anywhere; user-select: text; }
 @media (max-width: 640px) { .app-log-line { grid-template-columns: 8em 4.6em minmax(0, 1fr); } .app-log-source { display: none; } .app-log-detail { padding-left: 8px; } }
+
+/* Skeletons (ViewSkeleton.jsx): a view's shape in soft blocks while its code or first data
+   arrives. The pulse waits a moment, so a view that loads at once never flickers. */
+.view-skeleton { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
+.view-skeleton-body { display: flex; flex: 1; flex-direction: column; gap: 16px; min-height: 0; padding: 18px 22px; }
+.view-skeleton--compact .view-skeleton-body { padding: 10px 12px; gap: 8px; }
+.view-skeleton-bar { display: block; height: 10px; border-radius: 6px; background: rgb(var(--color-line)); }
+.view-skeleton-bar--title { height: 14px; max-width: 220px; }
+.view-skeleton-bar--faint { height: 8px; background: rgb(var(--color-line) / .55); }
+.view-skeleton-w80 { width: 80%; }
+.view-skeleton-w75 { width: 75%; }
+.view-skeleton-w70 { width: 70%; }
+.view-skeleton-w65 { width: 65%; }
+.view-skeleton-w60 { width: 60%; }
+.view-skeleton-w50 { width: 50%; }
+.view-skeleton-top { padding-bottom: 12px; border-bottom: 1px solid rgb(var(--color-line)); }
+.view-skeleton-rows { display: grid; gap: 10px; }
+.view-skeleton-row { display: grid; gap: 7px; padding: 10px 12px; border: 1px solid rgb(var(--color-line)); border-radius: 10px; background: rgb(var(--color-surface)); }
+.view-skeleton--compact .view-skeleton-row { padding: 6px 8px; border: 0; background: none; }
+.view-skeleton-split { display: grid; grid-template-columns: minmax(160px, 240px) minmax(0, 1fr); gap: 18px; flex: 1; min-height: 0; }
+.view-skeleton-side { padding-right: 18px; border-right: 1px solid rgb(var(--color-line)); }
+.view-skeleton-main { display: grid; gap: 16px; align-content: start; }
+.view-skeleton-messages { display: grid; gap: 14px; flex: 1; align-content: end; }
+.view-skeleton-message { display: grid; gap: 7px; width: min(70%, 420px); padding: 10px 12px; border: 1px solid rgb(var(--color-line)); border-radius: 12px; background: rgb(var(--color-surface)); }
+.view-skeleton-message--mine { justify-self: end; }
+.view-skeleton-composer { height: 72px; border: 1px solid rgb(var(--color-line)); border-radius: 14px; background: rgb(var(--color-surface)); }
+/* A provider the thread chat's picker is still checking: a small dot left of the model's name. */
+.model-picker-checking { justify-self: center; width: 6px; height: 6px; border-radius: 9999px; background: rgb(var(--color-brand)); }
+@keyframes view-skeleton-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .45; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .view-skeleton-bar, .model-picker-checking { animation: view-skeleton-pulse 1.4s ease-in-out 300ms infinite; }
+}

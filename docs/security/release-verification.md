@@ -17,6 +17,48 @@ version must appear in the report, with no skipped entries. Any advisory,
 incomplete report, or failed invocation fails validation. Previous audit output
 is removed before scanning so a failed scan cannot reuse clean evidence.
 
+An advisory with no fixed release yet can be allowed in `python-audit-exceptions.json`.
+Each exception names one advisory (its ID or an alias), one package and one exact
+version, with a reason and an expiry date. A relock to another version, an expired
+exception or any other advisory still fails, and the published audit JSON keeps the
+allowed advisory. The script prints a note when an exception is no longer needed.
+
+## Engine check
+
+Advisory databases list browser engine fixes late or not at all, so
+`scripts/audit-dependencies.py` also runs the engine check
+(`scripts/engine_releases.py`, which also runs alone). It fails when GeckoView or
+Electron misses a security release that shipped more than a day ago, and names
+the pinned version and the newer one.
+
+- **GeckoView**: the pin in `mobile/android/gradle/libs.versions.toml` is compared
+  with every newer release in Mozilla's GeckoView Maven metadata
+  (`https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview/maven-metadata.xml`).
+  A GeckoView version is `MAJOR.0.BUILDID` with no dot-release number, so a build
+  counts as the first Firefox release of its major, at or above its version, dated on
+  or after its build day. Mozilla's product details
+  (`https://product-details.mozilla.org/1.0/firefox.json`, major and dot releases;
+  ESR and beta entries left out) give that date. A build with no such release yet
+  hasn't shipped. Every Firefox release carries security fixes, so any shipped
+  release counts.
+- **Electron**: the version locked in `frontend/package-lock.json` is compared with
+  newer stable releases of the same major on the npm registry
+  (`https://registry.npmjs.org/electron`), dated by their publish time. For each one
+  out for more than a day, the check reads its GitHub release notes
+  (`https://api.github.com/repos/electron/electron/releases/tags/vX.Y.Z`). A
+  release whose notes name a CVE, say "Backported fixes from upstream" or say
+  "Updated Chromium to" fails the check. Electron lists Chromium's security fixes
+  that way and never by CVE: 45.6.1 (Chromium's 1 December update), 45.7.0 (84
+  upstream backports), 45.8.0 (backports plus Chromium 156.0.8078.149) and 45.8.2
+  (Chromium 156.0.8078.159, 17 security fixes) all name no CVE.
+
+Dates are compared as UTC days: a release dated today or yesterday passes, and
+one from two days ago fails. A feed that can't be read or parsed, or a pin that
+can't be read, fails the check, as a failed pip-audit run does. The comparisons are
+pure functions; `tests/unit/test_engine_releases.py` runs them offline against
+fixture feeds. The `Validate source` workflow runs the check through
+`scripts/audit-dependencies.py` in its audit step.
+
 Release validation requires Ruff, mypy, the complete Python suite, frontend lint,
 frontend unit/browser tests, and both advisory checks before packaging. Every
 advisory severity fails the gate. There are currently no exceptions. A future

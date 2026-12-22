@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-import socket
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ from gofer.cli.client import ExitCode
 from gofer.cli.commands.api import API_PATHS, complete_api_path
 from gofer.cli.main import app
 from gofer.core.approvals import ApprovalRequest, ApprovalStore
+from tests.helpers.stand_ins import free_port
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "website" / "docs"
@@ -105,12 +105,6 @@ def test_workflow_approvals_prints_json(tmp_path: Path) -> None:
 # --- Hints and help -----------------------------------------------------------------------
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
 def test_unreachable_backend_hint_points_at_headless_serve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -120,7 +114,7 @@ def test_unreachable_backend_hint_points_at_headless_serve(
         "GET",
         "/health",
         "--endpoint",
-        f"http://127.0.0.1:{_free_port()}",
+        f"http://127.0.0.1:{free_port()}",
         "--data-dir",
         str(tmp_path),
     )

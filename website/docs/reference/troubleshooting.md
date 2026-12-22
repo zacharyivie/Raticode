@@ -13,6 +13,27 @@ Find the layer that's failing: installation, provider, workflow validation, a ru
 - Check the download matches your system. The macOS build is for Apple Silicon; Windows and Linux builds are x64. See [Installation](../installation.md) for unsigned-build prompts and making the AppImage executable.
 - Building from source: select the repository's Node version with nvm and install both the Python and frontend dependencies. Don't mix dependencies from another checkout with a packaged release.
 
+## The backend didn't start when Raticode opened
+
+The Raticode window opens before its backend is ready. If the backend then fails to start, the window shows **The backend didn't start** over the app, with the first lines of the error (and its last line when the error is longer), plus **Open logs**, **Try again** and **Close** (new in 0.8.0). Earlier versions opened a separate **Raticode Backend Error** window and left the main window's views failing behind it. That separate window now opens only when no Raticode window is on screen, such as when the window was closed to the tray during a slow start.
+
+Raticode doesn't try again by itself: the usual causes, such as another Raticode holding the data folder or a port that can't be used, fail the same way until you change something.
+
+- **Open logs** opens the logs folder. The app log has the whole error and the backend's output before it stopped.
+- **Try again** starts the backend again, as **Restart backend** in **Settings > Developer** does, and asks first about unsaved files. Fix the cause first, for example by quitting the other copy of Raticode. When the backend is ready, the views load and the separate error window closes if it was open. If it fails again, the window shows the new error.
+- **Close** hides the message. Your views can't load until the backend runs.
+
+## The backend stopped unexpectedly
+
+If the backend stops by itself while Raticode is open, Raticode starts it again behind the open window (new in 0.8.0). The window shows **The backend stopped unexpectedly (exit code N), so Raticode is starting it again.**, with the exit code or signal, then the steps until the backend is ready. Your open views stay as they are. This happens even when the window is hidden in the tray, so self-work and Rem's running tasks carry on.
+
+The cap is 3 stops in 10 minutes: Raticode restarts the backend after the first and second, but not after the third stop within 10 minutes, or after a restart that fails. Instead the window shows **The backend keeps stopping** or **The backend didn't start** with the reason, and **Restart backend**, **Open logs** and **Close**. When the window isn't on screen, the backend error window opens too.
+
+- **Open logs** opens the logs folder. The app log has the backend's last lines before each stop, and a line such as `Restarting the backend after it stopped unexpectedly (1 of 3 in 10 min)` for each restart. **Settings > Developer** shows the same log.
+- **Restart backend** starts it again, as in **Settings > Developer**. It asks first about unsaved files.
+
+If it keeps stopping, report it with those log lines.
+
 ## One view says it stopped working
 
 From 0.6.2, if something breaks while a view draws itself, only that view is replaced. You'll see a message like **Posts stopped working** with the error in one line, and the activity rail, Rem and your other views keep running. This covers Rem, Second Brain, Kanban, Posts, Workflow runs, the editor, the browser, a workflow's graph and the threads pane.
@@ -45,6 +66,12 @@ API-backed providers need their credentials and network access. See [Provider se
 The desktop app gives the backend access to each open project folder for 15 minutes at a time and renews it while the window is open. In Raticode 0.7.1 and earlier the renewal came one minute before that access ran out, on Rem's once-a-minute check, so it could arrive a moment too late. Rem then stopped every running task at once with "Agent workspace is outside the approved Raticode desktop roots", even though the project was open. The desktop now renews 5 minutes early, and renews on its own timer too, so a window that freezes or is suspended doesn't let the access run out. It keeps renewing a folder for 2 hours after the window last asked for it, as long as one task turn may run. *Fixed in Raticode 0.7.2; it takes effect once the app restarts.*
 
 If it still happens, the project folder was closed, moved or removed while the task ran. Open the project again and ask Rem to continue the task: its progress is saved in its thread.
+
+## Rem home says "Rem can't use *project*: Bundle path is outside the approved Raticode desktop roots"
+
+Rem leaves that project out of what it knows about your open projects until the warning goes away. In Raticode 0.7.2 and earlier this could happen to an open project that sits inside another folder you opened in Raticode earlier, such as your home folder or a Downloads folder. Showing the project's files tagged them with the outer folder's access instead of the project's own, and the backend had never been given access to that outer folder. The warning came and went, often right after Raticode started. Each project now keeps its own access. *Fixed in Raticode 0.8.0.*
+
+If it still shows, check that the project folder exists and that you can open it in Raticode. A folder you never opened in Raticode is refused on purpose.
 
 ## A workflow won't validate
 

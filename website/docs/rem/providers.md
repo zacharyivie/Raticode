@@ -25,6 +25,24 @@ Open the model picker in Rem and pick from the provider's catalog.
 - A CLI-default model leaves the choice to the coding tool. It doesn't tell you which model or reasoning level actually runs.
 - A saved choice that's no longer available stays selected so you can see the problem. Raticode never quietly swaps in another provider.
 
+## Fast mode
+
+*New in Raticode 0.8.0.* Speed changes how quickly the same model generates its answer. **Effort** controls reasoning separately. Faster speeds can use more of your allowance or incur extra charges. The provider decides whether your account has access and can limit or refuse a request. Raticode's API price estimate uses standard rates.
+
+In **Settings > Rem > Models and accounts**, choose a provider and model for new tasks and threads, Rem chat or [RT Computer Use](./computer-use.md#start-live-voice). Choose **Fast** or **Ultrafast** under **Speed** when offered. Choosing a speed pins the displayed model. **Provider default** removes the speed request and leaves the CLI's own settings in effect. Choose **Automatic** to follow the app's default model again.
+
+In a thread or another model menu, choose the entry marked **Fast** or **Ultrafast**. This also works for provider defaults, a Rem's own choices, fallback providers, commit messages, voice tidying and Second Brain research. Pick the plain model to remove the override. Hiding a model hides its speeds too.
+
+| Provider | What you can choose |
+| --- | --- |
+| Codex | Raticode reads [speed tiers](https://learn.chatgpt.com/docs/agent-configuration/speed) for each model from the installed CLI. Codex 0.177.1 lists Fast for GPT-6.1 Terra in its bundled catalog. Ultrafast appears only where the CLI lists it. |
+| Claude Code | [Fast mode](https://code.claude.com/docs/en/fast-mode) uses paid credits. Raticode offers it for Opus 5 (research preview, CLI 2.1.219+), Opus 5.5 (2.1.280+) and Fable 5.2 (2.1.321+). For Fable, first turn on `/fast` with Fable selected in Claude Code. Organization permissions can also apply. |
+| Cursor | Pick a listed Fast model or an effort combination such as **High Fast**. [Cursor CLI](https://cursor.com/cli) supplies the exact combinations. |
+| Grok | [Grok Build](https://docs.grok.com/build/agents-window/help/models-and-usage/grok-4-7) offers Fast on eligible plans. Raticode has no verified way to request it over Grok’s agent connection or headless CLI. |
+| GitHub Copilot, OpenCode and Antigravity | Their integrations offer the models they list. Raticode sends no separate speed flag. |
+
+If a saved speed disappears, refresh providers and choose an available entry before starting the next turn. The same account and model may offer different options on a different computer.
+
 ## Settings > Providers
 
 *Changed in Raticode 0.6.0.*
@@ -43,6 +61,7 @@ Each coding app Raticode found gets one row:
 - its name and version,
 - its status, in words with a symbol: **Ready**, **Needs sign-in**, **Checking** or **Error**,
 - **Signed in** when the app is ready, or a **Sign in** button when it needs sign-in,
+- for Claude Code, "Sign-in ends Sun, Dec 13, 2:05 PM" next to a **Sign in** button when its default sign-in has less than 3 days left. Sign in again then, and Rem's tasks and self-work keep working past that date. Rem also posts [one chat message](home.md#provider-problems-and-usage-limits) about it. *New in Raticode 0.8.0.*
 - how many [accounts](#several-accounts) it has, such as "2 accounts, 1 needs sign-in",
 - an **Enabled** switch. Turn it off and Rem stops offering that app. Found apps start switched on.
 
@@ -57,6 +76,8 @@ Choose the arrow next to the name, or the name itself, to open the details. They
 - **App location**: one closed line saying where the app runs from, such as "Automatic · /usr/bin/claude" or "Override · /opt/claude/bin/claude". Choose it to see the path Raticode found, an **Executable override** field and **Choose executable...**. If you saved an override and the app isn't there, the line ends with "not found" and opens by itself.
 
 Apps Raticode didn't find are folded into one closed group after the rows, **Not installed (n)**. Open it to type an executable path or use **Choose executable...** for an app installed somewhere Raticode doesn't look.
+
+*Changed in Raticode 0.8.0.* If Raticode can't save a path you type or choose, it shows the error and restores the saved **Executable override**. The field stays empty if you had no override. Changing **Enabled** or leaving the field without editing it won't retry the rejected path.
 
 An app whose saved **Executable override** points somewhere it isn't keeps its own row instead. The row shows **Error** and "wasn't found at its saved location", and when you open its details, **App location** is already open so you can fix the path or clear it.
 
@@ -78,13 +99,15 @@ Each provider's details in **Settings > Providers** list the models it reported,
 | **Settings > Providers** | Enabled providers, executable paths, [which models show in model menus](#hide-models-from-menus), provider-specific defaults |
 | **Settings > Rem > Models and accounts** | Default provider, model and effort for new tasks and threads. Threads with their own choices keep them. |
 | **Settings > Rem > Models and accounts > Accounts** | Which [account](#several-accounts) each provider's work uses, such as your Claude Code, Codex or Grok account |
-| **Settings > Rem > Models and accounts > Rem chat provider** | Who writes replies in Rem's home chat. Leave it on **Same as tasks and threads**, or pick a faster model or lower effort so chat answers quickly while tasks keep a stronger model. |
+| **Settings > Rem > Models and accounts > Rem chat** | Who writes replies in Rem's home chat. Leave it on **Same as tasks and threads**, or pick a faster model or lower effort so chat answers quickly while tasks keep a stronger model. |
+| **Settings > Rem > Models and accounts > RT Computer Use** | *Feature Preview, new in Raticode 0.8.0.* Provider, model and effort for [background voice](./computer-use.md#start-live-voice). Leave **Same as tasks and threads** selected to follow all three defaults. |
 
 ### Which default wins
 
 An app's **Default model** and **Default effort** in **Settings > Providers** apply to Rem's tasks, chat and self-work, and to tasks started from the phone, unless **Settings > Rem** names a model or effort of its own.
 
-- **Settings > Rem > Models and accounts > Default model** and **Rem chat model** start on **Automatic (*model*)**, which names the model the app's default picks, such as "Automatic (claude-opus-5-5)". Pick a model there to use it instead; pick **Automatic** again to go back to the app's default.
+- The **Model** menus for **New tasks and threads** and **Rem chat** start on **Automatic (*model*)**, which names the model the app's default picks, such as "Automatic (claude-opus-5-5)". Pick a model there to use it instead; pick **Automatic** again to go back to the app's default.
+- *Changed in Raticode 0.8.0.* Changing the provider in any row resets that row’s model to **Automatic** and clears its effort. Changing just the model clears the previous effort for new tasks and threads or Rem chat. RT Computer Use keeps the effort if the new model supports it. Refreshing providers keeps your choices. Existing threads and a separately configured **Rem chat provider** keep their own models and effort.
 - A task that names its own provider, model or effort keeps them. A task on another app than Rem's default provider starts from that app's defaults.
 - A default model you [hide from menus](#hide-models-from-menus) is skipped, and the app picks its own model.
 - A default effort applies only when the model that runs offers it, and only to the app's default model, or to any model when the app has no default model saved.
@@ -93,6 +116,8 @@ An app's **Default model** and **Default effort** in **Settings > Providers** ap
 With Claude Code as the chat provider, Rem's home chat reply appears as it's written. Other providers show what Rem is doing, such as "Reading earlier messages", then the finished reply. Hover a reply (or open its ⋯ menu on the phone) to see which model wrote it and how long it took.
 
 Opening Settings reuses what Raticode learned about each provider in the last 5 minutes, so it doesn't start every CLI again. Older or missing information is checked in the background, and a small spinner shows next to each provider's status while it updates. The line next to **Coding apps** in **Settings > Providers** says when the providers were last checked, for example "Checked 3 min ago" or "Checked yesterday". After a week it shows the date instead.
+
+*Changed in Raticode 0.8.0.* In **Settings > Rem**, you can choose a **Default provider** or **Rem chat provider** while other apps are still checking. You can also pick a model for an [added Rem](./rems.md#each-rem-s-settings) under **Work** or **Chat**. Even during **Refresh providers**, you can use the models already listed. A failed check leaves your choices in place.
 
 After signing in, changing a binary or getting access to a new model, choose **Refresh providers** on that line. It checks every provider again straight away. Refreshing doesn't sign the CLI in. Use **Sign in** on the app's row, or sign in with the CLI itself. **Sign in** runs the app's own browser sign-in for Claude Code, Codex, Cursor, GitHub Copilot and, from 0.6.0, Grok (`grok login`).
 
@@ -131,7 +156,7 @@ Raticode makes each account's folder for you, named by a random ID inside its da
 
 ### Change an account
 
-Each account's row shows its name, its status (such as **Signed in** or **Needs sign-in**), its plan and the email it's signed in with. The row has a button only when the account needs something: **Sign in** for an account that needs sign-in, or **Cancel sign-in** while a sign-in is waiting in your browser.
+Each account's row shows its name, its status (such as **Signed in** or **Needs sign-in**), its plan and the email it's signed in with. The row has a button only when the account needs something: **Sign in** for an account that needs sign-in, or **Cancel sign-in** while a sign-in is waiting in your browser. A Claude Code account whose sign-in has less than 3 days left keeps working and shows "Sign-in ends" with the date next to its **Sign in** button. *New in Raticode 0.8.0.*
 
 Everything else is in the account's **⋯** menu (its label names the account, such as "Actions for work"). With the keyboard, press Enter or Space on **⋯** to open it, move with the arrow keys, and press Escape to close it and go back to the button.
 
@@ -210,6 +235,8 @@ Grok reports no email or account ID, so a Grok account shows no email or plan, a
 | An account | That account |
 | **Choose by usage** | Rem picks the provider's signed-in account with the most room left when a thread or task starts |
 
+*Fixed in Raticode 0.8.0.* If **Accounts** can't load, choose **Retry**. Your saved choices stay the same. If you came from **Change** in **Settings > Providers**, Retry returns you to that provider's account picker.
+
 If you picked a Claude Code account before this setting covered other providers, that choice carries over as the Claude Code choice.
 
 With **Choose by usage**, Rem looks at each account's last weekly and 5-hour readings from the last 30 minutes. It skips accounts that need sign-in or have a full window, prefers accounts it has readings for, then picks the lowest weekly use and then the lowest 5-hour use. For Codex, the 5-hour and weekly windows are found by their length. A window Codex reports as null has no reading: it counts as unknown, never as empty. When Codex says the account's included usage isn't allowed right now, that account counts as full; when Codex doesn't say, Raticode assumes nothing either way. Grok reports a billing period's credits rather than weekly and 5-hour windows, so Rem compares Grok accounts by their credits: it skips accounts whose credits are used up, then picks the lowest credit use, then the name. The run's reason says so, such as "Most room left: 40% of its monthly credits used." Each run records which account it chose and why. A thread or task stays on the account it started on; if none can run, Rem uses the default sign-in.
@@ -254,7 +281,7 @@ Raticode doesn't move work to another account when one reaches its usage limit. 
 
 The same rule holds in workflows. A step's [fallback providers](../nodes/agent.md#fallback-providers) can list another account of the same provider, but after a usage limit the step passes over it, and over the provider's default sign-in, and the run lists it as skipped. It moves on to another provider or an API-key profile if the list has one. Another account is still used when the first one's sign-in expired, the service is overloaded or the CLI isn't installed, and the workflow's checks warn that it will only be used for those errors.
 
-When Settings > Rem names one Codex account, Rem's library lists the skills in that account's `skills` folder under **Codex**, and a Codex turn switches off the MCP servers in that account's own `config.toml` rather than in `~/.codex`.
+When Settings > Rem names one Codex account, Rem's library lists the skills in that account's `skills` folder under **Codex**, and a Codex turn switches off the MCP servers in that account's own `config.toml` rather than in `~/.codex`. A project's `.codex/config.toml` over 2 MiB stops the Codex turn with the file's name, because Raticode can't read it to switch its servers off (*fixed in Raticode 0.8.0: before, the turn started with them left on*).
 
 ### What Raticode does and doesn't touch
 

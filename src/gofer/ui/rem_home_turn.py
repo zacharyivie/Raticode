@@ -7,7 +7,8 @@ a chat job and waits on the runner's ``finished``, ``failures``, ``events`` and
 ``activity`` in ``RemHome._await_turn``.
 
 The runner steers the turn, streams the provider's events into the thread, and removes
-the turn's scratch and background folders before it says it finished. It reads
+the turn's scratch and background folders, all but their kept evidence folder, before
+it says it finished. It reads
 ``home.source``, ``home.steering`` and ``home.store`` when it uses them, so a test or a
 restart that replaces one on the home is the one the turn uses.
 """
@@ -27,7 +28,9 @@ from typing import TYPE_CHECKING, Any
 from gofer.subscriptions.acp_providers import ACP_PROVIDERS
 from gofer.subscriptions.cli_providers import ADDITIONAL_PROVIDERS
 from gofer.ui import rem_home_sleep as sleeping
+from gofer.ui.chat_sessions import ResendRequired
 from gofer.ui.rem_home_artifacts import artifact_tools
+from gofer.ui.rem_home_device import device_tools
 from gofer.ui.rem_home_models import now
 from gofer.ui.rem_home_store import database_busy
 from gofer.ui.report_themes import write_rules_file
@@ -164,12 +167,15 @@ class TurnRunner:
         with (
             artifact_tools(home, run, role) as artifact,
             sleeping.sleep_tools(home, run, role) as waiter,
+            device_tools(home, run, role) as device,
         ):
-            granted = [server for server in (artifact, waiter) if server]
+            granted = [server for server in (artifact, waiter, device) if server]
             if artifact:
                 options["trusted_rem_artifacts_url"] = artifact["url"]
             if waiter:
                 options["trusted_rem_wait_url"] = waiter["url"]
+            if device:
+                options["trusted_rem_device_test_url"] = device["url"]
             if granted:
                 options["workflow"] = dict(options["workflow"])
                 selected = dict(options["workflow"]["remResources"])
@@ -305,6 +311,9 @@ class TurnRunner:
             # into ChatJobs, leaving Rem with a generic "no result" error.
             if isinstance(exc, InterruptedError):
                 log.info("Rem worker turn %s for %s was stopped", turn_id, identity)
+            elif isinstance(exc, ResendRequired):
+                # A refusal the user fixes by resending, not a fault: one line, no traceback.
+                log.warning("Rem worker turn %s for %s was refused: %s", turn_id, identity, exc)
             else:
                 log.exception("Rem worker turn %s for %s failed", turn_id, identity)
             self.failures.append(exc)
@@ -332,8 +341,15 @@ class TurnRunner:
                     clear_turn_scratch(scratch)
                 elif scratch is not None:
                     shutil.rmtree(scratch, ignore_errors=True)
+                elif evidence is not None:
+                    # A turn you watch has no scratch folder, only the run's folder its
+                    # evidence folder is in: kept when the worker saved something there.
+                    clear_turn_scratch(evidence.parent)
                 if self.background_dir is not None:
                     # The next turn writes its background and context usage files again.
-                    shutil.rmtree(self.background_dir, ignore_errors=True)
+                    # The folder is the run's folder for this role, where the worker's
+                    # and the reviewer's screenshots are kept (evidence/): those stay
+                    # for the review, the gate and the chat's attachments.
+                    clear_turn_scratch(self.background_dir)
             finally:
                 self.finished.set()

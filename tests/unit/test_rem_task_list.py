@@ -99,11 +99,12 @@ def test_a_large_task_list_is_built_once_while_nothing_changes(api, monkeypatch)
     assert built[-1] == "bulk-7" and len(built) == TASKS + 2
     assert request("GET", "/api/rem/tasks/no-such-task").status == 404
 
-    # A write to a run is counted by the trigger, so the next poll builds again.
+    # A write to a run is counted by the trigger, so the next poll builds its task again,
+    # and only that one.
     service._update(run["id"], phase_label="Second pass")
     changed = request("GET", f"/api/rem/tasks?known={listed['version']}").json()
     assert changed["version"] != listed["version"]
-    assert len(built) == 2 * (TASKS + 1) + 1
+    assert built[TASKS + 2 :] == [created["id"]]
     mine = next(task for task in changed["tasks"] if task["id"] == created["id"])
     assert mine["active_run"]["phase_label"] == "Second pass"
 
@@ -259,6 +260,102 @@ def test_a_queued_run_past_its_wait_is_built_once_until_a_write(tmp_path: Path):
     again = listed.tasks()
     assert listed.builds == 2
     assert again.tasks[0]["active_run"]["state"] == "executing"
+
+
+def _put_run(store: RemHomeStore, task: str, number: int, state: str = "succeeded") -> None:
+    with store.connect() as db:
+        store.put(
+            db,
+            "runs",
+            {
+                "id": f"{task}-run-{number}",
+                "task_id": task,
+                "occurrence": f"{task}:{number}",
+                "state": state,
+                "created_at": f"2026-11-17T12:{number:02d}:00+00:00",
+            },
+        )
+
+
+def test_only_changed_tasks_are_built_again_and_the_list_matches_a_full_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = RemHomeStore(tmp_path)
+    with store.connect() as db:
+        for number in range(5):
+            store.put(db, "tasks", {"id": f"t{number}", "title": f"Task {number}", "prompt": "x"})
+        # Waits for t0: its view reads t0's runs, so it is built again on every change.
+        store.put(
+            db, "tasks", {"id": "after", "title": "After", "prerequisites": [{"task_id": "t0"}]}
+        )
+    for number in range(5):
+        _put_run(store, f"t{number}", 1)
+    built = _count_builds(store, monkeypatch)
+    listed = TaskList(store, _Board(), lambda: {"revision": 0})
+
+    def check(rebuilt: set[str]) -> list[dict[str, Any]]:
+        built.clear()
+        tasks = listed.tasks().tasks
+        assert set(built) == rebuilt
+        built.clear()
+        assert tasks == store.task_list()[1], "the same list a full build reads"
+        return tasks
+
+    assert [t["id"] for t in check({"t0", "t1", "t2", "t3", "t4", "after"})] == [
+        "t0",
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "after",
+    ]
+    assert check(set()) == listed.tasks().tasks
+
+    # One task changed: it moves to the end, as a full build's scan reads it.
+    with store.connect() as db:
+        store.put(db, "tasks", {**store.get(db, "tasks", "t2"), "title": "Renamed"})
+    tasks = check({"t2", "after"})
+    assert [t["id"] for t in tasks][-1] == "t2" and tasks[-1]["title"] == "Renamed"
+
+    # A new run on the task "after" waits for.
+    _put_run(store, "t0", 2, state="executing")
+    tasks = check({"t0", "after"})
+    first = next(t for t in tasks if t["id"] == "t0")
+    assert first["active_run"]["id"] == "t0-run-2"
+    waiting = next(t for t in tasks if t["id"] == "after")
+    assert waiting["dependency"]["state"] == "waiting"
+
+    # A deleted task drops out; a removed one too; a new one is added.
+    with store.connect() as db:
+        store.put(db, "tasks", {**store.get(db, "tasks", "t3"), "deleted_at": "2026-11-17"})
+    assert "t3" not in {t["id"] for t in check({"after"})}
+    with store.connect() as db:
+        db.execute("DELETE FROM runs WHERE task='t4'")
+        db.execute("DELETE FROM tasks WHERE id='t4'")
+    assert "t4" not in {t["id"] for t in check({"after"})}
+    with store.connect() as db:
+        store.put(db, "tasks", {"id": "t5", "title": "New"})
+    assert [t["id"] for t in check({"t5", "after"})][-1] == "t5"
+
+    # A new chat message builds again only the tasks whose runs it links: a view links its
+    # run's start message.
+    with store.connect() as db:
+        db.execute("INSERT INTO messages(id, body) VALUES('m1', '{\"id\": \"m1\"}')")
+        store.put(db, "tasks", {**store.get(db, "tasks", "t1"), "title": "Again"})
+    check({"t1", "after"})
+    card = '{"id": "m2", "role": "rem", "work": {"run_id": "t2-run-1"}}'
+    with store.connect() as db:
+        db.execute("INSERT INTO messages(id, body) VALUES('m2', ?)", (card,))
+        store.put(db, "tasks", {**store.get(db, "tasks", "t1"), "title": "Once more"})
+    tasks = check({"t1", "t2", "after"})
+    assert next(t for t in tasks if t["id"] == "t2")["message_id"] == "m2"
+
+    # A removed chat message builds every task: a start message may be gone.
+    with store.connect() as db:
+        db.execute("DELETE FROM messages WHERE id='m2'")
+        store.put(db, "tasks", {**store.get(db, "tasks", "t1"), "title": "Last"})
+    tasks = check({"t0", "t1", "t2", "t5", "after"})
+    assert "message_id" not in next(t for t in tasks if t["id"] == "t2")
 
 
 def test_next_due_names_the_first_moment_a_list_reads_differently():

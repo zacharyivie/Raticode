@@ -52,6 +52,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.raticode.mobile.live.ChatImageMode
 import dev.raticode.mobile.live.CodeHighlight
 import dev.raticode.mobile.live.FileExplorer
 import kotlinx.coroutines.Dispatchers
@@ -194,7 +195,8 @@ private fun codeLine(tokens: List<CodeHighlight.Token>, styles: Map<CodeHighligh
 internal fun MarkdownFileView(text: String, modifier: Modifier = Modifier, onAskRem: ((String) -> Unit)? = null) {
     AskRemSelection(modifier.fillMaxSize(), onAskRem) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp).testTag("markdownView")) {
-            ChatMarkdown(text)
+            // A file the user opened loads its web images on sight, as the desktop's File explorer does.
+            ChatMarkdown(text, images = ChatImageMode.LOAD)
         }
     }
 }

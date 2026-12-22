@@ -6,9 +6,9 @@ import os
 import re
 import urllib.parse
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from pydantic_core import to_json
 
 from gofer.core.antigravity_models import ANTIGRAVITY_EFFORTS
@@ -18,6 +18,7 @@ from gofer.core.provider_groups import (
     UNSANDBOXED_CLI_PROVIDERS,
     UNSANDBOXED_EFFORT_PROVIDERS,
 )
+from gofer.core.provider_speed import api_speed_models, split_speed
 from gofer.utils.atomic_output import atomic_binary_output
 from gofer.utils.paths import get_data_dir
 
@@ -88,12 +89,23 @@ class ProviderSettingsBase(BaseModel):
     api_base_url: str | None = None
     api_key_env: str | None = None
     api_key_secret: str | None = None
+    # Settings selects a keychain entry. Older profiles and CLI secret references
+    # keep their existing lookup order and serialized form.
+    api_key_source: Literal["keychain"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     organization: str | None = None
     provider_options: dict[str, Any] = Field(default_factory=dict)
     # A local model server (see DEFAULT_LOCAL_MODEL_BASE_URL). Only on openai_api.
     local: bool = False
     # An account of a CLI provider (provider_accounts.py): the ID names its own folder.
     account_id: str | None = None
+
+    def speed_models(self) -> dict[str, list[str]]:
+        official = DEFAULT_DIRECT_API_BASE_URLS.get(self.subscription)
+        if not official or self.local or (self.api_base_url or official).rstrip("/") != official:
+            return {}
+        return api_speed_models(self.subscription)
 
 
 class ProviderProfile(ProviderSettingsBase):
@@ -108,6 +120,7 @@ class ProviderProfile(ProviderSettingsBase):
 
 class ResolvedProviderSettings(ProviderSettingsBase):
     profile_name: str | None = None
+    secret_data_dir: Path | None = Field(default=None, exclude=True)
     # Folders a sandboxed workflow step's commands can't read or write, such as private
     # Second Brains (agent_sandbox.private_brains_to_hide). Set only by prepare_step,
     # never by a profile.
@@ -115,6 +128,24 @@ class ResolvedProviderSettings(ProviderSettingsBase):
     # Folders a sandboxed workflow step's commands may read but never write, such as its
     # git wrapper (git_quarantine.wrapper_folder). Set only by prepare_step.
     read_only_folders: list[Path] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="after")
+    def _resolve_api_speed(self) -> Self:
+        # Resolve before model-list checks, so preflight sees the actual API model.
+        base, speed = split_speed(self.model or "")
+        if speed and (models := self.speed_models()):
+            if base not in models.get(speed, []):
+                raise ValueError(
+                    f"{speed.title()} mode is unavailable for {base} on {self.subscription}"
+                )
+            key = "service_tier" if self.subscription == "openai_api" else "speed"
+            if "model" in self.provider_options:
+                raise ValueError(
+                    "Set the fast model on the profile or node, outside provider_options"
+                )
+            self.provider_options = {**self.provider_options, key: speed}
+            self.model = base
+        return self
 
 
 def profile_store_path(data_dir: Path | None = None) -> Path:
@@ -284,6 +315,8 @@ def validate_safe_provider_env(
 
 def provider_profile_ui_payload(profile: ProviderProfile) -> dict[str, Any]:
     payload = _profile_dump(profile, mode="json", exclude_none=True)
+    if speeds := profile.speed_models():
+        payload["speedModels"] = speeds
     if profile.env:
         payload["env"] = {
             name: MASKED_SECRET_VALUE if is_sensitive_env_name(name) else value
@@ -334,7 +367,7 @@ def provider_profile_from_ui_payload(
     )
     raw_payload["env"] = env
     raw_payload["secret_refs"] = secret_refs
-    for derived in ("loopback", "warning", "masked_env"):
+    for derived in ("loopback", "warning", "masked_env", "speedModels"):
         raw_payload.pop(derived, None)
     if raw_payload.get("local") is True:
         raw_payload.setdefault("subscription", LOCAL_MODEL_SERVER_SUBSCRIPTION)
@@ -397,11 +430,14 @@ def resolve_provider_settings(
             "api_base_url": fields.get("api_base_url")
             or DEFAULT_DIRECT_API_BASE_URLS.get(subscription),
             "api_key_env": _resolved_direct_api_key_env(profile, subscription),
+            "secret_data_dir": data_dir,
         }
     )
 
 
 def validate_provider_settings(settings: ResolvedProviderSettings) -> None:
+    if settings.api_key_source == "keychain" and not (settings.local and settings.api_key_secret):
+        raise ValueError("A keychain API key needs a local model server and a saved secret name.")
     if settings.account_id is not None:
         from gofer.core.provider_accounts import ACCOUNT_ID_PATTERN, account_adapter
 
@@ -524,8 +560,15 @@ def unresolved_provider_secret_refs(settings: ResolvedProviderSettings) -> list[
         if not _secret_value(secret_name)
     }
     if settings.local:
-        if settings.api_key_secret and _direct_api_secret(settings) is None:
-            missing.add(settings.api_key_secret)
+        if settings.api_key_secret:
+            from gofer.rattish.workflow_secrets import WorkflowSecretError
+
+            try:
+                secret = _direct_api_secret(settings)
+            except WorkflowSecretError:
+                secret = None
+            if secret is None:
+                missing.add(settings.api_key_secret)
         elif settings.api_key_env and not os.environ.get(settings.api_key_env):
             missing.add(settings.api_key_env)
     elif settings.subscription in DIRECT_API_SUBSCRIPTIONS:
@@ -591,12 +634,18 @@ def resolved_provider_env(settings: ResolvedProviderSettings) -> dict[str, str]:
 
 
 def _direct_api_secret(settings: ResolvedProviderSettings) -> str | None:
-    """A local server's key: a saved workflow secret first, then the environment."""
+    """Only unqualified secret references can use folder or environment credentials."""
     name = settings.api_key_secret
     if not name:
         return None
-    from gofer.rattish.workflow_secrets import WorkflowSecretError, workflow_secret_value
+    from gofer.rattish.workflow_secrets import (
+        WorkflowSecretError,
+        saved_workflow_secret_value,
+        workflow_secret_value,
+    )
 
+    if settings.api_key_source == "keychain":
+        return saved_workflow_secret_value(name, settings.secret_data_dir)
     try:
         value = workflow_secret_value(name)
     except WorkflowSecretError:

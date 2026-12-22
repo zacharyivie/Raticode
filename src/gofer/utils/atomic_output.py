@@ -8,7 +8,7 @@ import secrets
 import shutil
 import stat
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -87,20 +87,59 @@ def _windows_directory_handles(
         yield
 
 
+def open_folder_below(start: int, names: Iterable[str], *, create: bool = False) -> int:
+    """Open ``names`` below the open folder ``start`` without following a link; return the last.
+
+    Takes ownership of ``start``: each name is opened relative to the folder before it,
+    and that folder is closed as the walk moves on, so the caller holds only the
+    returned descriptor. On failure every descriptor, ``start`` included, is closed
+    before the error propagates. With ``create``, a missing name is made with mode 0700
+    first. POSIX only.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = start
+    try:
+        for name in names:
+            try:
+                child = os.open(name, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=descriptor)
+                except FileExistsError:
+                    # Another writer may have created this folder. The open below
+                    # still rejects files and links without following them.
+                    pass
+                child = os.open(name, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_folder(path: Path, *, create: bool = False) -> int:
+    """Open an absolute folder from its anchor without following a link; return its descriptor."""
+    return open_folder_below(
+        os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY), path.parts[1:], create=create
+    )
+
+
 @contextmanager
 def open_binary_input(source: Path) -> Iterator[BinaryIO]:
     """Open an ordinary file without following links in any path component."""
     source = _absolute_path(source)
     with ExitStack() as held:
         if os.open in os.supports_dir_fd:
-            parent = os.open(source.anchor, os.O_RDONLY | os.O_DIRECTORY)
-            held.callback(os.close, parent)
-            for part in source.parent.parts[1:]:
-                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-                held.callback(os.close, parent)
-            descriptor = os.open(
-                source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
-            )
+            parent = _open_folder(source.parent)
+            try:
+                descriptor = os.open(
+                    source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+                )
+            finally:
+                os.close(parent)
         else:
             if os.name == "nt":
                 held.enter_context(_windows_directory_handles(source.parent, create=False))
@@ -119,13 +158,8 @@ def scandir_without_links(directory: Path) -> Iterator[Iterator[os.DirEntry[str]
     directory = _absolute_path(directory)
     with ExitStack() as held:
         if os.open in os.supports_dir_fd and os.scandir in os.supports_fd:
-            descriptor = os.open(directory.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            descriptor = _open_folder(directory)
             held.callback(os.close, descriptor)
-            for part in directory.parts[1:]:
-                descriptor = os.open(
-                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-                )
-                held.callback(os.close, descriptor)
             entries = held.enter_context(os.scandir(descriptor))
         else:
             if os.name == "nt":
@@ -140,21 +174,15 @@ def mkdir_without_links(directory: Path, *, exclusive: bool = False) -> None:
     """Create directories without following a replaced or dangling parent link."""
     directory = _absolute_path(directory)
     if os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd:
-        descriptor = os.open(directory.anchor, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            for index, part in enumerate(directory.parts[1:], 1):
-                try:
-                    os.mkdir(part, mode=0o700, dir_fd=descriptor)
-                except FileExistsError:
-                    if exclusive and index == len(directory.parts) - 1:
-                        raise
-                child = os.open(
-                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-                )
-                os.close(descriptor)
-                descriptor = child
-        finally:
-            os.close(descriptor)
+        if exclusive and directory.name:
+            # The last folder must be new: make it inside its pinned parent, where an
+            # existing folder, file or link raises FileExistsError.
+            parent = _open_folder(directory.parent, create=True)
+            try:
+                os.mkdir(directory.name, mode=0o700, dir_fd=parent)
+            finally:
+                os.close(parent)
+        os.close(_open_folder(directory, create=True))
         return
     if os.name == "nt":
         with _windows_directory_handles(directory, exclusive=exclusive):
@@ -172,11 +200,8 @@ def unlink_without_links(destination: Path, *, directory: bool = False) -> None:
     destination = _absolute_path(destination)
     with ExitStack() as held:
         if os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
-            parent = os.open(destination.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            parent = _open_folder(destination.parent)
             held.callback(os.close, parent)
-            for part in destination.parent.parts[1:]:
-                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-                held.callback(os.close, parent)
             if directory:
                 os.rmdir(destination.name, dir_fd=parent)
             else:
@@ -245,14 +270,8 @@ def remove_tree_without_links(
     """Remove a tree while refusing replaced parents, including during rollback."""
     directory = _absolute_path(directory)
     if os.open in os.supports_dir_fd:
-        descriptor = os.open(directory.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        descriptor = _open_folder(directory.parent)
         try:
-            for part in directory.parent.parts[1:]:
-                child = os.open(
-                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor
-                )
-                os.close(descriptor)
-                descriptor = child
             shutil.rmtree(directory.name, dir_fd=descriptor)
         finally:
             os.close(descriptor)
@@ -289,28 +308,7 @@ def atomic_binary_output(
     parent_fd: int | None = None
     windows_handles = ExitStack()
     if os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd:
-        parent_fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            for part in parent.parts[1:]:
-                try:
-                    next_fd = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-                    )
-                except FileNotFoundError:
-                    try:
-                        os.mkdir(part, mode=0o700, dir_fd=parent_fd)
-                    except FileExistsError:
-                        # Another writer may have created this parent. The open
-                        # below still rejects files and links without following them.
-                        pass
-                    next_fd = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-                    )
-                os.close(parent_fd)
-                parent_fd = next_fd
-        except BaseException:
-            os.close(parent_fd)
-            raise
+        parent_fd = _open_folder(parent, create=True)
     else:
         if os.name == "nt":
             windows_handles.enter_context(_windows_directory_handles(parent))

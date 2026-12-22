@@ -1,7 +1,8 @@
 import { isLocalFileLink, resolveMarkdownLinkPath } from "../lib/fileLinks.js";
 import { remarkFileMentions } from "../lib/fileMentions.js";
 import { remarkTicketMentions, ticketKeys } from "../lib/ticketMentions.js";
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useMemo, useRef, useState } from "react";
+import { useCopied } from "../lib/useCopied.js";
 import { Check, Copy } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeSlug from "rehype-slug";
@@ -211,26 +212,16 @@ function MarkdownContent({
 }
 
 function CodeBlock({ children, copyText, inverse }) {
-  const [copyState, setCopyState] = useState("idle");
-  const resetTimerRef = useRef(null);
-
-  useEffect(() => () => clearTimeout(resetTimerRef.current), []);
+  const { copied, copy } = useCopied({ resetMs: 2000 });
+  const [copyFailed, setCopyFailed] = useState(false);
 
   async function copyCode() {
-    try {
-      await navigator.clipboard.writeText((copyText ?? textFromReactNode(children)).replace(/\n$/, ""));
-      setCopyState("copied");
-      clearTimeout(resetTimerRef.current);
-      resetTimerRef.current = setTimeout(() => setCopyState("idle"), 2000);
-    } catch {
-      setCopyState("error");
-    }
+    setCopyFailed(!(await copy((copyText ?? textFromReactNode(children)).replace(/\n$/, ""))));
   }
 
-  const copied = copyState === "copied";
   const label = copied
     ? "Copied"
-    : copyState === "error"
+    : copyFailed
       ? "Copy failed"
       : "Copy";
 

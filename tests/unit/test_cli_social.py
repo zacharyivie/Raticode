@@ -24,7 +24,8 @@ from gofer.cli.main import app
 from gofer.social.models import MAX_OPEN_PROPOSALS_PER_SOURCE
 from gofer.social.service import SocialService
 from gofer.ui.server import GoferUiRequestHandler
-from tests.unit.test_social_posts import Clock, FakeSecrets, at, discord
+from tests.helpers.stand_ins import MemorySecrets
+from tests.unit.test_social_posts import Clock, at, discord
 
 CLEARED_ENV = (
     "RATICODE_URL",
@@ -289,7 +290,7 @@ class FakeSocialServer:
 @pytest.fixture
 def service(tmp_path: Path) -> SocialService:
     return SocialService(
-        tmp_path / "social", secrets=FakeSecrets(), clock=Clock(), media_roots=lambda: [tmp_path]
+        tmp_path / "social", secrets=MemorySecrets(), clock=Clock(), media_roots=lambda: [tmp_path]
     )
 
 

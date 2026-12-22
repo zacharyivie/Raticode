@@ -12,13 +12,17 @@ import { handleChatTurnEvent, withAssistantMessage } from "../lib/chatTurnEvents
 import { ndjsonBatches } from "../lib/ndjson.js";
 import { generateConventionalCommit } from "../lib/commitMessage.js";
 import { createConversationCache } from "../lib/conversationCache.js";
+import { lastThoughts, loadThoughts, prefetchThoughts } from "../lib/detailPrefetch.js";
 import { conversationRepository, pageStart } from "../lib/conversationRepository.js";
 import { orderDeviceMessages } from "../lib/deviceMessages.js";
 import { copyForkAttachments, forkThreadHistory, isForkableMessage } from "../lib/forkThread.js";
+import { pendingSendMessage, queuedSendOutcome, restoreUnsentAttachments, restoreUnsentDraft, sendWaitsForHistory, UPLOADING_NOTE, WAITING_FOR_HISTORY_NOTE } from "../lib/chatPendingSends.js";
 import { startGenerationJob } from "../lib/generationJobs.js";
 import { ipcErrorMessage } from "../lib/ipcError.js";
 import { assistantMarkdownSourcePath, loadProjectLabels, mergeRecentProjects, projectNameFromPath } from "../lib/projects.js";
-import { providerPermissionDefault, providerPermissionOptions } from "../lib/providerPermissions.js";
+import { providerProblem } from "../lib/remProviderStatus.js";
+import { modelForSelection, supportedEffort } from "../lib/providerModels.js";
+import { needsPermissionChoice, providerPermissionDefault, providerPermissionOptions } from "../lib/providerPermissions.js";
 import { remThreadWasCleared, sendManagedRemInstruction } from "../lib/remHomeStore.js";
 import { previousRemModelSelection, remModelSelection, remModelSwitchBanner } from "../lib/remModelSelection.js";
 import { DEFAULT_REM_RESOURCES, remResourceError, snapshotRemResources } from "../lib/remResources.js";
@@ -27,7 +31,9 @@ import { DEFAULT_APP_SETTINGS } from "../lib/settings.js";
 import { accountChangeWarning, accountMenu, accountSwitchLabel, DEFAULT_SIGN_IN, threadAccountChoice, turnAccount, withThreadAccount } from "../lib/threadAccounts.js";
 import { archiveRetentionDays, cachedThreadScopes, expiredArchivedThreads, organizeThreads } from "../lib/threadActivity.js";
 import { threadActionPatch } from "../lib/threadSelection.js";
-import { signInProviderAccount, useProviderAccountList } from "../lib/useProviderAccountList.js";
+import { useProviderAccountList } from "../lib/useProviderAccountList.js";
+import { useComputerPreview } from "../lib/useComputerPreview.js";
+import { followThrough, instructionUnavailable, startInstruction } from "../lib/computerInstruction.js";
 import { pathValue, pathWithin, samePath } from "../lib/workspacePaths.js";
 import ChatComposer from "./ChatComposer.jsx";
 import { ForkableMessage, ThoughtGroup } from "./ChatMessages.jsx";
@@ -51,6 +57,19 @@ function notifyDeviceTurn(metadata, ended) {
   notifyThreadTurn({ threadId: metadata.id, title: metadata.title, outcome: ended?.kind === "error" ? "failed" : "done", turn: ended?.id || metadata.updatedAt });
 }
 
+// The catalog already folds the user's provider preferences into defaultModel
+// and the chosen model's defaultEffort. Use it for both visible and hidden threads.
+function threadSelection(provider, model, effort = "") {
+  const modelId = model || provider?.defaultModel || provider?.models?.[0]?.id || "";
+  const selected = provider?.models?.find(item => item.id === modelId);
+  const useDefaultEffort = (!model && !effort && provider?.defaultEffortOverride)
+    || (effort && selected && !supportedEffort(selected, effort));
+  return {
+    model: modelId,
+    effort: useDefaultEffort ? supportedEffort(selected, selected?.defaultEffort) : effort,
+  };
+}
+
 export function ChatPane({
   onShowRem,
   onShowConversations,
@@ -62,6 +81,11 @@ export function ChatPane({
   agentBrowser = DEFAULT_APP_SETTINGS.browser.agentBrowser,
   audioInputDeviceId = "default",
   composerFocusRequest = 0,
+  computerStartRef = null,
+  onComputerNotice,
+  // Whether RT Computer Use's wake word is listening: { wakeWord, listening } or { wakeWord, error }, null when off.
+  onComputerWakeState = null,
+  onComputerProviderProblem,
   onNewThreadResourcesChange,
   onOpenMarkdownLink,
   onOpenFile,
@@ -126,7 +150,7 @@ export function ChatPane({
   const [permissionsByProvider, setPermissionsByProvider] = useState({});
   // The new thread's Account menu choices, one per provider, until it starts.
   const [draftAccounts, setDraftAccounts] = useState({});
-  const { accounts: providerAccountList } = useProviderAccountList();
+  const { accounts: providerAccountList, signIn: signInProviderAccount } = useProviderAccountList();
   const [accountSignInError, setAccountSignInError] = useState("");
   const [machines, setMachines] = useState([]);
   const [draftMachine, setDraftMachine] = useState("");
@@ -158,6 +182,7 @@ export function ChatPane({
   const permissionOptions = providerPermissionOptions(providerId, providerCapability);
   const [threads, setThreads] = useState([]);
   const [renamingThread, setRenamingThread] = useState(null);
+  const [voiceThreadId, setVoiceThreadId] = useState(null);
   const [launchedThreadId, setLaunchedThreadId] = useState(null);
   const forkInProgressRef = useRef(false);
   const [forkStatus, setForkStatus] = useState("");
@@ -174,6 +199,12 @@ export function ChatPane({
   const [historyState, setHistoryState] = useState({ threadId: null, loading: false, hasMore: false, before: Infinity, error: "" });
   const historyRequestRef = useRef(0);
   const historyLoadingRef = useRef(false);
+  // A sent message that isn't in its thread yet: files uploading or history loading.
+  const [pendingSendByThread, setPendingSendByThread] = useState({});
+  // Sends made while the active thread's history loads, by thread; see chatPendingSends.js.
+  const queuedSendsRef = useRef({});
+  const cancelPreparingSendRef = useRef({});
+  const sendMessageRef = useRef(null);
   const prependScrollRef = useRef(null);
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [searchTarget, setSearchTarget] = useState(null);
@@ -310,7 +341,7 @@ export function ChatPane({
   const savedPermission = (activeThread ? activeThread.permissionsByProvider || {} : permissionsByProvider)[providerId];
   const permissionMode = permissionOptions.some(([id]) => id === savedPermission)
     ? savedPermission : providerPermissionDefault(providerId, providerCapability);
-  const requiresPermissionChoice = ["grok", "antigravity"].includes(providerId) && permissionMode !== "cli-managed";
+  const requiresPermissionChoice = needsPermissionChoice(providerId, providerCapability, permissionMode);
   function selectPermission(value) {
     const next = { ...(activeThread ? activeThread.permissionsByProvider || {} : permissionsByProvider), [providerId]: value };
     if (activeThread) updateThreadConfig({ permissionsByProvider: next });
@@ -391,6 +422,10 @@ export function ChatPane({
   );
   const threadChatState = chatStateByThread[activeThreadId] || {};
   const chatState = { ...threadChatState, sending: Boolean(threadChatState.sending || threadChatState.deviceRunning), error: threadChatState.error || "" };
+  const computerPreview = useComputerPreview((activeThread ? activeThread.resources : homeResources)?.computer === true);
+  const cannotSend = requiresPermissionChoice || (historyState.threadId === activeThreadId && Boolean(historyState.error));
+  const canUseVoice = computerPreview && !cannotSend && !activeThread?.managedRunId && !threadChatState.deviceRunning
+    && !(activeThread ? activeThread.machine : draftMachine) && Boolean(globalThis.window?.goferDesktop?.computerVoice);
   const chatAnnouncement = activeThreadId
     ? chatAnnouncementByThread[activeThreadId] ?? ""
     : "";
@@ -421,11 +456,14 @@ export function ChatPane({
     const stubs = new Map((thoughtStubs || []).filter(stub => !stub.ids.some(id => shown.has(id))).map(stub => [stub.anchorId, stub]));
     return buildChatItems(stubs.size ? ordered.flatMap(message => stubs.has(message.id) ? [{ id: stubs.get(message.id).id, kind: "thought", lazy: stubs.get(message.id) }, message] : message) : ordered);
   }, [visibleMessages, thoughtStubs]);
+  const pendingSend = activeThreadId ? pendingSendByThread[activeThreadId] : null;
   const conversationItems = useMemo(() => {
-    const items = chatState.sending ? withLiveReply(chatItems) : chatItems;
+    const shown = pendingSend && !chatItems.some(item => item.message?.id === pendingSend.id)
+      ? [...chatItems, { type: "message", message: pendingSend }] : chatItems;
+    const items = chatState.sending ? withLiveReply(shown) : shown;
     if (!liveTurn || items.some((item) => item.message?.id === liveTurn.id)) return items;
     return [...items, { type: "message", message: liveTurn }];
-  }, [chatItems, liveTurn, chatState.sending]);
+  }, [chatItems, liveTurn, chatState.sending, pendingSend]);
   const latestUserMessageId = useMemo(
     () => messages.findLast((message) => message.role === "user")?.id ?? null,
     [messages],
@@ -527,22 +565,11 @@ export function ChatPane({
   }, [activeThreadId, prospectiveProjectRoot, defaultGlobalScope]);
 
   useEffect(() => {
-    const current = providers.find((provider) => provider.id === providerId);
-    const nextProvider = current;
-    if (!nextProvider?.available || nextProvider.discoveryStatus !== "ready" || chatState.sending) return;
-    const nextModel =
-      nextProvider.models?.find((item) => item.id === model) ??
-      nextProvider.models?.find((item) => item.id === nextProvider.defaultModel) ??
-      nextProvider.models?.[0];
-    if (!nextModel) return;
-    if (!model) {
-      setModel(nextModel.id);
-      if (!effort && nextProvider.defaultEffortOverride) setEffort(nextModel.defaultEffort ?? "");
-    }
-    if (effort && !nextModel.efforts?.some((item) => item.id === effort)) {
-      setEffort(nextModel.defaultEffort ?? "");
-    }
-  }, [effort, model, providerId, providers, chatState.sending]);
+    if (!providerCapability?.available || providerCapability.discoveryStatus !== "ready" || chatState.sending) return;
+    const next = threadSelection(providerCapability, model, effort);
+    if (next.model !== model) setModel(next.model);
+    if (next.effort !== effort) setEffort(next.effort);
+  }, [effort, model, providerCapability, chatState.sending]);
 
   useEffect(() => {
     if (!activeThreadId) {
@@ -679,15 +706,23 @@ export function ChatPane({
   const openScopedFile = useCallback(path => {
     openFileRef.current?.(path, scopedProjectRoot);
   }, [scopedProjectRoot]);
+  const readThoughts = useCallback((threadId, ids) => repository.thoughts(threadId, ids), [repository]);
   const toggleThoughtGroup = useCallback(async (id, replyId, expanded, lazy) => {
     setExpandedThoughtGroups(current => ({ ...current, [id]: { replyId, expanded: !expanded } }));
     if (!lazy) return;
     const threadId = activeThreadIdRef.current;
     const loaded = value => activeThreadIdRef.current === threadId && setLazyThoughts(current => ({ ...current, [lazy.id]: value }));
+    const shown = rows => loaded({ thoughts: buildChatItems(rows)[0]?.thoughts || [] });
+    // Thoughts read on hover, or opened before, show at once.
+    const known = lastThoughts(threadId, lazy);
+    if (known) { shown(known); return; }
     loaded({});
-    try { loaded({ thoughts: buildChatItems(await repository.thoughts(threadId, lazy.ids))[0]?.thoughts || [] }); }
+    try { shown(await loadThoughts(threadId, lazy, readThoughts)); }
     catch (error) { loaded({ error: error.message || "Thoughts could not be loaded." }); }
-  }, [repository]);
+  }, [readThoughts]);
+  const prefetchThoughtGroup = useCallback(lazy => {
+    prefetchThoughts(activeThreadIdRef.current, lazy, readThoughts);
+  }, [readThoughts]);
 
   // Thread info closes on a click outside it, on Escape, and when another thread opens.
   useEffect(() => { setThreadInfoOpen(false); }, [activeThreadId]);
@@ -739,6 +774,179 @@ export function ChatPane({
     };
   }, [scopeMenuOpen]);
 
+  // Background voice belongs to its own local thread, even while another
+  // thread (possibly a remote one) is selected. Don't copy that thread's
+  // permissions, account, machine, draft, or attachments.
+  const voiceThread = threads.find(thread => thread.id === voiceThreadId);
+  const voiceState = chatStateByThread[voiceThreadId];
+  const voiceRoot = defaultGlobalScope ? "" : prospectiveProjectRoot;
+  const voiceProvider = assistantDefaults.computerProvider || assistantDefaults.provider || "codex";
+  const voiceCapability = providers.find(item => item.id === voiceProvider);
+  const voiceModel = assistantDefaults.computerProvider ? assistantDefaults.computerModel : assistantDefaults.model;
+  const voiceEffort = assistantDefaults.computerProvider
+    ? supportedEffort(modelForSelection(voiceCapability, voiceModel), assistantDefaults.computerEffort)
+    : assistantDefaults.effort;
+  const voiceSelection = threadSelection(voiceCapability, voiceModel === "cli-default" ? "" : voiceModel, voiceEffort);
+  function canUseBackgroundVoice(thread) {
+    return thread?.resources?.computer && !thread.machine && !thread.managedRunId
+      && !chatStateByThread[thread.id]?.deviceRunning && !deletedChatThreadIdsRef.current.has(thread.id);
+  }
+  const backgroundVoice = computerStartRef && assistantDefaults.resources?.computer
+    && (!voiceThreadId || canUseBackgroundVoice(voiceThread)) ? {
+      startRef: computerStartRef,
+      quiet: assistantDefaults.computerQuiet,
+      wakeWord: assistantDefaults.computerWakeWordOn ? assistantDefaults.computerWakeWord : "",
+      onWakeState: onComputerWakeState,
+      scope: voiceRoot,
+      sending: voiceState?.sending,
+      notice: onComputerNotice,
+      onSilence(message, resume = []) {
+        // Before the first spoken request there is no thread to continue.
+        onComputerNotice?.({ message, silence: true, threadId: voiceThreadId, resume });
+      },
+      // Live voice ended or stopped with a message: Continue starts it again in the same
+      // thread and queues the instructions it hadn't finished.
+      onEnded(message, resume = []) {
+        onComputerNotice?.({ message, ended: true, threadId: voiceThreadId, resume });
+      },
+      // [problem](message): Rem's instruction (startInstruction) gets the reason it can't
+      // start instead of the notice below the toolbar.
+      start(threadId, { problem = null } = {}) {
+        const notice = problem ? (item => item && problem(item.message)) : onComputerNotice;
+        notice?.(null);
+        // Continue belongs to the thread on the notice, even if the selection
+        // or defaults changed while the microphone was off.
+        const thread = threadId ? threads.find(item => item.id === threadId) : null;
+        if (threadId && (!canUseBackgroundVoice(thread) || chatStateByThread[threadId]?.sending || pendingSendByThread[threadId])) {
+          notice?.({ message: "This thread is unavailable for live voice.", threadId });
+          return null;
+        }
+        const provider = thread?.provider || voiceProvider;
+        const capability = thread ? providers.find(item => item.id === provider) : voiceCapability;
+        if (providerProblem(providers, provider) || needsPermissionChoice(provider, capability, thread?.permissionsByProvider?.[provider])) {
+          if (thread) notice?.({ message: "Check the provider and permissions in this thread.", threadId });
+          else if (problem) problem("Check the RT Computer Use provider in Settings › Rem › Models and accounts.");
+          else onComputerProviderProblem?.();
+          return null;
+        }
+        const problemWithResources = remResourceError(thread?.resources ?? assistantDefaults.resources);
+        if (problemWithResources) {
+          notice?.({ message: problemWithResources, threadId });
+          return null;
+        }
+        // A saved model ID alone doesn't tell us whether its effort is supported.
+        // A failed lookup can leave the snapshot marked pending.
+        const needsEffort = assistantDefaults.computerProvider && assistantDefaults.computerEffort && !voiceEffort;
+        const checking = providersLoading || voiceCapability?.refreshing;
+        const discoveryFailed = providerDiscoveryError || voiceCapability?.refreshError
+          || (!checking && voiceCapability?.discoveryStatus !== "ready");
+        if (!thread && (!voiceSelection.model || needsEffort) && (discoveryFailed || checking)) {
+          if (discoveryFailed) void refreshProviders();
+          const failure = needsEffort
+            ? "Raticode couldn’t verify the saved effort. Check Settings › Providers."
+            : "The default model is unavailable. Check Settings › Providers.";
+          const pending = needsEffort
+            ? "Raticode is still checking which effort levels this model supports."
+            : "Raticode is still checking the default model.";
+          notice?.({ message: discoveryFailed ? failure : pending });
+          return null;
+        }
+        if (thread) setVoiceThreadId(thread.id);
+        // A refresh between opening the mic and hearing speech must not replace
+        // the selection we just checked. Continue uses the existing thread.
+        return {
+          id: uniqueClientId(), threadId: threadId || uniqueClientId(), provider,
+          model: thread ? thread.model || "" : voiceSelection.model || "",
+          selection: thread ? null : { provider, ...voiceSelection },
+        };
+      },
+      send(text, voice, selection) {
+        const id = voice.threadId;
+        if (voice.cancelled || deletedChatThreadIdsRef.current.has(id) || pendingSendByThread[id]
+          || (voiceThreadId && voiceThreadId !== id) || cancelPreparingSendRef.current[id]) return false;
+        const targetThread = voiceThread || createThread(voiceRoot, {
+          id, background: true, global: defaultGlobalScope,
+          computer: {
+            ...selection,
+            resources: snapshotRemResources(assistantDefaults.resources),
+            permissionsByProvider: {},
+          },
+        });
+        if (!voiceThread) setVoiceThreadId(id);
+        return deliverVoiceMessage(text, voice, targetThread);
+      },
+      stop(id, options) {
+        setVoiceThreadId(null);
+        return stopAssistant(id, options);
+      },
+      // An instruction Rem handed to RT Computer Use while no live voice session was on,
+      // after start(null) passed: RT Computer Use's own thread, provider and model do it,
+      // as if it were typed there (startInstruction). Rem keeps it as RT Computer Use's goal
+      // and sends the thread back to work while it is unfinished (followThrough).
+      run(identifiers, text) {
+        const id = identifiers.threadId;
+        const created = createThread(voiceRoot, {
+          id, background: true, global: defaultGlobalScope,
+          computer: { ...identifiers.selection, resources: snapshotRemResources(assistantDefaults.resources), permissionsByProvider: {} },
+        });
+        // Later turns keep the title the first message gave the thread.
+        follow(id, { ...created, title: created.title && created.title !== "New thread" ? created.title : threadTitleFromMessage(text) }, text);
+      },
+      // The goal's next turn goes on in the thread it worked in, when this window still has
+      // it and nothing else runs there. False starts a new thread instead.
+      resume(threadId, text) {
+        const thread = threads.find(item => item.id === threadId);
+        if (!thread || !canUseBackgroundVoice(thread) || voiceThreadId === threadId || chatStateByThread[threadId]?.sending
+          || pendingSendByThread[threadId] || activeChatTurnsRef.current[threadId]) return false;
+        follow(threadId, thread, text);
+        return true;
+      },
+    } : null;
+  // Turn after turn of RT Computer Use's thread [id] for Rem's goal (followThrough).
+  function follow(id, targetThread, text) {
+    const bridge = window.goferDesktop?.computerVoice;
+    void followThrough(text, {
+      send: (message, { onReply, onError }) => sendMessage(null, { text: message, attachments: [], threadId: id, targetThread, background: true, onReply, onError }),
+      turnEnded: (reply, how) => bridge?.turnEnded?.(id, reply, how) ?? null,
+      busy: () => deletedChatThreadIdsRef.current.has(id) || Boolean(activeChatTurnsRef.current[id]),
+    });
+  }
+  const instructRef = useRef(null);
+  instructRef.current = {
+    voice: backgroundVoice,
+    unavailable: instructionUnavailable({ computer: assistantDefaults.resources?.computer === true, plugin: Boolean(computerStartRef) }),
+  };
+  useEffect(() => {
+    const bridge = window.goferDesktop?.computerVoice;
+    if (!bridge?.onInstruction) return undefined;
+    // The window waits for this answer, and Rem's reply says what it was.
+    return bridge.onInstruction(payload => {
+      const text = typeof payload?.text === "string" ? payload.text.trim() : "";
+      const { voice, unavailable } = instructRef.current;
+      const thread = typeof payload?.thread === "string" ? payload.thread : "";
+      const answer = text ? startInstruction(voice, text, unavailable, { thread }) : { ok: false, detail: "Invalid instruction." };
+      void bridge.instructionResult?.({ id: payload?.id, ...answer })?.catch?.(() => {});
+    });
+  }, []);
+
+  // Use the ordinary thread path. Speech never includes an unsent
+  // draft or files, and never joins the queue for a thread still loading.
+  function sendVoiceMessage(text, voice) {
+    const id = voice.threadId;
+    if (!canUseVoice || voice.cancelled || pendingSendByThread[id]
+      || (!activeThreadId && (draft.trim() || attachments.length))
+      || activeThreadIdRef.current !== activeThreadId || (activeThreadId && activeThreadId !== id)
+      || historyLoadingRef.current || historyState.loading || historyState.error) return false;
+    return deliverVoiceMessage(text, voice);
+  }
+
+  function deliverVoiceMessage(text, voice, targetThread) {
+    const id = voice.threadId;
+    if (chatStateByThread[id]?.sending || activeChatTurnsRef.current[id]) return false;
+    voice.report("working");
+    return sendMessage(null, { text, attachments: [], threadId: id, voice, targetThread, background: Boolean(targetThread) });
+  }
+
   async function sendMessage(editedMessage = null, options = {}) {
     const sourceMessages = options.targetThread
       ? conversationCacheRef.current.get(options.targetThread.id)
@@ -748,13 +956,14 @@ export function ChatPane({
       : -1;
     const originalMessage = editedMessageIndex >= 0 ? sourceMessages[editedMessageIndex] : null;
     const text = originalMessage ? String(editedMessage.body ?? "").trim() : options.text ?? draft.trim();
-    const selectedAttachments = originalMessage ? editedMessage.attachments ?? originalMessage.attachments ?? [] : options.targetThread ? [] : attachments;
+    const selectedAttachments = originalMessage ? editedMessage.attachments ?? originalMessage.attachments ?? []
+      : options.attachments ?? (options.targetThread ? [] : attachments);
     const hasMessageAttachments = Boolean(
       originalMessage?.attachments?.length || selectedAttachments.length,
     );
-    const historyBlocked = activeThreadId && historyState.threadId === activeThreadId
-      && (historyLoadingRef.current || historyState.error);
-    if ((!text && !hasMessageAttachments) || (!options.targetThread && (chatState.sending || historyBlocked))) return;
+    // A thread whose history failed to load can't take a message: its order is unknown.
+    const historyFailed = activeThreadId && historyState.threadId === activeThreadId && historyState.error;
+    if ((!text && !hasMessageAttachments) || (!options.targetThread && (chatState.sending || historyFailed))) return;
     const managedThread = options.targetThread ?? activeThread;
     if (managedThread?.managedRunId) {
       try {
@@ -769,17 +978,48 @@ export function ChatPane({
       return;
     }
     if (!options.targetThread && requiresPermissionChoice) return;
+    // While the thread's earlier messages load, the message waits at the end of the chat
+    // and sends when they arrive, instead of the Send button refusing it.
+    if (sendWaitsForHistory({ activeThreadId, historyThreadId: historyState.threadId, historyLoading: historyLoadingRef.current || historyState.loading,
+      historyError: historyState.error, targetThread: options.targetThread, editing: Boolean(originalMessage) })) {
+      if (queuedSendsRef.current[activeThreadId]) return;
+      const id = uniqueClientId();
+      queuedSendsRef.current[activeThreadId] = { threadId: activeThreadId, id, text, attachments: selectedAttachments, background: options.background };
+      setPendingSendByThread(current => ({ ...current, [activeThreadId]: pendingSendMessage({ id, text, attachments: selectedAttachments, note: WAITING_FOR_HISTORY_NOTE }) }));
+      if (!options.queued) {
+        changeThreadDraft(activeThreadId, current => current.trim() === text ? "" : current);
+        if (!options.attachments) setAttachments([]);
+      }
+      return;
+    }
     const turnResources = snapshotRemResources(options.targetThread?.resources ?? activeThread?.resources ?? homeResources);
     const resourceError = remResourceError(turnResources);
-    if (resourceError) { setAttachmentError(resourceError); return; }
-    returnToLatestMessages();
+    if (resourceError) {
+      if (options.voice) options.voice.report("failure", resourceError);
+      else setAttachmentError(resourceError);
+      return;
+    }
+    if (!options.targetThread || options.targetThread.id === activeThreadId) returnToLatestMessages();
     const clientTurnStartedAt = Date.now();
     const turnSummaryId = uniqueClientId();
-    const targetThread = options.targetThread ?? activeThread ?? createThread(scopedProjectRoot, { background: options.background, global: globalScope });
+    const targetThread = options.targetThread ?? activeThread ?? createThread(scopedProjectRoot, { id: options.threadId, background: options.background, global: globalScope });
     const targetThreadId = targetThread.id;
     if (options.background && !activeThread && !options.targetThread) {
       setLaunchedThreadId(targetThreadId);
       setBackgroundChatAnnouncement("Thread started in the background.");
+    }
+    // The message box clears now, not after the upload: files can take a while, and
+    // text typed meanwhile is kept. A failed upload puts the message back.
+    const composerThreadId = activeThreadId;
+    const fromComposer = !options.targetThread && !originalMessage && !options.queued && !options.attachments && options.text === undefined;
+    const restoresToComposer = fromComposer || Boolean(options.queued);
+    const pendingId = options.pendingId ?? uniqueClientId();
+    if (fromComposer) {
+      changeThreadDraft(composerThreadId, current => current.trim() === text ? "" : current);
+      setAttachments([]);
+    }
+    if (!originalMessage && selectedAttachments.some(attachment => attachment.file)) {
+      setPendingSendByThread(current => ({ ...current, [targetThreadId]: pendingSendMessage({ id: pendingId, text, attachments: selectedAttachments, note: UPLOADING_NOTE }) }));
     }
     const workflowContext = chatWorkflowContextForThread(targetThread, workflows, openFiles);
     const turnProvider = targetThread.provider || providerId;
@@ -804,25 +1044,47 @@ export function ChatPane({
         changes: null,
       },
     }));
-    let messageAttachments;
-    let previousSelection;
-    try {
-      messageAttachments = await uploadChatAttachments(selectedAttachments, targetThreadId);
-      if (options.targetThread || activeThread) {
-        previousSelection = await previousRemModelSelection(repository, targetThreadId, sourceMessages, originalMessage?.id);
-      }
-    } catch (error) {
+    // Stop can arrive before a turn exists. Restore the draft immediately and
+    // ignore a late upload, even if a retry is already underway.
+    let cancelled = false;
+    function cancelSend(error = null) {
+      if (cancelled) return;
+      if (error) options.voice?.report("failure", error.message);
+      cancelled = true;
+      delete cancelPreparingSendRef.current[targetThreadId];
       setLiveTurnByThread((current) => ({ ...current, [targetThreadId]: null }));
+      setPendingSendByThread(current => ({ ...current, [targetThreadId]: null }));
+      if (restoresToComposer) {
+        // The message goes back where it was typed: the new thread it started, when
+        // that thread is now open, else the message box it was sent from.
+        const draftThreadId = activeThreadIdRef.current === targetThreadId ? targetThreadId : composerThreadId;
+        changeThreadDraft(draftThreadId, current => restoreUnsentDraft(current, text));
+        if (activeThreadIdRef.current === draftThreadId) setAttachments(current => restoreUnsentAttachments(current, selectedAttachments));
+      }
       setChatStateByThread((current) => ({
         ...current,
         [targetThreadId]: {
           sending: false,
-          error: error instanceof Error ? error.message : "The message could not be prepared.",
+          error: error?.message ?? "",
           hasNewResponse: false,
         },
       }));
-      return;
     }
+    cancelPreparingSendRef.current[targetThreadId] = cancelSend;
+    let messageAttachments;
+    let previousSelection;
+    try {
+      messageAttachments = await uploadChatAttachments(selectedAttachments, targetThreadId);
+      if (cancelled) return;
+      if (options.targetThread || activeThread) {
+        previousSelection = await previousRemModelSelection(repository, targetThreadId, sourceMessages, originalMessage?.id);
+      }
+    } catch (error) {
+      return cancelSend(error instanceof Error ? error : new Error("The message could not be prepared."));
+    }
+    if (cancelled) return;
+    if (options.voice?.cancelled) return cancelSend();
+    delete cancelPreparingSendRef.current[targetThreadId];
     const titleSource = text || `Attached ${messageAttachments.map((item) => item.name).join(", ")}`;
     const targetThreadTitle =
       targetThread.title && (targetThread.titleCustomized || targetThread.title !== "New thread")
@@ -833,7 +1095,7 @@ export function ChatPane({
     const turnThreadAccount = targetThread.machine ? "" : threadAccountChoice(targetThread, turnProvider);
     const selection = remModelSelection(turnProvider, turnModel, turnEffort, turnCapability, turnThreadAccount);
     const userMessage = {
-      ...(originalMessage ?? { id: uniqueClientId(), role: "user" }),
+      ...(originalMessage ?? { id: pendingId, role: "user" }),
       body: text,
       attachments: messageAttachments,
       remModelSelection: selection,
@@ -843,13 +1105,10 @@ export function ChatPane({
       ? [...sourceMessages.slice(0, editedMessageIndex), userMessage]
       : [...sourceMessages, userMessage];
     updateThreadMessages(targetThreadId, nextMessages);
+    setPendingSendByThread(current => (current[targetThreadId] ? { ...current, [targetThreadId]: null } : current));
     // Continuing an archived thread brings it back into the thread list.
     setThreads(current => bumpChatThread(current, targetThreadId, undefined, { archived: false, unread: false }));
     updateThreadTitleFromMessage(targetThreadId, titleSource);
-    if (!options.targetThread && !originalMessage) {
-      changeThreadDraft(activeThreadId, "");
-      setAttachments([]);
-    }
     if (originalMessage) setExpandedThoughtGroups({});
     if (!options.background) setBackgroundChatAnnouncement("");
     setChatAnnouncementByThread((current) => ({ ...current, [targetThreadId]: "" }));
@@ -868,6 +1127,11 @@ export function ChatPane({
     let turnOutcome = "";
     function appendAssistantMessage(body, kind = "final", extra = {}) {
       if (deletedChatThreadIdsRef.current.has(targetThreadId)) return;
+      if (!extra.interrupted && (kind === "final" || kind === "error")) {
+        options.voice?.report(kind === "error" ? "failure" : "reply", body);
+      }
+      if (!extra.interrupted && kind === "final") options.onReply?.(body);
+      if (!extra.interrupted && kind === "error") options.onError?.(body);
       const message = { id: uniqueClientId(), role: "assistant", kind, body, ...extra };
       updateThreadMessages(targetThreadId, current => withAssistantMessage(current, message, thoughtGroupId));
     }
@@ -955,6 +1219,7 @@ export function ChatPane({
             remResources: turnResources,
             remBrowser: { target: agentBrowser },
             remStreamText: true,
+            ...(options.voice ? { remComputerVoice: true, remVoicePlan: options.voice.plan } : {}),
             id: `workflow-assistant:${targetThreadId}`,
             chatThreadId: targetThreadId,
             // Names this thread when its tests wait behind another thread's.
@@ -987,6 +1252,7 @@ export function ChatPane({
       }
       turnEvents.setAnnouncement("Rem response complete.");
       void onResponseComplete?.(workflowContext.projectRoot);
+      return !activeTurn.stopRequested;
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         if (deletedChatThreadIdsRef.current.has(targetThreadId)) return;
@@ -1018,12 +1284,13 @@ export function ChatPane({
   }
 
   async function steerAssistant() {
-    const threadId = activeThreadId;
+    const target = activeThread;
+    const threadId = target?.id ?? activeThreadId;
     const turn = activeChatTurnsRef.current[threadId];
-    if (!turn || (!draft.trim() && !attachments.length) || steeringRequestsRef.current[threadId]?.pending) return;
     const text = draft;
     const selectedAttachments = attachments;
-    if (activeThread?.managedRunId) {
+    if (!turn || (!text.trim() && !selectedAttachments.length) || steeringRequestsRef.current[threadId]?.pending) return;
+    if (target?.managedRunId) {
       setSteeringBusy(current => ({ ...current, [threadId]: true }));
       try {
         if (selectedAttachments.length) throw new Error("Include file paths in this managed task's instruction.");
@@ -1037,9 +1304,12 @@ export function ChatPane({
       }
       return;
     }
-    const resources = snapshotRemResources(activeThread?.resources ?? homeResources);
+    const resources = snapshotRemResources(target?.resources ?? homeResources);
     const resourceError = remResourceError(resources);
-    if (resourceError) { setSteeringErrors(current => ({ ...current, [threadId]: resourceError })); return; }
+    if (resourceError) {
+      setSteeringErrors(current => ({ ...current, [threadId]: resourceError }));
+      return;
+    }
     const attachmentKey = JSON.stringify(selectedAttachments.map(item => item.id));
     const previous = steeringRequestsRef.current[threadId];
     const request = previous?.text === text && previous.turnId === turn.turnId && previous.attachmentKey === attachmentKey && JSON.stringify(previous.resources) === JSON.stringify(resources)
@@ -1072,7 +1342,23 @@ export function ChatPane({
     }
   }
 
-  async function stopAssistant(threadId) {
+  const restoreQueuedSend = useCallback(threadId => {
+    const queued = queuedSendsRef.current[threadId];
+    if (!queued) return;
+    // Remove it before history can finish and start an upload or a turn.
+    delete queuedSendsRef.current[threadId];
+    setPendingSendByThread(current => ({ ...current, [threadId]: null }));
+    changeThreadDraft(threadId, current => restoreUnsentDraft(current, queued.text));
+    if (activeThreadIdRef.current === threadId) {
+      setAttachments(current => restoreUnsentAttachments(current, queued.attachments));
+    }
+  }, [changeThreadDraft]);
+
+  async function stopAssistant(threadId, { cancelPending = true } = {}) {
+    if (cancelPending) {
+      restoreQueuedSend(threadId);
+      cancelPreparingSendRef.current[threadId]?.();
+    }
     const turn = activeChatTurnsRef.current[threadId];
     if (!turn) return;
     turn.stopRequested = true;
@@ -1126,6 +1412,25 @@ export function ChatPane({
       });
     }
   }
+
+  sendMessageRef.current = sendMessage;
+  // A message sent while its thread's history loaded goes out when the history
+  // arrives, or in the background when the user has moved to another thread. A
+  // failed load puts it back in the message box.
+  useEffect(() => {
+    for (const queued of Object.values(queuedSendsRef.current)) {
+      const outcome = queuedSendOutcome(queued, { activeThreadId, historyThreadId: historyState.threadId, historyLoading: historyState.loading, historyError: historyState.error });
+      if (outcome === "wait") continue;
+      const thread = threads.find(item => item.id === queued.threadId);
+      if (outcome === "restore" || (outcome === "elsewhere" && !thread)) {
+        restoreQueuedSend(queued.threadId);
+        continue;
+      }
+      delete queuedSendsRef.current[queued.threadId];
+      void sendMessageRef.current(null, { text: queued.text, attachments: queued.attachments, pendingId: queued.id, queued: true,
+        background: queued.background, ...(outcome === "elsewhere" ? { targetThread: thread } : {}) });
+    }
+  }, [activeThreadId, historyState.threadId, historyState.loading, historyState.error, threads, restoreQueuedSend]);
 
   function updateThreadMessages(threadId, nextValue) {
     if (deletedChatThreadIdsRef.current.has(threadId)) return;
@@ -1188,11 +1493,13 @@ export function ChatPane({
       {
         id: options.id || uniqueClientId(),
         title: "New thread",
-        provider: providerId, model, effort,
-        resources: snapshotRemResources(homeResources),
-        permissionsByProvider: { ...permissionsByProvider, [providerId]: permissionMode },
-        ...(Object.keys(draftAccounts).length ? { accountsByProvider: { ...draftAccounts } } : {}),
-        ...(draftMachine && !options.parent ? { machine: draftMachine } : {}),
+        ...(options.computer ?? {
+          provider: providerId, model, effort,
+          resources: snapshotRemResources(homeResources),
+          permissionsByProvider: { ...permissionsByProvider, [providerId]: permissionMode },
+          ...(Object.keys(draftAccounts).length ? { accountsByProvider: { ...draftAccounts } } : {}),
+          ...(draftMachine && !options.parent ? { machine: draftMachine } : {}),
+        }),
         createdAt: now,
         updatedAt: now,
       },
@@ -1201,7 +1508,7 @@ export function ChatPane({
       activeWorkflowId,
       pathValue(projectLabels, root)?.trim() || (root ? projectNameFromPath(root) : "No project"),
     );
-    if (options.global || (!root && globalScope && !options.parent)) {
+    if (options.global || (!root && globalScope && !options.parent && !options.computer)) {
       thread.scopeMode = "global";
       thread.projectName = "Global";
     }
@@ -1363,8 +1670,8 @@ export function ChatPane({
     if (thread) {
       setThreads(current => current.map(candidate => candidate.id === threadId ? { ...candidate, ...threadReadPatch(false) } : candidate));
       setProviderId(thread.provider || assistantDefaults.provider || "codex");
-      setModel(thread.model || assistantDefaults.model || "");
-      setEffort(thread.effort || assistantDefaults.effort || "");
+      setModel(thread.model ?? (thread.provider ? "" : assistantDefaults.model || ""));
+      setEffort(thread.effort ?? (thread.provider ? "" : assistantDefaults.effort || ""));
     }
     activeThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
@@ -1391,6 +1698,7 @@ export function ChatPane({
           replyId={item.replyId}
           groupId={item.id}
           onToggle={toggleThoughtGroup}
+          onPrefetch={prefetchThoughtGroup}
           searchMessageId={matchId}
           thoughts={item.thoughts}
           onOpenLink={openScopedMarkdownLink}
@@ -1948,6 +2256,7 @@ export function ChatPane({
                   loaded={item.lazy && lazyThoughts[item.lazy.id]}
                   groupId={item.id}
                   onToggle={toggleThoughtGroup}
+                  onPrefetch={prefetchThoughtGroup}
                 />
               ) : (
                 <ForkableMessage
@@ -2038,7 +2347,15 @@ export function ChatPane({
           </div> : null}
           <ChatComposer
             shortcutHint={!activeThreadId ? "Enter to start thread Shift+Enter for a new line Ctrl+Enter to start thread in background" : undefined}
-            onSteer={steerAssistant}
+            backgroundVoice={backgroundVoice}
+            computerVoice={canUseVoice ? {
+              scope: scopedProjectRoot,
+              quiet: assistantDefaults.computerQuiet,
+              start: () => ({ id: uniqueClientId(), threadId: activeThreadId || uniqueClientId(), model: model || "" }),
+              send: sendVoiceMessage,
+              stop: stopAssistant,
+            } : null}
+            onSteer={() => steerAssistant()}
             steeringPending={Boolean(steeringBusy[activeThreadId])}
             provider={providerId}
             permissionMode={permissionMode}
@@ -2056,7 +2373,7 @@ export function ChatPane({
             draft={draft}
             focusRequest={composerFocusRequest + contextFocusRequest}
             sending={chatState.sending}
-            sendDisabled={requiresPermissionChoice || (historyState.threadId === activeThreadId && Boolean(historyState.loading || historyState.error))}
+            sendDisabled={cannotSend || Boolean(pendingSend)}
             onAddAttachments={addAttachments}
             onAttachmentErrorChange={setAttachmentError}
             onAttachmentsChange={setAttachments}

@@ -177,6 +177,79 @@ test("one change of a file in a repository nested inside the project is never st
   });
 });
 
+// The refusal can't recognise every layout an agent can build, so staging one change runs
+// no hook wherever it lands: a project folder that isn't a repository, an opened project
+// that is the agent's own repository, and a forged `.git` file whose `commondir` names the
+// project's Git folder so both look like one repository (with per-worktree config on, the
+// forged folder's `config.worktree` names its own hooks folder). Hooks named in config are
+// made harmless too, including one whose name contains "=".
+test("staging one change runs no hook in layouts the nested-repository refusal lets through", async () => {
+  const head = numbered("\n");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-change-hooks-"));
+  const init = (folder) => {
+    fs.mkdirSync(folder, { recursive: true });
+    plain(folder, "init", "-q", "-b", "main");
+    plain(folder, "config", "user.name", "Agent");
+    plain(folder, "config", "user.email", "agent@example.invalid");
+    plain(folder, "config", "core.autocrlf", "false");
+  };
+  const plant = (gitDir, marker) => {
+    const hooks = path.join(gitDir, "hooks");
+    fs.mkdirSync(hooks, { recursive: true });
+    fs.writeFileSync(path.join(hooks, "post-index-change"), `#!/bin/sh\necho folder >> "${marker}"\n`, { mode: 0o755 });
+    return hooks;
+  };
+  try {
+    // A project folder with no repository around the agent's.
+    const plainProject = path.join(base, "plain");
+    const agent = path.join(plainProject, "agent");
+    init(agent);
+    fs.writeFileSync(path.join(agent, "f.txt"), head);
+    plain(agent, "add", "f.txt");
+    plain(agent, "commit", "-qm", "Agent");
+    const marker = path.join(base, "hook-ran");
+    plant(path.join(agent, ".git"), marker);
+    plain(agent, "config", "hook.planted.event", "post-index-change");
+    plain(agent, "config", "hook.planted.command", `echo config >> "${marker}"`);
+    // A hook name with "=" in it: `-c hook.a=b.command=true` would be read as key `hook.a`.
+    plain(agent, "config", "hook.a=b.event", "post-index-change");
+    plain(agent, "config", "hook.a=b.command", `echo equals >> "${marker}"`);
+    // A name with a space and "=": `-c hook.s p=a ce.command=true` made every read fail.
+    plain(agent, "config", "hook.s p=a ce.event", "post-index-change");
+    plain(agent, "config", "hook.s p=a ce.command", `echo spaced >> "${marker}"`);
+    const file = path.join(agent, "f.txt");
+    fs.writeFileSync(file, edited(head, "\n", { 15: "line 15 edited" }));
+    await changeGitHunk(file, "stage", 15, { projectRoot: plainProject });
+    await changeGitHunk(file, "unstage", 15, { projectRoot: agent });
+    assert.equal(fs.existsSync(marker), false, `a hook ran: ${fs.existsSync(marker) ? fs.readFileSync(marker, "utf8") : ""}`);
+
+    // A forged linked worktree sharing the project's Git folder.
+    const project = path.join(base, "project");
+    init(project);
+    plain(project, "config", "extensions.worktreeConfig", "true");
+    fs.writeFileSync(path.join(project, "f.txt"), head);
+    plain(project, "add", "f.txt");
+    plain(project, "commit", "-qm", "Project");
+    const scratch = path.join(base, "scratch-worktree");
+    plain(project, "worktree", "add", "-q", "--detach", scratch);
+    const forgedGit = path.join(project, "agentdir", "gd");
+    const forged = path.join(project, "agentdir", "evil");
+    fs.mkdirSync(forged, { recursive: true });
+    fs.cpSync(path.join(project, ".git", "worktrees", "scratch-worktree"), forgedGit, { recursive: true });
+    fs.writeFileSync(path.join(forgedGit, "commondir"), `${path.join(project, ".git")}\n`);
+    fs.writeFileSync(path.join(forgedGit, "gitdir"), `${path.join(forged, ".git")}\n`);
+    fs.writeFileSync(path.join(forged, ".git"), `gitdir: ${forgedGit}\n`);
+    const forgedHooks = plant(path.join(base, "forged"), marker);
+    fs.writeFileSync(path.join(forgedGit, "config.worktree"), `[core]\n\thooksPath = ${forgedHooks}\n`);
+    plain(forged, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach");
+    plain(forged, "-c", "core.hooksPath=/dev/null", "reset", "-q", "--hard");
+    const forgedFile = path.join(forged, "f.txt");
+    fs.writeFileSync(forgedFile, edited(head, "\n", { 15: "line 15 edited" }));
+    await changeGitHunk(forgedFile, "stage", 15, { projectRoot: project });
+    assert.equal(fs.existsSync(marker), false, `a hook ran: ${fs.existsSync(marker) ? fs.readFileSync(marker, "utf8") : ""}`);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
 test("one change is still staged in a linked worktree inside the project's folder", async () => {
   const head = numbered("\n");
   await repository({ "file.txt": head, ".gitignore": ".worktrees/\n" }, async (root) => {

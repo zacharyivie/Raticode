@@ -40,7 +40,40 @@ Node step:
 - **Header names.** Header names match whatever their case, so each one goes out once. Response header names are lowercase: read `node.step.output.headers.content-type`. `headers.Content-Type` finds the same header, in a reference and in `output-mapping`. A header the server sends more than once keeps every value, joined with `, `, or with a line break for `set-cookie`, because cookie dates contain commas.
 - **Response modes** are `auto`, `json`, `text` and `none`. Output includes the raw body, parsed JSON when there is some, selected values and request details.
 - `output-mapping` picks values out of the response by path. `network-allowlist` limits where requests may go.
-- Bind secrets for protected values, and check the redaction fields. An allowed host can still send back content you shouldn't trust.
+- **Addresses.** The step looks the host up once and connects to the address it checked, so DNS can't switch it to another. It refuses cloud metadata hosts by name and, like [read-web-page](./read-web-page.md), any answer that is private, loopback, link-local, multicast or otherwise not public, unless `network-allowlist` lists the host, a `*.domain` pattern, the address or a network such as `192.168.1.0/24`.
+- Bind secrets for protected values, and list any other credential in `secret-fields`. An allowed host can still send back content you shouldn't trust.
+
+## Secret request fields
+
+A value read from `secret[...]` or a password input is already redacted. `secret-fields` does the same for a credential that came from somewhere else, such as a token an earlier step returned:
+
+```rattish
+Rattish: 1
+
+Workflow:
+  name: Call the API with a session token
+
+Node sign-in:
+  type: http-request
+  method: POST
+  url: https://api.example.com/session
+  response-mode: json
+  to: list-jobs
+
+Node list-jobs:
+  type: http-request
+  url: https://api.example.com/jobs
+  needs: sign-in
+  headers: {"X-Api-Key": "{{token}}"}
+  secret-fields: ["headers.X-Api-Key"]
+  with:
+    token: node.sign-in.output.json.token
+  finish: pass
+```
+
+- **What it covers.** Before the request goes out, the step adds the values of the fields you list to its secrets. Wherever one appears in the step's output or error, including a response that echoes it back, the run shows `[REDACTED]`. The request itself still sends the real value.
+- **Entries.** `headers.NAME` and `params.NAME` name one header or URL parameter, whatever the case of `NAME`. `url`, `body` and `json` name the whole field; for `json`, every string in the payload is redacted. `Raticode rattish check` refuses any other entry and names it.
+- **Limits.** The value is matched as written, URL-encoded (with `%2B` or `%2b` escapes), JSON-escaped or HTML-escaped, and a number in the output whose digits are the value is redacted too. Text the server changes, such as a token it returns base64-encoded, isn't matched. The earlier step's own output still holds the token, so keep that step's output out of places you share.
 
 ## Configuration
 
@@ -59,7 +92,7 @@ Fields for this node only. The [shared node fields](./index.md#shared-node-field
 | `expected-statuses` | list of integer | `[200]` | Accepted HTTP status codes. |
 | `response-mode` | `auto`, `json`, `text`, `none` | `"auto"` | Response interpretation. |
 | `output-mapping` | object | `{}` | Named response selectors, such as json.id or headers.etag. |
-| `secret-fields` | list of string | `[]` | Request field redaction declarations. |
+| `secret-fields` | list of string | `[]` | Request fields to redact from the output and errors: `headers.NAME`, `params.NAME`, `url`, `json` or `body`. See [Secret request fields](#secret-request-fields). |
 | `network-allowlist` | list of string | `[]` | Configured network destination constraints. |
 
 ## Inputs and output

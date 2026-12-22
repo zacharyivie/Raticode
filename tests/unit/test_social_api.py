@@ -15,10 +15,10 @@ import pytest
 from gofer.social import api as social_api
 from gofer.social.accounts import SocialAccountError
 from gofer.social.service import SocialError, SocialService
+from tests.helpers.stand_ins import MemorySecrets
 from tests.unit.test_social_posts import (
     Clock,
     FakeHttp,
-    FakeSecrets,
     at,
     discord,
     propose,
@@ -33,7 +33,7 @@ def clock() -> Clock:
 @pytest.fixture
 def service(tmp_path: Path, clock: Clock) -> SocialService:
     return SocialService(
-        tmp_path / "data", secrets=FakeSecrets(), clock=clock, media_roots=lambda: [tmp_path]
+        tmp_path / "data", secrets=MemorySecrets(), clock=clock, media_roots=lambda: [tmp_path]
     )
 
 

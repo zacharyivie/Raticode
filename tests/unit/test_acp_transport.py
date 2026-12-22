@@ -241,6 +241,25 @@ async def test_malformed_responses_fail_pending_work(tmp_path, wire):
     assert rpc.process.returncode is not None
 
 
+async def test_failed_turn_closes_pipes_and_process_transport_before_returning(tmp_path):
+    # Output after the bad line fills the unread buffer, so asyncio pauses the
+    # stdout pipe and never sees its end on its own.
+    command = agent(
+        tmp_path,
+        "read()\nsys.stdout.write('not JSON\\n' + ('x' * 99 + '\\n') * 100); sys.stdout.flush()\n"
+        "time.sleep(30)\n",
+    )
+    async with open_acp_transport(command, cwd=tmp_path, max_output_bytes=1024) as rpc:
+        with pytest.raises(AcpTransportError, match="malformed"):
+            await rpc.request("initialize", {}, timeout=1)
+    # Closed by the transport itself, not left for the garbage collector.
+    assert rpc.process.returncode is not None
+    assert rpc.process.stdin is not None and rpc.process.stdin.is_closing()
+    assert rpc.process.stdout is not None
+    assert rpc.process.stdout._transport.is_closing()  # type: ignore[attr-defined]
+    assert rpc.process._transport.is_closing()  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize("stream,newline", [("stdout", False), ("stdout", True), ("stderr", False)])
 async def test_bounded_output_including_unterminated_lines_and_stderr(tmp_path, stream, newline):
     command = agent(

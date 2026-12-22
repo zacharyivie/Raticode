@@ -14,7 +14,7 @@ import zipfile
 import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -59,13 +59,18 @@ class RattishBundlePreview:
     workflow_id: str
     workflow_name: str
     files: tuple[str, ...]
+    # What the workflow runs (``bundle_review``), when the preview compiled it.
+    review: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "workflowId": self.workflow_id,
             "workflowName": self.workflow_name,
             "files": list(self.files),
         }
+        if self.review is not None:
+            payload["review"] = self.review
+        return payload
 
 
 def export_rattish_bundle(
@@ -125,9 +130,22 @@ def preview_rattish_bundle(
     bundle_path: Path,
     *,
     limits: ResourceLimits = DEFAULT_RESOURCE_LIMITS,
+    data_dir: Path | None = None,
 ) -> RattishBundlePreview:
+    """Check a bundle without importing it.
+
+    With ``data_dir``, the workflow is also unpacked into a temporary folder and compiled
+    there, without running anything, and ``review`` lists what it would run.
+    """
     with _open_validated_bundle(bundle_path, limits) as archive:
-        return _preview_archive(archive, limits)
+        preview = _preview_archive(archive, limits)
+        if data_dir is None:
+            return preview
+        from gofer.rattish.bundle_review import review_staged_workflow
+
+        with _staged_archive(archive, preview, "raticode-preview-") as staged_root:
+            review = review_staged_workflow(staged_root, data_dir)
+    return replace(preview, review=review)
 
 
 def _preview_archive(archive: zipfile.ZipFile, limits: ResourceLimits) -> RattishBundlePreview:
@@ -160,7 +178,22 @@ def _install_archive(
     project_root: Path,
     registry_dir: Path,
 ) -> RegisteredWorkflow:
-    staging_parent = Path(tempfile.mkdtemp(prefix="raticode-import-"))
+    with _staged_archive(archive, preview, "raticode-import-") as staged_root:
+        return install_registered_workflow(
+            project_root,
+            staged_root,
+            preview.workflow_name,
+            preview.workflow_id,
+            registry_dir=registry_dir,
+        )
+
+
+@contextmanager
+def _staged_archive(
+    archive: zipfile.ZipFile, preview: RattishBundlePreview, prefix: str
+) -> Iterator[Path]:
+    """The bundle's files unpacked into a temporary folder, removed afterwards."""
+    staging_parent = Path(tempfile.mkdtemp(prefix=prefix))
     staged_root = staging_parent / "workflow"
     staged_root.mkdir()
     try:
@@ -177,13 +210,7 @@ def _install_archive(
                 mode = info.external_attr >> 16
                 if os.name != "nt" and info.create_system == 3 and stat.S_ISREG(mode):
                     os.fchmod(target.fileno(), mode & SAFE_FILE_MODE_MASK)
-        return install_registered_workflow(
-            project_root,
-            staged_root,
-            preview.workflow_name,
-            preview.workflow_id,
-            registry_dir=registry_dir,
-        )
+        yield staged_root
     except (OSError, zipfile.BadZipFile) as exc:
         raise RattishBundleError(f"Could not import workflow bundle: {exc}") from exc
     finally:

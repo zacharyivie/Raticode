@@ -13,20 +13,33 @@ made every poll slow. ``TaskList`` keeps the last build and answers from it whil
   such as "7:00 PM today" that reads the clock. A wait already past at the build doesn't
   count; the write that settles it does.
 
+When only the change count moved, ``TaskViews`` reads each task's stamp (``stamps``:
+rowids from the indexes) and builds again only the tasks whose rows changed, those whose
+view reads other tasks, and those whose runs a new chat message links (a view links its run's
+start message). A removed chat message or a wait coming due builds every task. A chat
+message edited in place, which no trigger counts, shows when its task is next built. Rem's
+chat prompt keeps its own ``TaskViews`` of whole views (``prompt_view``) the same way.
+
 List views leave out each task's prompt; ``GET /api/rem/tasks/{id}`` and the phone's
 ``rem.task`` read one task with it.
+
+Archived tasks (``rem_task_archive``) stay out of the list and its version: it sends only
+how many each Rem has, and ``archived_page`` reads them a page at a time. A task in Done
+moving to Archived by age splits the list again (``ages_at``) without building any view.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from gofer.ui import rem_task_archive
 from gofer.ui.rem_kanban import task_ticket_keys
 from gofer.utils.instants import stored_instant
 
@@ -70,6 +83,59 @@ def next_due(tasks: list[dict[str, Any]], clock: datetime) -> datetime | None:
     )
 
 
+def stamps(db: sqlite3.Connection) -> dict[str, tuple[int, int, int]]:
+    """Each task's row's rowid, run count and newest run's rowid, in the order lists show them.
+
+    Every task and run write replaces the whole row (``RemHomeStore.put``), which gives it a
+    new rowid, so an unchanged stamp means the same task row and runs. Read from the tasks'
+    and runs' indexes, never their bodies. Tasks list in rowid order, as a plain scan of
+    the table returns them (``RemHomeStore.task_list``).
+    """
+    runs = {
+        str(task): (int(count), int(newest))
+        for task, count, newest in db.execute(
+            "SELECT task, count(*), max(rowid) FROM runs GROUP BY task"
+        )
+    }
+    rows = sorted(
+        (int(rowid), str(identity)) for identity, rowid in db.execute("SELECT id, rowid FROM tasks")
+    )
+    return {identity: (rowid, *runs.get(identity, (0, 0))) for rowid, identity in rows}
+
+
+def _messages(db: sqlite3.Connection) -> tuple[int, int]:
+    """How many chat messages there are and the newest one's ``seq``, from the index."""
+    count, newest = db.execute("SELECT count(*), coalesce(max(seq), 0) FROM messages").fetchone()
+    return int(count), int(newest)
+
+
+def _linked_since(db: sqlite3.Connection, seen: tuple[int, int]) -> set[str] | None:
+    """The tasks whose runs the chat messages written since ``seen`` (``_messages``) link.
+
+    None when a message was also removed, so a view's start message may be gone.
+    """
+    count, newest = _messages(db)
+    added = db.execute("SELECT count(*) FROM messages WHERE seq > ?", (seen[1],)).fetchone()[0]
+    if (count, newest) != seen and count != seen[0] + int(added):
+        return None
+    return {
+        str(task)
+        for (task,) in db.execute(
+            "SELECT DISTINCT r.task FROM messages m JOIN runs r "
+            "ON r.id=json_extract(m.body, '$.work.run_id') WHERE m.seq > ?",
+            (seen[1],),
+        )
+    }
+
+
+def _reads_other_tasks(view: dict[str, Any]) -> bool:
+    """Whether a task's view reads rows besides its own: the tasks it waits for and the
+    self-work window (rem_task_after), or its workflow draft or source (rem_task_workflow)."""
+    return bool(
+        "dependency" in view or view.get("workflow_draft") or view.get("workflow_draft_for")
+    )
+
+
 def version(result: dict[str, Any]) -> str:
     """The content version clients send back; the same digest as ``rem_poll_result``."""
     return hashlib.sha256(
@@ -83,6 +149,7 @@ class Built:
 
     counter: int
     due: datetime | None
+    # The tasks lists show: every task but the archived ones.
     tasks: list[dict[str, Any]]
     # Ticket keys the tasks name.
     keys: list[str]
@@ -95,6 +162,97 @@ class Built:
     asking: Any = None
     objectives: dict[str, Any] = field(default_factory=dict)
     version: str = ""
+    # The views it was built from (TaskViews), which the next poll compares.
+    read: Views | None = None
+    # Archived tasks newest first, and when the next task in Done moves there by age.
+    archived: list[dict[str, Any]] = field(default_factory=list)
+    ages_at: datetime | None = None
+    # How many archived tasks each Rem has, by Rem id.
+    archived_counts: dict[str, int] = field(default_factory=dict)
+
+
+def list_view(store: Any, db: sqlite3.Connection, task: dict[str, Any]) -> dict[str, Any]:
+    """A task's view in the list: its summary, without its prompt."""
+    view: dict[str, Any] = store.task_view(db, task, summary=True)
+    view.pop("prompt", None)
+    return view
+
+
+def prompt_view(store: Any, db: sqlite3.Connection, task: dict[str, Any]) -> dict[str, Any]:
+    """A task's view in Rem's chat prompt: its prompt and whole runs, without the traces and
+    config a run keeps beside its row, which no part of the prompt reads."""
+    view: dict[str, Any] = store.task_view(db, task, internals=False)
+    return view
+
+
+@dataclass
+class Views:
+    """One read of every task's view, and what it was read from."""
+
+    counter: int
+    due: datetime | None
+    tasks: list[dict[str, Any]]
+    # Each task's stamp (``stamps``) and view as built, None for a deleted task, and the
+    # chat's messages then (``_messages``): the next read reuses views whose rows didn't
+    # change.
+    stamps: dict[str, tuple[int, int, int]]
+    views: dict[str, dict[str, Any] | None]
+    messages: tuple[int, int]
+
+
+class TaskViews:
+    """Every task's view, kept between reads and built again only where its rows changed.
+
+    ``view_of(store, db, task)`` builds one task's view. Views are shared between readers,
+    which must not change them.
+    """
+
+    def __init__(
+        self,
+        store: Any,
+        view_of: Callable[[Any, sqlite3.Connection, dict[str, Any]], dict[str, Any]],
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.store, self.view_of, self.clock = store, view_of, clock
+        self._read: Views | None = None
+        # One build at a time; a reader arriving during a build then reads that build.
+        self._lock = threading.Lock()
+
+    def read(self) -> Views:
+        """Every task's view as it is now, built again only where the count or clock says."""
+        with self._lock:
+            last = self._read
+            clock = self.clock()
+            # Read before the rows, so a write between the two only builds once more.
+            counter = self.store.change_counts()["tasks"]
+            timely = last is not None and (last.due is None or clock < last.due)
+            if last is not None and timely and last.counter == counter:
+                return last
+            with self.store.read() as db:
+                # One snapshot: the stamps and views name the same rows.
+                found = stamps(db)
+                messages = _messages(db)
+                linked = _linked_since(db, last.messages) if last is not None and timely else None
+                views: dict[str, dict[str, Any] | None] = {}
+                for identity, stamp in found.items():
+                    old = last.views.get(identity) if linked is not None and last else None
+                    if (
+                        last is not None
+                        and linked is not None
+                        and identity not in linked
+                        and last.stamps.get(identity) == stamp
+                        and not (old and _reads_other_tasks(old))
+                    ):
+                        views[identity] = old
+                        continue
+                    row = db.execute("SELECT body FROM tasks WHERE id=?", (identity,)).fetchone()
+                    task = json.loads(row[0]) if row else {"deleted_at": "gone"}
+                    views[identity] = (
+                        None if task.get("deleted_at") else self.view_of(self.store, db, task)
+                    )
+            tasks = [view for view in views.values() if view is not None]
+            self._read = Views(counter, next_due(tasks, clock), tasks, found, views, messages)
+            return self._read
 
 
 class TaskList:
@@ -113,6 +271,7 @@ class TaskList:
         self.clock = clock
         self.builds = 0
         self._built: Built | None = None
+        self.views = TaskViews(store, list_view, clock)
         # One build at a time; a poll arriving during a build then reads that build.
         self._lock = threading.Lock()
 
@@ -125,26 +284,44 @@ class TaskList:
             return self._tasks()
 
     def _tasks(self) -> Built:
-        built = self._built
+        read = self.views.read()
         clock = self.clock()
+        built = self._built
         if (
             built is not None
-            and built.counter == self.store.change_counts()["tasks"]
-            and (built.due is None or clock < built.due)
+            and built.read is read
+            and (built.ages_at is None or clock < built.ages_at)
         ):
             return built
-        counter, tasks = self.store.task_list()
-        keys = task_ticket_keys(tasks)
+        shown, archived, ages_at = rem_task_archive.split(read.tasks, clock)
         self.builds += 1
-        built = Built(
-            counter=counter,
-            due=next_due(tasks, clock),
-            tasks=tasks,
-            keys=keys,
+        self._built = Built(
+            counter=read.counter,
+            due=read.due,
+            tasks=shown,
+            keys=task_ticket_keys(shown),
             token=self.builds,
+            read=read,
+            archived=archived,
+            ages_at=ages_at,
+            archived_counts=rem_task_archive.counts(archived),
         )
-        self._built = built
-        return built
+        return self._built
+
+    def archived_page(
+        self, *, offset: int = 0, limit: int = 50, rem_id: str | None = None
+    ) -> dict[str, Any]:
+        """One page of archived tasks, newest first, with their tickets and the total."""
+        with self._lock:
+            built = self._tasks()
+        tasks, total = rem_task_archive.page(
+            built.archived, self.clock(), offset=offset, limit=limit, rem_id=rem_id
+        )
+        return {
+            "tasks": tasks,
+            "total": total,
+            "tickets": self.kanban.resolve(task_ticket_keys(tasks)),
+        }
 
     def view(self) -> tuple[dict[str, Any], str]:
         """The side pane's list: tasks, their tickets and the objectives, with its version."""
@@ -169,6 +346,8 @@ class TaskList:
                 "tasks": built.tasks,
                 "tickets": built.tickets,
                 "objectives": built.objectives,
+                # How many tasks each Rem has in Archived tasks, by Rem id.
+                "archived": {"counts": built.archived_counts},
             }
             if stale:
                 built.version = version(result)

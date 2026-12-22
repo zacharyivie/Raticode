@@ -6,7 +6,17 @@ pageClass: docs-layout
 
 # Settings
 
-Open Settings from **Help > Settings**, the gear (**Open settings**) in the toolbar, or `Mod+,`. Search for a control by name to find it in any category. **Reset all settings** restores the defaults.
+Open Settings from **Help > Settings**, the gear (**Open settings**) in the toolbar, or `Mod+,`. **Reset all settings** restores the defaults.
+
+*New in Raticode 0.8.0.* If Raticode can't save settings on this device, a warning appears below **Search settings**. Your changes apply only to this session. You can keep editing. Choose **Retry** to save your latest changes before you reload or quit. The warning clears when a retry or a later edit saves successfully.
+
+*Changed in Raticode 0.8.0.* When editing a field such as **Home page** or **Worker limit**, press `Enter` or leave the field to save. Press `Escape` to restore the saved value, then `Escape` again to close Settings. Leaving a number blank keeps its previous value. To switch **Worker limit** to **Auto**, type `0`.
+
+Search across categories by name or description. For example, **Font size** shows both the Editor and Terminal controls. Type a category such as **Appearance** or a group such as **Chat and threads** to see all its settings. You can also search for **data directory** to find **Data folder**.
+
+*New in Raticode 0.8.0.* Search for **Phone** to see pairing setup and the controls for a paired phone. If you have an active invitation, **Cancel invitation** opens the matching phone or computer setup. Searching doesn’t cancel the invitation.
+
+*New in Raticode 0.8.0.* Search for **Fallback providers** or **Allowance use** and follow the link to [the current Rem's settings](../rem/rems.md#each-rem-s-settings).
 
 <AppScreenshot name="settings-browser" eager caption="Settings lists its categories on the left. Search at the top finds a control in any of them." />
 
@@ -22,10 +32,11 @@ Open Settings from **Help > Settings**, the gear (**Open settings**) in the tool
 | Browser | **Default browser for new tabs**, **Default web browser** (make Raticode the system's browser, from 0.6.0), **Links from other apps open in**, a section per browser including **Raticode (gecko) > Let Rem use Raticode (gecko)**, home page, search URL, downloads, and what Rem may do in the browser. See [Browser](../studio/browser.md). |
 | Terminal | Shell, font, cursor and scrollback. See [terminal](../studio/terminal.md). |
 | Providers | From 0.6.0, two parts: **Coding apps**, then **For workflows only** (local model servers and classification models, folded with a one-line summary). Enabled providers, executable overrides, [which models show in model menus](../rem/providers.md#hide-models-from-menus), defaults, and **Refresh providers**. See [provider setup](../setup.md). From 0.5.5, **Classification models** holds the [Jev](../workflows/jev.md) key, its on/off switch and **Check key**. **Local model servers** adds, checks and removes [local model server](../setup.md#local-model-servers) profiles for workflow agent nodes (from 0.5.5). |
+| Secrets | *New in 0.8.0.* Every [workflow secret](../workflows/inputs.md#save-a-secret) saved on this computer, with **Replace**, **Remove** and **Add secret**, and on a headless backend the read-only secrets folder list. Workflows, MCP servers in Rem's list and local model servers read these secrets. Search finds it under secret, key, API key, token and keychain. |
 | Usage | Remaining allowances, with a card per provider account and its weekly pace, **Limit alerts** (80% and 95% by default), **Tokens in Raticode** and **Cost at API prices**. See [usage](../rem/usage.md). |
 | Rem | Folding groups, so the page stays short: only **Rems** is open at first, and each folded group's header says what it's set to. Searching unfolds every match, and a link into Settings › Rem unfolds the group it points into. **Rems** lists [every Rem](../rem/rems.md) with **Add a Rem**; a Rem's name opens its settings pane. Each Rem's own settings (self-work, max threads, backlog pulling, **Approve its own backlog tickets**, **Limits**, **Allowance use**, self-work's **Accounts**, its projects, and an added Rem's name, picture, models and accounts) are no longer here: they're in [its settings pane](../rem/rems.md#each-rem-s-settings) in the Rem plugin, opened with the gear at the top of Rem's chat, and one line here opens it. Each project's objectives and level of effort are in the Rem plugin's side pane. Settings › Rem no longer shows self-work's latest report. *New in 0.7.0.* **Models and accounts** has the provider, model and effort for new threads and for Rem's chat, and **Accounts** (which provider account Rem's work uses). **Chat and threads** has default scope, default resources, thoughts, the avatar and **Tidy voice messages**. **Commits and landing** has commit messages including **Remove Co-authored-by lines**, **Landing**, and **Check UI changes from screenshots**, off by default (see [UI changes are checked from screenshots](../rem/home.md#ui-changes-are-checked-from-screenshots); *new in Raticode 0.7.2*). **Advanced** has **Queue tests and builds**. See [Rem's home](../rem/home.md). |
 | Memory | Second Brain, conversation archive, **Purge archive copies** (Never by default, or 7, 30 or 90 days after deletion), report output and report themes |
-| Developer | The application log, diagnostics, and **Feature Preview** switches for experimental features (phone and desktop pairing, Second Brain, Posts) |
+| Developer | The application log, diagnostics, and **Feature Preview** switches for experimental features (phone and desktop pairing, Second Brain, Posts, [RT Computer Use](../rem/computer-use.md)) |
 | Layout | Arrangement, which side the project and Rem panes sit on, what the Rem pane shows (threads or Rem's home), terminal location, startup panes, pane sizes, **Compact window width** and **Reset layout**. A window narrower than **Compact window width** (1000 px by default; 0 turns it off) shows one side pane at a time, laid over the main view with a close button beside it. The window can shrink to 640×480, half of a 1280-wide screen, for side-by-side snapping (new in 0.7.0). The window reopens at its last size and place, maximized only if you left it maximized; the first start opens maximized. A window left on a screen that is no longer connected opens on the main screen. On Wayland the desktop may choose where it goes, but the size still comes back (new in 0.7.0). |
 | Plugins | Which plugins show in the plugin rail, their order, and **Lock plugin order**. Hiding **Browser** removes its icon; links, Rem's tabs and `Ctrl+J` still open it. |
 | Keybindings | Assign, clear or restore shortcuts. See [shortcuts](./shortcuts.md). |
@@ -34,7 +45,13 @@ Open Settings from **Help > Settings**, the gear (**Open settings**) in the tool
 
 Some settings depend on your platform, Feature Preview switches and installed providers. Go by the labels in your installed app.
 
+*New in Raticode 0.8.0.* With the RT Computer Use preview on, **Developer > Feature Preview > RT Computer Use** also holds **Auto mode**, **Action limit**, **Stop listening after silence** and **Wake word**. **Stop listening after silence** sets how long live voice keeps the microphone on while you're quiet: 1, 3, 5 or 15 minutes (the default), or never. See [Choose when live voice stops listening](../rem/computer-use.md#choose-when-live-voice-stops-listening). **Wake word**, off by default, starts live voice when you say a word you choose, *computer* unless you change it. See [Use a wake word](../rem/computer-use.md#use-a-wake-word).
+
+*New in Raticode 0.8.0.* On KDE Wayland, the same preview offers [Remember KDE access](../rem/computer-use.md#remember-kde-access). It starts off. Turn it on to ask KDE to remember screen, keyboard and mouse access. Turn it off to stop Rem and forget that permission.
+
 ## Providers and thread choices
+
+*New in Raticode 0.8.0.* Open **Rem > Models and accounts** to set the provider, model and effort in one row for **New tasks and threads** and another for **Rem chat**. Turning on the [RT Computer Use preview](../rem/computer-use.md#start-live-voice) adds a row for background voice. To set a separate model or effort for chat or voice, choose a provider in that row.
 
 - Provider settings decide which providers, models and permissions are available.
 - Each thread's own provider, model and effort picker decides its next turn. Changing the picker doesn't send anything. See [Providers, models and effort](../rem/providers.md).
@@ -55,14 +72,16 @@ See [Second Brain](../knowledge/second-brain.md), [Conversation archive](../know
 **Settings > Developer** opens on the **Application log**: messages from the desktop app, its backend and phone connections, newest first.
 
 - **Filter:** turn levels (Errors, Warnings, Info, Debug) on or off, pick a source, or search. Debug is hidden until you turn it on.
-- **Pause:** **Following** stops the list moving while you read and counts the entries that arrive meanwhile.
+- Click **Following** to pause. The **Paused** button counts new entries while the list stays fixed. Click it to see the latest 5,000 entries from this launch. If the selected source drops out of the list, the filter returns to **All sources**.
 - **Details:** entries with a traceback open to show the rest.
 - **History:** **Include earlier launches** adds the end of the log from before this launch. Useful after a crash.
 - **Copy shown** copies every entry that matches your filters, as plain text.
 
 ### Select entries
 
-Drag across rows, Shift-click to extend, or Ctrl-click (Cmd-click on a Mac) to add or remove a row. From the keyboard, use Shift with the arrow keys, or Ctrl+A for every row shown. Selecting pauses the list; Escape clears the selection and resumes it.
+Drag across rows, Shift-click to extend, or Ctrl-click (Cmd-click on a Mac) to add or remove a row. From the keyboard, use Shift with the arrow keys to extend, Space to toggle a row, or Ctrl+A to select every row shown.
+
+Selecting a row pauses the list so the entries stay available to **Copy** and **Ask Rem**. Press Escape, click **Clear** or deselect the last row to resume following. If you paused the list yourself, it stays paused until you click **Paused**.
 
 Right-click the selection, or use the bar above the list, to:
 
@@ -79,7 +98,17 @@ Right-click the selection, or use the bar above the list, to:
 
 To see native messages on a Mac, quit Raticode and start `/Applications/Raticode.app/Contents/MacOS/Raticode` from Terminal. If the phone times out and nothing appears in the log, check the computer's firewall (on a Mac: **System Settings > Network > Firewall**).
 
-Common credential fields are redacted, but an error can still quote a file path or a value from the failing step. Read diagnostics before you publish them. The log isn't the conversation archive or a full transcript.
+Common credentials are redacted before they're written to the log:
+
+- Bearer and Basic `Authorization` values, and the user name and password in a web address.
+- Values of fields named like `token`, `api_key`, `password`, `passwd`, `pwd`, `secret`, `private_key`, `credential`, `cookie` or `session`, in `key=value`, `key: value` and JSON form.
+- `Cookie` and `Set-Cookie` header values.
+- Keys and tokens with a known prefix: Raticode agent tokens, GitHub, OpenAI, Anthropic, Slack, AWS access key IDs, Google API keys, xAI, Stripe, GitLab, npm and Hugging Face.
+- JSON Web Tokens and whole PEM private keys.
+- Signature, credential and one-time code values in a web address's query or fragment, such as `X-Amz-Signature`, `X-Goog-Signature`, `sig` and `code`. A plain `exit code=1` stays readable.
+- Pairing invitations.
+
+An error can still quote a file path or a value from the failing step, so read diagnostics before you publish them. The log isn't the conversation archive or a full transcript.
 
 ### Log files
 
@@ -90,7 +119,7 @@ Common credential fields are redacted, but an error can still quote a file path 
 
 ### Diagnostics
 
-Below the log, the page shows the application and desktop data folders, the log path, runtime versions and backend state. You can open those folders, copy diagnostics, open developer tools or restart the backend. Restarting can interrupt work, so check running turns and runs first. A Rem task that was running carries on in the same thread once the backend is back (new in 0.7.0).
+Below the log, the page shows the application and desktop data folders, the log path, runtime versions and backend state. You can open those folders, copy diagnostics, open developer tools or restart the backend. Restarting can interrupt work, so check running turns and runs first. The window stays open while the backend restarts, with your open views as they were, and shows each step: stopping, starting, ready. Turning a Feature Preview on or off restarts it the same way. A Rem task that was running carries on in the same thread once the backend is back (new in 0.7.0). If the backend stops by itself, Raticode starts it again the same way, up to a cap of 3 stops in 10 minutes; at the cap, or when that restart fails, the window offers **Restart backend** and **Open logs** (new in 0.8.0). See [The backend stopped unexpectedly](troubleshooting.md#the-backend-stopped-unexpectedly).
 
 ## Change one thing at a time
 

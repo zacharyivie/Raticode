@@ -16,6 +16,8 @@ from gofer.rattish.workflow_secrets import (
 )
 
 MAX_BODY_BYTES = 64 * 1024
+# Names one listing reports a status for: Thread tools asks about a server form's rows.
+MAX_STATUS_NAMES = 50
 
 
 def _secret_names(value: Any) -> set[str]:
@@ -54,27 +56,47 @@ def workflow_secret_names(base: Path, workflow_id: str) -> list[str] | None:
     return sorted(names)
 
 
-def secrets_payload(base: Path, workflow_id: str | None = None) -> dict[str, Any]:
+def secrets_payload(
+    base: Path, workflow_id: str | None = None, names: str | None = None
+) -> dict[str, Any]:
     """What Workflow settings > Secrets shows. ``used`` is None without a workflow.
 
     ``folder`` lists the names a headless backend's secrets folder holds files for.
+    ``names``, comma-separated, adds ``status``: where each would be read from, as in
+    ``used``. Thread tools' server form asks about its rows this way; a name that isn't a
+    valid secret name is left out.
     """
     used = None
     if workflow_id:
-        names = workflow_secret_names(base, workflow_id)
-        if names is not None:
-            used = [{"name": name, "status": secret_status(name, base)} for name in names]
-    return {
+        found = workflow_secret_names(base, workflow_id)
+        if found is not None:
+            used = [{"name": name, "status": secret_status(name, base)} for name in found]
+    payload: dict[str, Any] = {
         "secrets": list_workflow_secrets(base),
         "used": used,
         "folder": list_folder_workflow_secrets(base),
     }
+    if names is not None:
+        asked = [name for name in dict.fromkeys(names.split(",")) if _valid_name(name)]
+        payload["status"] = {name: secret_status(name, base) for name in asked[:MAX_STATUS_NAMES]}
+    return payload
+
+
+def _valid_name(name: str) -> bool:
+    try:
+        check_name(name)
+    except WorkflowSecretError:
+        return False
+    return True
 
 
 def save_secret_payload(base: Path, body: Any, workflow_id: str | None = None) -> dict[str, Any]:
-    if not isinstance(body, dict) or set(body) - {"name", "value"}:
+    if not isinstance(body, dict) or set(body) - {"name", "value", "replace"}:
         raise WorkflowSecretError("Send a secret name and value.")
-    saved = save_workflow_secret(body.get("name"), body.get("value"), base)
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise WorkflowSecretError("The replace option must be true or false.")
+    saved = save_workflow_secret(body.get("name"), body.get("value"), base, replace=replace)
     return {**secrets_payload(base, workflow_id), "saved": saved}
 
 

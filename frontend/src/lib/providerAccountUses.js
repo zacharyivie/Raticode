@@ -71,10 +71,7 @@ export function inUseLineValue(use) {
  */
 export function changeLinkTarget(use) {
   if (use.id === "self_work") return { remId: "rem" };
-  return {
-    category: "assistant",
-    selectors: [`[data-setting-row="providerAccounts"] [data-provider-account="${use.provider}"] select`, '[data-setting-row="providerAccounts"]'],
-  };
+  return { category: "assistant", accountProvider: use.provider };
 }
 
 /** The Change link's accessible name, so a screen reader hears which setting it opens. */

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -21,6 +22,18 @@ import pytest
 
 # Signs in stderr that bubblewrap couldn't make a namespace here, as inside another sandbox.
 _NO_NAMESPACE_SIGNS = ("bwrap", "namespace", "operation not permitted", "panicked")
+
+
+def bubblewrap_starts() -> bool:
+    """Whether bubblewrap is installed here and can make its namespaces."""
+    if not sys.platform.startswith("linux") or shutil.which("bwrap") is None:
+        return False
+    probe = subprocess.run(
+        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+        capture_output=True,
+        check=False,
+    )
+    return probe.returncode == 0
 
 
 def run_probe(

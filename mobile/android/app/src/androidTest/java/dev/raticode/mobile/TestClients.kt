@@ -3,6 +3,7 @@ package dev.raticode.mobile
 import android.app.Application
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.MutableState
 import androidx.lifecycle.ViewModelStore
 import dev.raticode.mobile.live.LiveClient
 import org.junit.runner.Description
@@ -32,4 +33,11 @@ object TestClients {
 /** Registered for every run in build.gradle.kts as the runner's `listener`. */
 class ClearTestClients : RunListener() {
     override fun testFinished(description: Description) = TestClients.clear()
+}
+
+// Supply the state a live desktop reply posts on the main thread.
+@Suppress("UNCHECKED_CAST")
+internal fun LiveClient.publish(field: String, value: Any) {
+    val state = LiveClient::class.java.getDeclaredField("${field}\$delegate").apply { isAccessible = true }
+    (state.get(this) as MutableState<Any>).value = value
 }

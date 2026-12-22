@@ -32,7 +32,7 @@ The key is kept in your system keychain: Keychain on macOS, Credential Manager o
 - Only the part of Raticode that calls Jev reads the key. It isn't passed to agents, scripts or commands, and it never appears in workflow source, compiled workflows, run records, logs, node output or usage records.
 - Each Raticode data folder has its own key, so a test data folder doesn't use your main one.
 
-**Disabled** in the card's status menu stops every jev node from calling Jev and keeps the key. **Remove key** deletes it from the keychain.
+**Disabled** in the card's status menu stops every jev node from calling Jev and keeps the key. **Remove key** deletes it from the keychain. *(New in Raticode 0.8.0)* **Remove key** asks first: the question says every jev node stops until you paste a key again and suggests **Disabled** to keep the key. **Keep as is** leaves the key saved.
 
 ### On a server without a keychain
 

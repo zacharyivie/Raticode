@@ -203,6 +203,23 @@ def test_mcp_staging_does_not_modify_workspace_or_home(tmp_path):
     assert existing.read_text() == "preserve this byte for byte"
 
 
+def test_only_raticodes_gated_computer_server_is_allowed_for_the_session(tmp_path):
+    # agy's print mode denies MCP tools nobody allowed (denied_actions "mcp"), so RT
+    # Computer Use never ran on Antigravity. Its calls pass Raticode's gate instead.
+    computer = {"name": "computer", "type": "stdio", "command": "/bin/gof", "enabled": True}
+    other = {"name": "docs", "type": "stdio", "command": "/bin/tool", "enabled": True}
+    on = AgentResources.model_validate({"computer": True, "mcpServers": [other, computer]})
+    with antigravity.antigravity_workspace(tmp_path, on) as (_cwd, args):
+        assert args[:2] == ["--add-dir", str(tmp_path)]
+        assert args[2] == "--settings"
+        assert json.loads(args[3]) == {"permissions": {"allow": ["mcp(computer/*)"]}}
+    # A server of the user's that happens to be named computer, without the switch,
+    # stays under the user's own Antigravity permissions.
+    named = AgentResources.model_validate({"mcpServers": [other, computer]})
+    with antigravity.antigravity_workspace(tmp_path, named) as (_cwd, args):
+        assert args == ["--add-dir", str(tmp_path)]
+
+
 async def test_agent_contract_preflight_and_execution(native_process, tmp_path):
     root = Path(__file__).parents[2] / "rattish"
     compiler = RattishCompiler.from_paths(

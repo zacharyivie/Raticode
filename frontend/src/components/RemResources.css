@@ -128,11 +128,29 @@
   white-space: nowrap;
 }
 
+/* A row's warning takes its own line under the name, actions and switch, so its whole
+   advice stays readable in a narrow pane. */
+.rem-tools__warning {
+  grid-column: 2 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: -6px;
+  color: rgb(var(--color-warning));
+  font-size: 11px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+.rem-tools__warning svg { flex-shrink: 0; margin-top: 1.5px; }
+
 /* Row actions stay reachable by keyboard and appear on hover. */
 .rem-tools__actions { display: flex; gap: 2px; opacity: 0; transition: opacity 120ms ease; }
 .rem-tools__row:hover .rem-tools__actions,
 .rem-tools__row:focus-within .rem-tools__actions { opacity: 1; }
 @media (hover: none) { .rem-tools__actions { opacity: 1; } }
+/* An open tool list keeps the action that closes it in view. */
+.rem-tools__actions:has([aria-expanded="true"]) { opacity: 1; }
+.rem-tools__icon-button[aria-expanded="true"] { background: var(--rem-tools-icon); color: rgb(var(--color-ink)); }
 
 .rem-tools__icon-button {
   display: grid;
@@ -191,6 +209,33 @@
   font-size: 11px;
 }
 
+/* A library server's tools, under its row and lined up with its name. */
+.rem-tools__server-tools {
+  display: grid;
+  gap: 6px;
+  margin: 0 6px 6px 42px;
+  padding: 8px 10px;
+  border: 1px solid rgb(var(--color-line) / .7);
+  border-radius: 8px;
+  background: var(--rem-tools-field);
+  font-size: 11px;
+}
+
+.rem-tools__server-tools p { margin: 0; }
+.rem-tools__server-tools-status { display: flex; align-items: center; gap: 6px; color: rgb(var(--color-muted)); }
+.rem-tools__server-tools-count { color: rgb(var(--color-muted)); font-weight: 600; font-variant-numeric: tabular-nums; }
+.rem-tools__server-tools-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.rem-tools__server-tools-list li { display: grid; min-width: 0; }
+.rem-tools__tool-name { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
+.rem-tools__tool-args { overflow-wrap: anywhere; color: rgb(var(--color-muted)); }
+.rem-tools__server-tools-error { display: grid; justify-items: start; gap: 4px; }
+.rem-tools__server-tools-error p { overflow-wrap: anywhere; color: #b91c1c; }
+.dark .rem-tools__server-tools-error p { color: #fca5a5; }
+
+.rem-tools__link { color: rgb(var(--color-brand)); font-size: 11px; font-weight: 600; }
+.rem-tools__link:hover { text-decoration: underline; }
+.rem-tools__link:focus-visible { outline: 2px solid rgb(var(--color-brand)); outline-offset: 2px; border-radius: 3px; }
+
 .rem-tools__note {
   margin: 0;
   padding: 0 2px;
@@ -232,6 +277,39 @@
 .rem-tools__field span { color: rgb(var(--color-muted)); font-weight: 400; }
 .rem-tools__field-row { display: flex; align-items: center; gap: 4px; }
 .rem-tools__field-hint { margin: 0; color: rgb(var(--color-muted)); font-size: 11px; }
+/* One key per row: its header or variable name, then the secret it comes from. A narrow
+   form (the Rem pane) puts the secret under the name, so long names stay readable. */
+.rem-tools__form { container-type: inline-size; }
+.rem-tools__secret-rows { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.rem-tools__secret-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  grid-template-areas: "name name remove" "icon value value";
+  align-items: center;
+  gap: 4px;
+}
+.rem-tools__secret-row input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.rem-tools__secret-name { grid-area: name; }
+.rem-tools__secret-icon { grid-area: icon; color: rgb(var(--color-muted)); }
+.rem-tools__secret-value { grid-area: value; }
+.rem-tools__secret-remove { grid-area: remove; display: flex; }
+/* Where the secret's value comes from, under the secret's name, and the field that saves
+   a missing one across the whole row. */
+.rem-tools__secret-state { grid-area: state; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rem-tools__secret-save { grid-area: save; display: grid; gap: 4px; margin-top: 2px; }
+.rem-tools__secret-save .rem-tools__field-row { gap: 6px; }
+.rem-tools__secret-save .rem-tools__button { flex-shrink: 0; }
+/* Rows are added only when shown, so an empty one adds no gap. */
+.rem-tools__secret-row:has(.rem-tools__secret-state) { grid-template-areas: "name name remove" "icon value value" ". state state"; }
+.rem-tools__secret-row:has(.rem-tools__secret-save) { grid-template-areas: "name name remove" "icon value value" ". state state" "save save save"; }
+@container (min-width: 460px) {
+  .rem-tools__secret-row {
+    grid-template-columns: minmax(0, 1fr) 14px minmax(0, 1fr) auto;
+    grid-template-areas: "name icon value remove";
+  }
+  .rem-tools__secret-row:has(.rem-tools__secret-state) { grid-template-areas: "name icon value remove" ". . state state"; }
+  .rem-tools__secret-row:has(.rem-tools__secret-save) { grid-template-areas: "name icon value remove" ". . state state" "save save save save"; }
+}
 
 .rem-tools__segmented {
   display: grid;

@@ -27,11 +27,12 @@ from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import ParseResult, parse_qs, urlparse
 
+from gofer.core.agent_credentials import warm_profile_walk
 from gofer.core.command_slots import start_leftover_reclaimer
 from gofer.core.heap_release import start_heap_release
 from gofer.core.provider_auth import ProviderAuthSessions
@@ -49,14 +50,21 @@ from gofer.core.provider_preferences import (
     speech_preference,
     voice_tidy_preference,
 )
+from gofer.core.python_busy import serving_route, start_busy_watch
 from gofer.core.resources import ResourceLimits, bundle_resource_limits_from_env
 from gofer.core.secrets_folder import CREDENTIALS_DIRECTORY_ENV
+from gofer.core.sqlite_busy import database_busy
 from gofer.core.usage_credentials import (
     UsageCredentialError,
     save_usage_credentials,
     usage_credentials_payload,
 )
-from gofer.core.usage_service import refresh_usage, start_background_refresh, usage_overview
+from gofer.core.usage_service import (
+    refresh_usage,
+    start_background_refresh,
+    usage_overview,
+    usage_sections,
+)
 from gofer.rattish.editor import RattishEditorError, RattishRevisionConflict
 from gofer.rattish.mcp_tool import McpToolError
 from gofer.rattish.test_sets import WorkflowTestError
@@ -68,7 +76,7 @@ from gofer.rattish.triggers import (
     TriggerNotFound,
     UnseenChanges,
 )
-from gofer.rattish.workflow_secrets import WorkflowSecretError
+from gofer.rattish.workflow_secrets import WorkflowSecretConflict, WorkflowSecretError
 from gofer.rattish.workflow_shortcuts import ApprovalConflict as ShortcutApprovalConflict
 from gofer.rattish.workflow_shortcuts import (
     ShortcutChanged,
@@ -84,6 +92,7 @@ from gofer.ui import (
     rattish_triggers,
     rem_chat_replies,
     rem_project_checks,
+    rem_thread_polls,
     system_speech,
     workflow_shortcuts,
     worktree_setup,
@@ -124,6 +133,7 @@ from gofer.ui.api import (
     rename_workflow_payload,
     resume_workflow_payload,
     retention_settings_payload,
+    reused_workflow_payloads,
     run_triggered_rattish,
     run_workflow_payload,
     save_rattish_document_payload,
@@ -168,6 +178,7 @@ from gofer.ui.chat_media import (
     finish_chat_transcription,
     locate_chat_attachment,
     offline_model_status,
+    prepare_chat_transcription,
     start_chat_transcription,
     start_offline_model_download,
     store_chat_attachments,
@@ -176,7 +187,12 @@ from gofer.ui.chat_media import (
     transcription_engines,
 )
 from gofer.ui.chat_steering import ChatSteering, ChatSteeringConflict, ChatTurn
-from gofer.ui.file_mentions import with_file_mentions, with_thread_linked_files
+from gofer.ui.file_mentions import (
+    linked_file_batch,
+    thread_has_file_links,
+    with_file_mentions,
+    with_thread_linked_files,
+)
 from gofer.ui.generation_jobs import GenerationJobs
 from gofer.ui.headless import (
     AGENT_SECOND_BRAIN_ACTIONS,
@@ -195,6 +211,7 @@ from gofer.ui.routes import ANSWERED, ErrorMap, Mount, RouteRequest, RouteTable
 from gofer.ui.run_failure import RunFailureError
 from gofer.ui.temp_cleanup import start_temp_cleanup
 from gofer.ui.workflow_tests import (
+    case_from_run_payload,
     estimate_workflow_tests_payload,
     save_workflow_tests_payload,
     start_workflow_tests_payload,
@@ -203,6 +220,7 @@ from gofer.ui.workflow_tests import (
     workflow_test_result_payload,
     workflow_tests_payload,
 )
+from gofer.utils.bounded_server import BoundedThreadingHTTPServer
 from gofer.utils.logging import configure_backend_logging, get_logger, reset_backend_logging
 from gofer.utils.paths import get_data_dir, restrict_to_owner
 from gofer.utils.process import seal_credential_env
@@ -210,6 +228,9 @@ from gofer.utils.process import seal_credential_env
 log = get_logger(__name__)
 PATH_GRANT_TTL_SECONDS = 15 * 60
 UI_MAX_HANDLERS = 32
+# How long one /api/chat/transcribe/prepare keeps the offline speech model loaded. The
+# window renews it every 5 minutes while RT Computer Use is on.
+SPEECH_KEEP_READY_SECONDS = 15 * 60
 UI_MAX_EXPENSIVE_REQUESTS = 8
 UI_READ_TIMEOUT_SECONDS = 15.0
 UI_REQUEST_READ_DEADLINE_SECONDS = 30.0
@@ -217,6 +238,8 @@ UI_REQUEST_READ_DEADLINE_SECONDS = 30.0
 CORS_PREFLIGHT_MAX_AGE_SECONDS = 600
 UI_JSON_MAX_DEPTH = 64
 UI_JOB_DEADLINE_SECONDS = 24 * 60 * 60
+# Seconds a client waits before asking again after a request found a database busy.
+BUSY_RETRY_AFTER = 5
 COMMIT_MESSAGE_MAX_BODY_BYTES = 2 * 1024 * 1024
 # A Rem message may carry one screenshot of up to 5 MB, sent as base64.
 REM_MESSAGE_MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -240,6 +263,11 @@ DEVICE_REFUSAL_MESSAGES = {
         "Thread sync is off for this phone. Turn on Sync desktop threads with this "
         "phone in Settings › Devices to share threads with it."
     ),
+    "invitation_expired_or_clock_mismatch": (
+        "This invitation link has expired, or the two computers' clocks disagree. Choose "
+        "Create invitation link on the other computer and paste the new link. If a new "
+        "link fails too, turn on automatic date and time on both computers."
+    ),
 }
 # The most a /api/devices request body may hold.
 DEVICE_ACTION_MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -252,13 +280,14 @@ class DeviceRefusal(ValueError):
 class RepeatedNotice:
     """Say when each kind of event first happens, then again at most once per window."""
 
-    def __init__(self, window_seconds: float) -> None:
+    def __init__(self, window_seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
         self.window = window_seconds
+        self.clock = clock
         self.seen: dict[str, float] = {}
         self.lock = threading.Lock()
 
     def first(self, key: str) -> bool:
-        now = time.monotonic()
+        now = self.clock()
         with self.lock:
             last = self.seen.get(key)
             if last is not None and now - last < self.window:
@@ -269,26 +298,35 @@ class RepeatedNotice:
             return True
 
 
-_device_refusals = RepeatedNotice(10 * 60)
+# The desktop retries a refused thread or a full phone every 10 minutes
+# (REFUSED_THREAD_RETRY_MS in frontend/src/lib/deviceWorkspaceSync.js). A window
+# that short logged a lasting refusal at INFO on every retry, so it is an hour.
+_device_refusals = RepeatedNotice(60 * 60)
 
 
 def _device_provider_catalog() -> list[dict[str, Any]]:
     """Enabled desktop providers as the phone's model catalog. No credentials or paths."""
-    return [
-        {
-            "id": p["id"],
-            "permission_modes": [mode["id"] for mode in p.get("permissionModes", [])],
-            "default_permission": p.get("defaultPermissionMode", "default"),
-            "efforts": {
-                m["id"]: [e["id"] for e in m.get("efforts", [])] for m in p.get("models", [])[:100]
-            },
-            "models": list(
-                dict.fromkeys([m["id"] for m in p.get("models", []) if m.get("listed", True)])
-            )[:100],
-        }
-        for p in provider_capabilities_payload()["providers"]
-        if p.get("available") and p.get("enabled")
-    ][:32]
+    providers = []
+    for provider in provider_capabilities_payload()["providers"]:
+        if not provider.get("available") or not provider.get("enabled"):
+            continue
+        models = [model for model in provider.get("models", []) if len(model["id"]) <= 160]
+        # Keep the phone protocol's existing limits. Don't displace previously
+        # listed models or their effort choices when speeds fill the catalog.
+        if len(models) > 100:
+            models.sort(key=lambda model: bool(model.get("speed")))
+        providers.append(
+            {
+                "id": provider["id"],
+                "permission_modes": [mode["id"] for mode in provider.get("permissionModes", [])],
+                "default_permission": provider.get("defaultPermissionMode", "default"),
+                "efforts": {m["id"]: [e["id"] for e in m.get("efforts", [])] for m in models[:100]},
+                "models": list(dict.fromkeys(m["id"] for m in models if m.get("listed", True)))[
+                    :100
+                ],
+            }
+        )
+    return providers[:32]
 
 
 def _optional_query(query: dict[str, list[str]], name: str) -> str | None:
@@ -302,6 +340,8 @@ def _usage_with_accounts(overview: dict[str, Any], data_dir: Path, rem_home: Any
     from gofer.core.usage_accounts import with_account_glance
     from gofer.ui.rem_claude_accounts import usage_next_account
 
+    if "accounts" not in overview:
+        return overview  # Only the Tokens tab was asked for.
     pick = None
     picks: dict[str, dict[str, Any] | None] = {}
     if rem_home is not None:
@@ -316,15 +356,21 @@ def _usage_with_accounts(overview: dict[str, Any], data_dir: Path, rem_home: Any
     return with_account_glance(overview, data_dir, rem_pick=pick, rem_picks=picks)
 
 
-def _usage_period(query: dict[str, list[str]]) -> dict[str, Any]:
-    """Settings > Usage period options: range (or the older days), start, end and tz."""
-    return {
+def _usage_period(query: dict[str, list[str]], *, sections: bool = False) -> dict[str, Any]:
+    """Settings > Usage period options: range (or the older days), start, end and tz.
+
+    ``sections`` adds the ``sections`` query (usage_sections): the tabs the page asks for.
+    """
+    period: dict[str, Any] = {
         "period": _optional_query(query, "range"),
         "days": _optional_query(query, "days"),
         "start": _optional_query(query, "start"),
         "end": _optional_query(query, "end"),
         "tz": _optional_query(query, "tz"),
     }
+    if sections:
+        period["sections"] = usage_sections(_optional_query(query, "sections"))
+    return period
 
 
 def _int_query(query: dict[str, list[str]], name: str, default: int) -> int:
@@ -492,7 +538,7 @@ def with_library_brain(server: Any, options: dict[str, Any]) -> dict[str, Any]:
     return {**options, "workflow": {**workflow, "remSecondBrain": brain}}
 
 
-class GoferUiServer(ThreadingHTTPServer):
+class GoferUiServer(BoundedThreadingHTTPServer):
     _social_service: Any = None
 
     @property
@@ -571,7 +617,13 @@ class GoferUiServer(ThreadingHTTPServer):
         # Transcripts and databases below it may quote credentials; other accounts on
         # this computer must not read them.
         restrict_to_owner(data_dir)
-        super().__init__(server_address, GoferUiRequestHandler)
+        # The caps are read here, when the server is built.
+        super().__init__(
+            server_address,
+            GoferUiRequestHandler,
+            max_handlers=UI_MAX_HANDLERS,
+            request_timeout=UI_READ_TIMEOUT_SECONDS,
+        )
         self.data_dir = data_dir
         from gofer.ui.brain_library import BrainLibrary
 
@@ -598,7 +650,6 @@ class GoferUiServer(ThreadingHTTPServer):
         self.allowed_origins = (
             _default_allowed_origins() if allowed_origins is None else set(allowed_origins)
         )
-        self._handler_slots = threading.BoundedSemaphore(UI_MAX_HANDLERS)
         self._expensive_slots = threading.BoundedSemaphore(UI_MAX_EXPENSIVE_REQUESTS)
         self.request_job_timeout = max(
             1.0, float(os.environ.get("GOFER_UI_JOB_TIMEOUT_SECONDS", UI_JOB_DEADLINE_SECONDS))
@@ -820,14 +871,15 @@ class GoferUiServer(ThreadingHTTPServer):
         Each note is its path, title, summary and matched passage, the list capped at
         CONTEXT_KNOWLEDGE_CHARS; the chat's note lookup reads the rest of one.
         """
-        with self.rem_home.store.connect() as db:
+        # A read snapshot: a writer's lock would make every reply wait behind long writes.
+        with self.rem_home.store.read() as db:
             config = self.rem_home.store.setting(db, "config")
         self._authorize_rem_home(config, {})
         roots = {p["root"] for p in config.get("projects", [])}
         # A project that became a private brain stays out of what Rem sees.
         roots -= set(self._private_rem_projects(config, {}, sorted(roots)))
         workflows = workflow_listing(
-            list_workflow_payloads(self.data_dir).get("workflows", []), roots
+            reused_workflow_payloads(self.data_dir).get("workflows", []), roots
         )
         notes: list[dict[str, Any]] = []
         brain = config.get("brain") or {}
@@ -921,24 +973,6 @@ class GoferUiServer(ThreadingHTTPServer):
             steering.close()
         super().server_close()
 
-    def process_request(self, request: Any, client_address: Any) -> None:
-        # Reject before ThreadingMixIn allocates a thread. The accept loop never waits.
-        if not self._handler_slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        request.settimeout(UI_READ_TIMEOUT_SECONDS)
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._handler_slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._handler_slots.release()
-
 
 # Routes answered from the table (gofer.ui.routes). _dispatch_request runs it only after
 # the host, origin, auth, body framing and expensive-slot checks. Each Mount keeps the
@@ -963,7 +997,11 @@ ROUTES.mount(
         "/api/rattish/secrets",
         miss=(405, "Method not allowed"),
         # The body may hold the secret's value, so a parser's message is never echoed.
-        errors=((WorkflowSecretError, 400), (ValueError, "_answer_unreadable_secret")),
+        errors=(
+            (WorkflowSecretConflict, 409),
+            (WorkflowSecretError, 400),
+            (ValueError, "_answer_unreadable_secret"),
+        ),
     )
 )
 ROUTES.mount(
@@ -1164,20 +1202,29 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Request exceeded its execution deadline"}, status=408)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             raise  # The client went away; handle() ends the request quietly.
-        except Exception:
-            # A bug or an unexpected failure. Without this the app got no response
-            # at all, and Python printed an unlabeled traceback to stderr.
-            log.exception("Unexpected error answering %s %s", method, parsed.path)
-            if getattr(self, "_response_started", False):
-                self.close_connection = True
+        except Exception as exc:
+            retry: dict[str, str] | None = None
+            if database_busy(exc):
+                # Another connection held a database past its whole wait. Not a bug, so
+                # no traceback: the app keeps what it has and asks again.
+                log.warning("%s %s found its database busy; answered 503", method, parsed.path)
+                status, answer = 503, {"error": "Raticode's database is busy. Try again shortly."}
+                retry = {"Retry-After": str(BUSY_RETRY_AFTER)}
             else:
-                self._send_json(
+                # A bug or an unexpected failure. Without this the app got no response
+                # at all, and Python printed an unlabeled traceback to stderr.
+                log.exception("Unexpected error answering %s %s", method, parsed.path)
+                status, answer = (
+                    500,
                     {
                         "error": "Raticode hit an unexpected error. The details are in "
                         "Settings > Developer > Application log."
                     },
-                    status=500,
                 )
+            if getattr(self, "_response_started", False):
+                self.close_connection = True
+            else:
+                self._send_json(answer, status=status, headers=retry)
         finally:
             if acquired and slots is not None:
                 slots.release()
@@ -1197,24 +1244,26 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": message}, status=status)
             return True
         route = found.route
-        try:
-            body = None if route.body is None else self._read_json(limit=route.body)
-            query = parse_qs(parsed.query)
-            # Clients send the version they have in a header; older ones in the query.
-            known = self.headers.get("X-Gofer-Known") or query.get("known", [""])[0]
-            request = RouteRequest(found.params, query, body, known)
-            result = getattr(self, route.handler)(request)
-        except Exception as exc:
-            answer = found.answer_for(exc)
-            if answer is None:
-                raise
-            if isinstance(answer, int):
-                self._send_json({"error": str(exc)}, status=answer)
-            else:
-                getattr(self, answer)(exc)
-            return True
-        if result is not ANSWERED:
-            self._send_json(result, status=route.status)
+        # The busy watch names the route, never the path's values, in a sampled place.
+        with serving_route(route.path_key):
+            try:
+                body = None if route.body is None else self._read_json(limit=route.body)
+                query = parse_qs(parsed.query)
+                # Clients send the version they have in a header; older ones in the query.
+                known = self.headers.get("X-Gofer-Known") or query.get("known", [""])[0]
+                request = RouteRequest(found.params, query, body, known)
+                result = getattr(self, route.handler)(request)
+            except Exception as exc:
+                answer = found.answer_for(exc)
+                if answer is None:
+                    raise
+                if isinstance(answer, int):
+                    self._send_json({"error": str(exc)}, status=answer)
+                else:
+                    getattr(self, answer)(exc)
+                return True
+            if result is not ANSWERED:
+                self._send_json(result, status=route.status)
         return True
 
     # Rem home: chat, tasks, runs, memories, decisions and self-work objectives. Agent
@@ -1248,12 +1297,14 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         # only this window.
         service = self.server.rem_home
         snapshot = service.store.conversation()
-        # Full file paths in Rem's text become links, and linked files attachments.
-        snapshot["messages"] = with_file_mentions(snapshot["messages"], service.data_dir)
-        # Each group of replies the window touches comes whole, its root summed up.
-        snapshot["reply_extras"] = with_file_mentions(
-            service.store.reply_extras(snapshot["messages"]), service.data_dir
-        )
+        # Full file paths in Rem's text become links, and linked files attachments. Both
+        # lists share one batch, so protected places are read at most once a poll.
+        with linked_file_batch():
+            snapshot["messages"] = with_file_mentions(snapshot["messages"], service.data_dir)
+            # Each group of replies the window touches comes whole, its root summed up.
+            snapshot["reply_extras"] = with_file_mentions(
+                service.store.reply_extras(snapshot["messages"]), service.data_dir
+            )
         rem_chat_replies.summarize(
             [*snapshot["messages"], *snapshot["waiting"]], snapshot["reply_extras"]
         )
@@ -1262,6 +1313,8 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         snapshot["tickets"] = service.kanban.resolve(
             message_ticket_keys([*snapshot["messages"], *snapshot["reply_extras"]])
         )
+        # Each Rem's fallback provider standing in now, or why its self-work stopped.
+        snapshot["provider_fallbacks"] = service.fallbacks.shown()
         result = rem_poll_result(
             {**snapshot, "context_ready": service.has_context},
             request.known,
@@ -1289,10 +1342,11 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             page = service.store.page(before, through=through or None, limit=int(limit or 40))
         except KeyError as exc:
             raise RemChatPageGone() from exc
-        page["messages"] = with_file_mentions(page["messages"], service.data_dir)
-        page["reply_extras"] = with_file_mentions(
-            service.store.reply_extras(page["messages"]), service.data_dir
-        )
+        with linked_file_batch():
+            page["messages"] = with_file_mentions(page["messages"], service.data_dir)
+            page["reply_extras"] = with_file_mentions(
+                service.store.reply_extras(page["messages"]), service.data_dir
+            )
         rem_chat_replies.summarize(page["messages"], page["reply_extras"])
         page["tickets"] = service.kanban.resolve(
             message_ticket_keys([*page["messages"], *page["reply_extras"]])
@@ -1304,8 +1358,18 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         # The tickets each task's runs worked on, for the task cards and details, and the
         # self-work objectives the side pane lists above the tasks. Built again only after
         # a write or a time-based wait comes due (rem_task_list); prompts are left out,
-        # and the task sheet reads one from GET tasks/{id}.
-        listed, version = self.server.rem_home.task_list.view()
+        # and the task sheet reads one from GET tasks/{id}. Archived tasks are only counted;
+        # ?archived=1 reads them a page at a time (offset, limit, rem_id), newest first.
+        task_list = self.server.rem_home.task_list
+        if request.query.get("archived", [""])[0] in {"1", "true"}:
+            try:
+                offset = int(request.query.get("offset", ["0"])[0])
+                limit = int(request.query.get("limit", ["50"])[0])
+            except ValueError:
+                raise ValueError("limit and offset are whole numbers.") from None
+            rem_id = request.query.get("rem_id", [None])[0] or None
+            return task_list.archived_page(offset=offset, limit=limit, rem_id=rem_id)
+        listed, version = task_list.view()
         if request.known == version:
             return {"unchanged": True, "version": version}
         return {**listed, "version": version}
@@ -1339,6 +1403,23 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         if "revision" not in body and request.query.get("revision"):
             body["revision"] = request.query["revision"][0]
         return self.server.rem_home.change_rems("remove", body, request.params["rem_id"])
+
+    @ROUTES.route("GET", "/api/rem/commits")
+    def _rem_commits(self, request: RouteRequest) -> Any:
+        # Source control's History: which Rem made each recorded commit of a project.
+        project = request.query.get("project", [""])[0]
+        return self.server.rem_home.commit_owners(project)
+
+    @ROUTES.route("GET", "/api/rem/commits/landing")
+    def _rem_commit_landing(self, request: RouteRequest) -> Any:
+        # Each Rem's commits, landed commits and landing rate for a range of days.
+        query = {key: values[0] for key, values in request.query.items() if values}
+        return self.server.rem_home.commit_landing(
+            since=query.get("since"),
+            until=query.get("until"),
+            project=query.get("project"),
+            branch=query.get("branch"),
+        )
 
     @ROUTES.route("GET", "/api/rem/objectives")
     def _rem_objectives(self, request: RouteRequest) -> Any:
@@ -1383,16 +1464,29 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     @ROUTES.route("GET", "/api/rem/threads/{thread_id}")
     def _rem_thread(self, request: RouteRequest) -> Any:
         service = self.server.rem_home
-        thread = service.store.thread(request.params["thread_id"])
+        identity = request.params["thread_id"]
+        agent = bool(self._agent_token_name)
+        polls = service.store.thread_polls
+        # Take the revision and the rows from one snapshot. A concurrent write
+        # invalidates this version even if it commits before we finish hashing.
+        with service.store.read() as db:
+            stamp = rem_thread_polls.revision(db, identity)
+            if polls.unchanged(stamp, agent, request.known):
+                return {"unchanged": True, "version": request.known}
+            thread = service.store.read_thread(db, identity)
         # Files a worker's reply links to show under it as attachments, as in Rem's chat.
         thread["messages"] = with_thread_linked_files(thread["messages"], service.data_dir)
-        if self._agent_token_name:
+        if agent:
             # Thread tools carry MCP server URLs and arguments, which can hold keys; agent
             # tokens can't read them on /api/rem-resources either.
             thread["metadata"] = {
                 key: value for key, value in thread["metadata"].items() if key != "resources"
             }
-        return rem_poll_result(thread, request.known)
+        result = rem_poll_result(thread, request.known)
+        # Even a link to a missing file can gain an attachment without a store write.
+        if stamp is not None and not thread_has_file_links(thread["messages"]):
+            polls.remember(stamp, agent, result["version"])
+        return result
 
     @ROUTES.route("GET", "/api/rem/threads/{thread_id}/context")
     def _rem_thread_context(self, request: RouteRequest) -> Any:
@@ -1442,6 +1536,16 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         before = query.get("before", [""])[0]
         if before and not before.isdigit():
             raise ValueError("Invalid search position")
+        if query.get("scope", [""])[0] == "conversations":
+            if before and not 0 < int(before) < 2**53:
+                raise ValueError("Invalid search position")
+            return self.server.rem_home.store.search_conversations(
+                query.get("q", [""])[0],
+                mine=query.get("mine", [""])[0] in {"1", "true"},
+                rem_id=query.get("rem_id", [""])[0],
+                before=int(before) if before else None,
+                limit=int(query.get("limit", ["30"])[0] or 30),
+            )
         return self.server.rem_home.store.search(
             query.get("q", [""])[0],
             before=int(before) if before else None,
@@ -1533,7 +1637,9 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
 
     @ROUTES.route("DELETE", "/api/rem/memories/{memory_id}")
     def _rem_forget_memory(self, request: RouteRequest) -> Any:
-        return self.server.rem_home.forget_memory(request.params["memory_id"])
+        # Older clients and the CLI send DELETE without a body or Content-Length.
+        payload = self._read_json() if "Content-Length" in self.headers else {}
+        return self.server.rem_home.forget_memory(request.params["memory_id"], payload)
 
     @ROUTES.route("GET", "/api/rem/landing")
     def _rem_landing(self, request: RouteRequest) -> Any:
@@ -1571,6 +1677,12 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _rem_take_back(self, request: RouteRequest) -> Any:
         return self.server.rem_home.take_back(request.params["message_id"])
 
+    # Send to… under the user's message: it goes to the Rem they chose (body: rem_id).
+    # Only the user's choice: agent tokens can't write Rem routes (agent_request_refusal).
+    @ROUTES.route("POST", "/api/rem/messages/{message_id}/route", body=0)
+    def _rem_send_to(self, request: RouteRequest) -> Any:
+        return self.server.rem_home.send_to(request.params["message_id"], request.body or {})
+
     @ROUTES.route("GET", "/api/rem/events")
     def _rem_events(self, request: RouteRequest) -> Any:
         after = int(request.query.get("after", ["0"])[0])
@@ -1588,16 +1700,54 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     # messages until the user goes quiet (rem_unread). Focus alone never calls this.
     @ROUTES.route("POST", "/api/rem/typing", body=0)
     def _rem_typing(self, request: RouteRequest) -> Any:
-        return self.server.rem_home.note_typing(
-            dictating=(request.body or {}).get("dictating") is True
-        )
+        body = request.body or {}
+        # Live voice or the wake word started or stopped in any window (not typing).
+        if "voice" in body:
+            return self.server.rem_home.note_live_voice(
+                str(body.get("voice") or ""), str(body.get("voice_session") or "")
+            )
+        return self.server.rem_home.note_typing(dictating=body.get("dictating") is True)
+
+    # One conversation thread's messages by its first message's ID, so the Conversations
+    # pane opens an older thread without paging back through the whole chat.
+    @ROUTES.route(
+        "GET",
+        "/api/rem/conversation-threads/{root_id}",
+        errors=((RemChatPageGone, "_answer_chat_page_gone"),),
+    )
+    def _rem_conversation_thread(self, request: RouteRequest) -> Any:
+        service = self.server.rem_home
+        root = request.params["root_id"]
+        if not root or len(root) > 128:
+            raise ValueError("Choose a conversation thread")
+        try:
+            messages = service.store.conversation_thread(root)
+        except KeyError as exc:
+            raise RemChatPageGone() from exc
+        messages = with_file_mentions(messages, service.data_dir)
+        rem_chat_replies.summarize(messages, [])
+        return {
+            "messages": messages,
+            "tickets": service.kanban.resolve(message_ticket_keys(messages)),
+        }
+
+    @ROUTES.route("POST", "/api/rem/conversation-threads", body=0)
+    def _rem_mark_conversation_threads_read(self, request: RouteRequest) -> Any:
+        store = self.server.rem_home.store
+        store.mark_conversation_threads_read((request.body or {}).get("reads"))
+        with store.read() as db:
+            return {"conversation_threads": store.conversation_threads(db)}
 
     # The side pane's conversation threads: pin, rename or mark one read or unread. The
-    # thread is named by its first message; body holds pinned, title and read.
+    # first message identifies the thread. A read may include the displayed read_seq.
     @ROUTES.route("POST", "/api/rem/conversation-threads/{root_id}", body=0)
     def _rem_change_conversation_thread(self, request: RouteRequest) -> Any:
         body = request.body or {}
-        change: dict[str, Any] = {k: body[k] for k in ("pinned", "title", "read") if k in body}
+        change: dict[str, Any] = {
+            k: body[k]
+            for k in ("pinned", "title", "expected_title", "read", "read_seq")
+            if k in body
+        }
         try:
             thread = self.server.rem_home.store.change_conversation_thread(
                 request.params["root_id"], change
@@ -1675,6 +1825,14 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     @ROUTES.route("POST", "/api/rem/runs/acknowledge", body=0)
     def _rem_dismiss_updates(self, request: RouteRequest) -> Any:
         return self.server.rem_home.store.dismiss_updates(request.body or {})
+
+    # Archive: finished tasks move from Done to Archived tasks, all of Done without
+    # task_ids. archived: false moves them back. Nothing is deleted (rem_task_archive).
+    @ROUTES.route("POST", "/api/rem/tasks/archive", body=0)
+    def _rem_archive_tasks(self, request: RouteRequest) -> Any:
+        from gofer.ui import rem_task_archive
+
+        return rem_task_archive.archive(self.server.rem_home.store, request.body or {})
 
     @ROUTES.route("POST", "/api/rem/runs/{run_id}/retry_review", body=0)
     def _rem_retry_review(self, request: RouteRequest) -> Any:
@@ -2109,10 +2267,30 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     )
     def _chat_transcribe_start(self, request: RouteRequest) -> Any:
         preference = speech_preference()
+        body = request.body if isinstance(request.body, dict) else {}
+        purpose = body.get("purpose")
+        # Words to listen for, such as RT Computer Use's wake word.
+        listen_for = body.get("listenFor")
         return start_chat_transcription(
             data_dir=self._request_data_dir(request.query),
             engine=preference["engine"],
             engine_chosen=preference["chosen"],
+            purpose=purpose if isinstance(purpose, str) else "",
+            listen_for=listen_for if isinstance(listen_for, list) else (),
+        )
+
+    @ROUTES.route(
+        "POST",
+        "/api/chat/transcribe/prepare",
+        body=0,
+        errors=((json.JSONDecodeError, 400),),
+    )
+    def _chat_transcribe_prepare(self, request: RouteRequest) -> Any:
+        # RT Computer Use keeps the offline model loaded while it's on, renewing
+        # this before it lapses, so live voice never waits seconds for the model.
+        return prepare_chat_transcription(
+            data_dir=self._request_data_dir(request.query),
+            keep_seconds=SPEECH_KEEP_READY_SECONDS,
         )
 
     @ROUTES.route(
@@ -2174,6 +2352,120 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
         )
         data_dir = self._request_data_dir(request.query)
         return voice_tidy.tidy(heard, chosen, data_dir, context=context, before=before)
+
+    @ROUTES.route("POST", "/api/chat/computer-queue", body=0, errors=((ValueError, 400),))
+    def _chat_computer_queue(self, request: RouteRequest) -> Any:
+        from gofer.ui import computer_queue
+
+        body = request.body or {}
+        heard, view = body.get("heard"), body.get("queue")
+        provider, model = body.get("provider"), body.get("model", "")
+        if not isinstance(heard, str):
+            raise ValueError("heard must be a string")
+        if not isinstance(view, dict):
+            raise ValueError("queue must be an object")
+        if not isinstance(provider, str) or not provider:
+            raise ValueError("provider must be a string")
+        if not isinstance(model, str):
+            raise ValueError("model must be a string")
+        chosen = computer_queue.choose(provider, model)
+        data_dir = self._request_data_dir(request.query)
+        return computer_queue.update(heard, view, chosen, data_dir)
+
+    @ROUTES.route("POST", "/api/computer/rem-answer", body=0, errors=((ValueError, 400),))
+    def _computer_rem_answer(self, request: RouteRequest) -> Any:
+        # RT Computer Use asked a question in a session Rem directs (live voice, or the thread
+        # the window started for Rem's typed hand-over): Rem's chat
+        # model answers it from what the user said, or leaves it to the user.
+        from gofer.ui import rem_computer_use
+        from gofer.ui.computer_tools import computer_use_enabled
+        from gofer.ui.rem_home_models import chat_config
+        from gofer.ui.voice_tidy import chat_context
+
+        body = request.body or {}
+        question, choices, view = body.get("question"), body.get("choices", []), body.get("view")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("question must be a non-empty string")
+        if not isinstance(choices, list) or not all(isinstance(c, str) for c in choices):
+            raise ValueError("choices must be a list of strings")
+        if not isinstance(view, dict):
+            raise ValueError("view must be an object")
+        if not computer_use_enabled():
+            return {"answer": "", "ask_user": ""}
+        rem = self.server.rem_home
+        with rem.store.read() as db:
+            config = rem.store.setting(db, "config")
+        return rem_computer_use.answer_question(
+            question[:2000],
+            choices[:4],
+            view,
+            chat_context(rem),
+            chat_config(config),
+            self._request_data_dir(request.query),
+        )
+
+    @ROUTES.route("POST", "/api/computer/rem-check", body=0, errors=((ValueError, 400),))
+    def _computer_rem_check(self, request: RouteRequest) -> Any:
+        # RT Computer Use's work on Rem's goal ended (the desktop says how: its turn ended, the
+        # user stopped or paused it, a limit, a failure…). Rem settles the goal it keeps and
+        # answers whether its thread or live voice goes back to work now
+        # (rem_computer_goals.report, computer-control.cjs checkTurn).
+        from gofer.ui import rem_computer_goals, rem_computer_use
+        from gofer.ui.computer_tools import computer_use_enabled
+        from gofer.ui.rem_home_models import chat_config
+        from gofer.ui.voice_tidy import chat_context
+
+        body = request.body or {}
+        fields = {"goal": 128, "turn": 128, "reply": 20000, "error": 4000, "instruction": 2000}
+        for name, most in fields.items():
+            value = body.get(name, "")
+            if not isinstance(value, str) or len(value) > most:
+                raise ValueError(f"{name} must be a string of at most {most} characters")
+        ended = body.get("ended")
+        if ended not in rem_computer_goals.ENDINGS:
+            raise ValueError("ended is not a known ending")
+        if not computer_use_enabled():
+            return {"outcome": "stale", "message": "", "ms": 0}
+        rem = self.server.rem_home
+        with rem.store.read() as db:
+            config = rem.store.setting(db, "config")
+        return rem_computer_use.turn_ended(
+            rem.store,
+            {
+                "goal": body.get("goal", ""),
+                "turn": body.get("turn", ""),
+                "ended": ended,
+                "reply": body.get("reply", "")[: rem_computer_use.REPLY_CHARS],
+                "error": body.get("error", ""),
+                "gone": body.get("gone") is True,
+            },
+            lambda: chat_context(rem),
+            chat_config(config),
+            self._request_data_dir(request.query),
+        )
+
+    @ROUTES.route("POST", "/api/computer/goal-stop", body=0, errors=((ValueError, 400),))
+    def _computer_goal_stop(self, request: RouteRequest) -> Any:
+        # The user stopped RT Computer Use (Stop, Esc, a spoken stop, the phone): the goal Rem
+        # keeps for it is never started again, even when no turn was running.
+        from gofer.ui import rem_computer_goals
+
+        why = (request.body or {}).get("why", "stopped")
+        if not isinstance(why, str) or len(why) > 40:
+            raise ValueError("why must be a short string")
+        return {"stopped": rem_computer_goals.stop(self.server.rem_home.store, why or "stopped")}
+
+    @ROUTES.route("POST", "/api/computer/phone-phrase", body=0, errors=((ValueError, 400),))
+    def _computer_phone_phrase(self, request: RouteRequest) -> Any:
+        # Live voice from a paired phone: the phone guard screens each phrase heard
+        # from its microphone before the queue update or Rem's chat sees it.
+        text = (request.body or {}).get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty string")
+        application = getattr(self.server.devices, "application", None)
+        if application is None:
+            return {"allowed": False, "detail": "Your phone isn't connected to this computer."}
+        return application.live.screen_phrase(text[:4000])
 
     @ROUTES.route(
         "POST",
@@ -2517,7 +2809,9 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     @ROUTES.route("GET", "/api/rattish/secrets")
     def _secrets_list(self, request: RouteRequest) -> Any:
         return rattish_secrets.secrets_payload(
-            self._request_data_dir(request.query), _optional_query(request.query, "workflowId")
+            self._request_data_dir(request.query),
+            _optional_query(request.query, "workflowId"),
+            request.query.get("names", [None])[0],
         )
 
     @ROUTES.route("POST", "/api/rattish/secrets", body=rattish_secrets.MAX_BODY_BYTES)
@@ -3005,6 +3299,15 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             request.params["workflow_id"], self._request_data_dir(request.query), request.body or {}
         )
 
+    @ROUTES.route("GET", "/api/workflows/{workflow_id}/tests/case-from-run/{run_id}")
+    def _workflow_tests_case_from_run(self, request: RouteRequest) -> Any:
+        """Add to tests: an unsaved case with a run's saved inputs and trigger events."""
+        return case_from_run_payload(
+            request.params["workflow_id"],
+            self._request_data_dir(request.query),
+            request.params["run_id"],
+        )
+
     @ROUTES.route("POST", "/api/workflows/{workflow_id}/tests/estimate", body=0)
     def _workflow_tests_estimate(self, request: RouteRequest) -> Any:
         return estimate_workflow_tests_payload(
@@ -3304,6 +3607,11 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
                 )
                 context["project_path"] = str(canonical_project)
             self._send_json(self.server.devices.action(body))
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # The app went away mid-request, as a window reload does. These are OSErrors,
+            # so the handler below logged a storage-failure traceback for them and then
+            # wrote an error to the closed socket; handle() ends the request quietly.
+            raise
         except (ValueError, OSError, sqlite3.Error, WorkflowBundleError) as exc:
             # Do not expose raw storage, TLS, or user-input exceptions. Pairing refusals
             # carry fixed codes; storage and keyring failures keep their traceback.
@@ -3592,6 +3900,7 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             self._request_data_dir(request.query),
             refresh=request.query.get("refresh", [""])[0] == "1",
             provider=provider,
+            setup=request.query.get("setup", ["1"])[0] != "0",
         )
 
     @ROUTES.route("POST", "/api/provider/accounts", body=0, errors=_ACCOUNT_REFUSED)
@@ -3744,7 +4053,7 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _usage_overview(self, request: RouteRequest) -> Any:
         data_dir = self._request_data_dir(request.query)
         return _usage_with_accounts(
-            usage_overview(data_dir, **_usage_period(request.query)),
+            usage_overview(data_dir, **_usage_period(request.query, sections=True)),
             data_dir,
             getattr(self.server, "rem_home", None),
         )
@@ -3753,7 +4062,9 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
     def _usage_refresh(self, request: RouteRequest) -> Any:
         data_dir = self._request_data_dir(request.query)
         refreshed = self._run_async(
-            refresh_usage(data_dir, query=_usage_period(request.query), explicit=True)
+            refresh_usage(
+                data_dir, query=_usage_period(request.query, sections=True), explicit=True
+            )
         )
         return _usage_with_accounts(refreshed, data_dir, getattr(self.server, "rem_home", None))
 
@@ -3813,7 +4124,9 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             if body.get("bundlePath"):
                 self._assert_bundle_path_allowed(bundle_path, body.get("grantId"), must_exist=True)
             payload = preview_rattish_bundle_payload(
-                bundle_path, resource_limits=self._resource_limits()
+                bundle_path,
+                self._request_data_dir(request.query),
+                resource_limits=self._resource_limits(),
             )
         return {"bundle": payload}
 
@@ -4288,11 +4601,15 @@ class GoferUiRequestHandler(BaseHTTPRequestHandler):
             log.warning("%s failed", what, exc_info=exc)
         self._send_json({"error": str(exc) or fallback or f"{what} failed"}, status=status)
 
-    def _send_json(self, payload: Any, status: int = 200) -> None:
+    def _send_json(
+        self, payload: Any, status: int = 200, *, headers: dict[str, str] | None = None
+    ) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         if getattr(self, "_request_method", "") == "GET" and "/logs" in self.path:
             self.send_header("ETag", '"' + hashlib.sha256(body).hexdigest() + '"')
             self.send_header("Access-Control-Expose-Headers", "ETag")
@@ -4596,6 +4913,15 @@ def _sweep_git_mount_stubs(server: GoferUiServer) -> None:
         log.warning("Couldn't sweep sandbox mount points from project .git folders", exc_info=True)
 
 
+def _clear_provider_configs(data_dir: Path) -> None:
+    from gofer.core import provider_configs
+
+    try:
+        provider_configs.clear_leftovers(data_dir)
+    except Exception:  # noqa: BLE001 - a clean-up failure must not stop startup
+        log.warning("Couldn't clear leftover provider config files", exc_info=True)
+
+
 def serve(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -4610,6 +4936,8 @@ def serve(
     # Before Rem reads its runs: large records read then freed go back to the system
     # instead of staying in the backend's heap until swap holds them.
     stop_heap_release = start_heap_release()
+    # Logs which code kept Python busy when the backend's threads waited too long for it.
+    stop_busy_watch = start_busy_watch()
     # Undo the logging setup if startup fails, such as on a bad secrets folder, so a
     # handler isn't left writing to a stream the caller closes.
     session: HeadlessSession | None = None
@@ -4658,6 +4986,9 @@ def serve(
                 (log.warning if warning else log.info)("%s", line)
         # Before any turn runs, so none is using them: a turn's commands mount over these.
         _sweep_git_mount_stubs(server)
+        # The backend holds the data folder's lock: provider config files with tokens and
+        # keys that a crashed or killed turn left, and older versions' ones in /tmp.
+        _clear_provider_configs(server.data_dir)
         triggers = TriggerEngine(server.data_dir, owner="app", runner=run_triggered_rattish)
         triggers.start()
         stop_usage_refresh = start_background_refresh(server.data_dir)
@@ -4674,6 +5005,9 @@ def serve(
             name="run-worktree-sweep",
             daemon=True,
         ).start()
+        # Look through the app-data and cache folders for browser profiles once now, so
+        # the first sandboxed turn's walk is a quick one over remembered folders.
+        warm_profile_walk()
         # The Vosk model earlier versions downloaded is unusable now; delete it once.
         threading.Thread(
             target=clean_legacy_speech_models,
@@ -4689,6 +5023,7 @@ def serve(
             session.close()
         headless_support.release_backend_lock(desktop_lock)
         stop_heap_release()
+        stop_busy_watch()
         reset_backend_logging()
         raise
     try:
@@ -4703,6 +5038,7 @@ def serve(
             configure_secrets_dir(None)
         stop_reclaimer()
         stop_heap_release()
+        stop_busy_watch()
         stop_temp_cleanup()
         stop_usage_refresh()
         triggers.stop()

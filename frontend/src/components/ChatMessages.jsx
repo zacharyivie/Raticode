@@ -1,6 +1,6 @@
 // One message in Rem's chat pane: its bubble, the thoughts and tool calls behind a reply,
 // and the summary of what a turn changed.
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useState } from "react";
 import { Bot, Check, ChevronDown, ChevronRight, ChevronUp, Copy, FileDiff, GitBranch, Loader2, PencilLine, Redo2, Smartphone, Undo2, UserRound } from "lucide-react";
 import { clipboardAttachmentFiles, isChatImage, largePasteFile, readChatAttachments } from "../lib/chatAttachments.js";
 import { buildThoughtTrace } from "../lib/chatThreads.js";
@@ -9,6 +9,7 @@ import { MessageAttachments } from "./ChatComposer.jsx";
 import { MessageGallery } from "./MessageGallery.jsx";
 import MarkdownContent from "./MarkdownContent.jsx";
 import { clockTime, runLength } from "../lib/timeText.js";
+import { useCopied } from "../lib/useCopied.js";
 
 const ChatSources = lazy(() => import("./ChatSources.jsx"));
 
@@ -31,14 +32,11 @@ export const ForkableMessage = memo(function ForkableMessage({ onFork, canFork, 
 });
 
 export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = false, message, onEdit, onResume, onOpenLink, onUndoChanges, sourcePath, supportsImages = true, providerName = "This provider" }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopied({ resetMs: 2000 });
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.body);
   const [editAttachments, setEditAttachments] = useState([]);
   const [editAttachmentError, setEditAttachmentError] = useState("");
-  const copyResetTimerRef = useRef(null);
-
-  useEffect(() => () => window.clearTimeout(copyResetTimerRef.current), []);
 
   if (message.kind === "turn-summary") {
     return <TurnSummaryCard message={message} onUndo={() => onUndoChanges(message)} />;
@@ -62,14 +60,7 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = fal
     : "grid h-5 w-5 place-items-center rounded text-white/80 outline-none transition hover:bg-white/15 hover:text-white focus-visible:ring-2 focus-visible:ring-white/70";
 
   async function copyMessage() {
-    try {
-      await navigator.clipboard.writeText(message.body);
-      setCopied(true);
-      window.clearTimeout(copyResetTimerRef.current);
-      copyResetTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
-    }
+    await copy(message.body);
   }
 
   function beginEditing() {
@@ -125,6 +116,12 @@ export const ChatMessageBubble = memo(function ChatMessageBubble({ canEdit = fal
                   <span className={`mr-auto inline-flex items-center gap-1 text-[11px] font-semibold ${fromRem ? "text-brand" : "text-white/90"}`}>
                     {fromRem ? <Bot aria-hidden="true" size={12} /> : <UserRound aria-hidden="true" size={12} />}
                     <span className="sr-only">Written by </span>{fromRem ? "Rem" : "You"}
+                  </span>
+                ) : null}
+                {message.pending && message.pendingNote ? (
+                  <span className="mr-auto inline-flex min-w-0 items-center gap-1 text-[11px] text-white/85" role="status" data-pending-send="">
+                    <Loader2 aria-hidden="true" className="shrink-0 motion-safe:animate-spin" size={11} />
+                    <span className="truncate">{message.pendingNote}</span>
                   </span>
                 ) : null}
                 {message.origin === "phone" && <span title="Sent from your phone" aria-label="Sent from your phone" className="mr-1 inline-flex"><Smartphone aria-hidden="true" size={12} /></span>}
@@ -411,7 +408,7 @@ export function MarkdownMessage({ compact = false, inverse = false, loadWebImage
 
 const NO_THOUGHTS = [];
 // A `lazy` group has only a placeholder until expanding it loads `loaded.thoughts`.
-export const ThoughtGroup = memo(function ThoughtGroup({ groupId, replyId, expanded, onOpenFile, onOpenLink, onToggle, sourcePath, thoughts: groupThoughts, searchMessageId, lazy, loaded }) {
+export const ThoughtGroup = memo(function ThoughtGroup({ groupId, replyId, expanded, onOpenFile, onOpenLink, onToggle, onPrefetch, sourcePath, thoughts: groupThoughts, searchMessageId, lazy, loaded }) {
   const thoughts = lazy ? loaded?.thoughts || NO_THOUGHTS : groupThoughts;
   const trace = useMemo(() => buildThoughtTrace(thoughts), [thoughts]);
   const count = trace.length;
@@ -428,6 +425,9 @@ export const ThoughtGroup = memo(function ThoughtGroup({ groupId, replyId, expan
           type="button"
           aria-expanded={expanded}
           onClick={() => onToggle(groupId, replyId, expanded, !expanded && lazy && !loaded?.thoughts ? lazy : null)}
+          // Unloaded thoughts start loading on hover or focus, before the click.
+          onPointerEnter={lazy && !loaded?.thoughts ? () => onPrefetch?.(lazy) : undefined}
+          onFocus={lazy && !loaded?.thoughts ? () => onPrefetch?.(lazy) : undefined}
         >
           <span className="min-w-0 text-xs font-semibold text-ink">
             {expanded ? "Hide thoughts" : "Show thoughts"}
@@ -445,7 +445,10 @@ export const ThoughtGroup = memo(function ThoughtGroup({ groupId, replyId, expan
           <div className="overflow-hidden">
             <div className="px-1 pb-1 pt-2">
               {expanded && !count ? <p className="text-xs text-muted" role={loaded?.error ? "alert" : "status"}>{loaded?.error || "Loading thoughts…"}</p> : null}
-              {expanded && trace.map((entry, index) => (
+              {expanded && trace.map((entry, index) => {
+                const shell = shellTraceDetails(entry);
+                const edit = shell ? null : editTraceDetails(entry);
+                return (
                 <div
                   key={entry.key}
                   data-history-anchor={`${entry.groupId || ""}:${entry.key}`}
@@ -465,10 +468,21 @@ export const ThoughtGroup = memo(function ThoughtGroup({ groupId, replyId, expan
                         : "bg-slate-400"
                     }`}
                   />
-                  {shellTraceDetails(entry) ? (
-                    <ShellCommandDisclosure entry={entry} initiallyExpanded={entry.key === matchKey} />
-                  ) : editTraceDetails(entry) ? (
-                    <EditDisclosure entry={entry} onOpenFile={onOpenFile} initiallyExpanded={entry.key === matchKey} />
+                  {shell ? (
+                    <TraceCodeDisclosure
+                      initiallyExpanded={entry.key === matchKey}
+                      label={`Running ${shell.shell} commands`}
+                      placeholder="Waiting for command..."
+                      text={shell.command}
+                    />
+                  ) : edit ? (
+                    <TraceCodeDisclosure
+                      before={edit.path ? <EditPathButton path={edit.path} onOpenFile={onOpenFile} /> : null}
+                      initiallyExpanded={entry.key === matchKey}
+                      label="Editing files"
+                      placeholder="Waiting for edit details..."
+                      text={edit.input}
+                    />
                   ) : entry.kind === "tool" && (entry.input || entry.output) ? (
                     <ToolTraceDisclosure entry={entry} initiallyExpanded={entry.key === matchKey} />
                   ) : entry.kind === "tool" || !entry.body ? (
@@ -487,7 +501,8 @@ export const ThoughtGroup = memo(function ThoughtGroup({ groupId, replyId, expan
                     </div>
                   ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -524,19 +539,26 @@ function ToolTraceDisclosure({ entry, initiallyExpanded = false }) {
           size={14}
         />
       </button>
-      <div
-        className={`grid transition-[grid-template-rows,opacity] duration-150 ease-out ${
-          expanded ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-        }`}
-      >
-        <div className="overflow-hidden">
-          {expanded ? <>
-            <div className="mt-1 overflow-hidden rounded-md border border-line bg-white dark:bg-[#181818]">
-              {entry.input ? <TracePayload label="In" value={entry.input} /> : null}
-              {entry.output ? <TracePayload label="Out" value={entry.output} divided={Boolean(entry.input)} /> : null}
-            </div>
-          </> : null}
+      <TraceReveal expanded={expanded}>
+        <div className="mt-1 overflow-hidden rounded-md border border-line bg-white dark:bg-[#181818]">
+          {entry.input ? <TracePayload label="In" value={entry.input} /> : null}
+          {entry.output ? <TracePayload label="Out" value={entry.output} divided={Boolean(entry.input)} /> : null}
         </div>
+      </TraceReveal>
+    </div>
+  );
+}
+
+// Slides a trace entry's details open under its header; they mount only while open.
+function TraceReveal({ expanded, children }) {
+  return (
+    <div
+      className={`grid transition-[grid-template-rows,opacity] duration-150 ease-out ${
+        expanded ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+      }`}
+    >
+      <div className="overflow-hidden">
+        {expanded ? children : null}
       </div>
     </div>
   );
@@ -563,10 +585,10 @@ export function toolTraceDisclosureDetail(entry) {
   }
 }
 
-function EditDisclosure({ entry, onOpenFile, initiallyExpanded = false }) {
+// A trace entry whose details are one block of code: an edit's input or a shell command.
+// `before` sits between the header and the code, such as the edited file's path.
+function TraceCodeDisclosure({ label, before = null, text, placeholder, initiallyExpanded = false }) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
-  const details = editTraceDetails(entry);
-  if (!details) return null;
 
   return (
     <div className="min-w-0">
@@ -576,39 +598,35 @@ function EditDisclosure({ entry, onOpenFile, initiallyExpanded = false }) {
         type="button"
         onClick={() => setExpanded((current) => !current)}
       >
-        <span className="truncate">Editing files</span>
+        <span className="truncate">{label}</span>
         <ChevronRight
           aria-hidden="true"
           className={`shrink-0 text-muted transition-transform duration-150 ${expanded ? "rotate-90" : ""}`}
           size={14}
         />
       </button>
-      <div
-        className={`grid transition-[grid-template-rows,opacity] duration-150 ease-out ${
-          expanded ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-        }`}
-      >
-        <div className="overflow-hidden">
-          {expanded ? <>
-            {details.path ? (
-              <button
-                aria-label={`Open ${details.path} in code editor`}
-                className="mt-0.5 block w-full min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-left text-[10px] text-muted outline-none transition hover:text-brand focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-brand/30"
-                style={{ direction: "rtl" }}
-                title={details.path}
-                type="button"
-                onClick={() => onOpenFile?.(details.path)}
-              >
-                {details.path}
-              </button>
-            ) : null}
-            <pre className="workflow-scrollbar mt-1 max-h-40 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-slate-50 px-2.5 py-2 font-mono text-[10px] leading-4 text-slate-600 dark:bg-[#111113] dark:text-[#b9b9b9]">
-              {details.input || "Waiting for edit details..."}
-            </pre>
-          </> : null}
-        </div>
-      </div>
+      <TraceReveal expanded={expanded}>
+        {before}
+        <pre className="workflow-scrollbar mt-1 max-h-40 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-slate-50 px-2.5 py-2 font-mono text-[10px] leading-4 text-slate-600 dark:bg-[#111113] dark:text-[#b9b9b9]">
+          {text || placeholder}
+        </pre>
+      </TraceReveal>
     </div>
+  );
+}
+
+function EditPathButton({ path, onOpenFile }) {
+  return (
+    <button
+      aria-label={`Open ${path} in code editor`}
+      className="mt-0.5 block w-full min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-left text-[10px] text-muted outline-none transition hover:text-brand focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-brand/30"
+      style={{ direction: "rtl" }}
+      title={path}
+      type="button"
+      onClick={() => onOpenFile?.(path)}
+    >
+      {path}
+    </button>
   );
 }
 
@@ -628,44 +646,6 @@ function editTraceDetails(entry) {
   }
   return { input, path };
 }
-
-function ShellCommandDisclosure({ entry, initiallyExpanded = false }) {
-  const [expanded, setExpanded] = useState(initiallyExpanded);
-  const details = shellTraceDetails(entry);
-  if (!details) return null;
-
-  return (
-    <div className="min-w-0">
-      <button
-        aria-expanded={expanded}
-        className="group flex min-h-7 max-w-full items-center gap-1 rounded-md pr-1 text-left text-xs font-semibold text-ink outline-none transition hover:text-brand focus-visible:ring-2 focus-visible:ring-brand/30"
-        type="button"
-        onClick={() => setExpanded((current) => !current)}
-      >
-        <span className="truncate">Running {details.shell} commands</span>
-        <ChevronRight
-          aria-hidden="true"
-          className={`shrink-0 text-muted transition-transform duration-150 ${expanded ? "rotate-90" : ""}`}
-          size={14}
-        />
-      </button>
-      <div
-        className={`grid transition-[grid-template-rows,opacity] duration-150 ease-out ${
-          expanded ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-        }`}
-      >
-        <div className="overflow-hidden">
-          {expanded ? <>
-            <pre className="workflow-scrollbar mt-1 max-h-40 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-slate-50 px-2.5 py-2 font-mono text-[10px] leading-4 text-slate-600 dark:bg-[#111113] dark:text-[#b9b9b9]">
-              {details.command || "Waiting for command..."}
-            </pre>
-          </> : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 
 export function shellTraceDetails(entry) {
   if (!entry || entry.kind !== "tool") return null;

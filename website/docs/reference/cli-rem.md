@@ -62,6 +62,7 @@ Raticode rem follow --timeout 30m
 Raticode rem cancel-reply --message rem-msg-123
 Raticode rem read-now
 Raticode rem take-back rem-msg-124
+Raticode rem send-to rem-msg-118 Pax
 Raticode rem conversation-thread rem-msg-120 --pin --name "Login bug"
 ```
 
@@ -74,8 +75,9 @@ Raticode rem conversation-thread rem-msg-120 --pin --name "Login bug"
 - `follow` prints each new message as it arrives until it is stopped or `--timeout` passes.
 - `cancel-reply` stops the reply Rem is still reading or thinking about, like **Cancel** in the chat. With `--message ID` (the `request_id` `say` printed) it stops only the reply to that message, including one of several replies Rem writes at once (*Changed in Raticode 0.7.2*). Its result says `"cancelled": true` when it stopped one; once Rem acts on its answer, such as starting a task, nothing is cancelled. See [Cancel a reply](../rem/home.md#cancel-a-reply). *New in 0.7.0.*
 - `read-now` has Rem read your unread messages now, like **Read now** in the chat, instead of after its 10-second wait. They are still read together. Its result lists the messages read in `read`; while Rem is replying, it reads them too and Rem answers them in a reply of their own beside that one (*Changed in Raticode 0.7.2*; 0.7.1 read nothing then). See [How Rem reads your messages](../rem/home.md#how-rem-reads-your-messages). *New in 0.7.0.*
-- `conversation-thread ID` pins (`--pin`/`--unpin`), renames (`--name`; an empty name goes back to the first message's words) or marks read (`--read`/`--unread`) one conversation thread, like the **Conversations** pane. `ID` is the thread's first message; `messages` shows each message's `reply_root`. See [Conversation threads](../rem/home.md#conversation-threads). *New in 0.7.0.*
+- `conversation-thread ID` pins (`--pin`/`--unpin`), renames (`--name`; an empty name goes back to the first message's words, or for a self-work thread to its objective's name) or marks read (`--read`/`--unread`) one conversation thread, like the **Conversations** pane. `ID` is the thread's first message; `messages` shows each message's `reply_root`. See [Conversation threads](../rem/home.md#conversation-threads). *New in 0.7.0.*
 - `take-back ID` takes back a message Rem hasn't read yet, like **Take back** in the chat: Rem never reads it, and the command prints its text (the result's `taken_back` holds the whole message) so nothing is lost. Once Rem has read the message it is refused with *Rem has already read this message. Cancel the reply to change it.* *New in 0.7.0.*
+- `send-to ID REM` sends your message to another Rem, like **Send to…** under its **Auto-routed to** line: that Rem answers it instead, and the line says you sent it. `REM` is a Rem's name or id, `rem` for Rem. The first Rem's reply keeps going; `cancel-reply` stops it. It's refused for a message Rem hasn't read yet, for the Rem that already has it, and for a Rem that already answered it. Agent tokens can't use it. See [Send a message to another Rem](../rem/rems.md#send-a-message-to-another-rem). *New in Raticode 0.8.0.*
 
 ## Tasks and runs
 
@@ -94,6 +96,9 @@ Raticode rem tasks wait TASK_ID --timeout 30m
 Raticode rem tasks pause TASK_ID --cancel-current
 Raticode rem tasks resume TASK_ID --expected-revision 4
 Raticode rem tasks delete TASK_ID --yes
+Raticode rem tasks archive
+Raticode rem tasks unarchive TASK_ID
+Raticode rem tasks list --archived
 Raticode rem tasks make-workflow TASK_ID
 Raticode rem tasks switch-over TASK_ID --yes
 Raticode rem runs show RUN_ID
@@ -107,6 +112,7 @@ Raticode rem thread send THREAD_ID "Use the staging database"
 
 - A task with no `--schedule` runs once, now.
 - `tasks list` leaves each task's prompt out, so it stays quick with many tasks. `tasks show` prints one task with its prompt.
+- `tasks list` also leaves out [archived tasks](../rem/home.md#archive-finished-tasks): finished more than 7 days ago, or archived by you. `tasks list --archived` lists only those, newest first. `tasks archive` is **Archive all**: it archives every task in **Done**, or just the `TASK_ID`s you name, and prints how many. `tasks unarchive TASK_ID` is **Move back to Done**. Nothing is deleted. *New in Raticode 0.8.0.*
 - `--spec FILE` adds other task fields from a JSON file, such as `provider`, `model` or `acceptance_criteria`.
 - `--provider`, `--model` and `--account` set the task thread's provider, model and account, like the thread picker's [Account menu](../rem/providers.md#choose-a-thread-s-account). The account wins over Rem's account setting; `Raticode provider account list` names the accounts with their sign-in state; with `--format json` each one also has `last_reading`, its newest weekly and 5-hour percentages.
 - `--computer ID` pins the task to one computer from `Raticode computers list`. On a paired desktop it runs as that desktop's own Rem task, for research and conversation tasks only; this computer keeps a stand-in run with its answer and report path, and `runs cancel` stops it there ([Run a task on a paired desktop](../rem/home.md#run-a-task-on-a-paired-desktop), experimental).
@@ -232,7 +238,7 @@ Raticode rem notices --watch --include needs_you
 `notices` returns what needs you or finished since a cursor: Rem tasks that need your answer or finished, self-work proposals waiting for approval, and workflow messages, the notices a [notification](../nodes/notification.md) node with `channel: phone` stored for your phone.
 
 - The first read returns no alerts, only the cursor to start from, so a new script doesn't get the whole history. Save the answer's `cursor` and pass it next time.
-- `--include` picks from `needs_you`, `finished`, `proposals` and `workflow`. A `workflow` alert names its `workflow_id` and `run_id`; read that run with `Raticode rattish logs WORKFLOW_ID RUN_ID`. After a run's first 20 notices, its one "And N more from this run" alert has `more_from_run` set to N. `dropped` counts workflow notices deleted before this read reached them (the computer keeps the newest 500); `--watch` prints them as one alert with `"kind": "dropped"`. A question of Rem's that waits for you while no task stops for it ([auto mode](../rem/home.md#auto-mode-decides-for-you)) is one `needs_you` alert with `"kind": "decision"`, its `project_name` and a `decision` object with `id`, `question` and `recommended`.
+- `--include` picks from `needs_you`, `finished`, `proposals` and `workflow`. A `workflow` alert names its `workflow_id` and `run_id`; read that run with `Raticode rattish logs WORKFLOW_ID RUN_ID`. Its `source` says what left it: `notification` for a notification node, `trigger_approval` or `daily-limit` for a trigger that stopped starting (no `run_id`), or `usage-limit` for a provider usage limit. *`source` is new in Raticode 0.8.0.* After a run's first 20 notices, its one "And N more from this run" alert has `more_from_run` set to N. `dropped` counts workflow notices deleted before this read reached them (the computer keeps the newest 500); `--watch` prints them as one alert with `"kind": "dropped"`. A question of Rem's that waits for you while no task stops for it ([auto mode](../rem/home.md#auto-mode-decides-for-you)) is one `needs_you` alert with `"kind": "decision"`, its `project_name` and a `decision` object with `id`, `question` and `recommended`.
 - For what's waiting right now, use `rem tasks list --needs-you` or `tickets list --proposals`.
 
 ## Rem's settings
@@ -259,14 +265,25 @@ Raticode rem rems add Hamtaro --picture amber --for "Security reviews with Codex
 Raticode rem rems edit Hamtaro --self-work on --approve-own on --confirm-auto-approve \
   --config '{"provider": "codex", "provider_accounts": {"codex": "spare"}}'
 Raticode rem rems edit rem --max-threads 3
+Raticode rem rems edit Hamtaro --retry-blocked off
+Raticode rem rems edit rem --fallbacks '[{"provider": "codex", "model": "gpt-5.5"}, {"provider": "cursor"}]'
+Raticode rem rems edit rem --stop-fallback
 Raticode rem rems remove Hamtaro
+Raticode rem tasks edit TASK_ID --expected-revision 4 --rem Cody
+Raticode rem commits landing --since 2026-12-01 --until 2026-12-07 --branch dev
+Raticode rem commits list ~/Projects/auto-day-trading
 ```
 
 - `add` takes a one-word name; the rest is optional. Without a name, such as `Raticode rem rems add --picture teal`, the Rem gets a random rat name that no Rem uses, as a blank name does in **Add a Rem**. A new Rem starts with self-work off and Rem's models and accounts.
+- *Changed in Raticode 0.8.0.* If you omit `--picture` on `add`, or omit `picture` in an API request to add a Rem, Raticode uses the least used colour among the Rems you've added and still have. Ties go to the first colour in palette order (teal, amber, rose, violet, lime, sky, coral, slate). You can specify a colour another Rem uses.
 - `edit` and `remove` take a Rem's name or id; `rem` is the default Rem. Only what you pass changes. `--project` replaces the Rem's whole project list; repeat it for several. The default Rem's name can't change, and it can't be removed.
+- `remove` gives the Rem's tickets, tasks and objectives to Rem.
+- `rem tasks edit --rem` gives a task to another Rem, by name or id, from its next run ([Which Rem owns a task](../rem/rems.md#which-rem-owns-a-task)).
+- `rem commits landing` counts each Rem's commits, how many landed and its `landing_rate` (landed divided by commits, `null` with none) for local days `--since` to `--until`, both included; without them, the last 7 days. `--branch dev` counts only landings on dev, and `landed_on` splits the landed ones by branch. `--project` limits it to one open project. `rem commits list PROJECT` gives `commits`, each recorded commit's ID with its Rem's id, and `rems`, their names. See [Which Rem made a commit](../rem/rems.md#which-rem-made-a-commit). *New in Raticode 0.8.0.*
 - `--config` is only for the Rems you add. It replaces that Rem's own models and accounts: `chat_provider`, `chat_model`, `chat_effort`, `provider`, `model`, `effort` and `provider_accounts`. A key it leaves out follows Rem's settings. `rem rems edit rem --config` is refused and changes nothing (exit 2): Rem's own models and accounts are set in **Settings > Rem** or with [`rem settings`](#rem-s-settings).
-- `--self-work`, `--pull-backlog` and `--approve-own` take `on` or `off`. `--approve-own on` lets the Rem approve the tickets its self-work research finds without asking you, so it also needs `--confirm-auto-approve`, as `selfwork set --auto-approve` does; without it nothing changes (exit 2).
-- JSON output has `rems` (each with `id`, `name`, `picture`, `instructions`, `projects`, `max_threads`, `self_work`, `config` and `running`), `revision`, `projects` (each open project with the names of the Rems it's enabled for), `pictures`, `accounts`, `providers` and `former` (removed Rems' names, kept for their messages).
+- `--self-work`, `--pull-backlog`, `--retry-blocked` and `--approve-own` take `on` or `off`. `--retry-blocked` is the Rem's [Retry blocked tasks](../rem/board.md#blocked-tasks-get-another-try) switch, on by default. `--approve-own on` lets the Rem approve the tickets its self-work research finds without asking you, so it also needs `--confirm-auto-approve`, as `selfwork set --auto-approve` does; without it nothing changes (exit 2).
+- `--fallbacks` sets a Rem's [fallback providers](../rem/rems.md#fallback-providers), any Rem's, Rem included: a JSON list in order, each with `provider` and an optional `model`, at most 5; `[]` clears it. `--stop-fallback` is **Stop using fallback model**: the Rem's work goes back to its own provider now. *New in Raticode 0.8.0.*
+- JSON output has `rems` (each with `id`, `name`, `picture`, `instructions`, `projects`, `max_threads`, `self_work`, `config`, `fallback_providers`, `fallback` (the fallback standing in now, with `label`, `from_provider` and `until`, or why its self-work stopped, or `null`) and `running`), `revision`, `projects` (each open project with the names of the Rems it's enabled for), `pictures`, `accounts`, `providers`, `former` (removed Rems' names, kept for their messages), `fallback_hours` (how long a fallback stands in, 4) and `fallback_max` (how many fallback providers a Rem may list, 5).
 
 ## Tickets
 
@@ -316,7 +333,8 @@ Raticode selfwork set --expected-revision 4 --session-token-limit 500000 --rate-
 Raticode selfwork set --expected-revision 5 --daily-allowance-percent 11
 Raticode selfwork set --expected-revision 5 --auto-approve --confirm-auto-approve
 Raticode selfwork set --expected-revision 6 --no-auto-approve
-Raticode selfwork set --expected-revision 7 --account claude_code=spare --account codex=auto
+Raticode selfwork set --expected-revision 7 --no-retry-blocked
+Raticode selfwork set --expected-revision 8 --account claude_code=spare --account codex=auto
 Raticode selfwork export > self-work.json
 Raticode selfwork apply --file self-work.json
 Raticode selfwork objectives
@@ -331,7 +349,7 @@ Raticode selfwork objectives edit --id OBJECTIVE_ID --global --done-when "No fla
 Raticode selfwork set --expected-revision 8 --effort Raticode=70 --effort agent-trading=30
 ```
 
-- Apart from `objectives --rem`, these commands work on the default Rem's self-work. For a [Rem you added](../rem/rems.md), `rem rems edit` turns its self-work, backlog pulling and own approvals on or off and sets its max threads; its other self-work settings are in [its settings pane](../rem/rems.md#each-rem-s-settings).
+- Apart from `objectives --rem`, these commands work on the default Rem's self-work. For a [Rem you added](../rem/rems.md), `rem rems edit` turns its self-work, backlog pulling, retrying blocked tasks and own approvals on or off and sets its max threads; its other self-work settings are in [its settings pane](../rem/rems.md#each-rem-s-settings).
 - `status` shows whether self-work is on, what it's doing, how many of its tasks are paused, and its settings.
 - `start` [starts self-work now](../rem/board.md#start-self-work-now), like telling Rem "start self-work now": it turns self-work on if it's off and doesn't wait for 15 quiet minutes. New in 0.6.1.
 - `on` and `off` flip only the switch, like telling Rem "turn on self-work"; turned on, self-work waits for 15 quiet minutes. `set` changes several settings at once and needs `--expected-revision`.

@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { unixTerminalShell } = require("./terminal-shell.cjs");
+const { busyTerminals, unixTerminalShell } = require("./terminal-shell.cjs");
 const { restoreShellPath } = require("./shell-path.cjs");
 const { startReportPdfService } = require("./report-pdf.cjs");
 const shellPathReady = restoreShellPath();
@@ -76,7 +76,9 @@ const {
   removeLegacyAgentBrowserConnection,
   startAgentBrowserService,
 } = require("./agent-browser.cjs");
-const { createBrowserSessions } = require("./browser-sessions.cjs");
+const { createInstructionRelay, startComputerUse } = require("./computer-desktop.cjs");
+const { createKdeConsent } = require("./computer-kde-consent.cjs");
+const { createBrowserSessions, remOwnerForThread } = require("./browser-sessions.cjs");
 const { createBrowserStore } = require("./browser-store.cjs");
 const { createOpenWith } = require("./open-with.cjs");
 const { PARTITIONS: BROWSER_PARTITIONS } = require("./browser-policy.cjs");
@@ -85,7 +87,7 @@ const { createAppLog, redactLog } = require("./app-log.cjs");
 const { createBackendOutput } = require("./backend-log.cjs");
 const { createMainErrorHandler, createTerminalOutput, describeError, rejectionLevel } = require("./main-errors.cjs");
 const util = require("node:util");
-const { createArchiveQueue } = require("./archive-queue.cjs");
+const { answerBusy, createArchiveQueue } = require("./archive-queue.cjs");
 const conversationArchives = createArchiveQueue();
 const { createPathGrantQueue, RENEW_CHECK_MS } = require("./path-grant-queue.cjs");
 const backendPathGrants = createPathGrantQueue();
@@ -116,12 +118,15 @@ const { createLinuxShortcuts, desktopFileInstalled } = require("./linux-shortcut
 const { DESKTOP_PREFIX: WORKFLOW_SHORTCUT_PREFIX, createWorkflowShortcuts, runCommand: workflowShortcutCommand, shortcutFromArgv } = require("./workflow-shortcuts.cjs");
 const { createRunSheet } = require("./workflow-run-sheet.cjs");
 const { CHROME, EDGE, createChromiumEngine } = require("./chromium-engine.cjs");
-const { BACKEND_FEATURES, featureEnv, featureStates, readFeatureChoices, writeFeatureChoice } = require("./feature-preview.cjs");
+const { ACTION_LIMIT_ID, BACKEND_FEATURES, computerActionLimit, computerPermissions, featureEnv, featureStates, readFeatureChoices, writeFeatureChoice } = require("./feature-preview.cjs");
+const { BACKEND_RESTART_CHANNEL, createCrashRestarts, restartBackendKeepingWindow, backendErrorSummary } = require("./backend-restart.cjs");
 const { inspectPath, missingRecentFiles, missingThreadRoots } = require("./path-info.cjs");
+const { createTerminalEditorServer } = require("./terminal-editor-server.cjs");
 const safeFiles = require("./safe-files.cjs");
 const { migrateSource } = require("./rattish-migration.cjs");
 const { installPermissionPolicy, isStudioDocument, studioCsp } = require("./studio-policy.cjs");
 const { createSystemMicrophoneGate, describeSpeechHelper } = require("./voice-diagnostics.cjs");
+const { DOCUMENT_POLICY: HANG_DOCUMENT_POLICY, watchWindowHangs } = require("./window-hang.cjs");
 const { createIpcSecurity, isPathInside, isSafeExternalUrl } = require("./security.cjs");
 // The pictures a page preview may draw from its own folder (htmlPreview.js); never SVG.
 const NEARBY_PICTURE_EXTENSIONS = new Set([".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"]);
@@ -166,6 +171,8 @@ let backgroundTray;
 let backendProcess;
 let reportPdfService;
 let agentBrowserService;
+// RT Computer Use's service, only while its Feature Preview is on.
+let computerUse = null;
 let backendLogStream;
 const desktopGrantSecret = crypto.randomBytes(32).toString("hex");
 const expectedBackendStops = new WeakSet();
@@ -179,9 +186,13 @@ let ipcSecurity;
 let backendErrorIpcSecurity;
 let legacyProjectMigrationToken = "";
 const terminalSessions = new Map();
-const terminalEditorRequests = new Map();
-let terminalEditorServer;
-let terminalEditorEndpoint = "";
+const terminalEditorServer = createTerminalEditorServer({
+  terminalSession: id => terminalSessions.get(id),
+  ownerContents: () => mainWindow?.webContents,
+  pathHandle: targetPath => pathHandle(targetPath),
+  tempDir: os.tmpdir(),
+  log: (level, message) => applicationLog?.write(level, "terminal", message),
+});
 let updateState = {
   available: false,
   checking: false,
@@ -305,6 +316,9 @@ async function defaultBrowserAction(_event, options = {}) {
 }
 
 let lastWindowArgs = null;
+// The window's failed status while the backend hasn't started since launch; a page
+// that loads (or reloads) meanwhile is sent it again. Cleared once a backend is ready.
+let backendStartupFailure = null;
 const shownWindows = new WeakSet();
 // The main window's size, place and maximized state, in the data folder. Wayland
 // compositors may place the window themselves; its size still comes back.
@@ -346,6 +360,14 @@ function showFirstTime(window, opening = mainWindowOpening()) {
   window.show();
   shownWindows.add(window);
 }
+
+// A short name for the data this window shows, so the page's saved copies (the last Kanban
+// board) are only reused against the same data. The port changes every start, so it can't.
+function dataFolderKey() {
+  const manual = process.env.GOFER_API_BASE_URL || process.env.VITE_API_BASE_URL || "";
+  return crypto.createHash("sha256").update(`${getGoferDataDir()}\n${manual}`).digest("hex").slice(0, 16);
+}
+
 // The UI's API token never goes on the renderer's command line, where other local
 // accounts can read it from /proc. The renderer asks for it over gofer:api-session.
 function createWindow(apiBaseUrl, { show = true } = {}) {
@@ -374,6 +396,7 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
       backgroundThrottling: false,
       additionalArguments: [
         `--gofer-api-base-url=${apiBaseUrl}`,
+        `--gofer-data-folder-key=${dataFolderKey()}`,
         ...(legacyProjectMigrationToken ? [`--gofer-legacy-project-migration=${legacyProjectMigrationToken}`] : []),
       ],
     },
@@ -400,12 +423,14 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
   mainWindow.webContents.on("will-redirect", (event, url) => {
     if (!isStudioDocument(url, studioOptions)) event.preventDefault();
   });
-  // Apply CSP to the studio document only; isolated local reports keep their CSS.
+  // Apply CSP to the studio document only; isolated local reports keep their CSS. Its
+  // Document-Policy lets window-hang.cjs read the stack of a hung studio.
   mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = { ...details.responseHeaders };
     if (details.webContentsId === mainWindow?.webContents.id && details.resourceType === "mainFrame"
       && isStudioDocument(details.url, studioOptions)) {
       responseHeaders["Content-Security-Policy"] = [studioCsp({ ...studioOptions, apiBaseUrl })];
+      responseHeaders["Document-Policy"] = [HANG_DOCUMENT_POLICY];
     }
     callback({ responseHeaders });
   });
@@ -430,12 +455,15 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
     if (template.length) Menu.buildFromTemplate(template).popup({ window });
   });
 
-  mainWindow.on("unresponsive", () => applicationLog?.write("warn", "renderer", "The Raticode window stopped responding"));
-  mainWindow.on("responsive", () => applicationLog?.write("info", "renderer", "The Raticode window is responding again"));
+  watchWindowHangs(mainWindow, mainWindow.webContents, (level, message) => applicationLog?.write(level, "renderer", message), os);
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
     // -3 is an aborted load, which a normal navigation or reload causes.
     if (!isMainFrame || errorCode === -3) return;
     applicationLog?.write("error", "renderer", `The Raticode window could not load ${String(validatedUrl || "").split(/[?#]/)[0]}: ${errorDescription} (${errorCode})`);
+  });
+
+  mainWindow.webContents.on("did-finish-load", () => {
+    if (backendStartupFailure && !window.isDestroyed()) window.webContents.send(BACKEND_RESTART_CHANNEL, backendStartupFailure);
   });
 
   mainWindow.webContents.once("did-finish-load", () => {
@@ -490,6 +518,16 @@ function createWindow(apiBaseUrl, { show = true } = {}) {
     if (details?.isMainFrame && !details.isSameDocument) void browserWindow().closeNow();
   });
   mainWindow.webContents.on("render-process-gone", () => void browserWindow().closeNow());
+  // The microphone and the provider turn belong to this renderer.
+  const endVoice = () => {
+    const control = computerUse?.control;
+    if (window === mainWindow && control?.status().voice) control.stop("window");
+  };
+  window.webContents.on("render-process-gone", endVoice);
+  window.webContents.on("did-start-navigation", (details) => {
+    if (details?.isMainFrame && !details.isSameDocument) endVoice();
+  });
+  window.on("close", endVoice);
 
   if (process.env.GOFER_ELECTRON_DEVTOOLS === "1") {
     mainWindow.webContents.openDevTools({ mode: "detach" });
@@ -578,6 +616,8 @@ function startBackend(port = 0) {
         // Backend log records arrive on stderr as JSON lines for Settings > Developer.
         GOFER_LOG_FORMAT: "desktop",
         GOFER_LOG_LEVEL: process.env.GOFER_LOG_LEVEL || "debug",
+        // Sandboxed turns can't read the sign-ins kept in this profile (agent_credentials.py).
+        GOFER_ELECTRON_USER_DATA: app.getPath("userData"),
         // Paired phones read the same log from its file (Developer log on the phone).
         ...(applicationLog?.file ? { GOFER_APP_LOG: applicationLog.file } : {}),
         // Dictation on macOS uses Apple's on-device recognizer through this helper.
@@ -586,6 +626,11 @@ function startBackend(port = 0) {
         ...(agentBrowserService ? {
           GOFER_BROWSER_SERVICE_URL: agentBrowserService.url,
           GOFER_BROWSER_ADMIN_TOKEN: agentBrowserService.adminToken,
+        } : {}),
+        // Lets the backend grant and revoke RT Computer Use per turn (computer_tools.py).
+        ...(computerUse ? {
+          GOFER_COMPUTER_SERVICE_URL: computerUse.service.url,
+          GOFER_COMPUTER_ADMIN_TOKEN: computerUse.service.adminToken,
         } : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -664,8 +709,7 @@ function startBackend(port = 0) {
       const ran = ((Date.now() - backendStarted) / 1000).toFixed(1);
       const how = signal ? `signal ${signal}` : `exit code ${code}`;
       if (backendProcess === child) {
-        backendPathGrants.reset();
-        loggedPathGrants.clear();
+        revokeBackendAccess();
         backendProcess = undefined;
         closeBackendLogStream();
       }
@@ -689,10 +733,22 @@ function startBackend(port = 0) {
       setTimeout(() => {
         if (isQuitting || quitPending) { stoppedForQuit(); return; }
         applicationLog?.write("error", "backend", `Backend stopped unexpectedly after ${ran} s (${how})`);
-        showBackendCrash(exitError);
+        if (isSmokeTest) { showBackendCrash(exitError); return; }
+        // Behind the open window, even one hidden in the tray, so self-work and Rem runs resume.
+        backendCrashed({ exitCode: code, signal }, exitError);
       }, BACKEND_CRASH_GRACE_MS);
     });
   });
+}
+
+// The desktop services outlive the backend. End its turns even if it crashed
+// and won't restart. Live voice can also be listening between grants.
+function revokeBackendAccess() {
+  backendPathGrants.reset();
+  loggedPathGrants.clear();
+  agentBrowserService?.revokeBackendAccess();
+  computerUse?.service.revokeBackendAccess();
+  if (computerUse?.control?.status().voice) computerUse.control.stop("backend");
 }
 
 function getBackendCommand() {
@@ -781,10 +837,7 @@ function dataDirConfigPath() {
 // Resolves when the stopped backend has exited and so freed the data folder's lock,
 // or after BACKEND_STOP_WAIT_MS; the next backend also retries the lock for a while.
 function stopBackend() {
-  backendPathGrants.reset();
-  loggedPathGrants.clear();
-  // Turns end with their backend, and so does their browser access.
-  agentBrowserCapabilities.revokeAll();
+  revokeBackendAccess();
   if (!backendProcess || backendProcess.killed) return Promise.resolve();
 
   const child = backendProcess;
@@ -836,6 +889,24 @@ function closeBackendLogStream() {
   backendLogStream = undefined;
 }
 
+// Starts a backend that stopped by itself again, up to 3 times in 10 minutes. The stop
+// that reaches the cap, like a restart that fails, is shown in the main window's
+// restart overlay, and in the error window when no main window is on screen.
+const backendCrashed = createCrashRestarts({
+  restart: (exit) => restartBackendInPlace("crash", exit),
+  fail: (status, error) => reportBackendCrash(status, error),
+  log: (message) => applicationLog?.write("warn", "backend", message),
+});
+
+function visibleMainWindow() {
+  return mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+}
+
+function reportBackendCrash(status, error) {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(BACKEND_RESTART_CHANNEL, status);
+  if (!visibleMainWindow()) showBackendCrash(error || Object.assign(new Error(status.message), { backendExit: true }));
+}
+
 function showBackendCrash(error) {
   if (isSmokeTest) {
     console.error(
@@ -850,10 +921,30 @@ function showBackendCrash(error) {
   createBackendErrorWindow(error, { title: "Raticode backend stopped" });
 }
 
-function createBackendErrorWindow(error, { title = "Raticode backend did not start" } = {}) {
-  // Startup failures outside the backend process (a port, the PDF or browser
-  // service, a bad ready message) were only ever shown in this window.
+// Failures outside the backend process (a port, the PDF or browser service, a bad
+// ready message) are only in this log line; the backend's own output is logged already.
+function logBackendFailure(error, title = "Raticode backend did not start") {
   if (!error?.backendExit) applicationLog?.write("error", "desktop", `${title}: ${error?.stack || error}`);
+}
+
+// At launch the main window is already open, so a backend that doesn't start is shown
+// there (BackendRestartOverlay, reason "startup") with Try again and Open logs. The
+// separate error window opens only when no main window is on screen.
+function reportBackendStartupFailure(error) {
+  const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  if (!window) {
+    createBackendErrorWindow(error);
+    return;
+  }
+  backendStartupFailure = { step: "failed", reason: "startup", message: redactLog(backendErrorSummary(error instanceof Error ? error.message : String(error))) };
+  // A page still loading is sent it on did-finish-load (createWindow).
+  if (!window.webContents.isLoading()) window.webContents.send(BACKEND_RESTART_CHANNEL, backendStartupFailure);
+  if (visibleMainWindow()) logBackendFailure(error);
+  else createBackendErrorWindow(error);
+}
+
+function createBackendErrorWindow(error, { title = "Raticode backend did not start" } = {}) {
+  logBackendFailure(error, title);
   const message = redactLog(error instanceof Error ? error.message : String(error));
   if (backendErrorWindow && !backendErrorWindow.isDestroyed()) {
     backendErrorWindow.focus();
@@ -944,17 +1035,10 @@ app.whenReady().then(async () => {
   try {
     createBackgroundTray();
     const backendPort = await allocateBackendPort();
-    backendReady = shellPathReady.then(async () => {
-      reportPdfService = await startReportPdfService({ BrowserWindow, session });
-      agentBrowserService = await startAgentBrowserService(agentBrowser.handle, agentBrowserCapabilities);
-      // In-process Electron tests reach the service without exporting its token.
-      if (process.env.GOFER_ELECTRON_TEST_HOOKS === "1") globalThis.__raticodeTestHooks = { agentBrowserService };
-      removeLegacyAgentBrowserConnection(getGoferDataDir());
-      return startBackend(backendPort);
-    });
+    backendReady = shellPathReady.then(() => startServicesAndBackend(backendPort));
     // Handlers await readiness; neither Python nor terminal setup gates first paint.
     createWindow(process.env.GOFER_API_BASE_URL || process.env.VITE_API_BASE_URL || `http://127.0.0.1:${backendPort}`);
-    void startTerminalEditorServer().catch(error => applicationLog.write("error", "terminal", error.message));
+    void terminalEditorServer.start().catch(error => applicationLog.write("error", "terminal", error.message));
     const backend = await backendReady;
     activeApiBaseUrl = backend.apiBaseUrl;
     activeUiApiToken = backend.apiToken;
@@ -970,12 +1054,94 @@ app.whenReady().then(async () => {
       return;
     }
 
-    createBackendErrorWindow(error);
+    reportBackendStartupFailure(error);
   }
 
 });
 
 app.on("activate", showMainWindow);
+
+// Starts the backend with the services it is given at launch. A restart after a launch
+// failure (Try again) starts any service that didn't start then; a running one is kept.
+async function startServicesAndBackend(port) {
+  reportPdfService ||= await startReportPdfService({ BrowserWindow, session });
+  if (!agentBrowserService) {
+    agentBrowserService = await startAgentBrowserService(agentBrowser.handle, agentBrowserCapabilities);
+    // In-process Electron tests reach the service without exporting its token.
+    if (process.env.GOFER_ELECTRON_TEST_HOOKS === "1") globalThis.__raticodeTestHooks = { agentBrowserService };
+  }
+  removeLegacyAgentBrowserConnection(getGoferDataDir());
+  await syncComputerUse();
+  return startBackend(port);
+}
+
+// Starts or stops RT Computer Use to match its Feature Preview. A failure leaves it off
+// and never stops the backend from starting.
+// What the window last said the paired phone can do with live voice (phoneReady).
+let computerPhoneReady = { canStart: false, wakeWord: "", phoneWake: false };
+// Rem's instructions the window was asked to start in RT Computer Use's thread, waiting
+// for its answer. Made when RT Computer Use first starts.
+let computerInstructions = null;
+
+async function syncComputerUse() {
+  const on = featurePreview()["computer-use"] === true && !isSmokeTest;
+  if (!on) {
+    computerUse?.close();
+    computerUse = null;
+    return;
+  }
+  if (computerUse) return;
+  computerInstructions ??= createInstructionRelay({
+    send(payload) {
+      const contents = mainWindow?.webContents;
+      if (!contents || contents.isDestroyed()) return false;
+      contents.send("gofer:computer-instruction", payload);
+      return true;
+    },
+  });
+  try {
+    computerUse = await startComputerUse({
+      dataDir: getGoferDataDir,
+      permissions: () => computerPermissions(featurePreviewFile()),
+      actionLimit: () => computerActionLimit(featurePreviewFile()),
+      BrowserWindow, globalShortcut, ipcMain, nativeImage, screen,
+      onVoiceState: (state) => {
+        if (state.openThread) showMainWindow();
+        const contents = mainWindow?.webContents;
+        if (contents && !contents.isDestroyed()) contents.send("gofer:computer-voice-state", state);
+      },
+      // The paired phone's mic, wake word and Talk taps, relayed by the backend.
+      phoneReady: () => computerPhoneReady,
+      onPhone: (payload) => {
+        const contents = mainWindow?.webContents;
+        if (!contents || contents.isDestroyed()) return false;
+        contents.send("gofer:computer-phone", payload);
+        return true;
+      },
+      // Rem's instruction for RT Computer Use, started in RT Computer Use's own thread.
+      // The window answers whether it started it (computerInstructionResult).
+      // Its owner lets Rem answer that thread's questions.
+      onInstruction: async (payload) => {
+        const answer = await computerInstructions.request(payload);
+        return answer.ok && answer.threadId ? { ...answer, owner: remOwnerForThread(answer.threadId) } : answer;
+      },
+      // A link in the bar's message opens in Raticode's Browser, as a link in chat does.
+      openLink: (url) => {
+        if (!isSafeExternalUrl(url)) return;
+        showMainWindow();
+        const contents = mainWindow?.webContents;
+        if (contents && !contents.isDestroyed()) contents.send("gofer:browser-open-tab", { url });
+      },
+      backendRequest,
+      userData: app.getPath("userData"),
+      ozone: app.commandLine.getSwitchValue("ozone-platform"),
+    });
+    applicationLog?.write("info", "computer-use", `RT Computer Use is on (${computerUse.support.kind}).`);
+  } catch (error) {
+    applicationLog?.write("error", "computer-use", `RT Computer Use didn't start: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+app.on("will-quit", () => { computerUse?.close(); computerUse = null; });
 
 function showMainWindow() {
   if ((!mainWindow || mainWindow.isDestroyed()) && lastWindowArgs && !isQuitting) createWindow(...lastWindowArgs);
@@ -1092,7 +1258,7 @@ ipcMain.on("gofer:dictation-overlay-action", (event, action) => {
 // On a Wayland desktop apps can't grab keys, so Raticode asks the desktop (KDE's shortcut
 // service, the Global Shortcuts portal, or GNOME's custom shortcuts) to add its system-wide
 // shortcuts, only while they are turned on. See linux-shortcuts.cjs.
-const dictationSupport = shortcutSupport({ ozonePlatform: app.commandLine.getSwitchValue("ozone-platform") });
+const dictationSupport = shortcutSupport({ ozone: app.commandLine.getSwitchValue("ozone-platform") });
 const dictationCommand = process.platform === "linux"
   ? toggleCommand({ packaged: app.isPackaged, appPath: app.getAppPath(), configHome: process.env.XDG_CONFIG_HOME || "" })
   : "";
@@ -1169,7 +1335,7 @@ const screenContext = createScreenContext({
   desktopCapturer,
   screen,
   systemPreferences,
-  support: captureSupport({ ozonePlatform: app.commandLine.getSwitchValue("ozone-platform") }),
+  support: captureSupport({ ozone: app.commandLine.getSwitchValue("ozone-platform") }),
   ownSourceIds: () => [mainWindow, dictationOverlayWindow]
     .filter((window) => window && !window.isDestroyed())
     .map((window) => { try { return window.getMediaSourceId(); } catch { return ""; } }),
@@ -1288,7 +1454,9 @@ function completeLifecycle(event, { requestId, approved, ready } = {}) {
   lifecyclePending = null;
   return true;
 }
-function prepareLifecycle(reason) {
+// closesTerminals: the window's terminals end too (Quit, Restart to update), so the
+// question names the ones still running a program. A backend restart keeps them.
+function prepareLifecycle(reason, { closesTerminals = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed() || isSmokeTest || lifecycleOwnerId !== mainWindow.webContents.id) return Promise.resolve(true);
   if (lifecyclePending) return lifecyclePending.promise;
   const requestId = crypto.randomUUID();
@@ -1296,7 +1464,8 @@ function prepareLifecycle(reason) {
   const promise = new Promise(done => { resolve = done; });
   lifecyclePending = { requestId, ownerId: mainWindow.webContents.id, resolve, promise };
   showMainWindow();
-  mainWindow.webContents.send("gofer:prepare-lifecycle", { requestId, reason });
+  const terminals = closesTerminals ? busyTerminals(terminalSessions, mainWindow.webContents.id) : [];
+  mainWindow.webContents.send("gofer:prepare-lifecycle", { requestId, reason, terminals });
   // A crashed/unresponsive renderer must not silently approve losing drafts.
   const owner = mainWindow.webContents;
   const cancel = () => {
@@ -1309,7 +1478,7 @@ app.on("before-quit", (event) => {
   quitPending = true;
   if (!lifecycleApproved && mainWindow && !mainWindow.isDestroyed() && !isSmokeTest) {
     event.preventDefault();
-    void prepareLifecycle("quit Raticode").then(approved => {
+    void prepareLifecycle("quit Raticode", { closesTerminals: true }).then(approved => {
       if (approved) { lifecycleApproved = true; app.quit(); return; }
       quitPending = false;
       // Ctrl+C in the terminal also stopped the backend; say so now that Raticode stays open.
@@ -1329,7 +1498,7 @@ app.on("before-quit", (event) => {
   browserWindow().destroy();
   browsers.closeAll();
   geckoWindow.close();
-  closeTerminalEditorServer();
+  terminalEditorServer.close();
   closeAllTerminals();
   stopBackend();
   if (!logsDrained && applicationLog) {
@@ -1371,6 +1540,34 @@ function setupIpcHandlers() {
   registerIpcHandlers(ipcMain, {
     completeLifecycle,
     defaultBrowser: defaultBrowserAction,
+    computerPhoneReady: (_event, state = {}) => {
+      computerPhoneReady = {
+        canStart: state?.canStart === true,
+        wakeWord: typeof state?.wakeWord === "string" ? state.wakeWord.slice(0, 40) : "",
+        phoneWake: state?.phoneWake === true,
+      };
+      computerUse?.control?.phoneChanged();
+      return true;
+    },
+    computerInstructionResult: (_event, answer = {}) => Boolean(computerInstructions?.settle(answer)),
+    // RT Computer Use's thread for Rem's instruction ended a turn: Rem settles the goal it keeps
+    // and answers the message that sends the thread back to work, if any (control.checkTurn).
+    computerTurnEnded: async (_event, { threadId, reply, stopped, failed, error, taken } = {}) => {
+      if (!computerUse?.control || typeof threadId !== "string" || !threadId || threadId.length > 128) return { outcome: "not-directed" };
+      return computerUse.control.checkTurn(remOwnerForThread(threadId), {
+        reply: typeof reply === "string" ? reply.slice(0, 4000) : "",
+        stopped: stopped === true,
+        failed: failed === true,
+        error: typeof error === "string" ? error.slice(0, 4000) : "",
+        taken: taken === true,
+      });
+    },
+    computerVoice: (_event, { action, id, threadId, interruption, message } = {}) => {
+      if (!computerUse?.control) throw new Error(computerUse?.support.reason || "Turn on RT Computer Use in Settings > Developer > Feature Preview.");
+      if (typeof id !== "string" || !id || id.length > 128) throw new Error("Invalid live voice session.");
+      const owner = typeof threadId === "string" && threadId && remOwnerForThread(threadId);
+      return computerUse.control.liveVoice(action, id, owner, interruption, message);
+    },
     configureGlobalDictation: async (_event, options = {}) => {
       const settings = {
         enabled: options?.enabled === true,
@@ -1485,7 +1682,7 @@ function setupIpcHandlers() {
     installDownloadedUpdate,
     listDirectory,
     listProjectFiles: (_event, options = {}) => listProjectFiles(resolveExactPath(options.projectRoot, { grantId: options.grantId, mustExist: true })),
-    searchProject: (_event, options = {}) => searchProject(resolveExactPath(options.projectRoot, { grantId: options.grantId, mustExist: true }), options),
+    searchProject: (event, options = {}) => searchProject(resolveExactPath(options.projectRoot, { grantId: options.grantId, mustExist: true }), options, { windowId: event.sender.id }),
     replaceProject: (_event, options = {}) => replaceProject(resolveExactPath(options.projectRoot, { grantId: options.grantId, mustExist: true }), options),
     undoReplace: (_event, options = {}) => undoReplace(resolveExactPath(options.projectRoot, { grantId: options.grantId, mustExist: true })),
     openLogsFolder,
@@ -1507,6 +1704,7 @@ function setupIpcHandlers() {
     selectPath,
     setDataDir,
     closeTerminal,
+    busyTerminals: (event) => busyTerminals(terminalSessions, event.sender.id),
     completeTerminalEditor,
     writeTerminal,
     writeTextFile,
@@ -1559,6 +1757,8 @@ const geckoControl = createGeckoControl({
   log: (level, message) => applicationLog?.write(level, "browser", message),
 });
 
+// Rem's browser grants; Rem's profile is emptied when the last one ends.
+const agentBrowserCapabilities = createCapabilityRegistry();
 const browsers = createBrowserSessions({
   app,
   Menu,
@@ -1590,6 +1790,7 @@ const browsers = createBrowserSessions({
       if (target && !target.isDestroyed()) target.webContents.send("gofer:gecko-shared", tabs);
     }
   },
+  remGrants: agentBrowserCapabilities,
 });
 firefoxEngine.events.on("exit", () => browsers.firefoxStopped());
 // Firefox tabs come back once the user closes the window they signed in with.
@@ -1606,13 +1807,13 @@ const geckoWindow = createGeckoWindow({
   // Firefox's window sits in whichever window shows the Browser.
   getWindow: (host) => (host === "popout" && browserWindow().window) || (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
   log: (level, message) => applicationLog?.write(level, "browser", message),
-  x11Switch: app.commandLine.getSwitchValue("ozone-platform") === "x11",
+  ozone: app.commandLine.getSwitchValue("ozone-platform"),
   control: geckoControl,
   ask: async ({ message, detail }) => (await dialog.showMessageBox(mainWindow, { type: "question", buttons: ["Import", "Cancel"], defaultId: 1, cancelId: 1, message, detail })).response === 0,
   onState: (state) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("gofer:gecko-state", state); },
   relaunch: async () => {
     if (process.env.VITE_DEV_SERVER_URL) return { manual: true };
-    if (!await prepareLifecycle("restart Raticode")) return { cancelled: true };
+    if (!await prepareLifecycle("restart Raticode", { closesTerminals: true })) return { cancelled: true };
     lifecycleApproved = true;
     app.relaunch({ args: [...process.argv.slice(1).filter((arg) => arg !== X11_SWITCH), X11_SWITCH] });
     app.quit();
@@ -1641,7 +1842,6 @@ function browserWindow() {
   return browserWindowManager;
 }
 
-const agentBrowserCapabilities = createCapabilityRegistry();
 const agentBrowser = createAgentBrowserController({
   openTab: (details) => browsers.openAgentTab(details),
   agentTabs: (agent) => browsers.agentTabs(agent),
@@ -1690,7 +1890,7 @@ async function createTerminal(event, options = {}) {
       GIT_EDITOR: editorCommand,
       TERM: "xterm-256color",
       RATICODE_EDITOR_CWD: cwd,
-      RATICODE_EDITOR_ENDPOINT: terminalEditorEndpoint,
+      RATICODE_EDITOR_ENDPOINT: terminalEditorServer.endpoint,
       RATICODE_EDITOR_RUNTIME: process.execPath,
       RATICODE_EDITOR_SCRIPT: path.join(__dirname, "terminal-editor.cjs"),
       RATICODE_EDITOR_TOKEN: editorToken,
@@ -1704,6 +1904,7 @@ async function createTerminal(event, options = {}) {
     id,
     editorToken,
     ownerId: event.sender.id,
+    shellCommand: shell.command,
     terminal,
   };
   terminalSessions.set(id, session);
@@ -1748,19 +1949,15 @@ function resizeTerminal(event, options = {}) {
 function closeTerminal(event, options = {}) {
   const session = ownedTerminalSession(event, options.id);
   terminalSessions.delete(session.id);
-  cancelTerminalEditorRequests(session.id, "The terminal was closed.");
+  terminalEditorServer.cancel(session.id, "The terminal was closed.");
   session.terminal.kill();
   return { closed: true };
 }
 
 function completeTerminalEditor(event, options = {}) {
-  const request = typeof options.requestId === "string"
-    ? terminalEditorRequests.get(options.requestId)
-    : null;
-  if (!request || request.ownerId !== event.sender.id) {
+  if (!terminalEditorServer.complete(options.requestId, event.sender.id)) {
     throw new Error("Git editor request was not found.");
   }
-  finishTerminalEditorRequest(request, { ok: true });
   return { completed: true };
 }
 
@@ -1801,102 +1998,6 @@ async function terminalEditorLauncherPath() {
 
 function shellQuote(value) {
   return `'${String(value).replaceAll("'", `'"'"'`)}'`;
-}
-
-function startTerminalEditorServer() {
-  if (terminalEditorServer) return Promise.resolve();
-  terminalEditorEndpoint = process.platform === "win32"
-    ? `\\\\.\\pipe\\raticode-editor-${process.pid}-${crypto.randomUUID()}`
-    : path.join(os.tmpdir(), `raticode-editor-${process.pid}-${crypto.randomUUID()}.sock`);
-  terminalEditorServer = net.createServer(handleTerminalEditorConnection);
-  return new Promise((resolve, reject) => {
-    terminalEditorServer.once("error", reject);
-    terminalEditorServer.listen(terminalEditorEndpoint, () => {
-      terminalEditorServer.off("error", reject);
-      resolve();
-    });
-  });
-}
-
-function handleTerminalEditorConnection(socket) {
-  socket.setEncoding("utf8");
-  let requestText = "";
-  const fail = (error) => {
-    socket.end(`${JSON.stringify({ error, ok: false })}\n`);
-  };
-  socket.on("data", async (chunk) => {
-    requestText += chunk;
-    if (requestText.length > 16 * 1024) {
-      fail("Git editor request was too large.");
-      return;
-    }
-    const newline = requestText.indexOf("\n");
-    if (newline < 0) return;
-    socket.removeAllListeners("data");
-    try {
-      const payload = JSON.parse(requestText.slice(0, newline));
-      const session = terminalSessions.get(payload.terminalId);
-      if (!session || payload.token !== session.editorToken) {
-        fail("Git editor request was rejected.");
-        return;
-      }
-      const targetPath = path.resolve(String(payload.targetPath || ""));
-      const stat = await fs.promises.stat(targetPath);
-      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
-        fail("Git editor target is not an editable text file.");
-        return;
-      }
-      const content = await fs.promises.readFile(targetPath);
-      if (content.includes(0)) {
-        fail("Git editor target is not a text file.");
-        return;
-      }
-      const handle = pathHandle(targetPath);
-      const request = {
-        id: crypto.randomUUID(),
-        ownerId: session.ownerId,
-        socket,
-        targetPath: handle.path,
-        terminalId: session.id,
-      };
-      terminalEditorRequests.set(request.id, request);
-      const owner = mainWindow?.webContents;
-      if (!owner || owner.isDestroyed() || owner.id !== session.ownerId) {
-        finishTerminalEditorRequest(request, { error: "Raticode's editor is unavailable.", ok: false });
-        return;
-      }
-      owner.send("gofer:terminal-open-editor", { path: handle.path, requestId: request.id });
-    } catch (error) {
-      fail(error instanceof Error ? error.message : String(error));
-    }
-  });
-}
-
-function finishTerminalEditorRequest(request, response) {
-  if (!request || !terminalEditorRequests.delete(request.id)) return;
-  request.socket.end(`${JSON.stringify(response)}\n`);
-}
-
-function cancelTerminalEditorRequests(terminalId, error) {
-  for (const request of [...terminalEditorRequests.values()]) {
-    if (request.terminalId === terminalId) {
-      finishTerminalEditorRequest(request, { error, ok: false });
-    }
-  }
-}
-
-function closeTerminalEditorServer() {
-  for (const request of [...terminalEditorRequests.values()]) {
-    finishTerminalEditorRequest(request, { error: "Raticode was closed.", ok: false });
-  }
-  terminalEditorServer?.close();
-  terminalEditorServer = undefined;
-  if (process.platform !== "win32" && terminalEditorEndpoint) {
-    try { fs.unlinkSync(terminalEditorEndpoint); } catch {
-      // The operating system may already have removed the socket.
-    }
-  }
-  terminalEditorEndpoint = "";
 }
 
 function ownedTerminalSession(event, id) {
@@ -2000,7 +2101,7 @@ function closeTerminalsForOwner(ownerId) {
   for (const [id, session] of terminalSessions.entries()) {
     if (session.ownerId !== ownerId) continue;
     terminalSessions.delete(id);
-    cancelTerminalEditorRequests(id, "The terminal was closed.");
+    terminalEditorServer.cancel(id, "The terminal was closed.");
     session.terminal.kill();
   }
 }
@@ -2008,7 +2109,7 @@ function closeTerminalsForOwner(ownerId) {
 function closeAllTerminals() {
   for (const [id, session] of terminalSessions.entries()) {
     terminalSessions.delete(id);
-    cancelTerminalEditorRequests(id, "The terminal was closed.");
+    terminalEditorServer.cancel(id, "The terminal was closed.");
     session.terminal.kill();
   }
 }
@@ -2296,7 +2397,7 @@ async function installDownloadedUpdate() {
   if (process.platform === "darwin" && !updateState.downloaded) {
     throw new Error("macOS is still checking the downloaded update. Raticode restarts when it's ready.");
   }
-  if (!await prepareLifecycle("install the update")) return getUpdateState();
+  if (!await prepareLifecycle("install the update", { closesTerminals: true })) return getUpdateState();
   lifecycleApproved = true;
   isQuitting = true;
   stopBackend();
@@ -2946,16 +3047,40 @@ function featureChoices() {
   return readFeatureChoices(featurePreviewFile());
 }
 function featurePreview() {
-  return featureStates(featureChoices(), process.env);
+  const states = featureStates(featureChoices(), process.env);
+  if (states["computer-use"] && computerUse?.kdeConsent) {
+    const { enabled, saved } = computerUse.kdeConsent.status();
+    states["computer-kde"] = enabled;
+    states["computer-kde-saved"] = saved;
+  }
+  return states;
 }
 // The backend reads these features at startup, so a change restarts it.
 async function setFeaturePreview(_event, { id, enabled } = {}) {
+  if (id === "computer-kde" && computerUse?.kdeConsent && featurePreview()["computer-use"]) {
+    const revoked = await computerUse.kdeConsent.set(enabled);
+    return { features: featurePreview(), revoked };
+  }
+  // Session settings apply to the next session, so they need no restart.
+  if ((id === "computer-auto" || id === ACTION_LIMIT_ID) && featurePreview()["computer-use"]) {
+    writeFeatureChoice(featurePreviewFile(), id, enabled);
+    return { features: featurePreview() };
+  }
   if (!Object.hasOwn(BACKEND_FEATURES, id) || typeof enabled !== "boolean") throw new Error("Unknown feature preview.");
   if (featurePreview()[id] === enabled) return { features: featurePreview() };
   if (!await prepareLifecycle("change a feature preview")) return { cancelled: true, features: featurePreview() };
+  let revoked = true;
+  if (id === "computer-use" && !enabled && process.platform === "linux") {
+    // This profile may have remembered access on a previous Wayland login,
+    // even if this session uses X11 or the desktop service failed to start.
+    const consent = computerUse?.kdeConsent ?? createKdeConsent({
+      dataDir: getGoferDataDir, userData: app.getPath("userData"),
+    });
+    if (consent.status().enabled) revoked = await consent.set(false);
+  }
   writeFeatureChoice(featurePreviewFile(), id, enabled);
-  await replaceBackendWindow();
-  return { features: featurePreview() };
+  await restartBackendInPlace("feature-preview");
+  return { features: featurePreview(), revoked };
 }
 // Aborted requests, cancelled editor work and the ResizeObserver notice are routine.
 const ROUTINE_RENDERER_ERRORS = /^(?:AbortError\b|Canceled\b|Error: Canceled\b|ResizeObserver loop)|\bThe (?:operation|user) (?:was )?aborted\b/;
@@ -2999,7 +3124,7 @@ async function configureRem(_event, options = {}) {
 async function archiveRem(_event, { thread, messages, deleted } = {}) {
   const config = remSettings();
   if (!config.archiveFolder) return { skipped: true };
-  const result = await conversationArchives.archive(config.archiveFolder, thread, messages, { dataDir: getGoferDataDir(), deleted: deleted === true });
+  const result = await answerBusy(conversationArchives.archive(config.archiveFolder, thread, messages, { dataDir: getGoferDataDir(), deleted: deleted === true }));
   for (const warning of result.warnings || []) applicationLog?.write("warn", "archive", warning);
   return result;
 }
@@ -3008,7 +3133,8 @@ async function archiveRem(_event, { thread, messages, deleted } = {}) {
 async function purgeRem(_event, { threadIds } = {}) {
   const config = remSettings();
   if (!config.archiveFolder) return { skipped: true };
-  const result = await conversationArchives.purge(config.archiveFolder, threadIds);
+  const result = await answerBusy(conversationArchives.purge(config.archiveFolder, threadIds));
+  if (result.busy) return result;
   applicationLog?.write("info", "archive", `Deleted ${result.purged} thread(s) permanently from the conversation archive; removed ${result.attachmentsRemoved} unshared attachment(s).`);
   return result;
 }
@@ -3419,10 +3545,55 @@ function getIpcSecurity() {
 
 async function restartBackend() {
   if (!await prepareLifecycle("restart the backend")) return { cancelled: true };
-  return replaceBackendWindow();
+  return restartBackendInPlace("restart");
 }
 
-async function replaceBackendWindow() {
+// Restarts the backend behind the open window (see backend-restart.cjs). With no
+// window to keep, or when the new backend had to take a new port, it falls back to
+// replacing the window. `exit` ({ exitCode, signal }) goes with every step of a crash restart.
+async function restartBackendInPlace(reason, exit = null) {
+  const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  // A window hidden in the tray stays hidden.
+  const show = reason !== "crash" || Boolean(window?.isVisible());
+  if (!window || !lastWindowArgs) return replaceBackendWindow({ show });
+  const notify = (status) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(BACKEND_RESTART_CHANNEL, exit ? { ...status, ...exit } : status);
+  };
+  try {
+    const { backend, keepWindow } = await restartBackendKeepingWindow({
+      reason,
+      windowApiBaseUrl: lastWindowArgs[0],
+      stop: async () => {
+        await stopBackend();
+        removeLegacyAgentBrowserConnection(getGoferDataDir());
+      },
+      // gofer:api-session waits on backendReady, so the window's requests wait for the new backend.
+      start: (port) => (backendReady = startServicesAndBackend(port)),
+      notify,
+      log: (message) => applicationLog?.write("warn", "backend", message),
+    });
+    activeApiBaseUrl = backend.apiBaseUrl;
+    activeUiApiToken = backend.apiToken;
+    backendStartupFailure = null;
+    void workflowShortcuts.sync();
+    if (backendErrorWindow && !backendErrorWindow.isDestroyed()) backendErrorWindow.close();
+    if (keepWindow && !window.isDestroyed()) {
+      notify({ step: "ready", reason });
+      return;
+    }
+    if (!window.isDestroyed()) window.destroy();
+    createWindow(backend.apiBaseUrl, { show });
+  } catch (error) {
+    notify({ step: "failed", reason, message: redactLog(backendErrorSummary(error instanceof Error ? error.message : String(error))) });
+    // A restart that fails isn't tried again; the overlay offers Restart backend and
+    // shows the error, so the separate window only opens when the window is off screen.
+    if (visibleMainWindow()) logBackendFailure(error);
+    else createBackendErrorWindow(error);
+  }
+}
+
+// A data folder change replaces the window on purpose: what it holds belongs to the old folder.
+async function replaceBackendWindow({ show = true } = {}) {
   // The new backend takes the same data-folder lock, so let the old one free it first.
   await stopBackend();
   try {
@@ -3431,6 +3602,7 @@ async function replaceBackendWindow() {
     const backend = await backendReady;
     activeApiBaseUrl = backend.apiBaseUrl;
     activeUiApiToken = backend.apiToken;
+    backendStartupFailure = null;
     void workflowShortcuts.sync();
     if (backendErrorWindow && !backendErrorWindow.isDestroyed()) {
       backendErrorWindow.close();
@@ -3438,7 +3610,7 @@ async function replaceBackendWindow() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.destroy();
     }
-    createWindow(backend.apiBaseUrl);
+    createWindow(backend.apiBaseUrl, { show });
   } catch (error) {
     createBackendErrorWindow(error);
   }

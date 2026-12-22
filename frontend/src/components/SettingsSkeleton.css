@@ -1,0 +1,28 @@
+/* Placeholder rows for a Settings section reading its first answer (SettingsSkeleton.jsx).
+   The pulse animates opacity only: a background-position shine isn't composited and
+   stalls while the renderer is busy. */
+.settings-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.settings-skeleton-row {
+  display: block;
+  width: 100%;
+  border-radius: 6px;
+  background: rgb(var(--color-line) / 0.6);
+  animation: settings-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.settings-skeleton-row:nth-child(odd) { width: 72%; }
+
+@keyframes settings-skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-skeleton-row { animation: none; }
+}

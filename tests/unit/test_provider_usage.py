@@ -13,6 +13,7 @@ import pytest
 
 from gofer.core import provider_usage as usage
 from gofer.core.provider_profiles import ProviderProfile, save_provider_profiles
+from gofer.core.provider_usage_reports import RejectRedirects
 from gofer.subscriptions.acp_transport import AcpRpcError, AcpTransportError, open_acp_transport
 
 CLAUDE_CODE_REPORT = usage._claude_cli_allowance
@@ -385,7 +386,7 @@ def test_cursor_redirect_never_forwards_admin_credentials():
         "https://api.cursor.com/teams/spend", headers={"Authorization": "Basic private"}
     )
     with pytest.raises(usage.urllib.error.HTTPError, match="Redirect rejected"):
-        usage._RejectRedirects().redirect_request(
+        RejectRedirects().redirect_request(
             request, None, 302, "Redirect", {}, "https://other.example/usage"
         )
 
@@ -649,7 +650,7 @@ def test_claude_request_headers_origin_and_body_limits(monkeypatch):
     class Opener:
         def open(self, request, *, timeout):
             calls.append(request)
-            assert timeout == usage.REFRESH_TIMEOUT_SECONDS
+            assert usage.REFRESH_TIMEOUT_SECONDS - 1 < timeout <= usage.REFRESH_TIMEOUT_SECONDS
             return Response()
 
     monkeypatch.setattr(usage.urllib.request, "build_opener", lambda *args: Opener())
@@ -959,7 +960,7 @@ def test_cursor_request_uses_session_cookie_and_rejects_redirects(monkeypatch):
     assert usage._cursor_allowance(token)[0]["remaining"] == 60
     assert calls[0].full_url == "https://cursor.com/api/usage-summary"
     assert calls[0].get_header("Cookie") == f"WorkosCursorSessionToken=user_123%3A%3A{token}"
-    assert isinstance(handlers[0], usage._RejectRedirects)
+    assert isinstance(handlers[0], RejectRedirects)
     with pytest.raises(ValueError):
         usage._cursor_allowance(jwt(sub="auth0|bad/user"))
 

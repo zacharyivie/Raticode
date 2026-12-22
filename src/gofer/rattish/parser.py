@@ -38,6 +38,8 @@ def _identifier_suggestion(text: str) -> tuple[str, ...]:
     """Suggest the hyphenated spelling of a name written with underscores or spaces."""
     candidate = _hyphenated(text)
     if candidate is None:
+        if not text.isascii():
+            return ("Rattish names use only the letters a-z, digits and hyphens.",)
         return ()
     return (f"Did you mean {candidate!r}? Rattish names use hyphens, not underscores.",)
 
@@ -46,7 +48,7 @@ _IDENTIFIER_SEGMENT = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|[0-9]+
 _JSON_MEMBER_SEGMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*|[0-9]+")
 _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]*)\Z")
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
-_DURATION = re.compile(r"([1-9][0-9]*)(ms|s|m|h|d)\Z", re.IGNORECASE)
+_DURATION = re.compile(r"([1-9][0-9]*)(ms|s|m|h|d)\Z", re.IGNORECASE | re.ASCII)
 _REFERENCE_ROOTS = {"input", "node", "loop", "trigger", "secret", "workflow"}
 
 
@@ -184,7 +186,7 @@ class RattishParser:
         index = start
         while index < len(self.lines):
             text = self.lines[index].text
-            if text and text[0] not in {" ", "\t"} and re.match(r"(?i)Node[ \t]+", text):
+            if text and text[0] not in {" ", "\t"} and re.match(r"(?ai)Node[ \t]+", text):
                 return index
             index += 1
         return len(self.lines)
@@ -234,7 +236,7 @@ class RattishParser:
         view = self._view()
         if view.indent_columns != 0:
             self._raise_line_indent(view, 0)
-        match = re.fullmatch(r"(?i)(Rattish|Radish)\s*:\s*([0-9]+)\s*(?:#.*)?", view.content)
+        match = re.fullmatch(r"(?ai)(Rattish|Radish)\s*:\s*([0-9]+)\s*(?:#.*)?", view.content)
         if match is None:
             self._raise(
                 "RATTISH_EXPECTED_TOKEN",
@@ -314,7 +316,7 @@ class RattishParser:
             self._raise_line_indent(view, 0)
         if has_name:
             return self._node_header(view)
-        match = re.fullmatch(rf"(?i)({expected})\s*:\s*(?:#.*)?", view.content)
+        match = re.fullmatch(rf"(?ai)({expected})\s*:\s*(?:#.*)?", view.content)
         if match is None:
             self._raise(
                 "RATTISH_UNEXPECTED_DECLARATION",
@@ -329,12 +331,14 @@ class RattishParser:
     def _node_header(self, view: LineView) -> tuple[str, str, SourceSpan]:
         if view.indent_columns != 0:
             self._raise_line_indent(view, 0)
+        # ASCII only: under Unicode (?i), [A-Za-z] also matches İ, ı, ſ and the
+        # Kelvin sign, whose lowercase forms are not valid node IDs or are 'k'.
         match = re.fullmatch(
-            r"(?i)(Node)[ \t]+([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)\s*:\s*(?:#.*)?",
+            r"(?ai)(Node)[ \t]+([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)\s*:\s*(?:#.*)?",
             view.content,
         )
         if match is None:
-            named = re.fullmatch(r"(?i)Node[ \t]+(.+?)\s*:\s*(?:#.*)?", view.content)
+            named = re.fullmatch(r"(?ai)Node[ \t]+(.+?)\s*:\s*(?:#.*)?", view.content)
             self._raise(
                 "RATTISH_UNEXPECTED_DECLARATION",
                 "Expected a Node declaration.",

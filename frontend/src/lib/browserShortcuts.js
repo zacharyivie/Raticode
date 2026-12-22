@@ -1,4 +1,16 @@
 import { browserKeyBinding } from "../../electron/browser-keys.js";
+import { KEYBINDING_COMMANDS } from "./settings.js";
+
+// Electron cancels any matching key before the page sees it. Search navigation
+// works across the window too, even when the Search panel is hidden, and so do the
+// Browser plugin's own commands.
+const BROWSER_COMMAND_IDS = new Set(KEYBINDING_COMMANDS
+  .filter(({ scope }) => scope === "global" || scope === "search" || scope === "browser")
+  .map(({ id }) => id));
+
+export function browserApplicationKeybindings(keybindings) {
+  return Object.fromEntries(Object.entries(keybindings ?? {}).filter(([id]) => BROWSER_COMMAND_IDS.has(id)));
+}
 
 // Shortcuts handled by the browser chrome in the studio window, from the table shared
 // with the Electron side (electron/browser-keys.js). Standard browser keys that would

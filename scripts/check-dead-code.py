@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fail when a function, class, constant, export, module, dependency, CSS class or script is unused.
+"""Fail when a function, class, constant, export, module, dependency, CSS class or script is unused,
+or a function is a copy of another.
 
 The check looks for fifteen kinds of unused code:
 
@@ -88,6 +89,14 @@ The check looks for fifteen kinds of unused code:
   name in ``benchmarks/README.md``, which says how to run it and where its samples
   are, or it prints with ``(benchmark benchmarks/README.md doesn't name)``.
 
+It also looks for copied functions. A function, method or nested function in
+``src/gofer`` of ``MIN_COPY_LINES`` lines or more (from ``def`` to its last line, the
+docstring left out) whose parameters and body, compared as ASTs with the docstring
+dropped, match another function's prints as ``path:line name (same body as
+<file>:<line>)``. Give the code one home and call it from both places. A pair kept on
+purpose goes in ``SAME_BODY_KEPT`` below, with a reason; an entry whose file has no
+such copy prints with ``(same-body entry matches nothing)``.
+
 A name counts as used when it appears as a word in any file under ``SEARCH_PATHS``:
 code, tests (including ``frontend/browser-tests`` and ``frontend/electron/tests``),
 scripts, ``package.json`` scripts, packaging, Rattish, skills and the website docs.
@@ -95,7 +104,8 @@ Comments and strings count too, so a name reached only by ``getattr`` or a route
 table still counts once it is written down somewhere.
 
 Framework overrides (``do_*``, ``handle_*``, ``on_any_event``, ``log_message``,
-``redirect_request``), ``__dunder__`` methods and decorated functions are skipped.
+``redirect_request``, ``process_request``, ``process_request_thread``),
+``__dunder__`` methods and decorated functions are skipped.
 Any other deliberate exception goes in ``scripts/dead-code-allowlist.txt``, one per
 line with a reason, as Vulture does with its whitelist::
 
@@ -182,7 +192,16 @@ BINARY_SUFFIXES = frozenset(
 )
 
 FRAMEWORK_PREFIXES = ("do_", "handle_")
-FRAMEWORK_NAMES = frozenset({"on_any_event", "log_message", "redirect_request"})
+FRAMEWORK_NAMES = frozenset(
+    {
+        "on_any_event",
+        "log_message",
+        "redirect_request",
+        # socketserver calls these on each accepted connection.
+        "process_request",
+        "process_request_thread",
+    }
+)
 
 FRONTEND_DIRS = ("frontend/src", "frontend/electron")
 MODULE_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"})
@@ -311,6 +330,31 @@ CLASS_TOKEN = re.compile(r"""[^\s"'`{}()<>,;]+""")
 # The literal part of a class built from a template, such as `st-` in `st-${state}`.
 # A run after a backslash is an escape (`\\b${word}` in a RegExp), not a class.
 TEMPLATE_PREFIX = re.compile(r"(?<![\w\\-])([\w-]+)\$\{")
+# The copied function pass. A src/gofer function this long (def to last line, without
+# its docstring) whose parameters and body match another function's is a copy.
+MIN_COPY_LINES = 5
+SAME_BODY = "(same body as {})"
+SAME_BODY_STALE = "(same-body entry matches nothing)"
+# Copies kept on purpose, as (path, function name), with the reason.
+SAME_BODY_KEPT = {
+    ("src/gofer/cli/main.py", "serve_command"): "`Raticode serve`; Typer reads each "
+    "command's options from its own signature, so `Raticode ui serve` repeats them",
+    ("src/gofer/cli/main.py", "serve_ui"): "`Raticode ui serve`, see serve_command",
+    ("src/gofer/rattish/parser.py", "_combined_span"): "parser span helpers: an operator "
+    "joined to its operand, named apart from a keyword joined to its reference",
+    ("src/gofer/rattish/parser.py", "_token_to_node_span"): "parser span helpers, see "
+    "_combined_span",
+    ("src/gofer/ui/brain_library.py", "watch"): "the read and write transactions each "
+    "track their own connection's writes in a closure over their own flag",
+    ("src/gofer/devices/remote_control.py", "reject"): "a closure over the event being "
+    "answered; devices/workspace.py answers its own events the same way",
+    ("src/gofer/devices/workspace.py", "reject"): "a closure over the event being "
+    "answered, see devices/remote_control.py",
+    ("src/gofer/ui/chat.py", "close"): "stops the chat index's own watchdog observer; "
+    "ui/second_brain_index.py stops its own the same way",
+    ("src/gofer/ui/second_brain_index.py", "_stop_observer"): "stops this index's own "
+    "watchdog observer, see ui/chat.py",
+}
 
 
 @dataclass(frozen=True, order=True)
@@ -425,6 +469,57 @@ def python_definitions(root: Path) -> list[Finding]:
                 for item in nodes
                 if not _skipped_python_name(item)
             ]
+    return found
+
+
+def _copy_key(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """What two copies of a function share: its parameters, return annotation and body
+    as ASTs without positions, the docstring dropped. None for a short function."""
+    body = node.body
+    docstring_lines = 0
+    if ast.get_docstring(node, clean=False) is not None:
+        docstring_lines = (body[0].end_lineno or body[0].lineno) - body[0].lineno + 1
+        body = body[1:]
+    lines = (node.end_lineno or node.lineno) - node.lineno + 1 - docstring_lines
+    if not body or lines < MIN_COPY_LINES:
+        return None
+    parts = [node.args, *body] + ([node.returns] if node.returns else [])
+    kind = type(node).__name__
+    return kind + "|".join(ast.dump(part, include_attributes=False) for part in parts)
+
+
+def copied_functions(root: Path) -> list[Finding]:
+    """Functions in src/gofer whose parameters and body match another function's.
+
+    Each copy names the first other one, in file and line order. Entries in
+    SAME_BODY_KEPT are left out, and one whose file has no such copy is reported.
+    """
+    copies: dict[str, list[tuple[str, int, str]]] = {}
+    for relative, tree in _python_modules(root):
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                key = _copy_key(node)
+                if key is not None:
+                    copies.setdefault(key, []).append((relative, node.lineno, node.name))
+    found: list[Finding] = []
+    kept: set[tuple[str, str]] = set()
+    for group in copies.values():
+        if len(group) < 2:
+            continue
+        group.sort()
+        for path, line, name in group:
+            if (path, name) in SAME_BODY_KEPT:
+                kept.add((path, name))
+                continue
+            other_path, other_line, _ = next(item for item in group if item[:2] != (path, line))
+            note = SAME_BODY.format(f"{other_path}:{other_line}")
+            found.append(Finding(path, line, name, note))
+    # A checkout without the entry's file (a test tree) has nothing to compare it with.
+    found += [
+        Finding(path, 1, name, SAME_BODY_STALE)
+        for path, name in sorted(SAME_BODY_KEPT.keys() - kept)
+        if (root / path).is_file()
+    ]
     return found
 
 
@@ -1449,7 +1544,8 @@ def find_unused(root: Path) -> list[Finding]:
     unused += unlisted_benchmarks(root)
 
     kept = [finding for finding in set(unused) if not _allowed(finding, allowed)]
-    return sorted(kept + stale_allowlist_lines(root, files))
+    # Copies are kept only through SAME_BODY_KEPT, so the allowlist file can't hide one.
+    return sorted(kept + stale_allowlist_lines(root, files) + copied_functions(root))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1473,7 +1569,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "pyproject.toml or frontend/package.json and relock; move one only tests "
             "import to the dev extra. Fix or delete a file that imports gofer code that's "
             f"gone, and describe each benchmark in {BENCHMARKS_README}. Delete an "
-            f"allowlist line {ALLOWLIST_STALE}."
+            f"allowlist line {ALLOWLIST_STALE}. Give a function with the same body as "
+            "another one home and call it from both places, or list the pair in "
+            "SAME_BODY_KEPT with a reason."
         )
         return 1
     print("check-dead-code: nothing unused")

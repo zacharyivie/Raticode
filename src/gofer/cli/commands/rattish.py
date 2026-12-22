@@ -878,7 +878,7 @@ def _echo_trial_header(variant: dict[str, Any] | None) -> None:
 
 def _echo_trial_row(row: dict[str, Any]) -> None:
     def side(item: dict[str, Any]) -> str:
-        from gofer.rattish.test_sets import format_usd
+        from gofer.rattish.run_usage import format_usd
 
         label = {"passed": "PASS", "failed": "FAIL", "error": "ERROR", "skipped": "SKIP"}.get(
             str(item.get("status")), str(item.get("status") or "-").upper()
@@ -961,7 +961,7 @@ def _echo_test_case(item: dict[str, Any]) -> None:
 
 
 def _echo_test_totals(document: dict[str, Any]) -> None:
-    from gofer.rattish.test_sets import format_usd
+    from gofer.rattish.run_usage import format_usd
 
     totals = document["totals"]
     parts = [f"{totals['passed']} passed", f"{totals['failed']} failed"]

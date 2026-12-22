@@ -206,7 +206,7 @@ def test_file_option_providers_attach_a_private_copy_of_each_image(
         position = command.index(f"--image={root / 'image-1.png'}")
         assert command[position + 1].startswith("-") and command[position + 1] != "-"
         # The model gets the picture without a file-viewing tool or a writable sandbox.
-        assert "tools.view_image=false" in settings.extra_args
+        assert "features.view_image=false" in settings.extra_args
         assert "features.shell_tool=false" in settings.extra_args
         assert settings.sandbox_mode == "read-only"
     else:

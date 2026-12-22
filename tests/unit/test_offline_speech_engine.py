@@ -90,6 +90,10 @@ def test_the_engine_uses_the_measured_settings(tmp_path) -> None:
     assert seen["sample_rate"] == 16_000
     # A phrase ends only after a long pause: short resets dropped words in the benchmark.
     assert seen["rule1_min_trailing_silence"] == seen["rule2_min_trailing_silence"] == 2.4
+    # Hotwords (live voice's spoken controls) need beam search; dictation's word error
+    # rate was the same (4.16% against 4.25% greedy on 60 LibriSpeech utterances).
+    assert seen["decoding_method"] == "modified_beam_search"
+    assert seen["max_active_paths"] == 4
 
 
 def test_dictations_on_one_model_never_decode_at_the_same_time() -> None:

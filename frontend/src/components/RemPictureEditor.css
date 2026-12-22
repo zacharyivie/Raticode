@@ -1,0 +1,160 @@
+.rem-picture-editor {
+  width: min(640px, 96vw);
+  max-width: none;
+  max-height: 94vh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid rgb(var(--color-line));
+  border-radius: 16px;
+  background: rgb(var(--color-surface));
+  color: rgb(var(--color-ink));
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 16px 64px rgb(0 0 0 / .22);
+}
+.rem-picture-editor[open] { display: flex; flex-direction: column; }
+.rem-picture-editor::backdrop { background: rgb(20 22 32 / .4); }
+.rem-picture-body {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+.rem-picture-previews {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 16px 0;
+  background: rgb(var(--color-canvas));
+}
+.rem-picture-portraits {
+  display: flex;
+  gap: 8px;
+}
+.rem-picture-previews > [role=img] { flex-direction: row; }
+.rem-picture-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding: 20px;
+}
+.rem-picture-actions {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 6px;
+}
+.rem-picture-actions button,
+.rem-picture-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 7px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.rem-picture-tool { color: rgb(var(--color-muted)); }
+.rem-picture-actions button:first-child {
+  grid-column: span 2;
+  min-height: 36px;
+  border: 1px solid rgb(var(--color-line));
+  background: rgb(var(--color-surface));
+  font-size: 13px;
+}
+.rem-picture-actions button:enabled:hover,
+.rem-picture-tool:enabled:hover,
+.rem-picture-tool[aria-pressed=true] {
+  color: rgb(var(--color-brand));
+  background: rgb(var(--color-brand) / .12);
+}
+.rem-picture-actions button:disabled,
+.rem-picture-tool:disabled { opacity: .45; }
+.rem-picture-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+  border: 1px solid rgb(var(--color-line));
+  border-radius: 10px;
+  font-size: 12px;
+}
+.rem-picture-preset:hover { background: rgb(var(--color-brand) / .05); }
+.rem-picture-start {
+  flex-direction: row;
+  justify-content: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.rem-picture-previous { padding: 4px 8px; }
+.rem-picture-source {
+  max-width: 100%;
+  flex-wrap: nowrap;
+  padding: 4px 10px 4px 6px;
+}
+.rem-picture-preset[aria-checked=true],
+.rem-picture-previous[aria-pressed=true] {
+  background: rgb(var(--color-brand) / .08);
+  border-color: rgb(var(--color-brand));
+  box-shadow: inset 0 0 0 1px rgb(var(--color-brand));
+  font-weight: 600;
+}
+.rem-picture-editor button { scroll-margin-block: 8px; }
+.rem-picture-editor button:focus-visible { outline: 2px solid rgb(var(--color-brand)); outline-offset: 3px; }
+.rem-picture-swatches { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+@media (max-height: 600px) {
+  .rem-picture-editor header { padding-block: 10px; }
+  .rem-picture-previews { padding: 8px 0; gap: 8px; }
+  .rem-picture-portraits .rem-picture,
+  .rem-picture-portraits canvas { max-width: 128px; max-height: 128px; }
+  .rem-picture-choices { padding: 10px 16px; gap: 8px; }
+  .rem-picture-preset { padding-block: 4px; gap: 4px; }
+}
+/* At 150% zoom the minimum window has only 427 × 320 CSS pixels. */
+@media (max-height: 450px), (max-width: 540px) {
+  .rem-picture-editor header,
+  .rem-picture-editor footer { padding: 6px 12px; }
+  .rem-picture-editor footer { font-size: 12px; }
+  .rem-picture-editor footer button { padding-inline: 9px; }
+  .rem-picture-body { grid-template-columns: 186px minmax(0, 1fr); }
+  .rem-picture-previews {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 104px) auto auto;
+    align-content: center;
+    justify-items: center;
+    align-items: end;
+    padding: 8px;
+    gap: 6px;
+  }
+  .rem-picture-previews > [role=img] { flex-direction: column; }
+  .rem-picture-previews [role=img],
+  .rem-picture-portraits { gap: 4px; }
+  /* Leave room for the label even when a hint or save error wraps. */
+  .rem-picture-portraits {
+    container-type: size;
+    place-self: stretch;
+    align-items: end;
+    justify-content: center;
+  }
+  .rem-picture-portraits > [role=img] { --portrait-size: min(56px, 100cqh - 20px); }
+  .rem-picture-portraits > :only-child { --portrait-size: min(84px, 100cqh - 20px); }
+  .rem-picture-portraits .rem-picture,
+  .rem-picture-portraits canvas { max-width: var(--portrait-size); max-height: var(--portrait-size); }
+  .rem-picture-previews [role=status],
+  .rem-picture-actions { grid-column: 1 / -1; }
+  .rem-picture-previews [role=status] { padding-inline: 0; overflow-wrap: anywhere; }
+  .rem-picture-actions { gap: 2px 6px; }
+  .rem-picture-actions button:first-child { min-height: 30px; }
+  .rem-picture-choices { padding: 10px; }
+  .rem-picture-tool { padding-inline: 5px; min-height: 24px; }
+}
+@media (max-width: 620px) {
+  .rem-picture-swatches { display: grid; grid-template-columns: repeat(4, 36px); }
+  .rem-picture-swatches .rems-picture-choice { padding: 0; }
+}

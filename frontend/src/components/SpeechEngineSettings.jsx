@@ -1,6 +1,15 @@
 import { useEffect, useState } from "react";
 import { apiJson } from "../lib/api.js";
 
+export const SPEECH_TEXT = {
+  check: "Check again",
+  test: "Test speech recognition",
+  offline: "Raticode offline model",
+  retry: "Try the download again",
+  download: "Download offline model",
+  progress: "Offline speech model download",
+};
+
 // How often the offline model's download progress is read while it runs.
 const MODEL_POLL_MS = 700;
 const ACTIVE_DOWNLOAD = new Set(["starting", "downloading", "installing"]);
@@ -88,14 +97,14 @@ export default function SpeechEngineSettings() {
             onChange={(event) => void choose(event.target.value)}
           >
             <option value="system">Built into {system.id === "macos" ? "macOS" : "Windows"}</option>
-            <option value="offline">Raticode offline model</option>
+            <option value="offline">{SPEECH_TEXT.offline}</option>
           </select>
           <button className={controlClass} disabled={!state || busy || testing} type="button" onClick={() => setRefresh((value) => value + 1)}>
-            Check again
+            {SPEECH_TEXT.check}
           </button>
           {system.id === "macos" ? (
             <button className={controlClass} disabled={!state || busy || testing} type="button" onClick={() => void test()}>
-              Test speech recognition
+              {SPEECH_TEXT.test}
             </button>
           ) : null}
         </div>
@@ -162,7 +171,7 @@ function OfflineModel({ offline, onDownload, controlClass }) {
       <div className="space-y-1" data-offline-model="downloading">
         <p className="text-xs text-muted">{label}</p>
         <div
-          aria-label="Offline speech model download"
+          aria-label={SPEECH_TEXT.progress}
           aria-valuemax={100}
           aria-valuemin={0}
           {...(percent === null ? {} : { "aria-valuenow": percent })}
@@ -194,7 +203,7 @@ function OfflineModel({ offline, onDownload, controlClass }) {
       )}
       {license}
       <button className={controlClass} type="button" onClick={onDownload}>
-        {failed ? "Try the download again" : "Download offline model"}
+        {failed ? SPEECH_TEXT.retry : SPEECH_TEXT.download}
       </button>
     </div>
   );

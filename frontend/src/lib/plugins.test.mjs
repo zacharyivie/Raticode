@@ -96,8 +96,8 @@ test("app settings keep plugin choices through updates", () => {
 });
 
 test("Feature Preview lists every experimental feature and hides the ones that are off", () => {
-  assert.deepEqual(FEATURE_PREVIEWS.map((feature) => feature.id), ["posts", "second-brain", "device-network"]);
-  assert.deepEqual(FEATURE_PREVIEWS.filter((feature) => feature.backend).map((feature) => feature.id), ["device-network"]);
+  assert.deepEqual(FEATURE_PREVIEWS.map((feature) => feature.id), ["posts", "second-brain", "device-network", "computer-use"]);
+  assert.deepEqual(FEATURE_PREVIEWS.filter((feature) => feature.backend).map((feature) => feature.id), ["device-network", "computer-use"]);
   const settings = normalizePluginSettings({ enabled: { "second-brain": false, search: false }, preview: { "second-brain": true } });
   // Plugins that are off in Feature Preview are not listed in sidebar settings.
   assert.deepEqual(ids(listedPlugins(settings)), ["rem", "workflows", "files", "browser", "search", "source-control", "kanban", "second-brain"]);

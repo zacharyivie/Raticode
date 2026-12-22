@@ -26,7 +26,7 @@ from gofer.devices.registry import DeviceRegistry, PairingError
 from gofer.devices.service import DeviceListener
 from gofer.devices.tailnet import Detection
 from gofer.devices.tls import DeviceTLSError
-from tests.unit.test_device_application import TestSecrets
+from tests.helpers.stand_ins import MemorySecrets
 
 SERVICE = "gofer.devices.service"
 
@@ -86,8 +86,8 @@ def test_durations_read_naturally():
 
 
 async def _pair(tmp_path) -> tuple[DeviceRegistry, DeviceRegistry, DeviceListener, int]:
-    a = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
-    b = DeviceRegistry(tmp_path / "b", TestSecrets(), initialize=True)
+    a = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
+    b = DeviceRegistry(tmp_path / "b", MemorySecrets(), initialize=True)
     invites = Invitations(a)
     listener = DeviceListener(a, invites)
     port = await listener.start()
@@ -174,7 +174,7 @@ async def test_a_removed_device_that_keeps_retrying_is_explained_once(tmp_path, 
 
 async def test_a_connection_that_never_identifies_itself_is_debug_only(tmp_path, caplog):
     caplog.set_level(logging.DEBUG, logger="gofer")
-    registry = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     listener = DeviceListener(registry, Invitations(registry))
     port = await listener.start()
     try:
@@ -197,7 +197,7 @@ async def test_a_connection_that_never_identifies_itself_is_debug_only(tmp_path,
 
 async def test_turned_away_connections_are_summarized(tmp_path, caplog):
     caplog.set_level(logging.DEBUG, logger="gofer")
-    registry = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     listener = DeviceListener(registry, Invitations(registry))
     port = await listener.start()
     listener.global_tokens = 0

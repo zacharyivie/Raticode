@@ -318,3 +318,37 @@
 @media (prefers-reduced-motion: reduce) {
   .rems-list-chevron { transition: none; }
 }
+
+/* Keep the columns aligned across tasks, chat and background voice. */
+.rem-model-row { container-type: inline-size; }
+
+.rem-model-fields {
+  display: grid;
+  grid-template-columns: 164px minmax(0, 1fr) 160px;
+  gap: 8px;
+}
+
+.rem-model-fields label {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.settings-popover .rem-model-fields select:not([multiple]) {
+  padding-inline: 8px 26px;
+  background-position: right 6px center;
+}
+
+.settings-popover .rem-model-fields select:disabled {
+  background-color: var(--settings-control-hover);
+  opacity: 1;
+}
+
+@container (max-width: 510px) {
+  .rem-model-fields { grid-template-columns: minmax(0, 1fr) 148px; }
+  .rem-model-fields label:first-child { grid-column: 1 / -1; }
+}
+
+@container (max-width: 340px) {
+  .rem-model-fields { grid-template-columns: minmax(0, 1fr); }
+}

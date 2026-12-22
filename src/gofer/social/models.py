@@ -8,6 +8,10 @@ from typing import Literal
 # A post's own states while it is reviewed. After approval a post's state comes from its
 # variants (``derive_post_state``).
 REVIEW_STATES = frozenset({"draft", "proposed", "changes_requested", "declined", "expired"})
+# Post states nothing more happens to, unless a platform copy still waits to be deleted.
+# Every other post is open: the Posts view and Rem list all open posts, whatever their age,
+# and only the newest closed ones.
+CLOSED_POST_STATES = ("published", "declined", "expired", "cancelled")
 
 # A variant is one post on one account.
 VariantState = Literal[

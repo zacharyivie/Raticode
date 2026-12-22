@@ -23,6 +23,14 @@ object RemAlertRules {
     const val WORKFLOW_GENERIC = "A workflow sent a message"
     /** Where a tapped workflow message opens, as the notification's destination: `workflow/<workflow ID>/<run ID>`. */
     private const val WORKFLOW_TARGET = "workflow/"
+    /**
+     * A workflow message the desktop's Posts publisher left (source `social`): a LinkedIn post due for its Publish tap, or a
+     * post that moved to Problems. It names no workflow and opens More > Posts.
+     */
+    const val SOCIAL = "social"
+    const val POSTS_GENERIC = "A post needs you"
+    /** Where a tapped Posts message opens, as the notification's destination. */
+    const val POSTS_TARGET = "posts"
     /** Notification groups for workflow messages, one per workflow, and the key prefix of a run's "And N more" alert. */
     private const val WORKFLOW_GROUP = "rem-workflow:"
     private const val WORKFLOW_MORE = "more:"
@@ -32,6 +40,8 @@ object RemAlertRules {
     /** Where a tapped question opens, as the notification's destination: `decision/<decision ID>`. */
     private const val DECISION_TARGET = "decision/"
     private val DECISION_ID = Regex("D-[0-9]{1,9}")
+    /** The oldest time an alert shows. Android 16 silently drops a notification whose time is more than 14 days old. */
+    const val OLDEST_ALERT_MS = 13L * 24 * 60 * 60 * 1000
     /** Self-work rounds remembered, so one round alerts once however many answers name it. */
     const val ROUNDS_KEPT = 16
 
@@ -230,8 +240,14 @@ object RemAlertRules {
             .map { RemNoticeText.plain(it) }.filter { it.isNotBlank() }.joinToString(" · ")
         val text = if (showText && details.isNotBlank()) details else "Tap to answer it in Decisions."
         return DecisionAlert(DECISION + ":" + notice.decisionId, decisionText(notice, showText), text, decisionTarget(notice.decisionId),
-            RemNoticeText.millis(notice.createdAt) ?: now)
+            alertTime(notice.createdAt, now))
     }
+
+    /**
+     * When an alert says its message arrived: the notice's own time, no later than [now] and no more than [OLDEST_ALERT_MS]
+     * before it, so a message the phone hears of weeks late (after it was off) still alerts instead of being dropped by Android.
+     */
+    fun alertTime(createdAt: String, now: Long): Long = (RemNoticeText.millis(createdAt) ?: now).coerceIn(now - OLDEST_ALERT_MS, now)
 
     /** The destination for one decision on the Decisions screen. */
     fun decisionTarget(decisionId: String): String = DECISION_TARGET + decisionId
@@ -246,20 +262,30 @@ object RemAlertRules {
      */
     data class WorkflowAlert(val key: String, val title: String, val text: String, val target: String, val at: Long, val more: Int = 0)
 
-    /** Without the words opt-in, the alert says only that a workflow sent a message; with it, the message's title and text. */
+    /**
+     * Without the words opt-in, the alert says only that a workflow sent a message (or that a post needs the user); with it,
+     * the message's title and text. A Posts message opens Posts; any other opens its run.
+     */
     fun workflowAlert(notice: RemNotice, showText: Boolean, now: Long): WorkflowAlert {
-        val title = if (showText) RemNoticeText.plain(notice.title).ifBlank { RemNoticeText.plain(notice.workflowName) }.ifBlank { WORKFLOW_GENERIC } else WORKFLOW_GENERIC
+        val post = notice.source == SOCIAL
+        val generic = if (post) POSTS_GENERIC else WORKFLOW_GENERIC
+        val title = if (showText) RemNoticeText.plain(notice.title).ifBlank { RemNoticeText.plain(notice.workflowName) }.ifBlank { generic } else generic
         val folded = notice.moreFromRun > 0
         val text = when {
             showText && !folded -> RemNoticeText.plain(notice.body)
+            post -> "Tap to open Posts."
             folded -> "And ${notice.moreFromRun} more from this run. Tap to open it."
             // Raticode's own notices about a workflow, such as a trigger waiting for approval, name no run.
             notice.runId.isBlank() -> "Tap to open the workflow."
             else -> "Tap to open the run."
         }
         val key = if (folded) WORKFLOW_MORE + notice.workflowId + "/" + notice.runId else notice.id
-        return WorkflowAlert(key, title, text, workflowTarget(notice.workflowId, notice.runId), RemNoticeText.millis(notice.createdAt) ?: now, notice.moreFromRun)
+        val target = if (post) POSTS_TARGET else workflowTarget(notice.workflowId, notice.runId)
+        return WorkflowAlert(key, title, text, target, alertTime(notice.createdAt, now), notice.moreFromRun)
     }
+
+    /** All the lock screen shows of a workflow message's alert that opens [target]. */
+    fun lockScreenText(target: String): String = if (target == POSTS_TARGET) POSTS_GENERIC else WORKFLOW_GENERIC
 
     /** One workflow's alerts from one read, under the notification group [key]. [name] is its newest non-blank name. */
     data class WorkflowGroup(val key: String, val name: String, val alerts: List<WorkflowAlert>)
@@ -290,7 +316,8 @@ object RemAlertRules {
         val messages = if (count == 1) "1 message" else "$count messages"
         val title = if (showText && group.name.isNotBlank()) "$messages from ${group.name}" else if (count == 1) "1 workflow message" else "$count workflow messages"
         val newest = group.alerts.last()
-        return WorkflowSummary(group.key, title, "Tap to open the newest run.", newest.target, newest.at, count)
+        val text = if (newest.target == POSTS_TARGET) "Tap to open Posts." else "Tap to open the newest run."
+        return WorkflowSummary(group.key, title, text, newest.target, newest.at, count)
     }
 
     /** The alert for workflow messages the desktop deleted before this phone read them, or null when none were. */

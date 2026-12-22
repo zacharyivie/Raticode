@@ -171,6 +171,78 @@ def test_cancelling_one_reply_leaves_the_other_running(home: RemHome):
     assert chat(home)["conversation"]["other_replies"] == []
 
 
+def held_back(home: RemHome) -> list[str]:
+    """Hold back the threads of replies beside the first; return the slots held back.
+
+    Deleting the workers' ``start`` lets them start again on the next tick.
+    """
+    held: list[str] = []
+    home.reply_workers.start = lambda rem_id, target: held.append(rem_id)  # type: ignore[method-assign]
+    return held
+
+
+def test_cancelling_a_reply_before_its_thread_starts_leaves_the_first_running(home: RemHome):
+    provider = Provider(home)
+    home.submit_message({"request_id": "first", "body": "FIRST"})
+    home.tick()
+    wait_for(lambda: "FIRST" in provider.calls)
+    # The second reply's slot is written, but its thread waits for a later tick.
+    held = held_back(home)
+    home.submit_message({"request_id": "second", "body": "SECOND"})
+    home.tick()
+    assert held and "SECOND" not in provider.calls
+
+    assert home.cancel_reply({"message_id": "second"}) == {
+        "cancelled": True,
+        "request_id": "second",
+    }
+    assert not provider.calls["FIRST"][1].is_set()
+    assert chat(home)["conversation"]["turn_state"] == "replying"
+
+    # The cancelled reply is dropped on the next tick instead of being started.
+    del home.reply_workers.start
+    home.tick()
+    assert home.reply_workers.threads == {} and home.reply_workers.cancels == {}
+    provider.let_go("FIRST")
+    replies_done(home)
+    assert ("reply-first", "Answer to first.") in bodies(home)
+    assert ("reply-second", CANCELLED) in bodies(home)
+    assert "SECOND" not in provider.calls
+    with home.store.read() as db:
+        assert reply_slots.every(db) == {}
+
+
+def test_cancelling_an_added_rems_reply_before_its_thread_starts_leaves_its_first_running(
+    home: RemHome,
+):
+    listing = home.change_rems("add", {"name": "Hamtaro", "instructions": "Security reviews"})
+    ham = listing["added"]["id"]
+    provider = Provider(home)
+    home.submit_message({"request_id": "first", "body": "@Hamtaro FIRST"})
+    home.tick()
+    wait_for(lambda: "FIRST" in provider.calls)
+    held = held_back(home)
+    home.submit_message({"request_id": "second", "body": "@Hamtaro SECOND"})
+    home.tick()
+    assert held and "SECOND" not in provider.calls
+
+    assert home.cancel_reply({"message_id": "second", "rem_id": ham})["cancelled"] is True
+    assert not home.lane_workers.cancels[ham].is_set()
+    assert not provider.calls["FIRST"][1].is_set()
+    assert chat(home)["conversation"]["lanes"][ham]["turn_state"] == "replying"
+
+    del home.reply_workers.start
+    home.tick()
+    provider.let_go("FIRST")
+    for thread in list(home.lane_workers.threads.values()):
+        thread.join(10)
+    replies_done(home)
+    assert [body for _, body in bodies(home)][2:] == [CANCELLED, "Answer to first."]
+    assert "SECOND" not in provider.calls
+    with home.store.read() as db:
+        assert reply_slots.every(db, None) == {}
+
+
 def test_messages_still_wait_for_quiet_and_are_read_together_while_rem_replies(home: RemHome):
     provider = Provider(home)
     home.submit_message({"request_id": "first", "body": "FIRST"})

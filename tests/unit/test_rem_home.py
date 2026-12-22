@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -20,7 +21,13 @@ from gofer.ui import rem_unread
 from gofer.ui.chat import INCOMPLETE_JSON_RECORD
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
-from gofer.ui.rem_home import RemHome, Superseded, subject_hash
+from gofer.ui.rem_home import (
+    LEASE_RENEW_MARGIN,
+    LEASE_SECONDS,
+    RemHome,
+    Superseded,
+    subject_hash,
+)
 from gofer.ui.rem_home_models import (
     Recipe,
     RemConflict,
@@ -115,7 +122,10 @@ def home(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
             }
             yield {"type": "final", "message": {"body": "Implemented and tested."}}
 
-    data = tmp_path_factory.mktemp("rem-data")
+    # In a folder of its own: a turn puts the trusted CLI beside the data folder, and that
+    # folder in pytest's shared temp root made every later tmp_path count as Raticode data.
+    data = tmp_path_factory.mktemp("rem-data") / "data"
+    data.mkdir()
     instance = RemHome(
         data,
         source=source,
@@ -615,7 +625,7 @@ def test_review_files_changing_blocks_only_after_its_waits(
     task = home.create_task({"request_id": "always-changing", **recipe(project)})["task"]
     run = wait_run(home, task["id"], {"succeeded", "blocked"}, timeout=20)
     assert run["state"] == "blocked"
-    assert "source files kept changing" in run["summary_short"].lower()
+    assert "kept changing during review" in run["summary_short"].lower()
     # Three reviews, one wait, then three more reviews.
     assert len(changes) == 6
 
@@ -1587,6 +1597,14 @@ def test_schedules_coalesce_misfires_and_do_not_overlap(home: RemHome, tmp_path:
     assert updated["active_run"]["task_id"] == task["id"]
 
 
+def worker_occurrence(instructions: str) -> dict[str, Any]:
+    """The worker's occurrence context: the JSON object after its heading. The turn's own
+    rules, such as where it saves evidence, may follow it."""
+    text = instructions.split("Occurrence context:\n", 1)[1]
+    context, _ = json.JSONDecoder().raw_decode(text)
+    return cast(dict[str, Any], context)
+
+
 def test_repeated_runs_pick_up_after_the_last_accepted_run(home: RemHome, tmp_path: Path):
     prompts: list[str] = []
     source = home.source
@@ -1611,7 +1629,7 @@ def test_repeated_runs_pick_up_after_the_last_accepted_run(home: RemHome, tmp_pa
     assert first["scheduled_for"] == first_at
     assert first["previous_success"] is None
     worker, review = prompts
-    context = json.loads(worker.split("Occurrence context:\n", 1)[1])
+    context = worker_occurrence(worker)
     assert context["this_run_for"] == first_at
     assert context["started_by"] == "schedule"
     assert "new_since" not in context
@@ -1637,7 +1655,7 @@ def test_repeated_runs_pick_up_after_the_last_accepted_run(home: RemHome, tmp_pa
         "reports": [],
     }
     worker, review = prompts
-    context = json.loads(worker.split("Occurrence context:\n", 1)[1])
+    context = worker_occurrence(worker)
     assert context["new_since"] == first_at
     assert context["this_run_for"] == third["scheduled_for"] > first_at
     assert context["previous_accepted_run"]["summary"] == "Implemented and tested."
@@ -1800,6 +1818,8 @@ def test_all_providers_execute_and_verify_using_selected_model(
         "unattended": False,
         "networkAccess": False,
         **run_ref,
+        # It saves the evidence it links in the run's evidence folder (chat._worker_evidence).
+        "savesRunEvidence": True,
     }
     assert observed[1]["workflow"]["remManagedTask"] == {
         "readOnly": True,
@@ -1814,6 +1834,9 @@ def test_all_providers_execute_and_verify_using_selected_model(
         "limitDataFolder": True,
         # It reads the evidence its run's worker saved (chat._review_evidence).
         "reviewsRunEvidence": True,
+        # Rem's projects, whose key files it can't read (chat._other_project_key_files).
+        "projectRoots": [],
+        "projectDir": recipe(tmp_path)["project_dir"],
     }
     assert observed[1]["workflow"]["remResources"]["web"] is False
     if provider in {"grok", "antigravity"}:
@@ -2090,6 +2113,84 @@ def test_only_one_controller_can_admit_work(home: RemHome):
     another.close()
 
 
+def _lease_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Move time.time() forward by the returned list's one value, in seconds."""
+    real, ahead = time.time, [0.0]
+    monkeypatch.setattr(time, "time", lambda: real() + ahead[0])
+    return ahead
+
+
+def _count_lease_writes(home: RemHome, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    writes: list[str] = []
+    connect = home.store.connect
+
+    @contextmanager
+    def counting(*args: Any, **kwargs: Any):
+        with connect(*args, **kwargs) as db:
+            db.set_trace_callback(
+                lambda sql: writes.append(sql) if "INTO LEASE" in sql.upper() else None
+            )
+            yield db
+
+    monkeypatch.setattr(home.store, "connect", counting)
+    return writes
+
+
+def test_lease_is_renewed_only_when_little_of_it_is_left(
+    home: RemHome, monkeypatch: pytest.MonkeyPatch
+):
+    # tick() asks for the lease four times a second; most of those must not write.
+    ahead = _lease_clock(monkeypatch)
+    writes = _count_lease_writes(home, monkeypatch)
+    started = time.monotonic()
+    for _ in range(40):
+        assert home._lease()
+    assert time.monotonic() - started < 5
+    assert len(writes) == 1
+
+    # Still more than the margin left: no write.
+    ahead[0] = LEASE_SECONDS - LEASE_RENEW_MARGIN - 1
+    assert home._lease()
+    assert len(writes) == 1
+
+    # The margin or less left: the next call renews once, for the full length.
+    ahead[0] = LEASE_SECONDS - LEASE_RENEW_MARGIN
+    assert home._lease()
+    assert home._lease()
+    assert len(writes) == 2
+    with home.store.read() as db:
+        row = db.execute("SELECT owner, expires FROM lease WHERE id=1").fetchone()
+    assert row["owner"] == home.owner
+    assert row["expires"] - time.time() == pytest.approx(LEASE_SECONDS, abs=1)
+
+
+def test_another_backend_takes_the_lease_only_after_it_expires(
+    home: RemHome, monkeypatch: pytest.MonkeyPatch
+):
+    ahead = _lease_clock(monkeypatch)
+    assert home._lease()
+    another = RemHome(
+        home.data_dir,
+        source=home.source,
+        jobs=home.jobs,
+        steering=home.steering,
+        authorize=lambda c, r: None,
+        start=False,
+        quiet_seconds=0,
+    )
+    try:
+        ahead[0] = LEASE_SECONDS - 1
+        assert not another._lease()
+        ahead[0] = LEASE_SECONDS + 1
+        assert another._lease()
+        with home.store.read() as db:
+            assert db.execute("SELECT owner FROM lease WHERE id=1").fetchone()[0] == another.owner
+        # The first backend sees it lost the lease and stands by instead of renewing.
+        assert not home._lease()
+    finally:
+        another.close()
+
+
 def test_reviewer_must_cover_exact_current_criteria():
     item = Recipe.model_validate(recipe(Path("/project"))).model_dump()
     for values in [
@@ -2246,6 +2347,82 @@ def test_thread_followup_invalidates_evidence_and_is_idempotent(home: RemHome, t
     assert followup["run"]["id"] != run["id"]
     assert followup["run"]["thread_id"] == run["thread_id"]
     assert followup["run"]["state"] == "queued"
+
+
+@pytest.mark.parametrize("taken", ["before the tick decides", "right after its re-read"])
+def test_a_stale_tick_never_stops_the_turn_a_follow_up_just_started(
+    home: RemHome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, taken: str
+):
+    """The tick reads every run, then decides which workers to stop. A worker that takes a
+    waiting follow-up in between clears its cancel and starts the follow-up's turn; the
+    tick's old read still showed the follow-up waiting and stopped that new turn, so the
+    run blocked on "Work stopped" (seen under load in the full suite). The worker may also
+    take it just after the tick looked again, so the tick must not stop it then either."""
+    task = home.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
+    identity = task["active_run"]["id"]
+    with home.store.connect() as db:
+        run = home.store.get(db, "runs", identity)
+        run.update(state="executing", pending_recipe=dict(run["recipe"]))
+        home.store.put(db, "runs", run)
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait, daemon=True)
+    worker.start()
+    cancel = threading.Event()
+    home.workers[identity] = (worker, cancel)
+    done: list[bool] = []
+
+    def worker_takes_the_follow_up() -> None:
+        # What the worker loop does: take the follow-up and clear its cancel in one write.
+        with real_connect() as db:
+            current = home.store.get(db, "runs", identity)
+            current["recipe"] = current.pop("pending_recipe")
+            cancel.clear()
+            home.store.put(db, "runs", current)
+        done.append(True)
+
+    real_authorize, real_connect, real_get = home.authorize, home.store.connect, home.store.get
+    reread: list[bool] = []
+
+    def authorize(config: Any, recipe_: Any) -> Any:
+        if taken == "before the tick decides" and not done:
+            worker_takes_the_follow_up()
+        return real_authorize(config, recipe_)
+
+    def get(db: Any, table: str, key: str) -> Any:
+        if (
+            table == "runs"
+            and key == identity
+            and done == []
+            and taken != "before the tick decides"
+        ):
+            reread.append(True)
+        return real_get(db, table, key)
+
+    @contextmanager
+    def connect(*args: Any, **kwargs: Any):
+        with real_connect(*args, **kwargs) as db:
+            yield db
+        if reread and not done:
+            worker_takes_the_follow_up()
+
+    monkeypatch.setattr(home, "authorize", authorize)
+    monkeypatch.setattr(home.store, "get", get)
+    monkeypatch.setattr(home.store, "connect", connect)
+    try:
+        home.tick()
+        assert done == [True]
+        assert not cancel.is_set()
+        # A follow-up still waiting does stop the turn.
+        with real_connect() as db:
+            run = real_get(db, "runs", identity)
+            run["pending_recipe"] = dict(run["recipe"])
+            home.store.put(db, "runs", run)
+        home.tick()
+        assert cancel.is_set()
+    finally:
+        release.set()
+        worker.join(timeout=5)
+        home.workers.pop(identity, None)
 
 
 def test_conversation_controls_existing_task_instead_of_duplicating(home: RemHome, tmp_path: Path):
@@ -2700,6 +2877,99 @@ def test_research_output_service_proves_destination_and_hash(home: RemHome, tmp_
         Path(saved["artifacts"][0]["path"]).write_text(document + "tampered")
         with pytest.raises(ValueError, match="changed"):
             validate_artifacts(saved)
+
+
+def test_research_report_saved_again_at_the_same_path_supersedes_the_first_receipt(
+    home: RemHome, tmp_path: Path
+):
+    from gofer.ui.rem_home_artifacts import artifact_tools, validate_artifacts
+    from tests.unit.test_tool_server import request
+
+    task = home.create_task({"request_id": "create", **recipe(tmp_path, type="research")})["task"]
+    run = task["active_run"]
+
+    def page(body: str) -> str:
+        return f"<!doctype html><html><head><title>R</title></head><body>{body}</body></html>"
+
+    with artifact_tools(home, run, "execute") as config:
+        assert config is not None
+
+        def save(path: str, content: str) -> dict[str, Any]:
+            return cast(
+                dict[str, Any],
+                request(
+                    config["url"],
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "save_report",
+                            "arguments": {"path": path, "content": content},
+                        },
+                    },
+                )[1]["result"],
+            )
+
+        assert not save("report.html", page("A wrong claim")).get("isError")
+        assert not save("other.html", page("Another report")).get("isError")
+        with home.store.connect() as db:
+            first = home.store.get(db, "runs", run["id"])["artifacts"][0]
+        # The worker removes its wrong report and saves the corrected one at the same path.
+        Path(first["path"]).unlink()
+        assert not save("report.html", page("Corrected")).get("isError")
+        with home.store.connect() as db:
+            saved = home.store.get(db, "runs", run["id"])
+    receipts = saved["artifacts"]
+    assert [a["superseded"] for a in receipts] == [True, False, False]
+    assert receipts[0]["path"] == receipts[2]["path"]
+    assert receipts[0]["sha256"] != receipts[2]["sha256"]
+    validate_artifacts(saved)
+    # The newest save still proves its file: changing it afterwards fails.
+    Path(receipts[2]["path"]).write_text(page("Tampered"))
+    with pytest.raises(ValueError, match="changed"):
+        validate_artifacts(saved)
+
+
+def test_stale_receipt_for_a_report_saved_again_no_longer_fails_validation(
+    home: RemHome, tmp_path: Path
+):
+    """A run stored before re-saves superseded the earlier receipt (run e273eb6f) passes."""
+    import hashlib
+
+    from gofer.ui.rem_home_artifacts import validate_artifacts
+    from gofer.ui.rem_home_store import begin_cycle
+
+    folder = tmp_path / "reports" / "rem" / "raticode"
+    folder.mkdir(parents=True)
+    report, copy, final = (folder / f"{n}.html" for n in ("report", "report-v2", "final"))
+    for path, text in ((report, "Corrected"), (copy, "Corrected"), (final, "Final")):
+        path.write_text(text)
+
+    def sha(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    task = home.create_task({"request_id": "create", **recipe(tmp_path, type="research")})["task"]
+    run = task["active_run"]
+    run["artifacts"] = [
+        # The first save's receipt: its file was removed and saved again at the same path.
+        {"path": str(report), "sha256": sha("A wrong claim"), "epoch": run["epoch"]},
+        {"path": str(copy), "sha256": sha("Corrected"), "epoch": run["epoch"]},
+        {"path": str(report), "sha256": sha("Corrected"), "epoch": run["epoch"]},
+        {"path": str(final), "sha256": sha("Final"), "epoch": run["epoch"]},
+    ]
+    for receipt in run["artifacts"]:
+        receipt["superseded"] = False
+    validate_artifacts(run)
+    # A follow-up or retried review carries the receipts into its new epoch and still passes.
+    epoch = run["epoch"]
+    carried = begin_cycle(run, "review")
+    assert carried["epoch"] == epoch + 1
+    validate_artifacts(carried)
+    # The newest receipt for a path still has to match it.
+    report.write_text("Changed later")
+    with pytest.raises(ValueError, match="changed"):
+        validate_artifacts(carried)
 
 
 def test_research_report_in_a_project_folder_ignores_evidence_and_says_so(
@@ -4803,6 +5073,103 @@ def test_transient_classification_covers_dropped_connections_and_missing_answers
     assert not transient(ValueError("Not logged in. Run codex login."))
 
 
+def test_blocked_warning_names_where_the_failure_was_raised_and_its_reason(
+    home: RemHome, tmp_path: Path, caplog
+):
+    import inspect
+
+    from gofer.core.provider_groups import PROVIDER_LABELS
+
+    async def source(**kwargs):
+        # _await_turn raises a provider error event as ValueError(its text).
+        yield {"type": "error", "error": "secret detail"}
+
+    home.source = source
+    caplog.set_level(logging.DEBUG, logger="gofer")
+    task = home.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
+    run = wait_run(home, task["id"], {"blocked", "succeeded"})
+    assert run["state"] == "blocked", run
+    lines, first = inspect.getsourcelines(RemHome._await_turn)
+    raise_line = first + next(
+        i for i, line in enumerate(lines) if 'raise ValueError(str(last.get("error")))' in line
+    )
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "gofer.ui.rem_home" and run["id"] in r.getMessage()
+    ]
+    origin = f"rem_home.py:{raise_line} _await_turn"
+    label = PROVIDER_LABELS["codex"]
+    assert (
+        f"Rem run {run['id']} is blocked (ValueError at {origin}; provider {label}: secret detail)"
+    ) in warnings
+
+
+def test_blocked_warning_names_the_provider_and_a_redacted_cut_reason(
+    home: RemHome, tmp_path: Path, caplog, monkeypatch: pytest.MonkeyPatch
+):
+    import gofer.ui.rem_home as rem_home_module
+    from gofer.core.provider_groups import PROVIDER_LABELS
+
+    key = "sk-ant-api03-" + "Zx9" * 12
+    text = f"Failed to authenticate. API key {key} was refused. " + "detail " * 80
+
+    async def source(**kwargs):
+        # A stream error from the provider app, which _await_turn raises as ProviderTurnError.
+        yield {"type": "error", "errorKind": "provider", "error": text}
+
+    # A sign-in failure would wait for the sign-in; this one reaches the blocked branch.
+    monkeypatch.setattr(rem_home_module, "signed_out", lambda exc: False)
+    home.source = source
+    caplog.set_level(logging.DEBUG, logger="gofer")
+    task = home.create_task({"request_id": "create", **recipe(tmp_path)})["task"]
+    run = wait_run(home, task["id"], {"blocked", "succeeded"})
+    assert run["state"] == "blocked", run
+    [warning] = [
+        r
+        for r in caplog.records
+        if r.name == "gofer.ui.rem_home"
+        and r.levelno == logging.WARNING
+        and run["id"] in r.getMessage()
+    ]
+    message = warning.getMessage()
+    assert "is blocked (ProviderTurnError at " in message
+    assert f"provider {PROVIDER_LABELS['codex']}: Failed to authenticate" in message
+    assert "sk-ant" not in message and "Zx9Zx9" not in message
+    assert "[redacted]" in message
+    assert len(warning.args[-1]) <= rem_home_module.RETRY_LOG_REASON_CHARS
+    assert all(key not in r.getMessage() for r in caplog.records)
+
+
+def test_raised_at_skips_library_frames_and_names_no_message():
+    from gofer.ui.rem_home import raised_at
+    from gofer.ui.rem_home_store import encode
+
+    try:
+        encode({"secret": object()})
+    except TypeError as exc:
+        # json raised it; the lead is the Raticode call that reached json.
+        assert raised_at(exc) == f"rem_home_store.py:{encode.__code__.co_firstlineno + 1} encode"
+    try:
+        raise ValueError("secret detail")
+    except ValueError as exc:
+        assert raised_at(exc) == "unknown"
+    assert raised_at(ValueError("never raised")) == "unknown"
+
+
+def test_raised_at_names_a_packaged_frame_with_a_relative_file_name():
+    from gofer.ui.rem_home import raised_at
+
+    # A packaged build stores each module's file name relative, as "gofer/ui/x.py".
+    source = "def _land():\n    pass\n    raise ValueError('secret detail')\n"
+    namespace: dict[str, Any] = {"__name__": "gofer.ui.x"}
+    exec(compile(source, "gofer/ui/x.py", "exec"), namespace)
+    try:
+        namespace["_land"]()
+    except ValueError as exc:
+        assert raised_at(exc) == "x.py:3 _land"
+
+
 @pytest.mark.parametrize(
     "first",
     [
@@ -5144,6 +5511,49 @@ def test_failed_requests_reach_the_app_log_at_the_right_level(home: RemHome, cap
     assert "bug in Rem" in home.store.conversation()["messages"][-1]["body"]
 
 
+def test_a_chat_provider_failure_logs_one_warning_without_a_traceback(
+    home: RemHome, instant_provider_retry: None, caplog
+):
+    from gofer.core.provider_groups import PROVIDER_LABELS
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    key = "sk-ant-api03-" + "Qw7" * 12
+
+    def refused(prompt, config, cancel):
+        raise ProviderFailure("claude_code", f"Failed to authenticate: key {key} was refused")
+
+    caplog.set_level(logging.DEBUG, logger="gofer")
+    home.generate = refused
+    home.submit_message({"request_id": "refused", "body": "hi"})
+    home._reply()
+    # This reply's lines only: a Rem home another test left running logs from its own thread.
+    records = [
+        r
+        for r in caplog.records
+        if r.name == "gofer.ui.rem_home" and r.thread == threading.get_ident()
+    ]
+    [warning] = [r for r in records if r.levelno == logging.WARNING]
+    assert not [r for r in records if r.levelno >= logging.ERROR]
+    assert warning.exc_info is None
+    message = warning.getMessage()
+    assert message.startswith(
+        f"Rem's model provider {PROVIDER_LABELS['claude_code']} failed while answering "
+        "request refused (ProviderFailure: Failed to authenticate"
+    )
+    assert key not in message and "[redacted]" in message
+    caplog.clear()
+
+    def broken(prompt, config, cancel):
+        raise RuntimeError("bug in Rem")
+
+    home.generate = broken
+    home.submit_message({"request_id": "crash", "body": "Do the thing."})
+    home._reply()
+    [error] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert error.getMessage() == "Rem failed while answering request crash"
+    assert error.exc_info and error.exc_info[0] is RuntimeError, "the traceback is kept"
+
+
 def test_outcome_update_never_promises_actions_rem_cannot_take(home: RemHome, tmp_path: Path):
     prompts: list[str] = []
 
@@ -5346,7 +5756,7 @@ def test_follow_ups_keep_the_goal_and_a_bounded_history(home: RemHome, tmp_path:
 
 
 def test_follow_up_prompt_drops_oldest_entries_to_fit():
-    from gofer.ui.rem_home import PROMPT_LIMIT, follow_up_prompt
+    from gofer.ui.rem_home_tasks import PROMPT_LIMIT, follow_up_prompt
 
     base = "Goal"
     prompt = follow_up_prompt(base, ["a" * 60000, "b" * 30000, "c" * 30000])
@@ -6159,7 +6569,6 @@ def test_agent_sign_ins_and_secret_files_need_the_request_to_name_them(
         "cert.p12",
         "store.pfx",
         "id_ed25519",
-        "id_rsa.pub",
         ".env.production",
         "server.key",
         # Sign-in files tools also keep inside projects (2026-11-07 audit).
@@ -6176,7 +6585,15 @@ def test_agent_sign_ins_and_secret_files_need_the_request_to_name_them(
         assert sensitive_path(tmp_path / "anywhere" / name), name
     for folder, name in ((".git", "config"), (".docker", "config.json"), (".kube", "config")):
         assert sensitive_path(tmp_path / "project" / folder / name), f"{folder}/{name}"
-    for name in ("desktop-light-result-card.png", "identity.md", "notes.txt", "author.json"):
+    # Public keys and .env templates hold nothing secret (tests/unit/test_visible_files.py).
+    for name in (
+        "desktop-light-result-card.png",
+        "identity.md",
+        "notes.txt",
+        "author.json",
+        "id_rsa.pub",
+        ".env.example",
+    ):
         assert not sensitive_path(tmp_path / "anywhere" / name), name
     # The same generic names elsewhere stay ordinary files.
     for rel in ("app/config", "web/config.json", "docs/git-config.md", ".github/config.yml"):
@@ -6296,6 +6713,332 @@ def test_folders_opened_inside_protected_places_stay_shareable(
     assert not sensitive_path(guide, opened=skill.resolve())
     assert sensitive_path(sign_in, opened=house.resolve())
     assert sensitive_path(data / "rem-home.sqlite3", data, opened=tmp_path.resolve())
+
+
+def test_shared_sensitive_places_answer_as_each_file_building_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """One SensitivePlaces built for a batch gives the same answer for every kind of file
+    as sensitive_path building its own for each one."""
+    import gofer.ui.rem_home as rem_home_module
+    from gofer.ui.rem_home import SensitivePlaces, sensitive_path
+
+    house = tmp_path / "home"
+    moved = tmp_path / "moved config"
+    monkeypatch.setattr(rem_home_module.Path, "home", classmethod(lambda cls: house))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(moved))
+    # An app's profile found by what it holds, whatever it is called.
+    profile = house / ".config" / "Unnamed App"
+    profile.mkdir(parents=True)
+    (profile / "Local State").write_text("x")
+    # Raticode's data folder below a root holding its trusted tools.
+    data = tmp_path / "data" / "gofer"
+    (tmp_path / "data" / ".gofer-trusted-bin").mkdir(parents=True)
+    evidence = data / "rem-work" / "turn-scratch" / "run-execute" / "evidence"
+    project = tmp_path / "project"
+    beta = moved / "google-chrome-beta"
+    cases: list[tuple[Path, Path | None, bool]] = [
+        # Credential stores, and an open folder inside one releasing it.
+        (house / ".ssh" / "known_hosts", None, True),
+        (house / ".aws" / "config", house, True),
+        (house / ".config" / "gh" / "hosts.yml", None, True),
+        (house / ".ssh" / "known_hosts", house / ".ssh", False),
+        (Path("/proc/self/status"), None, True),
+        # The marker-found profile, and an ordinary folder beside it.
+        (profile / "Preferences", None, True),
+        (profile / "Preferences", profile, False),
+        (house / ".config" / "kitty" / "kitty.conf", None, False),
+        # A browser profile in the folder XDG_CONFIG_HOME names.
+        (beta / "Default" / "Preferences", None, True),
+        (beta / "Default" / "Preferences", beta, False),
+        (moved / "kitty" / "kitty.conf", None, False),
+        # Secret-looking names wherever they are, inside open folders too.
+        (project / ".env.local", project, True),
+        (project / "deploy" / "server.key", None, True),
+        (project / ".git" / "config", project, True),
+        # Raticode's data, with chat attachments and evidence files shareable.
+        (data / "rem-home.sqlite3", None, True),
+        (tmp_path / "data" / "logs" / "backend.log", None, True),
+        (data / "chat-attachments" / "photo.png", None, False),
+        (evidence / "shot.png", None, False),
+        (data / "rem-work" / "turn-scratch" / "run-execute" / "notes.md", None, True),
+        # Ordinary project files.
+        (project / "README.md", project, False),
+        (project / "src" / "app.py", None, False),
+        (project / "app" / "config", None, False),
+    ]
+    shared = SensitivePlaces.build()
+    for path, opened, expected in cases:
+        alone = sensitive_path(path, data, opened=opened)
+        batched = sensitive_path(path, data, opened=opened, places=shared)
+        assert alone == batched == expected, (path, opened)
+    # Without a data folder only Raticode's own files change.
+    for path, opened, _ in cases:
+        assert sensitive_path(path, opened=opened) == sensitive_path(
+            path, opened=opened, places=shared
+        ), (path, opened)
+
+
+def test_linked_files_builds_the_protected_places_once_per_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import gofer.ui.rem_home as rem_home_module
+    from gofer.ui import file_mentions
+
+    calls = {"relocated": 0, "moved": 0}
+    relocated = rem_home_module.relocated_secret_paths
+    moved = rem_home_module.moved_places
+
+    def counted_relocated() -> list[Path]:
+        calls["relocated"] += 1
+        return relocated()
+
+    def counted_moved(entries: tuple[str, ...]) -> list[tuple[Path, str]]:
+        calls["moved"] += 1
+        return moved(entries)
+
+    monkeypatch.setattr(rem_home_module, "relocated_secret_paths", counted_relocated)
+    monkeypatch.setattr(rem_home_module, "moved_places", counted_moved)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    links = []
+    for number in range(20):
+        made = folder / f"note-{number}.md"
+        made.write_text("x")
+        links.append(f"[note {number}](<{made}>)")
+    file_mentions._linked.cache_clear()
+    found = file_mentions.linked_files(" ".join(links), tmp_path / "data", limit=20)
+    assert len(found) == 20
+    assert calls == {"relocated": 1, "moved": 1}
+
+
+def test_linked_files_ask_about_each_profile_folder_once_per_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Ten evidence files linked in one message ask profile_kind about each folder on
+    their way (Raticode's data folder in XDG_DATA_HOME and the folder below it) once,
+    not once per file."""
+    import gofer.ui.rem_home as rem_home_module
+    from gofer.core import agent_credentials
+    from gofer.ui import file_mentions
+
+    house = tmp_path / "home"
+    house.mkdir()
+    monkeypatch.setattr(rem_home_module.Path, "home", classmethod(lambda cls: house))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("GOFER_ELECTRON_USER_DATA", raising=False)
+    shared = tmp_path / "xdg data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(shared))
+    data = shared / "gofer"
+    (shared / ".gofer-trusted-bin").mkdir(parents=True)
+    evidence = data / "rem-work" / "turn-scratch" / "run-execute" / "evidence"
+    evidence.mkdir(parents=True)
+    links = []
+    for number in range(10):
+        made = evidence / f"shot-{number}.png"
+        made.write_bytes(b"x")
+        links.append(f"[shot {number}](<{made}>)")
+    folders = (str(data), str(data / "rem-work"))
+    access = os.access
+    asked: list[str] = []
+
+    def counted(path: Any, *args: Any, **kwargs: Any) -> bool:
+        asked.append(str(path))
+        return access(path, *args, **kwargs)
+
+    # What one profile_kind round costs for a folder holding no profile.
+    monkeypatch.setattr(os, "access", counted)
+    agent_credentials.profile_kind(folders[0])
+    one_round = len(asked)
+    assert one_round > 1
+    asked.clear()
+    file_mentions._linked.cache_clear()
+    found = file_mentions.linked_files(" ".join(links), data, limit=10)
+    monkeypatch.setattr(os, "access", access)
+    assert len(found) == 10
+    for folder in folders:
+        inside = [path for path in asked if path.startswith(folder + os.sep)]
+        rounds = sum(path == os.path.join(folder, "profiles.ini") for path in inside)
+        assert rounds == 1, (folder, rounds)
+        assert len([path for path in inside if os.path.dirname(path) == folder]) <= one_round
+
+
+def test_places_built_for_a_data_folder_answer_as_each_file_building_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """SensitivePlaces built for a data folder, with its remembered profile_kind answers
+    and data folders, give the same verdicts as sensitive_path building its own for each
+    file, for the same data folder and for another one."""
+    import gofer.ui.rem_home as rem_home_module
+    from gofer.ui.rem_home import SensitivePlaces, sensitive_path
+
+    house = tmp_path / "home"
+    monkeypatch.setattr(rem_home_module.Path, "home", classmethod(lambda cls: house))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("GOFER_ELECTRON_USER_DATA", raising=False)
+    shared = tmp_path / "xdg data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(shared))
+    data = shared / "gofer"
+    (shared / ".gofer-trusted-bin").mkdir(parents=True)
+    other = tmp_path / "other data"
+    # A browser profile found by what it holds, beside Raticode's data.
+    browser = shared / "Some Browser"
+    browser.mkdir(parents=True)
+    (browser / "Local State").write_text("x")
+    evidence = data / "rem-work" / "turn-scratch" / "run-execute" / "evidence"
+    project = tmp_path / "project"
+    cases: list[tuple[Path, bool]] = [
+        (browser / "Default" / "Cookies", True),
+        (browser / "Local State", True),
+        (project / ".env", True),
+        (data / "rem-home.sqlite3", True),
+        (shared / "logs" / "backend.log", True),
+        (data / "chat-attachments" / "photo.png", False),
+        (evidence / "shot.png", False),
+        (evidence / "other.png", False),
+        (project / "README.md", False),
+    ]
+    places = SensitivePlaces.build(data)
+    for _ in range(2):
+        for path, expected in cases:
+            alone = sensitive_path(path, data)
+            batched = sensitive_path(path, data, places=places)
+            assert alone == batched == expected, path
+            # Places built for one data folder answer for another as it would alone.
+            assert sensitive_path(path, other, places=places) == sensitive_path(path, other)
+            assert sensitive_path(path, places=places) == sensitive_path(path)
+    assert places.kinds
+    # Places built from a relative data folder don't keep its data folders.
+    assert SensitivePlaces.build(Path("relative")).data is None
+
+
+def _profile_search_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    """A home folder with every kind of profile search folder: ~/.config as a link to
+    another folder, a config folder XDG_CONFIG_HOME moves elsewhere, and a Flatpak app."""
+    import gofer.ui.rem_home as rem_home_module
+
+    house = tmp_path / "home"
+    real_config = tmp_path / "real config"
+    moved = tmp_path / "moved config"
+    flatpak = house / ".var" / "app" / "com.example.Chat"
+    for folder in (house, real_config, moved, flatpak / "config"):
+        folder.mkdir(parents=True)
+    (house / ".config").symlink_to(real_config, target_is_directory=True)
+    monkeypatch.setattr(rem_home_module.Path, "home", classmethod(lambda cls: house))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(moved))
+    monkeypatch.delenv("GOFER_ELECTRON_USER_DATA", raising=False)
+    return {"house": house, "real_config": real_config, "moved": moved, "flatpak": flatpak}
+
+
+def test_linked_files_resolves_each_profile_search_folder_once_per_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Rem's file guard resolves the profile search folders once for a message's links,
+    not once for each linked file."""
+    from gofer.core import agent_credentials
+    from gofer.ui import file_mentions
+
+    _profile_search_home(tmp_path, monkeypatch)
+    search = agent_credentials.ProfileSearch.read()
+    folders = {str(base) for base, _ in search.bases()}
+    # ~/.config, XDG_CONFIG_HOME, the Flatpak config folder, ~/.cache, ~/.local/share,
+    # XDG_DATA_HOME, home and the Flatpak app.
+    assert len(folders) == 8
+    counts = dict.fromkeys(folders, 0)
+    realpath = os.path.realpath
+
+    def counted(path: Any, *args: Any, **kwargs: Any) -> Any:
+        # Only the profile search's own calls: pathlib's resolve() calls realpath too.
+        caller = sys._getframe(1).f_globals.get("__name__")
+        if caller == agent_credentials.__name__ and str(path) in counts:
+            counts[str(path)] += 1
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", counted)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    links = []
+    for number in range(20):
+        made = folder / f"note-{number}.md"
+        made.write_text("x")
+        links.append(f"[note {number}](<{made}>)")
+    file_mentions._linked.cache_clear()
+    found = file_mentions.linked_files(" ".join(links), tmp_path / "data", limit=20)
+    assert len(found) == 20
+    assert counts and all(count <= 1 for count in counts.values()), counts
+
+
+def test_sensitive_path_finds_profiles_in_every_search_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The file guard's prepared search folders and parent-set checks give the expected
+    answers for Gecko and Electron profiles in every kind of search folder, browser
+    profiles in a moved config folder, secret-looking names and ordinary project files."""
+    from gofer.core import agent_credentials
+    from gofer.ui.rem_home import SensitivePlaces, sensitive_path
+
+    made = _profile_search_home(tmp_path, monkeypatch)
+    house, real_config, moved, flatpak = (
+        made["house"],
+        made["real_config"],
+        made["moved"],
+        made["flatpak"],
+    )
+    # Profiles found by what they hold, whatever they are called.
+    gecko = house / ".oddfox"
+    flatpak_gecko = flatpak / ".oddfox"
+    flatpak_app = flatpak / "config" / "Chat"
+    linked_app = real_config / "Linked App"
+    moved_app = moved / "Moved App"
+    for folder in (gecko, flatpak_gecko):
+        folder.mkdir(parents=True)
+        (folder / "profiles.ini").write_text("x")
+    for folder in (flatpak_app, linked_app, moved_app):
+        folder.mkdir(parents=True)
+        (folder / "Local State").write_text("x")
+    # A stray profiles.ini in a search folder doesn't hide every app's settings.
+    (moved / "profiles.ini").write_text("x")
+    project = tmp_path / "project"
+    beta = moved / "google-chrome-beta"
+    cases: list[tuple[Path, Path | None, bool]] = [
+        # A Gecko profile root in the home folder and in a Flatpak app's home folder.
+        (gecko / "abc.default" / "logins.json", None, True),
+        (gecko / "abc.default" / "logins.json", gecko, False),
+        (flatpak_gecko / "abc.default" / "cookies.sqlite", None, True),
+        # An Electron profile in a Flatpak app's config folder, in ~/.config by the
+        # folder it links to, and in the folder XDG_CONFIG_HOME names.
+        (flatpak_app / "Preferences", None, True),
+        (flatpak_app / "Preferences", flatpak_app, False),
+        (linked_app / "Preferences", None, True),
+        (house / ".config" / "Linked App" / "Preferences", None, True),
+        (moved_app / "Network" / "Cookies", None, True),
+        # Ordinary settings beside them, and the search folders themselves.
+        (flatpak / "config" / "kitty.conf", None, False),
+        (moved / "kitty" / "kitty.conf", None, False),
+        (moved, None, False),
+        (house / ".oddfoxes" / "notes.md", None, False),
+        # A browser profile in the folder XDG_CONFIG_HOME names, by its "*" pattern too.
+        (beta / "Default" / "Preferences", None, True),
+        (beta / "Default" / "Preferences", beta, False),
+        (moved / "chromium" / "Default" / "Cookies", None, True),
+        (house / ".config" / "google-chrome-dev" / "Default" / "History", None, True),
+        # Secret-looking names wherever they are, inside open folders too.
+        (project / ".env.production", project, True),
+        (project / "certs" / "site.pem", None, True),
+        (project / "api_token.txt", None, True),
+        # Ordinary project files.
+        (project / "README.md", project, False),
+        (project / "src" / "main.py", None, False),
+    ]
+    shared = SensitivePlaces.build()
+    for path, opened, expected in cases:
+        alone = sensitive_path(path, opened=opened)
+        batched = sensitive_path(path, opened=opened, places=shared)
+        assert alone == batched == expected, (path, opened)
+    # The search keeps ~/.config as given and as the folder it links to.
+    variants = [variant for variant, _ in shared.search.variants]
+    assert house / ".config" in variants and real_config in variants
+    assert agent_credentials.found_profile(linked_app / "Local State") == linked_app
 
 
 def test_new_workers_wait_while_swap_is_nearly_full(
@@ -6730,6 +7473,59 @@ def test_a_sign_in_failure_is_shown_without_trying_again(
     assert len(calls) == 1
     body = home.store.conversation()["messages"][-1]["body"]
     assert "OAuth session expired" in body and "Trying again" not in body
+
+
+def test_a_provider_retry_is_logged_with_the_provider_redacted_reason_and_rule(
+    home: RemHome, instant_chat_retries: None, caplog
+):
+    from gofer.core.provider_groups import PROVIDER_LABELS
+    from gofer.ui.rem_home_provider import ProviderFailure
+
+    long_reason = "the CLI stopped while starting " + "x" * 400
+    failures = [
+        ProviderFailure("claude_code", "socket hang up Authorization: Bearer abc123def456"),
+        ProviderFailure("claude_code", long_reason),
+        ProviderFailure("claude_code", TIMED_OUT),
+    ]
+    pending: list[ProviderFailure] = []
+
+    def generate(prompt, config, cancel):
+        if pending:
+            raise pending.pop()
+        return {"reply": "Hi."}
+
+    home.generate = generate
+    caplog.set_level(logging.INFO, logger="gofer")
+    for number, failure in enumerate(failures):
+        pending.append(failure)
+        home.submit_message({"request_id": f"hi-{number}", "body": "hi"})
+        home._reply()
+        assert home.store.conversation()["messages"][-1]["body"] == "Hi."
+    # This test's lines only: a Rem home another test left running logs from its own thread.
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "gofer.ui.rem_home"
+        and r.thread == threading.get_ident()
+        and "retrying in" in r.getMessage()
+    ]
+    assert len(lines) == 3
+    label = PROVIDER_LABELS["claude_code"]
+    redacted = [
+        line
+        for line in lines
+        if label in line and "socket hang up" in line and "[redacted]" in line
+    ]
+    assert len(redacted) == 1
+    assert all("abc123def456" not in line for line in lines)
+    assert "(rule: temporary)" in redacted[0]
+    # The long reason is cut to 300 characters.
+    cut = next(line for line in lines if "the CLI stopped while starting" in line)
+    reason = cut.split("ProviderFailure: ", 1)[1].split("); retrying in", 1)[0]
+    assert reason == long_reason[:300]
+    assert "(rule: unnamed failure given one more try)" in cut
+    timed_out = next(line for line in lines if "Process timed out" in line)
+    assert "(rule: timed out)" in timed_out
 
 
 TIMED_OUT = "Process timed out after 180 seconds\n"

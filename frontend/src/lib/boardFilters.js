@@ -12,7 +12,7 @@ export const GLOBAL_BOARD_FILTERS = Object.freeze({ owner: "all", query: "", clo
 // Which values narrow the tickets shown. The rest (the view) choose how the board looks;
 // resetting the filters keeps them.
 export const GLOBAL_FILTER_KEYS = Object.freeze(["owner", "query", "closed", "person"]);
-const CHOICES = { view: ["board", "people"] };
+const CHOICES = { view: ["board", "proposed", "people"] };
 const MAX_TEXT = 500;
 
 function readAll(storage) {

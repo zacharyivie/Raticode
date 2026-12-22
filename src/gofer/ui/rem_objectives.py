@@ -722,6 +722,36 @@ def _save(db: sqlite3.Connection, store: Any, objectives: dict[str, Any]) -> Non
     )
 
 
+def take_over(db: sqlite3.Connection, store: Any, other: Any, from_rem: str) -> int:
+    """Move every objective on ``other``'s list onto ``store``'s, for a removed Rem.
+
+    Done and stale ones move too, so their history stays. An open one whose text an open
+    objective already has is left out rather than listed twice. Each moved one keeps its
+    fields and gets ``from_rem``; the open list may go past MAX_ITEMS, so no goal the user
+    set is dropped. Returns how many moved.
+    """
+    theirs = read(db, other)
+    if not theirs["items"]:
+        return 0
+    mine = read(db, store)
+    taken = {str(item.get("id")) for item in mine["items"]}
+    held = [str(item.get("text") or "") for item in open_items(mine)]
+    moved = []
+    for item in theirs["items"]:
+        text = str(item.get("text") or "")
+        if not item.get("done") and any(same(text, other_text) for other_text in held):
+            continue
+        entry = {**item, "from_rem": from_rem}
+        while str(entry.get("id")) in taken:
+            entry["id"] = uuid4().hex[:12]
+        taken.add(str(entry["id"]))
+        moved.append(entry)
+    if moved:
+        mine["items"] = _trim([*mine["items"], *moved])
+        _save(db, store, mine)
+    return len(moved)
+
+
 def mark_stale(db: sqlite3.Connection, store: Any, clock: datetime) -> int:
     """A self-work session ended: every objective done by now goes stale.
 

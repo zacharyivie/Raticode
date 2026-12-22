@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -100,8 +102,9 @@ internal sealed interface OpenedFile {
     data class Ready(val name: String, val viewer: FileViewer, val bytes: ByteArray) : OpenedFile
 }
 
+/** Reads the file at [uri] for the viewer, on the IO thread: its name, the viewer for it, and its bytes, or why not. */
 @RequiresApi(29)
-private suspend fun readOpened(context: android.content.Context, uri: Uri, type: String?, ownFile: Boolean, locked: Boolean): OpenedFile = withContext(Dispatchers.IO) {
+internal suspend fun readOpened(context: android.content.Context, uri: Uri, type: String?, ownFile: Boolean, locked: Boolean): OpenedFile = withContext(Dispatchers.IO) {
     if (!OpenTypes.readableFrom(uri.scheme, uri.authority, context.packageName, handedOut = ownFile, locked = locked)) {
         return@withContext OpenedFile.Problem("File",
             if (ownFile) LOCKED_NOTE else "Raticode only opens files shared with it by another app. Open this file from a file manager.")
@@ -161,37 +164,57 @@ private fun OpenedFileScreen(uri: Uri, type: String?, ownFile: Boolean, locked: 
         (opened as? OpenedFile.Ready)?.takeIf { ownFile && locked }?.bytes?.fill(0)
         opened = if (ownFile && locked) OpenedFile.Problem("File", LOCKED_NOTE) else readOpened(context, uri, type, ownFile, locked)
     }
-    val current = opened
+    OpenedFileView(opened, if (ownFile) "Opened from Raticode. Stays on this phone" else "Opened from another app. Stays on this phone",
+        onClose, edgeToEdge = true)
+}
+
+/**
+ * The file [current] full screen, with the viewer for its kind: pictures, PDFs, video and sound, or text, code, Markdown,
+ * HTML and SVG. [edgeToEdge] keeps it clear of the system bars on a screen of its own. [onOpenElsewhere], when given, is
+ * offered where Raticode can't show the file.
+ */
+@RequiresApi(29)
+@Composable
+internal fun OpenedFileView(current: OpenedFile, subtitle: String, onClose: () -> Unit, edgeToEdge: Boolean, backLabel: String = "Close",
+                            onOpenElsewhere: (() -> Unit)? = null) {
     // The viewers clear the bytes they're given once used, so each gets its own copy.
     val load: ((ByteArray?) -> Unit) -> Unit = { done -> done((current as? OpenedFile.Ready)?.bytes?.copyOf()) }
     if (current is OpenedFile.Ready && (current.viewer == FileViewer.VIDEO || current.viewer == FileViewer.AUDIO)) {
-        VideoPlayerDialog(current.name, null, load = load, onClose = onClose, onOpenElsewhere = null, audio = current.viewer == FileViewer.AUDIO)
+        VideoPlayerDialog(current.name, null, load = load, onClose = onClose, onOpenElsewhere = onOpenElsewhere?.let { open -> { onClose(); open() } },
+            audio = current.viewer == FileViewer.AUDIO)
         return
     }
     var preview by remember { mutableStateOf(true) }
     var wrap by remember { mutableStateOf(true) }
     Surface(Modifier.fillMaxSize().testTag("openedFile")) {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Column(if (edgeToEdge) Modifier.fillMaxSize().statusBarsPadding() else Modifier.fillMaxSize()) {
             val name = when (current) { is OpenedFile.Ready -> current.name; is OpenedFile.Problem -> current.name; else -> "" }
             val text = current is OpenedFile.Ready && FileExplorer.readsText(current.viewer)
-            Header(name, if (ownFile) "Opened from Raticode. Stays on this phone" else "Opened from another app. Stays on this phone", onClose, backLabel = "Close") {
-                if (text && (current as OpenedFile.Ready).viewer != FileViewer.TEXT) IconButton(onClick = { preview = !preview }) {
+            Header(name, subtitle, onClose, backLabel = backLabel) {
+                if (text && current is OpenedFile.Ready && current.viewer != FileViewer.TEXT) IconButton(onClick = { preview = !preview }) {
                     Icon(if (preview) ThreadIcons.Code else ThreadIcons.Eye, if (preview) "Show source" else "Show preview")
                 }
-                if (text && ((current as OpenedFile.Ready).viewer == FileViewer.TEXT || !preview)) IconToggleButton(wrap, { wrap = it }) {
+                if (text && current is OpenedFile.Ready && (current.viewer == FileViewer.TEXT || !preview)) IconToggleButton(wrap, { wrap = it }) {
                     Icon(ThreadIcons.WrapText, "Wrap long lines", tint = if (wrap) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (onOpenElsewhere != null) Box {
+                    var menu by remember { mutableStateOf(false) }
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More options") }
+                    androidx.compose.material3.DropdownMenu(menu, { menu = false }) {
+                        androidx.compose.material3.DropdownMenuItem({ Text("Open in another app") }, { menu = false; onOpenElsewhere() })
+                    }
                 }
             }
             // Drawn edge to edge: keep the file's last lines above the navigation bar.
-            Box(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding()) {
+            Box(Modifier.weight(1f).fillMaxWidth().then(if (edgeToEdge) Modifier.navigationBarsPadding() else Modifier)) {
                 when (current) {
                     OpenedFile.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp) }
                     is OpenedFile.Problem -> Box(Modifier.fillMaxSize().padding(24.dp).testTag("openedFileProblem"), contentAlignment = Alignment.Center) {
-                        ProblemCard(current.message, null)
+                        ProblemCard(current.message, onOpenElsewhere)
                     }
                     is OpenedFile.Ready -> when (current.viewer) {
-                        FileViewer.IMAGE -> PictureView(load, current.name, onClose)
-                        FileViewer.PDF -> PdfView(load, current.name, onClose)
+                        FileViewer.IMAGE -> PictureView(load, current.name, onOpenElsewhere ?: onClose)
+                        FileViewer.PDF -> PdfView(load, current.name, onOpenElsewhere ?: onClose)
                         else -> OpenedText(current, preview, wrap)
                     }
                 }

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from gofer.core.sqlite_busy import read_only_store
 from gofer.utils.process import run_repository_git
 
 log = logging.getLogger(__name__)
@@ -139,14 +140,14 @@ def export_organizations(data_dir: Path, *, today: str | None = None) -> Path | 
     existing = _existing_export(data_dir)
     if existing is not None:
         return existing
-    if not database.is_file():
+    opened = read_only_store(database, timeout=30)
+    if opened is None:
         return None
+    with closing(opened) as db:
+        tables = {table: _rows(db, table) for table in _tables(db)}
     stamp = today or datetime.now(UTC).date().isoformat()
     folder = data_dir / f"{EXPORT_PREFIX}{stamp}"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    uri = f"{database.resolve().as_uri()}?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as db:
-        tables = {table: _rows(db, table) for table in _tables(db)}
     for table, rows in tables.items():
         (folder / f"{table}.json").write_text(
             json.dumps(rows, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"

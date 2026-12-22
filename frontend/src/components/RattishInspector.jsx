@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useId, useRef, useState } from "r
 import { AlertCircle, Braces, ChevronDown, ChevronRight, Route, Settings2, X } from "lucide-react";
 
 import { apiUrl } from "../lib/api.js";
+import { listMcpTools, mcpArgumentSummary, mcpToolsQuery } from "../lib/mcpTools.js";
 import { nodeCatalogEntries } from "../lib/nodeCatalog.js";
 import { profileSelectOptions, profileSubscription } from "../lib/profileOptions.js";
 import { rattishFieldEditorKind } from "../lib/rattishFieldEditors.js";
@@ -20,6 +21,7 @@ import {
   TextField,
   ToggleField,
 } from "./InspectorFields.jsx";
+import { ModelSuggestions } from "./ModelSuggestions.jsx";
 import { NodePicker } from "./NodePicker.jsx";
 import { RattishRowsField } from "./RattishRowFields.jsx";
 import { RattishTriggersSection } from "./RattishTriggersSection.jsx";
@@ -69,11 +71,19 @@ export function RattishInspector({
   onResizeStart,
   onToggleCollapsed,
   providerProfiles = [],
+  speedModels = {},
   runEvents = [],
+  triggerFocus = null,
+  onTriggerFocusDone,
   width,
 }) {
   const [nodeTab, setNodeTab] = useState("general");
   const graphNode = document?.graph?.nodes?.find((candidate) => candidate.id === node?.id);
+  const subscription = profileSubscription(graphNode?.configuration?.provider);
+  const profileName = graphNode?.configuration?.profile;
+  const modelSpeeds = profileName
+    ? providerProfiles.find(item => item.subscription === subscription && item.name === profileName)?.speedModels
+    : speedModels[subscription];
   const graphEdge = document?.graph?.edges?.find((candidate) => candidate.id === edge?.id);
   const contract = document?.nodeContracts?.find(
     (candidate) => candidate.nodeType === graphNode?.type,
@@ -268,6 +278,8 @@ export function RattishInspector({
                       authored={Boolean(graphNode?.authoredFields?.[field.replaceAll("_", "-")])}
                       field={field}
                       schema={fieldSchema}
+                      provider={field === "model" ? subscription : null}
+                      speedModels={modelSpeeds}
                       value={graphNode?.configuration?.[field]}
                       onChange={(value, options) =>
                         setNodeField(field.replaceAll("_", "-"), value, options)
@@ -313,7 +325,7 @@ export function RattishInspector({
 
               {nodeTab === "run" ? (
                 <>
-                <InspectorSection title="Execution">
+                <InspectorSection title="How it runs">
                   <ToggleField
                     checked={Boolean(graphNode?.execution?.allow_fail)}
                     label="Allow failure"
@@ -545,6 +557,8 @@ export function RattishInspector({
             </InspectorSection>
             <RattishTriggersSection
               active={!collapsed}
+              focus={triggerFocus}
+              onFocusDone={onTriggerFocusDone}
               showInputs={Boolean(workflowFields.inputs)}
               workflowId={document?.workflowId}
             />
@@ -688,7 +702,8 @@ function RattishFallbackProfiles({ entries, onChange, providerProfiles }) {
   );
 }
 
-function RattishContractField({ authored, field, onChange, onReset, schema, value }) {
+function RattishContractField({ authored, field, onChange, onReset, provider, schema, speedModels, value }) {
+  const suggestions = useId();
   const label = humanizeRattishField(field);
   const description = schema.description;
   const reset = authored ? (
@@ -769,8 +784,9 @@ function RattishContractField({ authored, field, onChange, onReset, schema, valu
           onChange={onChange}
         />
       ) : (
-        <TextField description={description} commitOnBlur label={label} value={value ?? ""} onChange={onChange} />
+        <TextField description={description} commitOnBlur label={label} list={provider ? suggestions : undefined} value={value ?? ""} onChange={onChange} />
       )}
+      {provider && <ModelSuggestions id={suggestions} provider={provider} speedModels={speedModels} />}
       {reset}
     </div>
   );
@@ -874,28 +890,6 @@ function McpServerField({ description, onChange, value }) {
   );
 }
 
-// The tool list request for an mcp-tool step: the server starts with the step's own
-// sandbox and network settings, as it would in a run.
-export function mcpToolsQuery(configuration = {}) {
-  const params = new URLSearchParams({ name: String(configuration.server ?? "") });
-  const network = configuration.network;
-  if (network === "any") params.append("network", "any");
-  else if (Array.isArray(network)) network.forEach((host) => params.append("network", String(host)));
-  if (configuration.sandbox === "off") params.set("sandbox", "off");
-  return `/rem-resources/mcp-tools?${params.toString()}`;
-}
-
-export function mcpArgumentSummary(tool) {
-  const schema = tool?.inputSchema ?? {};
-  const required = new Set(schema.required ?? []);
-  const entries = Object.entries(schema.properties ?? {});
-  if (!entries.length) return "This tool takes no arguments.";
-  const shown = entries.map(
-    ([name, item]) => `${name}${required.has(name) ? "" : "?"} (${item?.type ?? "any"})`,
-  );
-  return `Arguments: ${shown.join(", ")}`;
-}
-
 function McpToolField({ configuration, description, onChange, value }) {
   const query = configuration.server ? mcpToolsQuery(configuration) : "";
   const [listing, setListing] = useState({ query: "", tools: null, error: "" });
@@ -904,14 +898,9 @@ function McpToolField({ configuration, description, onChange, value }) {
     if (!query) return undefined;
     let live = true;
     setListing({ query, tools: null, error: "" });
-    fetch(apiUrl(query))
-      .then(async (response) => {
-        const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.error || "The server's tools couldn't be listed.");
-        return payload;
-      })
-      .then((payload) => {
-        if (live) setListing({ query, tools: payload.tools ?? [], error: "" });
+    listMcpTools(query)
+      .then((tools) => {
+        if (live) setListing({ query, tools, error: "" });
       })
       .catch((error) => {
         if (live) setListing({ query, tools: null, error: error.message });

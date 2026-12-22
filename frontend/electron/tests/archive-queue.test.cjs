@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const { createArchiveQueue } = require("../archive-queue.cjs");
+const { ARCHIVE_BUSY, answerBusy, createArchiveQueue } = require("../archive-queue.cjs");
 const { archiveConversation, forgetConversations } = require("../conversation-archive.cjs");
 
 class FakeWorker extends EventEmitter {
@@ -655,4 +655,83 @@ test("a 700-thread archive index stays under 1 MB once words move out", () => {
     assert.equal(Object.keys(JSON.parse(fs.readFileSync(indexPath)).threads).length, 700);
     assert.equal(fs.readdirSync(path.join(root, "threads")).filter((name) => name.endsWith(".terms")).length, 700);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a full archive queue answers busy instead of throwing, and other errors still throw", async () => {
+  const worker = new FakeWorker();
+  const queue = createArchiveQueue({ createWorker: () => worker, maxPending: 1 });
+  const active = queue.archive("/archive", { id: "a" }, []);
+  const queued = queue.archive("/archive", { id: "b" }, []);
+  // The same thread replaces its queued snapshot, so it is never refused.
+  const replacement = queue.archive("/archive", { id: "b" }, [{ body: "newer" }]);
+  await assert.rejects(queue.archive("/archive", { id: "c" }, []), (error) => error.code === ARCHIVE_BUSY);
+  assert.deepEqual(await answerBusy(queue.archive("/archive", { id: "c" }, [])), { busy: true, warnings: [] });
+  await assert.rejects(answerBusy(Promise.reject(new Error("The archive folder is unavailable."))), /unavailable/);
+  worker.complete();
+  await active;
+  worker.complete();
+  await Promise.all([queued, replacement]);
+  assert.equal(worker.sent[1].messages[0].body, "newer");
+  await queue.close();
+});
+
+// A fresh copy of the module starts with empty in-memory caches, like an app restart.
+function archiveAfterRestart() {
+  const vm = require("node:vm");
+  const module = { exports: {} };
+  const file = path.join(__dirname, "../conversation-archive.cjs");
+  vm.runInNewContext(fs.readFileSync(file, "utf8"), { module, require: require("node:module").createRequire(file) });
+  return module.exports.archiveConversation;
+}
+
+test("after a restart an unchanged thread does not rewrite its snapshot or the index", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-archive-restart-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const thread = { id: "restart", title: "Unchanged", updatedAt: "2026-12-09T15:00:00.000Z" };
+  const messages = [{ id: "message", body: "Saved before the restart" }];
+  const { id } = archiveAfterRestart()(root, thread, messages);
+  const files = ["index.json", `threads/${id}.json`, `threads/${id}.jsonl`, `threads/${id}.terms`].map((name) => path.join(root, name));
+  const identity = () => files.map((file) => { const stat = fs.statSync(file); return `${stat.ino}:${stat.mtimeMs}`; });
+  const before = identity();
+  archiveAfterRestart()(root, thread, messages);
+  assert.deepEqual(identity(), before);
+  // A change after the restart is still saved.
+  archiveAfterRestart()(root, thread, [...messages, { id: "next", body: "Added after" }]);
+  assert.equal(JSON.parse(fs.readFileSync(files[0])).threads[id].messageCount, 2);
+});
+
+test("an index entry from before revisions were recorded is rewritten once after a restart", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-archive-upgrade-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const thread = { id: "upgrade", title: "Older entry" };
+  const messages = [{ id: "message", body: "Archived by an older version" }];
+  const { id } = archiveAfterRestart()(root, thread, messages);
+  const indexPath = path.join(root, "index.json");
+  const index = JSON.parse(fs.readFileSync(indexPath));
+  delete index.threads[id].sequence;
+  delete index.threads[id].journalBytes;
+  fs.writeFileSync(indexPath, JSON.stringify(index));
+  archiveAfterRestart()(root, thread, messages);
+  const upgraded = JSON.parse(fs.readFileSync(indexPath)).threads[id];
+  const snapshot = JSON.parse(fs.readFileSync(path.join(root, "threads", `${id}.json`)));
+  assert.equal(upgraded.sequence, snapshot.sequence);
+  assert.equal(upgraded.journalBytes, snapshot.journalBytes);
+  const identity = fs.statSync(indexPath).ino;
+  archiveAfterRestart()(root, thread, messages);
+  assert.equal(fs.statSync(indexPath).ino, identity);
+});
+
+test("a deletion recorded only in the snapshot is not taken as already saved", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "raticode-archive-deleted-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const thread = { id: "deleted-later" };
+  const messages = [{ id: "message", body: "Kept" }];
+  const { id } = archiveAfterRestart()(root, thread, messages);
+  const indexPath = path.join(root, "index.json");
+  const live = fs.readFileSync(indexPath, "utf8");
+  archiveAfterRestart()(root, thread, messages, { deleted: true });
+  // A crash before the index write leaves the live entry behind the deleted snapshot.
+  fs.writeFileSync(indexPath, live);
+  archiveAfterRestart()(root, thread, messages, { deleted: true });
+  assert.equal(JSON.parse(fs.readFileSync(indexPath)).threads[id].deleted, true);
 });

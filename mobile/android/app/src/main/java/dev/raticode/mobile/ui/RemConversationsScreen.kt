@@ -4,20 +4,27 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -27,6 +34,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.raticode.mobile.live.LinkSource
 import dev.raticode.mobile.live.LiveClient
 import dev.raticode.mobile.live.RemConversationThread
@@ -34,9 +43,15 @@ import dev.raticode.mobile.live.RemConversations
 import dev.raticode.mobile.live.RemHome
 import dev.raticode.mobile.live.RemMessage
 import dev.raticode.mobile.live.RemPerson
+import dev.raticode.mobile.live.RemReference
+import dev.raticode.mobile.live.RemRich
+import dev.raticode.mobile.live.RemSearch
+import dev.raticode.mobile.live.RemSend
 import dev.raticode.mobile.live.RemTask
 import dev.raticode.mobile.live.RemWork
 import dev.raticode.mobile.live.Rems
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /** Whether Mine is on, kept on this phone so the Conversations screen comes back the way it was left, as on the desktop. */
 internal object ConversationPrefs {
@@ -53,19 +68,23 @@ internal object ConversationPrefs {
  * thread in Pinned, For you, Unread and Read, newest activity first, with a spinner while its tasks run. For you holds the
  * unread threads you started or replied in, as the desktop decides; tapping a section's header closes or opens it. Mine in the
  * header lists only the threads you started or replied in, read or not, and [remFilter] (the Rem picked at the top of the chat)
- * only the threads that Rem wrote in, with Show everyone ([onRemFilter]). A thread opens read only;
- * Reply under a message, or at the end for its first message, goes back to the chat with that message quoted in the
- * message box ([onReply]). A task line opens its task ([onTask]). Nothing else here writes but pinning, renaming and
- * marking read.
+ * only the threads that Rem wrote in, with Show everyone ([onRemFilter]). An opened thread starts at its newest message,
+ * with Rem's message box under it that writes in the thread ([ConversationThreadView]); each thread's draft, quote and
+ * place stay in [saved] while others open and while a task covers it. A task line opens its task ([onTask]). Pinning,
+ * renaming and marking read change a thread here too.
  */
 @RequiresApi(29)
 @Composable
 internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHome?, openId: String?, onOpen: (String?) -> Unit,
-                                    onReply: (RemMessage) -> Unit, onTask: (String) -> Unit, remFilter: String? = null,
-                                    onRemFilter: (String?) -> Unit = {}, onBack: () -> Unit) {
+                                    onTask: (String) -> Unit, remFilter: String? = null,
+                                    onRemFilter: (String?) -> Unit = {}, saved: SaveableStateHolder = rememberSaveableStateHolder(),
+                                    onChange: (JSONObject) -> Unit = { client.desktopAction(RemConversations.CHANGE, it) },
+                                    onBack: () -> Unit) = saved.SaveableStateProvider("conversations") {
     val threads = home?.conversationThreads.orEmpty()
-    val open = openId?.let { id -> threads.firstOrNull { it.id == id } ?: RemConversationThread(id, "Conversation") }
-    val canChange = client.connected && client.desktopControl
+    var query by rememberSaveable { mutableStateOf("") }
+    var selected by rememberSaveable(stateSaver = SelectedConversationSaver) { mutableStateOf<RemConversationThread?>(null) }
+    val open = openId?.let { id -> selected?.takeIf { it.id == id } ?: threads.firstOrNull { it.id == id } ?: RemConversationThread(id, "Conversation") }
+    fun canChange() = client.connected && client.desktopControl
     // Closed sections, by name, kept while threads open and close and across a rotation.
     var closed by rememberSaveable { mutableStateOf("") }
     val collapsed = closed.split(',').filter { it.isNotBlank() }.toSet()
@@ -73,26 +92,95 @@ internal fun ColumnScope.RemConversationsScreen(client: LiveClient, home: RemHom
     var mine by remember { mutableStateOf(ConversationPrefs.mine(context)) }
     val setMine: (Boolean) -> Unit = { mine = it; ConversationPrefs.saveMine(context, it) }
     // A Rem the desktop no longer lists shows everyone, as in the chat.
-    val remId = remFilter?.takeIf { id -> home?.severalRems == true && home.rems.any { it.id == id } }
-    fun change(id: String, pinned: Boolean? = null, title: String? = null, read: Boolean? = null) {
-        if (canChange) client.desktopAction(RemConversations.CHANGE, RemConversations.change(id, pinned, title, read))
+    val remId = remFilter?.takeIf { id -> home == null || (home.severalRems && home.rems.any { it.id == id }) }
+    val words = if (home?.conversationSearch != false) query.trim() else ""
+    val results = remember(words, mine, remId) { ConversationResults() }
+    // Re-read the same number of pages after recreation. Never put a growing result list in the saved state.
+    var pages by rememberSaveable(words, mine, remId) { mutableIntStateOf(1) }
+    val position = key(words, mine, remId) { rememberLazyListState() }
+    LaunchedEffect(results, pages, results.retry, openId, client.connected, client.desktopControl, home?.conversationSearch) {
+        if (openId != null || words.isEmpty() || !canChange() || home?.conversationSearch != true) return@LaunchedEffect
+        if (results.loaded == 0) kotlinx.coroutines.delay(RemSearch.DELAY_MS)
+        while (results.loaded < pages && (results.loaded == 0 || results.next != null)) {
+            results.loading = true
+            val page = client.searchConversations(words, mine, remId, results.next)
+            results.loading = false
+            results.failed = page == null
+            if (page == null) break
+            results.threads = (results.threads + page.threads).distinctBy { it.id }
+            results.next = page.next
+            results.loaded++
+        }
     }
     Header(open?.title ?: "Conversations", if (open == null) "" else "${open.replies} ${if (open.replies == 1) "reply" else "replies"}",
         onBack = onBack, backLabel = if (open == null) "Back to chat" else "Back to conversations") {
         if (open == null && threads.isNotEmpty()) MineChip(mine, setMine)
     }
-    if (open == null && home != null) RemShowing(home, remId, onRemFilter)
+    if (open == null && home != null) {
+        if (home.conversationSearch) {
+            OutlinedTextField(query, { query = it.take(RemSearch.MAX_QUERY) },
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).testTag("conversationSearch"),
+                singleLine = true, label = { Text("Search conversation names") }, shape = MaterialTheme.shapes.large,
+                leadingIcon = { Icon(ThreadIcons.Search, null) },
+                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(ThreadIcons.Close, "Clear search") } })
+        }
+        RemShowing(home, remId, onRemFilter)
+    }
     Box(Modifier.weight(1f)) {
         DesktopGate(client, "rem.home", "Loading Rem's conversations from your desktop…") {
             if (home == null) return@DesktopGate
-            if (open != null) ConversationThreadView(client, home, open, onReply, onTask)
-            else ConversationList(threads, home.rems, home.remsFormer, canChange, collapsed,
-                onToggle = { closed = RemConversations.toggle(collapsed, it).joinToString(",") }, onOpen = { thread ->
-                onOpen(thread.id)
-                if (thread.unread) change(thread.id, read = true)
-            }, onChange = ::change, mine = mine, remId = remId, onShowAll = { setMine(false) })
+            if (open != null) saved.SaveableStateProvider("conversation-${open.id}") {
+                ConversationThreadView(client, home, open, onTask, onRead = { read ->
+                    onChange(RemConversations.change(read, read = true))
+                    if (selected?.id == read.id) selected = read.copy(unread = false, forYou = false)
+                    results.threads = results.threads.map {
+                        if (it.id == read.id && it.seq == read.seq) it.copy(unread = false, forYou = false) else it
+                    }
+                })
+            } else if (words.isNotEmpty()) {
+                LazyColumn(Modifier.fillMaxSize(), state = position, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                    items(results.threads, key = { it.id }) { thread ->
+                        ConversationRow(thread, RemConversations.people(thread, home.rems, home.remsFormer), false,
+                            onOpen = { selected = it; onOpen(it.id) }, onChange = {}, onRename = {})
+                    }
+                    item {
+                        Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            when {
+                                !canChange() -> Text("Connect to your computer to search conversation names.")
+                                results.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                                results.failed -> {
+                                    Text("Couldn't search conversation names.")
+                                    TextButton(onClick = { results.retry++ }) { Text("Retry") }
+                                }
+                                results.threads.isEmpty() -> Text("No matching conversation names.", style = MaterialTheme.typography.bodyMedium)
+                                results.next != null -> TextButton(onClick = { pages++ }) { Text("Show more matches") }
+                            }
+                        }
+                    }
+                }
+            } else ConversationList(threads, home.rems, home.remsFormer, canChange(), collapsed,
+                onToggle = { closed = RemConversations.toggle(collapsed, it).joinToString(",") }, onOpen = { selected = null; onOpen(it.id) },
+                onChange = { if (canChange()) onChange(it) }, onRename = client::renameConversation,
+                onMarkAllRead = { if (canChange()) client.markConversationThreadsRead(it) },
+                mine = mine, remId = remId, onShowAll = { setMine(false) })
         }
     }
+}
+
+// Save only what the opened thread needs. An older match may never appear in rem.home.
+private val SelectedConversationSaver = Saver<RemConversationThread?, List<Any?>>(
+    save = { it?.let { t -> listOf(t.id, t.title, t.replies, t.unread, t.seq, t.latestId) }.orEmpty() },
+    restore = { if (it.isEmpty()) null else RemConversationThread(it[0] as String, it[1] as String, replies = it[2] as Int,
+        unread = it[3] as Boolean, seq = it[4] as Long?, latestId = it[5] as String) }
+)
+
+private class ConversationResults {
+    var threads by mutableStateOf(emptyList<RemConversationThread>())
+    var loaded = 0
+    var next by mutableStateOf<Long?>(null)
+    var loading by mutableStateOf(true)
+    var failed by mutableStateOf(false)
+    var retry by mutableIntStateOf(0)
 }
 
 /**
@@ -114,8 +202,14 @@ internal fun MineChip(mine: Boolean, onChange: (Boolean) -> Unit) {
  */
 @Composable
 internal fun ConversationList(all: List<RemConversationThread>, rems: List<RemPerson>, former: Map<String, RemPerson>, canChange: Boolean,
-                             collapsed: Set<String>, onToggle: (String) -> Unit, onOpen: (RemConversationThread) -> Unit, onChange: (String, Boolean?, String?, Boolean?) -> Unit,
+                             collapsed: Set<String>, onToggle: (String) -> Unit, onOpen: (RemConversationThread) -> Unit, onChange: (JSONObject) -> Unit,
+                             onRename: suspend (RemConversationThread, String) -> String?,
+                             onMarkAllRead: (List<RemConversationThread>) -> Unit,
                              mine: Boolean = false, remId: String? = null, onShowAll: () -> Unit = {}) {
+    var renaming by rememberSaveable(stateSaver = SelectedConversationSaver) { mutableStateOf<RemConversationThread?>(null) }
+    renaming?.let { original ->
+        RenameConversation(original, all.firstOrNull { it.id == original.id } ?: original, canChange, onRename) { renaming = null }
+    }
     if (all.isEmpty()) {
         Text("No conversation threads yet. Reply to a message in Rem's chat and it starts one here.",
             Modifier.padding(20.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -136,7 +230,6 @@ internal fun ConversationList(all: List<RemConversationThread>, rems: List<RemPe
     }
     val groups = remember(threads) { RemConversations.groups(threads) }
     val people = remember(threads, rems, former) { threads.associate { it.id to RemConversations.people(it, rems, former) } }
-    var renaming by remember { mutableStateOf<RemConversationThread?>(null) }
     val row: @Composable (RemConversationThread) -> Unit = { thread ->
         ConversationRow(thread, people.getValue(thread.id), canChange, onOpen, onChange) { renaming = thread }
     }
@@ -145,7 +238,7 @@ internal fun ConversationList(all: List<RemConversationThread>, rems: List<RemPe
         // Mark all read clears For you and Unread together; it sits on the first of the two shown.
         val unread = groups.forYou + groups.unread
         val markAll: @Composable () -> Unit = {
-            if (canChange) TextButton(onClick = { unread.forEach { onChange(it.id, null, null, true) } },
+            if (canChange) TextButton(onClick = { onMarkAllRead(unread) },
                 modifier = Modifier.semantics { contentDescription = "Mark all ${unread.size} unread conversation ${if (unread.size == 1) "thread" else "threads"} as read" }) {
                 Text("Mark all read")
             }
@@ -163,29 +256,69 @@ internal fun ConversationList(all: List<RemConversationThread>, rems: List<RemPe
         if (groups.unread.isNotEmpty()) section("unread", "Unread", groups.unread, { UnreadDot() }, markAll.takeIf { groups.forYou.isEmpty() })
         section("read", "Read", groups.read, { Icon(ThreadIcons.Check, null, Modifier.size(12.dp)) })
     }
-    renaming?.let { thread ->
-        var name by remember(thread.id) { mutableStateOf(thread.title) }
-        AlertDialog(onDismissRequest = { renaming = null }, title = { Text("Rename conversation thread") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(name, { name = it.take(160) }, Modifier.fillMaxWidth().testTag("remConversationName"), singleLine = true,
-                        label = { Text("Name") })
-                    Text("An empty name goes back to the first message's words.", style = MaterialTheme.typography.bodySmall,
+}
+
+@Composable
+private fun RenameConversation(original: RemConversationThread, current: RemConversationThread, canChange: Boolean,
+                               save: suspend (RemConversationThread, String) -> String?, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var name by rememberSaveable(original.id) { mutableStateOf(original.title) }
+    var attempted by rememberSaveable(original.id) { mutableStateOf(original.title) }
+    var failure by rememberSaveable(original.id) { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val changed = current.title != original.title
+    val replace = changed && failure != null
+    AlertDialog(onDismissRequest = { if (!saving) close() }, title = { Text("Rename conversation thread") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it.take(160) }, Modifier.fillMaxWidth().testTag("remConversationName"),
+                    readOnly = saving, singleLine = true, label = { Text("Name") })
+                if (replace && current.title != attempted) {
+                    Text("The name changed to “${current.title}”.", style = MaterialTheme.typography.bodyMedium)
+                } else if (failure != null) {
+                    Text(failure.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                    Text("Last seen on this phone: ${current.title}", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Clear the name to use the first message or the objective name.", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            },
-            confirmButton = { TextButton(onClick = { onChange(thread.id, null, name.trim(), null); renaming = null }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } })
-    }
+            }
+        },
+        confirmButton = {
+            val focus = LocalFocusManager.current
+            TextButton(enabled = canChange && !saving, onClick = {
+                // Leave room for both names if the save fails with the keyboard open.
+                focus.clearFocus()
+                val title = name.trim().replace(Regex("""\s+"""), " ")
+                when {
+                    saving -> return@TextButton
+                    title == original.title || title == current.title -> close()
+                    changed && !replace -> failure = "The name changed."
+                    else -> {
+                        val expected = if (replace) current else original
+                        saving = true
+                        scope.launch {
+                            failure = save(expected, title)
+                            attempted = expected.title
+                            saving = false
+                            if (failure == null) close()
+                        }
+                    }
+                }
+            }) { Text(if (saving) "Saving…" else if (replace) "Replace" else "Save") }
+        },
+        dismissButton = { TextButton(enabled = !saving, onClick = close) { Text("Cancel") } })
 }
 
 @Composable
 private fun ConversationRow(thread: RemConversationThread, people: RemConversations.People, canChange: Boolean,
-                            onOpen: (RemConversationThread) -> Unit, onChange: (String, Boolean?, String?, Boolean?) -> Unit,
+                            onOpen: (RemConversationThread) -> Unit, onChange: (JSONObject) -> Unit,
                             onRename: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).testTag("conversation-${thread.id}"), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).clickable(onClickLabel = "Open conversation thread") { onOpen(thread) }.padding(start = 10.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+        Column(Modifier.weight(1f).clickable(onClickLabel = "Open conversation thread") {
+            onOpen(thread)
+        }.padding(start = 10.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(thread.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
@@ -193,6 +326,7 @@ private fun ConversationRow(thread: RemConversationThread, people: RemConversati
                 ConversationStamp(thread.updatedAt, LocalRemColors.current.muted)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!canChange && thread.pinned) Icon(ThreadIcons.Pin, "Pinned", Modifier.size(14.dp))
                 ThreadPictures(people)
                 people.starter?.let { (label, rem) -> StarterPill(label, rem == null) }
                 Text("${thread.replies} ${if (thread.replies == 1) "reply" else "replies"}", style = MaterialTheme.typography.labelSmall,
@@ -208,9 +342,9 @@ private fun ConversationRow(thread: RemConversationThread, people: RemConversati
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
                 DropdownMenuItem(text = { Text(if (thread.unread) "Mark as read" else "Mark as unread") },
-                    onClick = { menu = false; onChange(thread.id, null, null, thread.unread) })
+                    onClick = { menu = false; onChange(RemConversations.change(thread, read = thread.unread)) })
                 DropdownMenuItem(text = { Text(if (thread.pinned) "Unpin" else "Pin") },
-                    onClick = { menu = false; onChange(thread.id, !thread.pinned, null, null) })
+                    onClick = { menu = false; onChange(RemConversations.change(thread, pinned = !thread.pinned)) })
             }
         }
     }
@@ -262,58 +396,185 @@ private fun StarterPill(label: String, yours: Boolean) {
 }
 
 /**
- * One conversation thread, read only. Each message shows as Rem's chat shows it: Rem's words as Markdown with its file
- * mentions and links, yours as you wrote them, folded with Show more when long; the files it links as tiles; and its
- * task line, which opens the task.
+ * One conversation thread. Each message shows as Rem's chat shows it: Rem's words as Markdown with its file mentions and
+ * links, yours as you wrote them, folded with Show more when long; attachments and files Rem sent, linked files as chips and a task line,
+ * which opens the task. It opens at its newest message and follows new ones while you are at the end, as the desktop's open
+ * conversation does; scrolling up stops that until you come back down.
+ *
+ * While Use Raticode from this phone is on ([writable]) and the computer takes replies, Rem's message box sits under it,
+ * saying "Message this conversation": what you send replies to the thread's first message, so it joins the thread, and
+ * goes the way the chat's messages go, queued on this phone while offline. Reply under a message quotes that one in the
+ * box instead. Your messages still on this phone show at the end until the computer has them. [sender] stands in for
+ * the phone's own sending in tests.
  */
 @RequiresApi(29)
 @Composable
-internal fun ConversationThreadView(client: LiveClient, home: RemHome, thread: RemConversationThread, onReply: (RemMessage) -> Unit,
-                                    onTask: (String) -> Unit) {
-    val loaded = client.remEarlierExtras + client.remEarlier + home.replyExtras + home.messages
-    val messages = remember(thread.id, loaded) { RemConversations.messages(thread.id, loaded) }
-    // An older thread: the chat reads back to its first message, which brings every reply with it.
-    LaunchedEffect(thread.id, messages.isEmpty()) { if (messages.isEmpty() && client.connected) client.loadEarlierRem(through = thread.id) }
+internal fun ConversationThreadView(client: LiveClient, home: RemHome, thread: RemConversationThread, onTask: (String) -> Unit,
+                                    writable: Boolean = client.desktopControl, sender: RemSender? = null,
+                                    onRead: (RemConversationThread) -> Unit = {}) {
+    // Each thread keeps its own draft, quote, files and place.
+    key(thread.id) { ConversationThreadBody(client, home, thread, onTask, writable && home.replies, sender, onRead) }
+}
+
+@RequiresApi(29)
+@Composable
+private fun ConversationThreadBody(client: LiveClient, home: RemHome, thread: RemConversationThread, onTask: (String) -> Unit,
+                                   canReply: Boolean, sender: RemSender?, onRead: (RemConversationThread) -> Unit) {
+    var direct by remember { mutableStateOf(emptyList<RemMessage>()) }
+    var earlier by remember { mutableIntStateOf(0) }
+    var loadingEarlier by remember { mutableStateOf(false) }
+    var earlierFailed by remember { mutableStateOf(false) }
+    val cached = client.remEarlierExtras + client.remEarlier + home.replyExtras + home.messages
+    val messages = remember(thread.id, cached, direct) { RemConversations.messages(thread.id, cached, direct) }
+    // Some replies before the direct page may already be on the phone. Keep the desktop's
+    // cursor for the next request, but offer only the number of replies still missing.
+    val missingEarlier = remember(messages, direct, earlier) {
+        if (earlier == 0) 0 else {
+            val cachedBefore = messages.indexOfFirst { it.id == direct[1].id } - 1 // Exclude the root.
+            (earlier - cachedBefore).coerceAtLeast(0)
+        }
+    }
+    // Keep the sequence paired with the message selected at open, even across a refresh during Retry.
+    val selected = remember { thread }
+    val target = remember(messages) { RemConversations.readTarget(selected, messages) }
+    val incomplete = home.conversationSearch && direct.isEmpty() && messages.size <= selected.replies
+    val missing = messages.isEmpty() || incomplete || (selected.unread && target == null && earlier == 0)
+    var requested by remember(client.connected, missing) { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    val load = { requested = false; attempt += 1 }
+    LaunchedEffect(missing, client.connected, attempt) {
+        if (missing && client.connected) {
+            if (home.conversationSearch) {
+                client.conversationMessages(selected.id)?.let { page ->
+                    earlier = page.earlier
+                    direct = page.messages
+                }
+            } else {
+                val through = selected.latestId.takeIf { messages.isNotEmpty() && it.isNotBlank() } ?: selected.id
+                client.loadEarlierRem(through = through)
+            }
+            requested = true
+        }
+    }
+    val error = when {
+        !requested -> ""
+        home.conversationSearch -> "Couldn't load this conversation."
+        client.remHistoryBusy -> ""
+        else -> client.remHistoryError.ifBlank { "Couldn't load this conversation." }
+    }
     if (messages.isEmpty()) {
-        Text(client.remHistoryError.ifBlank { "Loading the conversation thread…" }, Modifier.padding(20.dp),
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ConversationThreadWaiting(thread, client.connected, error, load)
         return
     }
-    val canReply = client.desktopControl && home.replies
-    LazyColumn(Modifier.fillMaxSize().testTag("remConversationThread"), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(messages, key = { it.id }) { message ->
-            val person = if (message.role == "user") null else Rems.byId(home.rems, Rems.authorOf(message.remId), home.remsFormer)
-            val author = person?.name ?: "You"
-            // Yours on a soft tint of your bubble colour, as on the desktop.
-            Surface(shape = MaterialTheme.shapes.medium, color = if (person == null) LocalRemColors.current.bubble.copy(alpha = .55f) else MaterialTheme.colorScheme.background,
-                modifier = Modifier.fillMaxWidth().testTag("conversationMessage-${message.id}")) {
-                Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        person?.let { RemPicture(it, 20.dp) }
-                        Text(author, style = MaterialTheme.typography.labelLarge)
-                        ConversationStamp(message.createdAt, MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    val source = LinkSource.of("rem", null, message.id)
-                    val body = message.body.trim()
-                    if (body.isNotBlank()) FoldableText(toggleColor = MaterialTheme.colorScheme.primary) {
-                        SelectionContainer {
-                            if (person == null) Text(body, style = MaterialTheme.typography.bodyMedium)
-                            // The size of the text before, as shared threads draw Markdown.
-                            else CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle()) {
-                                ChatMarkdown(body, source = source, mentions = message.fileMentions)
+    val first = messages.first()
+    val inThread = remember(messages) { messages.mapTo(HashSet()) { it.id } }
+    // Your messages to this thread still in this phone's outbox, until the computer's chat has them.
+    val queued = remember(client.remQueued, cached, inThread) {
+        val known = cached.mapTo(HashSet()) { it.id } + inThread
+        client.remQueued.filter { it.refersTo in inThread && it.id !in known }
+    }
+    val last = messages.size + queued.size - 1
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = last)
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val foreground = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    val visible by remember(list, target) { derivedStateOf { list.layoutInfo.visibleItemsInfo.any { it.key == target } } }
+    var marked by remember { mutableStateOf(false) }
+    if (selected.unread && thread.unread && !marked && visible && foreground && client.connected && client.desktopControl) {
+        LaunchedEffect(target) {
+            marked = true
+            onRead(selected)
+        }
+    }
+    // Follow new messages only while you're at the end; reading further up is never interrupted.
+    var pinned by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (scrolling, atEnd) -> if (scrolling || atEnd) pinned = atEnd }
+    }
+    val newest = queued.lastOrNull()?.id ?: messages.last().id
+    LaunchedEffect(newest) { if (pinned) scrollToEnd(list, last) }
+    KeepEndOnShrink(list, pinned, last)
+    var draft by rememberSaveable { mutableStateOf("") }
+    // The message the next one quotes; none replies to the thread's first message.
+    var replyTo by rememberSaveable(stateSaver = ReplyTargetSaver) { mutableStateOf<RemReference?>(null) }
+    var focusRequest by remember { mutableIntStateOf(0) }
+    val reply: (RemMessage) -> Unit = { message -> replyTo = RemRich.replyTarget(message).takeIf { message.id != first.id }; focusRequest += 1 }
+    val scope = rememberCoroutineScope()
+    // The box's quote scrolls up to the message it quotes.
+    val show: (String) -> Unit = { id ->
+        messages.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { index -> pinned = false; scope.launch { list.animateScrollToItem(index) } }
+    }
+    val save = rememberRemFileSaver(client)
+    val open = rememberFileOpener(client, save)
+    val appSender = remember(client) { client.remSender() }
+    Column(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("remConversationThread"), state = list, contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(messages, key = { it.id }) { message ->
+                val person = if (message.role == "user") null else Rems.byId(home.rems, Rems.authorOf(message.remId), home.remsFormer)
+                val author = person?.name ?: "You"
+                // Yours on a soft tint of your bubble colour, as on the desktop.
+                Surface(shape = MaterialTheme.shapes.medium, color = if (person == null) LocalRemColors.current.bubble.copy(alpha = .55f) else MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxWidth().testTag("conversationMessage-${message.id}")) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            person?.let { RemPicture(it, 20.dp) }
+                            Text(author, style = MaterialTheme.typography.labelLarge)
+                            ConversationStamp(message.createdAt, MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        val source = LinkSource.of("rem", null, message.id)
+                        val body = message.body.trim()
+                        if (body.isNotBlank()) FoldableText(toggleColor = MaterialTheme.colorScheme.primary) {
+                            SelectionContainer {
+                                if (person == null) Text(body, style = MaterialTheme.typography.bodyMedium)
+                                // The size of the text before, as shared threads draw Markdown.
+                                else CompositionLocalProvider(LocalMarkdownStyle provides threadMarkdownStyle()) {
+                                    ChatMarkdown(body, source = source, mentions = message.fileMentions, images = message.imageMode)
+                                }
                             }
                         }
+                        if (message.attachments.isNotEmpty()) MessageAttachments(message.attachments, messageId = message.id)
+                        if (message.files.isNotEmpty()) RemReplyFiles(client, message.files, save, open)
+                        if (message.linkedFiles.isNotEmpty()) LinkedFileTiles(message.linkedFiles, source, compact = true)
+                        message.work?.let { work -> ThreadTaskLine(work, home.tasks.firstOrNull { it.id == work.taskId }, message.id, onTask) }
+                        if (canReply && message.state != "failed") TextButton(onClick = { reply(message) }, contentPadding = PaddingValues(horizontal = 6.dp),
+                            modifier = Modifier.heightIn(min = 32.dp).testTag("conversationReply-${message.id}")) { Text("Reply") }
                     }
-                    if (message.linkedFiles.isNotEmpty()) LinkedFileTiles(message.linkedFiles, source)
-                    message.work?.let { work -> ThreadTaskLine(work, home.tasks.firstOrNull { it.id == work.taskId }, message.id, onTask) }
-                    if (canReply && message.state != "failed") TextButton(onClick = { onReply(message) }, contentPadding = PaddingValues(horizontal = 6.dp),
-                        modifier = Modifier.heightIn(min = 32.dp).testTag("conversationReply-${message.id}")) { Text("Reply") }
+                }
+                if (message.id == first.id && missingEarlier > 0) {
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (earlierFailed) Text("Couldn't load earlier replies.", color = MaterialTheme.colorScheme.error)
+                        TextButton(enabled = client.connected && !loadingEarlier, onClick = {
+                            loadingEarlier = true
+                            earlierFailed = false
+                            scope.launch {
+                                val page = client.conversationMessages(first.id, before = direct[1].id)
+                                if (page == null) earlierFailed = true
+                                else {
+                                    earlier = page.earlier
+                                    direct = direct.take(1) + page.messages.drop(1) + direct.drop(1)
+                                }
+                                loadingEarlier = false
+                            }
+                        }) {
+                            Text(when {
+                                loadingEarlier -> "Loading earlier replies…"
+                                earlierFailed -> "Retry"
+                                missingEarlier == 1 -> "Show 1 earlier reply"
+                                else -> "Show earlier replies (%,d)".format(missingEarlier)
+                            })
+                        }
+                    }
                 }
             }
+            items(queued, key = { "queued-" + it.id }) { message ->
+                RemQueuedRow(message.text, message.fileIds.map { id -> client.files.firstOrNull { it.id == id }?.name ?: "Attachment" },
+                    message.refersTo?.takeIf { it != first.id }?.let { id -> messages.firstOrNull { it.id == id } }?.let(RemRich::replyTarget),
+                    RemSend.queuedNote(client.connected))
+            }
         }
-        if (canReply) item(key = "reply-end") {
-            OutlinedButton(onClick = { onReply(messages.first()) }, Modifier.fillMaxWidth().padding(top = 6.dp).testTag("conversationReplyEnd")) { Text("Reply") }
-        }
+        if (missing) Column(Modifier.padding(horizontal = 12.dp)) { ConversationLoadStatus(client.connected, error, load) }
+        if (canReply) RemComposer(client, home, draft, replyTo, onReplyTo = { replyTo = it }, onShowReply = show, focusRequest = focusRequest,
+            threadReply = remember(first) { RemRich.replyTarget(first) }, sender = sender ?: appSender) { draft = it }
     }
 }
 
@@ -338,4 +599,30 @@ private fun ThreadTaskLine(work: RemWork, task: RemTask?, messageId: String, onT
 internal fun threadWorkLine(work: RemWork, task: RemTask?, use24Hour: Boolean = false): String {
     val status = workStatus(work, task, use24Hour) ?: work.state.takeIf { it.isNotBlank() }?.let { RemTaskStatus.run(it).label }
     return listOf(task?.title ?: work.title, status.orEmpty()).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
+/**
+ * An older conversation thread while its messages load: what its row already says, its title and how many replies it
+ * has, rather than a bare loading line; offline, that it loads once the phone reconnects.
+ */
+@Composable
+internal fun ConversationThreadWaiting(thread: RemConversationThread, connected: Boolean, error: String, retry: () -> Unit = {}) {
+    Column(Modifier.fillMaxWidth().padding(12.dp).testTag("conversationWaiting"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(thread.title, style = MaterialTheme.typography.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (thread.replies > 0) Text(if (thread.replies == 1) "1 reply" else "${thread.replies} replies",
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        ConversationLoadStatus(connected, error, retry)
+    }
+}
+
+@Composable
+private fun ConversationLoadStatus(connected: Boolean, error: String, retry: () -> Unit) {
+    if (connected && error.isBlank()) LinearProgressIndicator(Modifier.fillMaxWidth())
+    Text(error.ifBlank { if (connected) "Loading its messages from your computer…" else "Not connected. Its messages load from your computer once this phone reconnects." },
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (connected && error.isNotBlank()) OutlinedButton(onClick = retry) { Text("Retry") }
 }

@@ -1,18 +1,56 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, CircleAlert, CircleCheck, CircleX, LoaderCircle } from "lucide-react";
+import { ChevronRight, CircleAlert, CircleCheck, CircleX, ExternalLink, LoaderCircle } from "lucide-react";
 import { ProviderAuthentication, useProviderSignIn } from "./ProviderModelEffortFields.jsx";
-import JevProviderSettings from "./JevProviderSettings.jsx";
-import LocalModelServerSettings from "./LocalModelServerSettings.jsx";
-import ProviderAccountsSettings, { ProviderAccounts, useProviderAccounts } from "./ProviderAccountsSettings.jsx";
-import { SwitchControl } from "./SettingControls.jsx";
+import JevProviderSettings, { JEV_TEXT } from "./JevProviderSettings.jsx";
+import LocalModelServerSettings, { SERVER_TEXT } from "./LocalModelServerSettings.jsx";
+import ProviderAccountsSettings, { ProviderAccounts, SignInEnds, useProviderAccounts } from "./ProviderAccountsSettings.jsx";
+import { SwitchControl, useSearchDisclosure } from "./SettingControls.jsx";
+import { useSettingsFold } from "./SettingsGroup.jsx";
 import { apiUrl } from "../lib/api";
 import { menuModels } from "../lib/providerModels.js";
 import { checkedLabel } from "../lib/usage.js";
 import { useMinuteClock } from "../lib/timeText.js";
 import { providerAccountUses, changeLinkTarget } from "../lib/providerAccountUses.js";
 import { request as remRequest } from "../lib/remHomeStore.js";
-import { openSelfWorkSettings } from "../lib/remKanban.js";
+import { openSelfWorkSettings, selfWorkQuery } from "../lib/remKanban.js";
 import { providersCheckedAt } from "../lib/useProviderSettingsCapabilities.js";
+
+export const PROVIDER_TEXT = {
+  servers: "Local model servers",
+  classification: "Classification models",
+  description: "Choose the coding apps Rem uses, and set up model sources that only workflows use.",
+  apps: "Coding apps",
+  refresh: "Refresh providers",
+  workflows: "For workflows only",
+  location: "App location",
+  executable: "Executable override",
+  choose: "Choose executable…",
+  defaults: "Default model and effort",
+  reset: "Reset model and effort defaults",
+  model: "Default model",
+  effort: "Default effort",
+  menus: "Show in model menus",
+  showAll: "Show all",
+  hideAll: "Hide all",
+  noneFound: "Raticode didn't find a coding app on this computer. Install one, sign in, then choose Refresh providers.",
+};
+
+const defaultsHelp = name => `Used when you pick ${name} in Raticode.`;
+const signInHelp = name => `Runs ${name}'s own sign-in again, for example to switch its default login.`;
+
+// Search and disclosure use the same text, including the names in provider-specific help.
+export function providerSearchSections(names) {
+  const text = PROVIDER_TEXT;
+  return {
+    location: [text.location, text.executable, text.choose, "Automatic discovery", "path"].join("\n"),
+    defaults: [text.defaults, text.model, text.effort, text.reset, "reasoning effort fast mode ultrafast speed", ...names.map(defaultsHelp)].join("\n"),
+    menus: [text.menus, text.showAll, text.hideAll, "Search models", "allowed denied models"].join("\n"),
+    accounts: "accounts add account check sign-ins sign out skills setup folder",
+    signIn: ["Sign in again", "Sign-in", ...names.map(signInHelp)].join("\n"),
+    servers: [text.servers, ...Object.values(SERVER_TEXT)].join("\n"),
+    classification: [text.classification, ...Object.values(JEV_TEXT), "classifier"].join("\n"),
+  };
+}
 
 // Each status is a word and a symbol, so color is never the only cue.
 const STATUSES = {
@@ -41,7 +79,7 @@ function useSelfWorkAccounts(active) {
   useEffect(() => {
     if (!active) return undefined;
     let live = true;
-    remRequest("/kanban").then(payload => {
+    remRequest(`/kanban${selfWorkQuery()}`).then(payload => {
       const settings = payload?.self_work?.settings;
       if (!live || !settings || typeof settings !== "object") return;
       const saved = settings.provider_accounts;
@@ -58,7 +96,7 @@ function useSelfWorkAccounts(active) {
  * threads, tasks, Rem's replies and self-work use. onOpenSetting({ category, selectors })
  * takes a label's Change link to that setting.
  */
-export default function ProviderSettings({ providerState, remAccounts, onOpenSetting }) {
+export default function ProviderSettings({ providerState, remAccounts, onOpenSetting, reveal = {} }) {
   const { capabilities, error, loading, refresh } = providerState;
   const accountsState = useProviderAccounts();
   const accountProviders = new Map(accountsState.providers.map(provider => [provider.id, provider]));
@@ -82,26 +120,29 @@ export default function ProviderSettings({ providerState, remAccounts, onOpenSet
   const missing = capabilities.filter(provider => provider.discoveryStatus === "missing" && !overrideNotFound(provider));
   // Re-renders once a minute so "Checked 3 min ago" keeps counting while Settings stays open.
   const now = useMinuteClock();
+  const workflowMatch = reveal.servers || reveal.classification;
+  const detailMatch = reveal.location || reveal.defaults || reveal.menus || reveal.accounts || reveal.signIn;
   return <div className="space-y-5 py-3">
-    <p className="max-w-[60ch] text-xs text-muted">Choose the coding apps Rem uses, and set up model sources that only workflows use.</p>
-    <section aria-labelledby="providers-coding-apps" className="space-y-2" data-provider-part="coding-apps">
+    <p className="max-w-[60ch] text-xs text-muted">{PROVIDER_TEXT.description}</p>
+    {(!workflowMatch || detailMatch) && <section aria-labelledby="providers-coding-apps" className="space-y-2" data-provider-part="coding-apps">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <GroupHeading id="providers-coding-apps">Coding apps</GroupHeading>
+        <GroupHeading id="providers-coding-apps">{PROVIDER_TEXT.apps}</GroupHeading>
         <p className="text-xs text-muted">
           <span role="status">{loading ? "Checking providers…" : checkedLabel(providersCheckedAt(capabilities), now)}</span>
           {" · "}
-          <button type="button" className="font-semibold text-brand disabled:opacity-60" disabled={loading} onClick={refresh}>Refresh providers</button>
+          <button type="button" className="font-semibold text-brand disabled:opacity-60" disabled={loading} onClick={refresh}>{PROVIDER_TEXT.refresh}</button>
         </p>
       </div>
       {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : null}
       {accountsState.error && !accountsState.errorProvider ? <p role="alert" className="text-xs text-red-600">{accountsState.error}</p> : null}
       {installed.length ? <div className="divide-y divide-line rounded-lg border border-line">
-        {installed.map(provider => <ProviderRow key={provider.id} provider={provider} accounts={accountsFor(provider)} />)}
+        {installed.map(provider => <ProviderRow key={provider.id} reveal={reveal} detailMatch={detailMatch} provider={provider} accounts={accountsFor(provider)} />)}
       </div> : null}
-      {missing.length ? <NotInstalled providers={missing} accountsFor={accountsFor} /> : null}
+      {missing.length && !installed.length ? <p className="max-w-[60ch] text-xs text-ink" data-provider-empty="true">{PROVIDER_TEXT.noneFound}</p> : null}
+      {missing.length ? <NotInstalled search={reveal.location || reveal.accounts || reveal.missing} providers={missing} accountsFor={accountsFor} defaultOpen={!installed.length} /> : null}
       {unlisted.length ? <ProviderAccountsSettings accountsState={accountsState} providerIds={unlisted} usesFor={usesFor} onChangeUse={onChangeUse} /> : null}
-    </section>
-    <WorkflowOnlySources />
+    </section>}
+    {(!detailMatch || workflowMatch) && <WorkflowOnlySources reveal={reveal} />}
   </div>;
 }
 
@@ -110,7 +151,7 @@ function GroupHeading({ id, children }) {
 }
 
 /** Local model servers and Jev serve workflow nodes only, so they stay folded with a one-line summary. */
-function WorkflowOnlySources() {
+function WorkflowOnlySources({ reveal }) {
   const [servers, setServers] = useState(null);
   const [jev, setJev] = useState(null);
   useEffect(() => {
@@ -122,12 +163,12 @@ function WorkflowOnlySources() {
     return () => { live = false; };
   }, []);
   return <section aria-labelledby="providers-workflow-only" className="space-y-2" data-provider-part="workflow-only">
-    <GroupHeading id="providers-workflow-only">For workflows only</GroupHeading>
+    <GroupHeading id="providers-workflow-only">{PROVIDER_TEXT.workflows}</GroupHeading>
     <div className="divide-y divide-line rounded-lg border border-line">
-      <WorkflowSource id="local-model-servers" title="Local model servers" summary={serverSummary(servers)}>
+      <WorkflowSource search={reveal.servers} id="local-model-servers" title={PROVIDER_TEXT.servers} summary={serverSummary(servers)}>
         {labelledBy => <LocalModelServerSettings labelledBy={labelledBy} onProfilesChange={setServers} />}
       </WorkflowSource>
-      <WorkflowSource id="classification-models" title="Classification models" summary={jevSummary(jev)}>
+      <WorkflowSource search={reveal.classification} id="classification-models" title={PROVIDER_TEXT.classification} summary={jevSummary(jev)}>
         {labelledBy => <JevProviderSettings labelledBy={labelledBy} onStatusChange={setJev} />}
       </WorkflowSource>
     </div>
@@ -149,8 +190,8 @@ export function jevSummary(status) {
   return status.enabled === false ? "Jev: key saved, turned off" : "Jev: key saved";
 }
 
-function WorkflowSource({ id, title, summary, children }) {
-  const [open, setOpen] = useState(false);
+function WorkflowSource({ id, title, summary, children, search }) {
+  const [open, setOpen] = useSearchDisclosure(search);
   const titleId = `${id}-title`;
   return <section className="px-3 py-2.5" data-workflow-source={id}>
     <h4 className="text-xs">
@@ -168,23 +209,29 @@ function WorkflowSource({ id, title, summary, children }) {
 /** Saves one provider's settings and tells every provider picker to reload. */
 function useProviderSave(provider) {
   const [error, setError] = useState("");
+  const [executableError, setExecutableError] = useState("");
   const [saving, setSaving] = useState(false);
   async function save(changes) {
+    const executable = "executable" in changes;
     setSaving(true);
-    setError("");
+    if (executable) setExecutableError("");
+    else setError("");
     try {
       const response = await fetch(apiUrl("/provider/settings"), {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider: provider.id, ...changes }),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error || "Could not save provider settings");
+      if (!response.ok) throw new Error(payload.error);
       window.dispatchEvent(new CustomEvent("raticode:providers-changed"));
       return true;
-    } catch (failure) { setError(failure.message || "Could not save provider settings"); return false; }
-    finally { setSaving(false); }
+    } catch (failure) {
+      if (executable) setExecutableError(`Path not saved. ${failure.message || ""}`.trim());
+      else setError(failure.message || "Could not save provider settings");
+      return false;
+    } finally { setSaving(false); }
   }
-  return { error, setError, saving, save };
+  return { error, executableError, setExecutableError, saving, save };
 }
 
 // While a provider updates, its spinner is labelled so it can be announced and found.
@@ -203,13 +250,21 @@ function accountSummary(accounts) {
   return waiting ? `${count}, ${waiting} need${waiting === 1 ? "s" : ""} sign-in` : count;
 }
 
-function ProviderRow({ provider, accounts }) {
-  const [open, setOpen] = useState(false);
+/** A ready provider whose default sign-in ends within three days (the backend's signInEndsSoon). */
+export function signInEndsSoon(provider) {
+  return providerStatus(provider) === "ready" && provider.signInEndsSoon === true && Boolean(provider.signInEndsAt);
+}
+
+export function ProviderRow({ provider, accounts, detailMatch, reveal = {} }) {
+  const [open, setOpen] = useSearchDisclosure(detailMatch);
+  const [showInstructions, setShowInstructions] = useState(false);
+  useEffect(() => { setShowInstructions(false); }, [detailMatch]);
   const [enabledDraft, setEnabledDraft] = useState(null);
-  const { error, setError, saving, save } = useProviderSave(provider);
+  const { error, executableError, setExecutableError, saving, save } = useProviderSave(provider);
   const signIn = useProviderSignIn(provider.id);
   const name = provider.displayName || provider.id;
   const status = providerStatus(provider);
+  const endsSoon = signInEndsSoon(provider);
   const enabled = provider.enabled ?? provider.available ?? false;
   const accountList = accounts ? (accounts.state.overview?.accounts ?? []).filter(account => account.provider === provider.id) : [];
   const accountText = accountSummary(accountList);
@@ -223,7 +278,10 @@ function ProviderRow({ provider, accounts }) {
   function startSignIn() {
     // Apps without a browser sign-in explain how to sign in inside their details.
     if (provider.supportsBrowserLogin) void signIn.authenticate(signIn.pending ? "cancel" : "start");
-    else setOpen(true);
+    else {
+      setShowInstructions(true);
+      setOpen(true);
+    }
   }
   return <section className="px-3 py-2.5" data-provider={provider.id}>
     <div className="flex items-center gap-3">
@@ -245,7 +303,8 @@ function ProviderRow({ provider, accounts }) {
           </span>
         </button>
       </h4>
-      {status === "needs_sign_in" ? <button type="button" disabled={busy || signIn.starting}
+      {endsSoon ? <SignInEnds at={provider.signInEndsAt} /> : null}
+      {status === "needs_sign_in" || endsSoon ? <button type="button" disabled={busy || signIn.starting}
         className="shrink-0 rounded-md border border-line px-2.5 py-1 text-xs font-semibold text-brand hover:bg-canvas disabled:opacity-60"
         aria-label={signIn.pending ? `Cancel ${name} sign-in` : `Sign in to ${name}`} onClick={startSignIn}>
         {signIn.pending ? "Cancel sign-in" : "Sign in"}
@@ -263,12 +322,13 @@ function ProviderRow({ provider, accounts }) {
       {error ? <p role="alert" className="text-red-600">{error}</p> : null}
     </div>
     {open ? <div id={detailsId} role="region" aria-label={`${name} details`} className="ml-[22px] mt-3 space-y-4 border-t border-line pt-3">
-      {provider.discoveryStatus === "missing" ? null : <ModelAccess provider={provider} saving={saving} save={save} />}
-      <ModelDefaults provider={provider} saving={saving} save={save} />
-      {accounts ? <ProviderAccounts provider={accounts.provider} accountsState={accounts.state} uses={accounts.uses} onChangeUse={accounts.onChangeUse} /> : null}
-      <SignInDetails provider={provider} status={status} signIn={signIn} disabled={busy} />
-      <AppLocation provider={provider} save={save} saving={busy} setError={setError} />
+      {provider.discoveryStatus === "missing" || (detailMatch && !reveal.menus) ? null : <ModelAccess provider={provider} saving={saving} save={save} />}
+      {(!detailMatch || reveal.defaults) && <ModelDefaults provider={provider} saving={saving} save={save} />}
+      {accounts && (!detailMatch || reveal.accounts) ? <ProviderAccounts provider={accounts.provider} accountsState={accounts.state} uses={accounts.uses} onChangeUse={accounts.onChangeUse} /> : null}
+      {(!detailMatch || reveal.signIn || showInstructions) && <SignInDetails provider={provider} status={status} signIn={signIn} disabled={busy} />}
+      {(!detailMatch || reveal.location) && <AppLocation search={reveal.location} provider={provider} save={save} saving={busy} setError={setExecutableError} />}
     </div> : null}
+    {executableError ? <p role="alert" className={`mt-1.5 break-words text-xs text-red-600 ${open ? "ml-[43px]" : "ml-[22px]"}`}>{executableError}</p> : null}
   </section>;
 }
 
@@ -294,18 +354,17 @@ export function appLocationSummary(provider) {
 }
 
 /** The executable fields, folded into one closed line until needed, or until a saved override wasn't found. */
-function AppLocation({ provider, save, saving, setError }) {
+function AppLocation({ provider, save, saving, setError, search }) {
   const overrideMissing = overrideNotFound(provider);
-  const [open, setOpen] = useState(overrideMissing);
+  const [open, setOpen] = useSearchDisclosure(search, overrideMissing);
   const regionId = `provider-app-location-${provider.id}`;
-  useEffect(() => { if (overrideMissing) setOpen(true); }, [overrideMissing]);
   const summary = appLocationSummary(provider);
   return <div className="space-y-2" data-app-location={provider.id}>
     <h5 className="text-[11px]">
       <button type="button" aria-expanded={open} aria-controls={regionId} onClick={() => setOpen(value => !value)}
         className="group flex w-full min-w-0 items-baseline gap-2 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-brand/40">
         <ChevronRight aria-hidden="true" size={13} className={`shrink-0 self-center text-muted transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
-        <span className="shrink-0 font-semibold text-ink group-hover:text-brand">App location</span>
+        <span className="shrink-0 font-semibold text-ink group-hover:text-brand">{PROVIDER_TEXT.location}</span>
         <span className={`min-w-0 truncate font-normal ${overrideMissing ? "text-amber-700" : "text-muted"}`} title={summary} data-app-location-summary>{summary}</span>
       </button>
     </h5>
@@ -317,27 +376,37 @@ function AppLocation({ provider, save, saving, setError }) {
 
 /** Where the app was found, a typed override and the file picker. */
 function ExecutableFields({ provider, save, saving, setError, showFound = true }) {
-  const [draft, setDraft] = useState(provider.executableOverride || "");
-  const focused = useRef(false);
+  const [saved, setSaved] = useState(provider.executableOverride || "");
+  const [draft, setDraft] = useState(null);
   const name = provider.displayName || provider.id;
-  useEffect(() => { if (!focused.current) setDraft(provider.executableOverride || ""); }, [provider.executableOverride]);
+  // A fresh snapshot can normalize the submitted path back to the previous override.
+  useEffect(() => { setSaved(provider.executableOverride || ""); }, [provider]);
+  async function commit(path) {
+    // Keep a successful edit while the provider list reloads. On failure, discard only the draft.
+    if (await save({ executable: path })) setSaved(path);
+    setDraft(null);
+  }
+  function blur() {
+    if (draft === null) return;
+    if (draft === saved) setDraft(null);
+    else void commit(draft);
+  }
   async function browse() {
     try {
-      const path = await window.goferDesktop.workspace.selectPath({ fileOnly: true, currentPath: draft || provider.executable || "" });
-      if (path) { setDraft(path); await save({ executable: path }); }
+      const path = await window.goferDesktop.workspace.selectPath({ fileOnly: true, currentPath: saved || provider.executable || "" });
+      if (path) await commit(path);
     } catch (failure) { setError(failure.message || "Could not open file picker"); }
   }
   return <div className="space-y-1.5">
     {showFound ? <p className="break-all text-xs text-muted">{provider.detected ? `Found: ${provider.executable}` : checkingExecutable(provider) ? "Checking executable…" : "Executable not found"}</p> : null}
     <div className="flex items-end gap-3">
-      <label className="min-w-0 flex-1 text-xs text-muted">Executable override
-        <input aria-label={`${name} executable`} className="mt-1 w-full rounded border border-line bg-white px-2 py-1.5 text-xs text-ink" placeholder="Automatic discovery" value={draft} disabled={saving}
-          onFocus={() => { focused.current = true; }} onChange={event => setDraft(event.target.value)}
-          onBlur={() => { focused.current = false; if (draft !== (provider.executableOverride || "")) void save({ executable: draft }); }}
+      <label className="min-w-0 flex-1 text-xs text-muted">{PROVIDER_TEXT.executable}
+        <input aria-label={`${name} executable`} className="mt-1 w-full rounded border border-line bg-white px-2 py-1.5 text-xs text-ink" placeholder="Automatic discovery" value={draft ?? saved} disabled={saving}
+          onChange={event => setDraft(event.target.value)} onBlur={blur}
           onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); } }} />
       </label>
       <button type="button" className="shrink-0 pb-1.5 text-xs font-semibold text-brand disabled:opacity-50" aria-label={`Choose ${name} executable`}
-        disabled={saving || !window.goferDesktop?.workspace?.selectPath} onClick={browse}>Choose executable…</button>
+        disabled={saving || !window.goferDesktop?.workspace?.selectPath} onClick={browse}>{PROVIDER_TEXT.choose}</button>
     </div>
   </div>;
 }
@@ -356,11 +425,11 @@ function SignInDetails({ provider, status, signIn, disabled }) {
       <button type="button" disabled={disabled} className="font-semibold text-brand disabled:opacity-60" onClick={refresh}>Refresh providers</button>
     </div>;
   }
-  // The row's Sign in button covers an app that needs sign-in.
-  if (status === "needs_sign_in" || status === "checking") return null;
+  // The row's Sign in button covers an app that needs sign-in or whose sign-in ends soon.
+  if (status === "needs_sign_in" || status === "checking" || signInEndsSoon(provider)) return null;
   return <div className="space-y-1.5 text-xs">
     <DetailHeading>Sign-in</DetailHeading>
-    <p className="text-muted">Runs {name}&apos;s own sign-in again, for example to switch its default login.</p>
+    <p className="text-muted">{signInHelp(name)}</p>
     <button type="button" disabled={disabled || signIn.starting} className="font-semibold text-brand disabled:opacity-60"
       onClick={() => void signIn.authenticate(signIn.pending ? "cancel" : "start")}>{signIn.pending ? "Cancel sign-in" : "Sign in again"}</button>
   </div>;
@@ -380,10 +449,13 @@ function ModelDefaults({ provider, saving, save }) {
   if (!canSetDefaults) return modelOverride || effortOverride
     ? <p className="text-xs text-muted">Saved defaults: {modelOverride || "Provider model"}{effortOverride ? `, ${effortOverride} effort` : ""}</p> : null;
   return <div className="space-y-2">
-    <DetailHeading>Default model and effort</DetailHeading>
-    <p className="text-xs text-muted">Used when you pick {name} in Raticode.</p>
+    <DetailHeading>{PROVIDER_TEXT.defaults}</DetailHeading>
+    <p className="text-xs text-muted">{defaultsHelp(name)}</p>
+    {models.some(model => model.speed) && <p className="text-xs text-muted">
+      {provider.id === "claude_code" ? "Fast uses paid credits." : "Faster speeds can use more credits."} Pick a speed in the model menu.
+    </p>}
     <div className="grid gap-3 sm:grid-cols-2">
-      <label className="block min-w-0 text-xs text-muted">Default model
+      <label className="block min-w-0 text-xs text-muted">{PROVIDER_TEXT.model}
         <select aria-label={`${name} default model`} className="mt-1 w-full rounded border border-line bg-white px-2 py-1.5 text-xs text-ink" disabled={saving}
           value={deniedDefault ? "" : modelOverride} onChange={event => save({ defaultModel: event.target.value, defaultEffort: "" })}>
           <option value="">Automatic{provider.defaultModel ? ` (${provider.defaultModel})` : ""}</option>
@@ -391,7 +463,7 @@ function ModelDefaults({ provider, saving, save }) {
           {menuModels(provider, modelOverride).map(model => <option key={model.id} value={model.id}>{model.displayName || model.id}</option>)}
         </select>
       </label>
-      <label className="block min-w-0 text-xs text-muted">Default effort
+      <label className="block min-w-0 text-xs text-muted">{PROVIDER_TEXT.effort}
         <select aria-label={`${name} default effort`} className="mt-1 w-full rounded border border-line bg-white px-2 py-1.5 text-xs text-ink" disabled={saving || !efforts.length || Boolean(missingModel)}
           value={effortOverride} onChange={event => save({ defaultEffort: event.target.value })}>
           <option value="">{efforts.length ? `Provider default${defaultModel?.providerDefaultEffort ? ` (${defaultModel.providerDefaultEffort})` : ""}` : "Not supported by this model"}</option>
@@ -402,16 +474,19 @@ function ModelDefaults({ provider, saving, save }) {
     </div>
     {missingModel || missingEffort || deniedDefault ? <p className="text-xs text-muted">A saved default is unavailable. Raticode uses an allowed model until you choose another default.</p> : null}
     {modelOverride || effortOverride ? <button type="button" className="text-xs font-semibold text-brand disabled:opacity-50" disabled={saving}
-      onClick={() => save({ defaultModel: "", defaultEffort: "" })}>Reset model and effort defaults</button> : null}
+      onClick={() => save({ defaultModel: "", defaultEffort: "" })}>{PROVIDER_TEXT.reset}</button> : null}
   </div>;
 }
 
 /** Apps whose CLI wasn't found, folded into one group that still lets you point at one. */
-function NotInstalled({ providers, accountsFor }) {
-  const [open, setOpen] = useState(false);
-  return <section className="rounded-lg border border-line" data-provider-group="missing">
+// It folds like a Settings group, so a link to it (Rem's welcome with no app ready, or a Rem
+// provider that isn't installed) opens it.
+// With no app installed at all, it starts open: these rows are the next step.
+function NotInstalled({ providers, accountsFor, search, defaultOpen = false }) {
+  const [open, toggle] = useSettingsFold("providers-missing", search, defaultOpen);
+  return <section className="rounded-lg border border-line" data-provider-group="missing" data-settings-group="providers-missing" data-open={open ? "true" : "false"}>
     <h4 className="text-xs">
-      <button type="button" aria-expanded={open} aria-controls="providers-not-installed" onClick={() => setOpen(value => !value)}
+      <button type="button" aria-expanded={open} aria-controls="providers-not-installed" onClick={toggle}
         className="flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left font-semibold text-muted outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-brand/40">
         <ChevronRight aria-hidden="true" size={14} className={`shrink-0 transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
         Not installed ({providers.length})
@@ -427,11 +502,16 @@ function NotInstalled({ providers, accountsFor }) {
 }
 
 function MissingProvider({ provider, accounts }) {
-  const { error, setError, saving, save } = useProviderSave(provider);
+  const { executableError, setExecutableError, saving, save } = useProviderSave(provider);
   return <li className="space-y-2 py-2.5 first:pt-1" data-provider={provider.id}>
     <p className="text-xs font-semibold text-ink">{provider.displayName || provider.id}</p>
-    <ExecutableFields provider={provider} save={save} saving={saving || provider.settingsPending} setError={setError} showFound={false} />
-    {error ? <p role="alert" className="text-xs text-red-600">{error}</p> : null}
+    {provider.executableName || provider.setupUrl ? <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted">
+      {provider.executableName ? <span>Raticode looks for <code className="rounded bg-canvas px-1 font-mono text-ink">{provider.executableName}</code> on PATH.</span> : null}
+      {provider.setupUrl ? <a className="inline-flex items-center gap-1 font-semibold text-brand" href={provider.setupUrl} target="_blank" rel="noopener noreferrer"
+        aria-label={`${provider.displayName || provider.id} setup guide`}>Setup guide<ExternalLink aria-hidden="true" size={11} /></a> : null}
+    </p> : null}
+    <ExecutableFields provider={provider} save={save} saving={saving || provider.settingsPending} setError={setExecutableError} showFound={false} />
+    {executableError ? <p role="alert" className="break-words text-xs text-red-600">{executableError}</p> : null}
     {accounts ? <ProviderAccounts provider={accounts.provider} accountsState={accounts.state} uses={accounts.uses} onChangeUse={accounts.onChangeUse} /> : null}
   </li>;
 }
@@ -461,12 +541,12 @@ function ModelAccess({ provider, saving, save }) {
   const toggle = (id, shown) => update(shown ? denied.filter(other => other !== id) : [...denied, id]);
   return <div className="space-y-2">
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs">
-      <span id={`${provider.id}-model-menus`} className="font-semibold text-ink">Show in model menus</span>
+      <span id={`${provider.id}-model-menus`} className="font-semibold text-ink">{PROVIDER_TEXT.menus}</span>
       {rows.length ? <span className="text-muted" role="status">{shownCount} of {rows.length} shown</span> : null}
       {rows.length ? <span className="ml-auto flex gap-3">
-        <button type="button" className="font-semibold text-brand disabled:opacity-50" disabled={disabled || !denied.length} onClick={() => update([])}>Show all</button>
+        <button type="button" className="font-semibold text-brand disabled:opacity-50" disabled={disabled || !denied.length} onClick={() => update([])}>{PROVIDER_TEXT.showAll}</button>
         <button type="button" className="font-semibold text-brand disabled:opacity-50" disabled={disabled || shownCount === 0}
-          onClick={() => update([...new Set([...denied, ...rows.map(model => model.id)])])}>Hide all</button>
+          onClick={() => update([...new Set([...denied, ...rows.map(model => model.id)])])}>{PROVIDER_TEXT.hideAll}</button>
       </span> : null}
     </div>
     {rows.length > MODEL_SEARCH_THRESHOLD ? <input type="search" aria-label={`Search ${name} models`} placeholder="Search models"

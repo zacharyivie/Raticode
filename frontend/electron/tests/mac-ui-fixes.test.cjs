@@ -76,15 +76,21 @@ test("restart and quit share a renderer handshake; a foreign or cancelled respon
   const owner = { id: 7, send: (_name, request) => { sent = request; }, once() {}, removeListener() {} };
   const context = { crypto: { randomUUID: () => "request-1" }, mainWindow: { isDestroyed: () => false, webContents: owner, destroy: () => destroyed++ }, isSmokeTest: false, quitPending: false, backendStoppedDuringQuit: false, backendProcess: undefined, showBackendCrash() {},
     app: { on: (_event, fn) => { handler = fn; }, quit: () => quits++ }, Promise, archivesDrained: true, logsDrained: true, applicationLog: null,
-    showMainWindow() {}, stopBackend: () => stopped++, browsers: { closeAll() {} }, removeLegacyAgentBrowserConnection() {}, getGoferDataDir: () => "/data", closeTerminalEditorServer() {}, closeAllTerminals() {}, backendErrorWindow: null,
+    showMainWindow() {}, stopBackend: () => stopped++, browsers: { closeAll() {} }, removeLegacyAgentBrowserConnection() {}, getGoferDataDir: () => "/data", terminalEditorServer: { close() {} }, closeAllTerminals() {}, backendErrorWindow: null,
     startBackend: async () => ({ apiBaseUrl: "fixture", apiToken: "token" }), createWindow() {}, createBackendErrorWindow: error => { throw error; },
-    workflowShortcuts: { sync: async () => ({}) } };
+    workflowShortcuts: { sync: async () => ({}) },
+    // One terminal of the window runs node; only a quit, which closes it, names it.
+    terminalSessions: new Map(), busyTerminals: (_sessions, ownerId) => (ownerId === 7 ? [{ id: "t-1", program: "node" }] : []),
+    // No window arguments yet, so an approved restart replaces the window (the keep-window
+    // path has its own test in backend-restart.test.cjs).
+    lastWindowArgs: null };
   vm.createContext(context);
   vm.runInContext(source.slice(source.indexOf("let lifecycleApproved = false;"), source.indexOf('app.on("window-all-closed"')), context);
   context.completeLifecycle({ sender: owner }, { requestId: "renderer-ready", ready: true });
   vm.runInContext(source.slice(source.indexOf("async function restartBackend()"), source.indexOf("function openLogsFolder()")), context);
   const restart = context.restartBackend();
   assert.equal(stopped, 0); assert.equal(destroyed, 0);
+  assert.equal(JSON.stringify(sent.terminals), "[]", "a backend restart keeps the terminals, so it names none");
   assert.equal(context.completeLifecycle({ sender: { id: 99 } }, { requestId: sent.requestId, approved: true }), false);
   context.completeLifecycle({ sender: owner }, { requestId: sent.requestId, approved: false });
   await restart; assert.equal(destroyed, 0);
@@ -92,7 +98,9 @@ test("restart and quit share a renderer handshake; a foreign or cancelled respon
   context.completeLifecycle({ sender: owner }, { requestId: sent.requestId, approved: true });
   await approved; assert.equal(destroyed, 1); assert.equal(stopped, 1);
   const event = { preventDefault() {} };
-  handler(event); context.completeLifecycle({ sender: owner }, { requestId: sent.requestId, approved: false });
+  handler(event);
+  assert.equal(JSON.stringify(sent.terminals), JSON.stringify([{ id: "t-1", program: "node" }]), "a quit names the busy terminals");
+  context.completeLifecycle({ sender: owner }, { requestId: sent.requestId, approved: false });
   await new Promise(resolve => setImmediate(resolve)); assert.equal(quits, 0);
   handler(event); context.completeLifecycle({ sender: owner }, { requestId: sent.requestId, approved: true });
   await new Promise(resolve => setImmediate(resolve)); assert.equal(quits, 1);

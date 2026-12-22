@@ -346,6 +346,19 @@ def test_ui_endpoint_reads_and_edits_the_library(api: GoferUiServer, tmp_path: P
     status, payload = call(api, {"action": "save_mcp", "server": {**server, "name": "social"}})
     assert status == 400
     assert payload["error"] == "social is reserved for a built-in Raticode connection"
+    # Thread tools' server form shows why a key can't go to a plain http:// server.
+    keyed = {
+        **server,
+        "name": "search",
+        "url": "http://example.com/mcp",
+        "secretHeaders": [{"header": "X-Api-Key", "secret": "SEARCH_KEY"}],
+    }
+    status, payload = call(api, {"action": "save_mcp", "server": keyed})
+    assert status == 400
+    assert payload["error"] == (
+        "A server that takes a key from a workflow secret needs an https:// address unless "
+        "it runs on this computer"
+    )
     local = {"name": "gh", "type": "stdio", "command": "npx", "env": ["GITHUB_TOKEN"]}
     status, payload = call(api, {"action": "save_mcp", "server": local})
     assert status == 200

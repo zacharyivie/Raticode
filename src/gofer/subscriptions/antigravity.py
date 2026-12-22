@@ -21,7 +21,7 @@ import anyio
 from gofer.core.agent import AgentResult
 from gofer.core.antigravity_models import ANTIGRAVITY_EFFORTS, split_antigravity_model
 from gofer.core.credential_mask import WriteLimit, masked_command
-from gofer.core.prompt_envelope import AgentResources
+from gofer.core.prompt_envelope import COMPUTER_MCP_NAME, AgentResources
 from gofer.core.provider_capabilities import resolve_provider_executable
 from gofer.core.provider_profiles import ResolvedProviderSettings, validate_provider_settings
 from gofer.core.resources import DEFAULT_RESOURCE_LIMITS
@@ -160,7 +160,20 @@ def antigravity_workspace(
         (folder / "mcp_config.json").write_text(
             json.dumps({"mcpServers": servers}), encoding="utf-8"
         )
-        yield root, ["--add-dir", str(cwd.resolve())]
+        yield root, ["--add-dir", str(cwd.resolve()), *_session_permissions(resources, servers)]
+
+
+def _session_permissions(resources: AgentResources, servers: dict[str, Any]) -> list[str]:
+    """Let agy run RT Computer Use's tools in this session only.
+
+    agy's print mode denies MCP tools nobody allowed. Every computer call already waits
+    on Raticode's gate, which asks the user on the desktop's bar (computer-control.cjs),
+    as Codex's per-server approval mode does (prompt_envelope.py). With the Computer
+    switch on, with_computer replaced any server of the user's with that name."""
+    if not resources.computer or COMPUTER_MCP_NAME not in servers:
+        return []
+    allow = [f"mcp({COMPUTER_MCP_NAME}/*)"]
+    return ["--settings", json.dumps({"permissions": {"allow": allow}})]
 
 
 async def stream_antigravity(
@@ -183,8 +196,10 @@ async def stream_antigravity(
     hidden: Iterable[Path] = (),
     write_limit: WriteLimit | None = None,
     keep_conversation: bool | None = None,
+    grant_files: Iterable[Path] = (),
 ) -> AsyncGenerator[dict[str, Any], None]:
     # hidden: folders covered like the credential folders, such as private Second Brains.
+    # grant_files: the turn's own Computer grant, bound back read-only for its tool server.
     # write_limit: an unattended turn's writable folders (credential_mask.WriteLimit).
     # keep_conversation: False deletes agy's saved conversation when the call ends
     # (forget_conversation); tool-free calls are never resumed, so they default to False.
@@ -233,7 +248,9 @@ async def stream_antigravity(
         stdin = (json.dumps({"event": "user", "message": {"content": prompt}}) + "\n").encode()
         source = stream_subprocess(
             # No sandbox of its own: Raticode's credential folders are hidden from it.
-            masked_command(command, hidden=hidden, write_limit=write_limit),
+            masked_command(
+                command, hidden=hidden, write_limit=write_limit, grant_files=grant_files
+            ),
             cwd=process_cwd,
             env=env_with_executable_on_path(command[0], env),
             stdin=stdin,

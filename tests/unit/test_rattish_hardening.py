@@ -627,6 +627,63 @@ Node inspect:
     assert result.error.details == {"[REDACTED]": "[REDACTED]"}
 
 
+def test_secret_redaction_covers_url_encoded_and_json_escaped_forms() -> None:
+    # The space makes quote (%20) and quote_plus (+) differ; é makes the two JSON forms differ.
+    secret = 'sk +a/b="c\\dé'
+    forms = {
+        "quote": "sk%20%2Ba%2Fb%3D%22c%5Cd%C3%A9",
+        "quote_plus": "sk+%2Ba%2Fb%3D%22c%5Cd%C3%A9",
+        "json": 'sk +a/b=\\"c\\\\d\\u00e9',
+        "json_unicode": 'sk +a/b=\\"c\\\\dé',
+    }
+    redact = rattish_runtime._redact_sensitive
+
+    for name, form in forms.items():
+        assert redact(f"before {form} after", (secret,)) == "before [REDACTED] after", name
+    assert redact(f"raw {secret}", (secret,)) == "raw [REDACTED]"
+    assert redact({json.dumps(secret): [f"?k={forms['quote_plus']}"]}, (secret,)) == {
+        '"[REDACTED]"': ["?k=[REDACTED]"]
+    }
+    # Text holding none of the forms, including pieces of the secret, is left alone.
+    untouched = 'sk +a/b= and c\\d and %2Ba and \\"c'
+    assert redact(untouched, (secret,)) == untouched
+    # A secret with nothing to encode still redacts exactly as written.
+    assert redact("token plain-secret-1 end", ("plain-secret-1",)) == "token [REDACTED] end"
+
+
+def test_secret_redaction_covers_lowercase_escapes_html_numbers_and_overlaps() -> None:
+    redact = rattish_runtime._redact_sensitive
+
+    # Lowercase %xx escapes, as some servers and libraries write them.
+    assert (
+        redact("GET /?key=sk_live%2bAb%2fCd%3d%3d&x=1", ("sk_live+Ab/Cd==",))
+        == "GET /?key=[REDACTED]&x=1"
+    )
+    assert redact("a=pa%20ss%2f1 b=pa+ss%2f1", ("pa ss/1",)) == "a=[REDACTED] b=[REDACTED]"
+    # HTML-escaped text, as in a page or an error body.
+    assert (
+        redact('<p>pa&amp;ss&lt;w&gt;rd&quot;x</p>', ('pa&ss<w>rd"x',))
+        == "<p>[REDACTED]</p>"
+    )
+    # A number whose text is the secret; a bool and other numbers are left alone.
+    assert redact({"pin": 482913, "count": 4829130, "ok": True}, ("482913",)) == {
+        "pin": "[REDACTED]",
+        "count": 4829130,
+        "ok": True,
+    }
+    assert redact([3.25, 3.5], ("3.25",)) == ["[REDACTED]", 3.5]
+    assert redact({"flag": True}, ("True",)) == {"flag": True}
+    # Overlapping secrets merge into one redaction with no fragment of either left.
+    assert (
+        redact("header tok-ABCDEF-key-99", ("tok-ABCDEF", "ABCDEF-key-99"))
+        == "header [REDACTED]"
+    )
+    # A secret repeated with overlap ("aXa" in "aXaXa") is covered end to end.
+    assert redact("[aXaXa]", ("aXa",)) == "[[REDACTED]]"
+    # Separate occurrences stay separate redactions.
+    assert redact("s3cret and s3cret", ("s3cret",)) == "[REDACTED] and [REDACTED]"
+
+
 def test_nested_contract_defaults_are_materialized(tmp_path: Path) -> None:
     ir = compile_source(
         """Rattish: 1

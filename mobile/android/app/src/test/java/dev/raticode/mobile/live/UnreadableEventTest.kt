@@ -60,7 +60,9 @@ class UnreadableEventTest {
         assertFalse(state.getJSONObject("received").length() > 1)
 
         assertEquals(LiveJournal.Receipt.APPLY, receive(state, status(6)))
-        // An out-of-order event still fails the sequence check and so still ends the connection.
-        assertThrows(IllegalArgumentException::class.java) { receive(state, status(5)) }
+        // An event at or below the cursor was passed already: nothing changes and the connection stays.
+        val before = state.toString()
+        assertEquals(LiveJournal.Receipt.DUPLICATE, receive(state, status(5)))
+        assertEquals(before, state.toString())
     }
 }

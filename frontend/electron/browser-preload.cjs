@@ -131,12 +131,18 @@ window.addEventListener("contextmenu", (event) => {
   ipcRenderer.send(CONTEXT_ELEMENT_CHANNEL, describeElement(event.composedPath()[0] || event.target));
 }, true);
 
+// The page chooses every one of these strings, so each is cut to the same size the main
+// process keeps (browser-guest.cjs contextElement) before it crosses to that process:
+// a page can't make one real right-click carry megabytes of attribute text.
+const CONTEXT_LIMITS = { tag: 40, path: 500, role: 100, label: 500, alt: 500, title: 500, href: 2000, src: 2000, text: 8000, html: 8000 };
+const PATH_NAME_LIMIT = 100;
+
 function describeElement(node) {
   const element = node?.nodeType === 1 ? node : node?.parentElement;
   if (!element?.tagName) return null;
   const attribute = (name) => String(element.getAttribute?.(name) || "");
-  return {
-    tag: element.tagName.toLowerCase(),
+  const described = {
+    tag: String(element.tagName).toLowerCase(),
     path: elementPath(element),
     role: attribute("role"),
     label: attribute("aria-label"),
@@ -144,16 +150,18 @@ function describeElement(node) {
     title: attribute("title"),
     href: String(element.closest?.("a[href]")?.href || ""),
     src: String(element.currentSrc || element.src || ""),
-    text: String(element.innerText || element.textContent || "").trim().slice(0, 8000),
-    html: String(element.outerHTML || "").slice(0, 8000),
+    text: String(element.innerText || element.textContent || "").trim(),
+    html: String(element.outerHTML || ""),
   };
+  return Object.fromEntries(Object.entries(described).map(([key, value]) => [key, value.slice(0, CONTEXT_LIMITS[key])]));
 }
 
 function elementPath(element) {
   const parts = [];
+  const short = (name) => String(name).slice(0, PATH_NAME_LIMIT);
   for (let current = element; current?.tagName && parts.length < 6; current = current.parentElement) {
-    const id = current.id ? `#${current.id}` : "";
-    const classes = [...(current.classList || [])].slice(0, 3).map((name) => `.${name}`).join("");
+    const id = current.id ? `#${short(current.id)}` : "";
+    const classes = [...(current.classList || [])].slice(0, 3).map((name) => `.${short(name)}`).join("");
     parts.unshift(`${current.tagName.toLowerCase()}${id}${classes}`);
     if (id) break;
   }

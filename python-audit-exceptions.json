@@ -1,0 +1,11 @@
+{
+  "exceptions": [
+    {
+      "advisory": "GHSA-rr9w-vmjp-9cg9",
+      "package": "pillow",
+      "version": "13.0.0",
+      "reason": "ImageMath integer divide or modulo of INT32_MIN by -1 crashes the process. No Pillow release fixes it yet (13.0.0 is the newest, last_affected 13.0.0). Raticode never calls ImageMath: it uses only Image in the social posts plugin, and fastembed pulls Pillow in for image models, while Raticode loads only its TextEmbedding. Relock to the fixed Pillow as soon as it ships.",
+      "expires": "2027-01-31"
+    }
+  ]
+}

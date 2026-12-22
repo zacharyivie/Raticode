@@ -10,13 +10,26 @@ copilot, opencode, grok and agy. Each copy:
   stream-json message), and fails like the real CLI when the format is wrong;
 - checks image files and image blocks, the system prompt file and MCP settings;
 - fails like Codex 0.156 when its permission profile denies more than one file;
+- fails like Codex 0.177 when a -c setting names a key it doesn't know (CODEX_SETTINGS),
+  and answers ``codex -c ... features list``, Raticode's setting check, the same way;
 - answers with a JSON object saying what reached the model, in the CLI's own output
   format, and appends one record per call to the file named by FAKE_PROVIDER_LOG;
 - for Cursor, Copilot and OpenCode, records the project files (hooks, plugins, MCP
   servers, instructions) the real CLI would load from where it starts, and the tool
-  permissions it was handed.
+  permissions it was handed;
+- with FAKE_PROVIDER_GIT_PROBE naming a repository, commits there and pushes to its
+  origin as a model's shell would, and records both results and the GIT_CONFIG_* pairs
+  it was started with;
+- as ``grok agent ... stdio``, serves one ACP session, as Grok threads use it.
 
 A prompt holding FAIL-WITH-COLOUR makes it fail with a red, terminal-coloured error.
+As claude, STAY-OPEN-AFTER-RESULT makes it answer, start ``sleep 3600`` as a background
+Bash command would (its PID in child.pid beside the log) and keep running, and
+SECOND-RESULT-IN-GRACE makes it answer, then start another turn half a second later that
+answers "second answer", as after a task notification. STALL-ONCE makes its first such
+call print one thinking record and a line on stderr, then go silent for good, as the hung
+calls of 2026-12-09 did; later calls answer. SLOW-STREAM makes it print a thinking record
+every half second for six seconds before it answers.
 """
 
 from __future__ import annotations
@@ -24,7 +37,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any, NoReturn
@@ -240,6 +255,33 @@ def claude_stream_input(stdin: str) -> tuple[str, int]:
     return "".join(texts), images
 
 
+# The -c settings Raticode sends that Codex 0.177.1 knows (checked with
+# ``codex -c <key>=<value> features list`` on 2026-12-11). 0.177 refuses any other key;
+# 0.156 only warned. A setting added to Raticode belongs here once the real Codex takes it.
+CODEX_SETTINGS = {
+    "approval_policy", "default_permissions", "model_reasoning_effort",
+    "model_reasoning_summary", "profile", "sandbox_workspace_write.network_access",
+    "skills.config", "web_search",
+    *(f"features.{name}" for name in (
+        "apps", "browser_use", "computer_use", "goals", "hooks", "image_generation",
+        "multi_agent", "plugins", "shell_tool", "skill_mcp_dependency_install", "view_image",
+    )),
+}  # fmt: skip
+CODEX_SETTING_PREFIXES = ("mcp_servers", "permissions.", "shell_environment_policy.filters.")
+
+
+def codex_settings(options: dict[str, list[str]]) -> None:
+    """Codex 0.177 stops before starting when a -c key names a setting it doesn't know."""
+    for value in options.get("-c", []) + options.get("--config", []):
+        key = value.partition("=")[0].strip()
+        if key in CODEX_SETTINGS or key.startswith(CODEX_SETTING_PREFIXES):
+            continue
+        refuse(
+            f"Error: unknown configuration field `{key}` for -c/--config. "
+            "Use a dedicated flag or set the key in config.toml."
+        )
+
+
 def codex_profile(options: dict[str, list[str]]) -> None:
     """Codex 0.156 can't start when its profile denies a second file (one bwrap fd)."""
     for value in options.get("-c", []) + options.get("--config", []):
@@ -384,6 +426,7 @@ def run(args: list[str]) -> tuple[str, str, int, dict[str, Any]]:
         for sub in ("resume", "fork"):
             if positional[:1] == [sub]:
                 positional = positional[2:]
+        codex_settings(options)
         codex_profile(options)
         if len(positional) != 1:
             refuse(f"codex exec takes one prompt argument, got {positional}")
@@ -434,8 +477,29 @@ def run(args: list[str]) -> tuple[str, str, int, dict[str, Any]]:
             refuse("A prompt argument and stdin were both given")
         for path in options.get("--file", []):
             images += image_file(path)
-        json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
-        json.loads(os.environ.get("OPENCODE_PERMISSION", "{}"))
+        config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
+        permissions = json.loads(os.environ.get("OPENCODE_PERMISSION", "{}"))
+        for alias, server in config.get("mcp", {}).items():
+            if server.get("command", [])[1:3] != ["ui", "computer"]:
+                continue
+            # OpenCode prefixes MCP tool names before the model service checks them.
+            names = [
+                f"{alias}_{tool}"
+                for tool in (
+                    "computer_observe",
+                    "computer_act",
+                    "computer_point",
+                    "computer_ask",
+                    "computer_next",
+                    "computer_queue",
+                )
+            ]
+            for name in names:
+                if len(name) > 64:
+                    refuse(f"{name} has {len(name)} characters (maximum 64)")
+            if permissions.get(f"{alias}_*") != "allow":
+                refuse(f"missing permission for {alias}")
+            record["computer_tools"] = names
     elif NAME == "grok":
         options, positional = parse(args)
         if positional:
@@ -483,6 +547,18 @@ def answer(prompt: str, system: str, images: int) -> str:
             "images": images,
         }
     )
+
+
+def thinking_record() -> dict[str, Any]:
+    """A Claude Code partial-message record of the model thinking."""
+    return {
+        "type": "stream_event",
+        "event": {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Hmm."},
+        },
+    }
 
 
 def emit(text: str) -> None:
@@ -592,9 +668,87 @@ def emit(text: str) -> None:
         )
 
 
+def git_config_entries() -> list[list[str]]:
+    """The GIT_CONFIG_KEY_/VALUE_ pairs git reads from this process's environment."""
+    try:
+        count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        count = 0
+    return [
+        [os.environ.get(f"GIT_CONFIG_KEY_{i}", ""), os.environ.get(f"GIT_CONFIG_VALUE_{i}", "")]
+        for i in range(count)
+    ]
+
+
+def git_probe() -> dict[str, Any] | None:
+    """What the model's shell gets from git in FAKE_PROVIDER_GIT_PROBE: a commit, then a
+    push of it to that repository's origin."""
+    folder = os.environ.get("FAKE_PROVIDER_GIT_PROBE")
+    if not folder:
+        return None
+    identity = ["-c", "user.name=Fake", "-c", "user.email=fake@example.invalid"]
+
+    def git(*args: str) -> dict[str, Any]:
+        done = subprocess.run(
+            ["git", "-C", folder, *identity, "-c", "commit.gpgsign=false", *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return {"code": done.returncode, "stderr": done.stderr}
+
+    return {
+        "config": git_config_entries(),
+        "commit": git("commit", "--allow-empty", "-q", "-m", "made in the turn"),
+        "push": git("push", "-q", "origin", "HEAD:refs/heads/pushed-by-turn"),
+    }
+
+
+def acp_serve(log: str | None) -> None:
+    """``grok agent --no-leader --plugin-dir DIR stdio``: one ACP session, one prompt."""
+    record: dict[str, Any] = {"name": NAME, "args": sys.argv[1:], "cwd": os.getcwd()}
+
+    def send(message: dict[str, Any]) -> None:
+        print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "id" not in request or "method" not in request:
+            continue
+        method = request["method"]
+        if method == "initialize":
+            result: dict[str, Any] = {"protocolVersion": 1, "agentCapabilities": {}}
+        elif method == "session/new":
+            result = {"sessionId": "s-1"}
+        elif method == "session/prompt":
+            prompt = "".join(
+                block.get("text", "")
+                for block in request["params"]["prompt"]
+                if block.get("type") == "text"
+            )
+            record.update(prompt=prompt, git=git_probe())
+            if log:
+                with open(log, "a", encoding="utf-8") as out:
+                    out.write(json.dumps(record) + "\n")
+            update = {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": answer(prompt, "", 0)},
+            }
+            send({"method": "session/update", "params": {"sessionId": "s-1", "update": update}})
+            result = {"stopReason": "end_turn"}
+        else:
+            send({"id": request["id"], "error": {"code": -32601, "message": "Method not found"}})
+            continue
+        send({"id": request["id"], "result": result})
+
+
 def main() -> None:
     args = sys.argv[1:]
     log = os.environ.get("FAKE_PROVIDER_LOG")
+    if NAME == "grok" and args[:1] == ["agent"] and args[-1:] == ["stdio"]:
+        acp_serve(log)
+        return
     record: dict[str, Any] = {"name": NAME, "args": args, "cwd": os.getcwd()}
     if NAME == "agy" and args[:2] == ["conversations", "clean"]:
         # Deletes saved conversations by ID; without --yes the real one asks first.
@@ -604,6 +758,16 @@ def main() -> None:
             with open(log, "a", encoding="utf-8") as out:
                 out.write(json.dumps(record) + "\n")
         sys.exit(0 if "--yes" in options and positional else 1)
+    if NAME == "codex" and args[-2:] == ["features", "list"]:
+        # Raticode's setting check (codex_config_check): it reads the -c settings the
+        # way exec does, starts no session and isn't a call, so it isn't logged.
+        try:
+            codex_settings(parse(args[:-2])[0])
+        except Refused as exc:
+            sys.stderr.write(f"{exc}\n")
+            sys.exit(1)
+        print("view_image                               stable             true")
+        return
     try:
         prompt, system, images, record = run(args)
     except Refused as exc:
@@ -622,6 +786,8 @@ def main() -> None:
     # Where the CLI's commands would put temp files, and a file left there, so tests can
     # check that a turn's temp folder goes away with the turn.
     record["tmpdir"] = os.environ.get("TMPDIR")
+    if (probe := git_probe()) is not None:
+        record["git"] = probe
     if os.environ.get("FAKE_PROVIDER_LEAVE_TEMP") and record["tmpdir"]:
         with open(os.path.join(record["tmpdir"], "left-by-provider"), "w") as left:
             left.write("x")
@@ -631,7 +797,52 @@ def main() -> None:
     if "FAIL-WITH-COLOUR" in prompt:
         sys.stderr.write("\x1b[0m\x1b[31mError: the model is \x1b[1moverloaded\x1b[0m\n")
         sys.exit(1)
+    if NAME == "claude" and "STALL-ONCE" in prompt and log:
+        first = Path(log).with_name("stalled-once")
+        if not first.exists():
+            first.write_text("x", encoding="utf-8")
+            print(json.dumps(thinking_record()), flush=True)
+            sys.stderr.write("fake claude: still waiting for the API\n")
+            sys.stderr.flush()
+            while True:
+                time.sleep(1)
+    if NAME == "claude" and "SLOW-STREAM" in prompt:
+        for _ in range(12):
+            print(json.dumps(thinking_record()), flush=True)
+            time.sleep(0.5)
     emit(answer(prompt, system, images))
+    if NAME == "claude" and "STAY-OPEN-AFTER-RESULT" in prompt:
+        child = subprocess.Popen(
+            ["sleep", "3600"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        if log:
+            Path(log).with_name("child.pid").write_text(str(child.pid), encoding="utf-8")
+        sys.stdout.flush()
+        while True:
+            time.sleep(1)
+    if NAME == "claude" and "SECOND-RESULT-IN-GRACE" in prompt:
+        sys.stdout.flush()
+        time.sleep(0.5)
+        for record in (
+            {"type": "system", "subtype": "task_notification", "session_id": "s-1"},
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "m-2",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "second answer"}],
+                },
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "second answer",
+                "session_id": "s-1",
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+            },
+        ):
+            print(json.dumps(record))
 
 
 if __name__ == "__main__":

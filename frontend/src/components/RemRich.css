@@ -46,15 +46,11 @@
 .rem-progress-steps li[data-state=paused]::before { background: repeating-linear-gradient(90deg, var(--rem-accent) 0 6px, var(--rem-soft-line) 6px 10px); }
 @media (prefers-reduced-motion: reduce) { .rem-progress-steps li[data-state=current]::after { animation: none; transform: none; opacity: .6; will-change: auto; } }
 .rem-progress-time { color: var(--rem-muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.rem-work:has(.rem-progress) { flex-wrap: wrap; }
-.rem-work .rem-progress { flex-basis: 100%; order: 3; padding-left: 40px; }
 /* A narrow side pane gives the steps the card's full width. */
 @container rem-home (max-width: 420px) {
-  .rem-work .rem-progress { padding-left: 0; }
   /* The title keeps its row and the links move under it, instead of the title shrinking to a letter. */
-  .rem-work:is(:has(.rem-progress), :has(.rem-work-tickets)) .rem-work-main { flex-basis: calc(100% - 40px); }
-  .rem-work .rem-work-tickets { padding-left: 0; }
-  .rem-work .rem-work-result { padding-left: 0; }
+  .rem-work .rem-work-main { flex-basis: calc(100% - 30px); }
+  .rem-work :is(.rem-work-steps, .rem-work-tickets) { padding-left: 0; }
   .rem-progress-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 8px; }
 }
 

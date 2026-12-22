@@ -2,13 +2,14 @@
 // portal and a fake KDE shortcut service (kglobalaccel) on it, so linux-shortcuts.cjs talks
 // real D-Bus without touching the developer's desktop. Only what Raticode uses is
 // implemented, with the answers the real services give (checked against Plasma 6.8 and the
-// portal spec; see linux-shortcuts.cjs).
+// portal spec; see linux-shortcuts.cjs). startStandInBus is a bus without dbus-daemon, for
+// tests that need a bus to misbehave: refuse the sign-in, stay silent, hang up or send junk.
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
-const { Variant, connect } = require("../dbus-session.cjs");
+const { Variant, connect, decodeMessage, encodeMessage, messageLength } = require("../dbus-session.cjs");
 
 const PORTAL = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH = "/org/freedesktop/portal/desktop";
@@ -121,6 +122,113 @@ async function startBus({ base = busFolderBase() } = {}) {
     socketPath,
     stop() {
       daemon.kill();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
+ * Starts a stand-in for the bus: a Unix socket server, no dbus-daemon, that plays the
+ * bus's side of the sign-in and reads messages with dbus-session.cjs's own framing.
+ * Call skipWithoutUnixSockets first. options:
+ *   authReply    the line sent back for the AUTH line (default an OK with a made-up guid)
+ *   answerHello  false: leave Hello unanswered (default: answer with the name ":1.1")
+ *   onMessage    (message, peer) for every message after Hello
+ * Returns { socketPath, peer(), stop() }. peer() resolves to the first connection:
+ * { authLine, messages, reply(message, { signature, body }), send(buffer), close(), closed },
+ * where closed is a promise that settles when the socket closes.
+ */
+async function startStandInBus({ authReply = `OK ${"0123456789abcdef".repeat(2)}`, answerHello = true, onMessage = () => {} } = {}) {
+  const base = busFolderBase();
+  if (!base) throw new Error(`No writable temp folder has a path short enough for a Unix socket (${SOCKET_PATH_MAX} bytes)`);
+  const dir = fs.mkdtempSync(path.join(base, BUS_FOLDER));
+  const socketPath = path.join(dir, BUS_SOCKET);
+  const peers = new Set();
+  let firstPeer;
+  const first = new Promise((resolve) => { firstPeer = resolve; });
+
+  function standIn(socket) {
+    let stage = "auth";
+    let buffered = Buffer.alloc(0);
+    let serial = 0;
+    let closed;
+    const peer = {
+      authLine: "",
+      messages: [],
+      closed: new Promise((resolve) => { closed = resolve; }),
+      send: (buffer) => socket.write(buffer),
+      reply(message, { signature = "", body = [] } = {}) {
+        serial += 1;
+        socket.write(encodeMessage({ type: "return", serial, replySerial: message.serial, signature, body }));
+      },
+      close: () => socket.destroy(),
+    };
+
+    function line() {
+      const end = buffered.indexOf("\r\n");
+      if (end < 0) return null;
+      const text = buffered.subarray(0, end).toString("ascii");
+      buffered = buffered.subarray(end + 2);
+      return text;
+    }
+
+    function read() {
+      if (stage === "auth") {
+        const auth = line();
+        if (auth === null) return;
+        // The client starts with one NUL byte before its first line.
+        peer.authLine = auth.replace(/^\0/, "");
+        socket.write(`${authReply}\r\n`);
+        stage = authReply.startsWith("OK ") ? "begin" : "refused";
+      }
+      if (stage === "begin") {
+        if (line() === null) return;
+        stage = "messages";
+      }
+      while (stage === "messages") {
+        const length = messageLength(buffered);
+        if (!length || buffered.length < length) return;
+        const message = decodeMessage(buffered.subarray(0, length));
+        buffered = buffered.subarray(length);
+        peer.messages.push(message);
+        if (message.member === "Hello" && message.destination === "org.freedesktop.DBus") {
+          if (answerHello) peer.reply(message, { signature: "s", body: [":1.1"] });
+        } else {
+          onMessage(message, peer);
+        }
+      }
+    }
+
+    peers.add(peer);
+    socket.on("data", (chunk) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      read();
+    });
+    // The client hanging up mid-write is part of what these tests do.
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      peers.delete(peer);
+      closed();
+    });
+    firstPeer(peer);
+  }
+
+  const server = net.createServer(standIn);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  return {
+    socketPath,
+    peer: () => first,
+    stop() {
+      for (const peer of peers) peer.close();
+      server.close();
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -349,4 +457,4 @@ async function startFakeKde(socketPath, options = {}) {
   };
 }
 
-module.exports = { fakeBusSkipReason, skipWithoutUnixSockets, startBus, startFakeKde, startFakePortal, unixSocketRefusal };
+module.exports = { fakeBusSkipReason, skipWithoutUnixSockets, startBus, startFakeKde, startFakePortal, startStandInBus, unixSocketRefusal };

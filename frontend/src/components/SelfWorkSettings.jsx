@@ -1,25 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import { relativeWhen } from "../lib/remHome.js";
-import { openRemThread } from "../lib/remHomeStore.js";
+import { loadSelfWorkReportMessage, openRemThread, showRemMessage } from "../lib/remHomeStore.js";
 import { threadsLine } from "../lib/remObjectives.js";
-import { ALLOWANCE_MODES, activityLine, allowanceMode, allowancePaceLine, autoApproveHint, dailyAllowanceLine, hasAllowanceModes, paceRateWarning, autoApproveWarning, autoPullHint, boardOn, cancelSelfWorkWindow, cappedThreads, hasAutoApprove, modeLabel, participantFor, remProjectChoices, savedSwitchNote, saveSelfWorkStop, selfWorkAccountChange, selfWorkAccountRows, selfWorkLimitsLine, selfWorkLine, selfWorkStop, selfWorkWindows, lastStopLine, stopJudgmentLine, stopPayload, useSelfWorkSettings, windowDetail } from "../lib/remKanban.js";
+import { ALLOWANCE_MODES, activityLine, allowanceMode, allowancePaceLine, autoApproveHint, dailyAllowanceLine, hasAllowanceModes, paceRateWarning, autoApproveWarning, autoPullHint, hasRetryBlocked, retryBlockedHint, boardOn, cancelSelfWorkWindow, cappedThreads, hasAutoApprove, modeLabel, participantFor, remProjectChoices, savedSwitchNote, saveSelfWorkStop, selfWorkAccountChange, selfWorkAccountRows, selfWorkLimitsLine, selfWorkLine, selfWorkStop, selfWorkWindows, lastStopLine, stopJudgmentLine, stopPayload, useSelfWorkSettings, windowDetail } from "../lib/remKanban.js";
 import { NumberControl, SwitchControl } from "./SettingControls.jsx";
 import { SettingsGroup } from "./SettingsGroup.jsx";
+import SettingsSkeleton from "./SettingsSkeleton.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
 import "./Kanban.css";
 
 // One Rem's self-work in its settings pane (the Rem plugin's right pane): two folding groups.
 // Self-work holds its switch (in the header, so turning it on needs no unfolding), thread
-// limit, backlog pulling, accounts, limits and when to stop; Projects holds the projects the
+// limit, backlog pulling, retrying blocked tasks, accounts, limits and when to stop; Projects holds the projects the
 // Rem works in on its own, with each one's level of effort and threads. Their objectives are
 // in the side pane. They live in Rem's backend, so they apply on every device and don't need
 // the Kanban board. They show from the last answer at once, without the board's tickets,
 // and each change shows before the backend answers (useSelfWorkSettings). [remId] and [name]
 // pick the Rem: the default Rem's are the plain routes, an added Rem's carry its id.
-export default function SelfWorkSettings({ remId = "rem", name = "Rem" }) {
-  const { board, selfWork: view, error, save, setProject, act } = useSelfWorkSettings(remId);
+export default function SelfWorkSettings({ remId = "rem", name = "Rem", chatEnabled = true }) {
+  const { board, selfWork: view, error, save, setProject, act, refresh } = useSelfWorkSettings(remId);
   if (!view) {
-    const waiting = error ? <p role="alert" className="text-xs text-red-600">{error}</p> : <p role="status" className="text-xs text-muted">Loading…</p>;
+    const waiting = error ? <p role="alert" className="text-xs text-red-600">{error}</p> : <SettingsSkeleton label="Loading…" rows={2} />;
     return <>
       <SettingsGroup id={`self-work-${remId}`} title="Self-work" sectionId="settings-self-work">{waiting}</SettingsGroup>
       <SettingsGroup id={`projects-${remId}`} title="Projects" sectionId="settings-rem-projects">{waiting}</SettingsGroup>
@@ -48,14 +49,16 @@ export default function SelfWorkSettings({ remId = "rem", name = "Rem" }) {
           <p className="text-[11px] text-muted" data-testid="self-work-priority-hint">Work you ask for goes first: self-work pauses to make room and picks up again later. You can also tell {name} &ldquo;turn on self-work&rdquo;, &ldquo;stop self-work&rdquo;{windows ? <> or &ldquo;self-work from 11 PM to 7 AM&rdquo;</> : null}.</p>
           {switchNote ? <p className="text-[11px] text-ink" data-testid="self-work-switch-note">{switchNote}</p> : null}
         </div>
-        {windows ? <SelfWorkWindows windows={windows} onCancel={id => act(query => cancelSelfWorkWindow(id, query))} /> : null}
-        {selfWorkStop(view) ? <SelfWorkStop stop={selfWorkStop(view)} on={settings.enabled} send={change => act(query => saveSelfWorkStop(change, query))} /> : null}
-        <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1">
+        {windows ? <SelfWorkWindows windows={windows} chatEnabled={chatEnabled} onCancel={id => act(query => cancelSelfWorkWindow(id, query))} /> : null}
+        {selfWorkStop(view) ? <SelfWorkStop key={remId} stop={selfWorkStop(view)} on={settings.enabled} refresh={refresh}
+          send={(change, onError) => act(query => saveSelfWorkStop(change, query), onError)} /> : null}
+        <div className="grid grid-cols-[1fr_5rem] items-start gap-x-3 gap-y-1">
+          <div className="min-w-0">
             <p className="text-xs font-medium text-ink">Max threads</p>
             <p className="text-[11px] text-muted">{capped ? `Limited to ${capped} by the Worker limit in Settings › Computers.` : `How many tasks ${name} keeps going at once while you're away. Each computer's worker limit still caps all Rems together.`}</p>
           </div>
-          <div className="w-20 shrink-0"><NumberControl value={settings.max_threads} min={limits.max_threads_min} max={limits.max_threads_max} onCommit={value => { if (value !== settings.max_threads) save({ max_threads: Math.round(value) }); }} /></div>
+          <NumberControl wholeNumber label="Max threads" value={settings.max_threads} min={limits.max_threads_min} max={limits.max_threads_max}
+            onCommit={value => { if (value !== settings.max_threads) save({ max_threads: value }); }} />
         </div>
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
@@ -64,6 +67,13 @@ export default function SelfWorkSettings({ remId = "rem", name = "Rem" }) {
           </div>
           <SwitchControl label="Pull backlog tickets" checked={settings.auto_pull_backlog} disabled={!tickets} onChange={value => save({ auto_pull_backlog: value })} />
         </div>
+        {hasRetryBlocked(view) ? <div className="flex items-start gap-3" data-testid="self-work-retry-blocked">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-medium text-ink">Retry blocked tasks</p>
+            <p className="text-[11px] text-muted" data-testid="self-work-retry-blocked-hint">{retryBlockedHint(view, name)}</p>
+          </div>
+          <SwitchControl label="Retry blocked tasks" checked={settings.retry_blocked} onChange={value => save({ retry_blocked: value })} />
+        </div> : null}
         {hasAutoApprove(view) ? <AutoApprove view={view} name={name} disabled={!tickets} save={save} /> : null}
         <SelfWorkAccounts view={view} save={save} />
         {"session_token_limit" in settings ? <SelfWorkLimits settings={settings} limits={limits} reason={state.limit_reason} today={state.daily_allowance} paced={state.allowance_pace} save={save} /> : null}
@@ -149,51 +159,71 @@ function SelfWorkAccounts({ view, save }) {
 // When self-work stops: the user's condition ("done when") and a latest time, Rem's last
 // check of the condition, and Edit and Clear. Rem judges the condition after each self-work
 // task finishes; the time stops self-work whatever the condition says.
-function SelfWorkStop({ stop, on, send }) {
-  const [editing, setEditing] = useState(false);
+function SelfWorkStop({ stop, on, send, refresh }) {
+  const [base, setBase] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState("");
   const [condition, setCondition] = useState("");
   const [time, setTime] = useState("");
   const [day, setDay] = useState("");
-  const keepTime = Boolean(stop.active && stop.no_later_than);
-  const open = () => { setCondition(stop.active ? stop.condition : ""); setTime(""); setDay(""); setEditing(true); };
-  const save = event => {
+  const keepTime = Boolean(base?.active && base.no_later_than);
+  const changed = base && base.revision !== stop.revision;
+  const open = () => { setCondition(stop.active ? stop.condition : ""); setTime(""); setDay(""); setFailure(""); setBase(stop); };
+  const update = () => {
+    if (condition.trim() === (base.active ? base.condition : "")) setCondition(stop.active ? stop.condition : "");
+    setBase(stop);
+    setFailure("");
+  };
+  const save = async event => {
     event.preventDefault();
-    send(stopPayload(stop, { condition, time, day, keepTime }));
-    setEditing(false);
+    if (saving || changed) return;
+    setSaving(true);
+    setFailure("");
+    if (await send(stopPayload(base, { condition, time, day, keepTime }), setFailure)) setBase(null);
+    else void refresh();
+    setSaving(false);
   };
   const last = lastStopLine(stop.last);
-  if (!stop.active && !on && !last) return null;
+  if (!base && !stop.active && !on && !last) return null;
   return <div className="space-y-2" data-testid="self-work-stop">
     <p className="text-xs font-medium text-ink">When to stop</p>
-    {stop.active ? <div>
-      <p className="text-xs text-ink" data-testid="self-work-stop-label">{stop.label}</p>
+    {changed ? <div role="status" className="space-y-1 border-l-2 border-brand-solid pl-2 text-xs text-ink" data-testid="self-work-stop-changes">
+      <p className="font-semibold">The saved stop changed</p>
+      <p className="[overflow-wrap:anywhere]">{stop.active ? stop.label : "No stop is set."}</p>
+      <p className="text-[11px] text-muted">Update your draft to keep your edits and use the new values for untouched fields.</p>
+      <button type="button" className="ui-button ui-button--sm" disabled={saving} onClick={update} data-testid="self-work-stop-update">Update draft</button>
+    </div> : stop.active ? <div>
+      <p className="text-xs text-ink [overflow-wrap:anywhere]" data-testid="self-work-stop-label">{stop.label}</p>
       {stopJudgmentLine(stop) ? <p className="text-[11px] text-muted" role="status" data-testid="self-work-stop-judgment">{stopJudgmentLine(stop)}</p> : null}
     </div> : <>
       {last ? <p className="text-[11px] text-muted" data-testid="self-work-last-stop">{last}</p> : null}
       {on ? <p className="text-[11px] text-muted">Stop self-work when something is done, or by a time at the latest. You can also tell Rem &ldquo;stop when REM-12 is done, but no later than midnight&rdquo;.</p> : null}
     </>}
-    {editing ? <form className="space-y-2" onSubmit={save} aria-label="When to stop self-work">
-      <label className="block text-[11px] text-muted">Stop when
-        <textarea className="mt-1 w-full rounded border border-line bg-transparent p-1 text-xs text-ink" rows={2} maxLength={500} value={condition}
-          placeholder="REM-205 to REM-212 are done" onChange={event => setCondition(event.target.value)} data-testid="self-work-stop-condition" />
-      </label>
-      <div className="flex flex-wrap items-end gap-2">
-        <label className="text-[11px] text-muted">No later than
-          <input type="time" className="ml-1 rounded border border-line bg-transparent px-1 text-xs text-ink" value={time}
-            onChange={event => setTime(event.target.value)} data-testid="self-work-stop-time" />
+    {base ? <form className="space-y-2" onSubmit={save} aria-label="When to stop self-work">
+      <fieldset className="min-w-0 space-y-2" disabled={saving}>
+        <label className="block text-[11px] text-muted">Stop when
+          <textarea className="mt-1 w-full rounded border border-line bg-transparent p-1 text-xs text-ink" rows={2} maxLength={500} value={condition}
+            placeholder="REM-205 to REM-212 are done" onChange={event => setCondition(event.target.value)} data-testid="self-work-stop-condition" />
         </label>
-        <select className="rounded border border-line bg-transparent px-1 text-xs text-ink" aria-label="Which day" value={day}
-          onChange={event => setDay(event.target.value)} data-testid="self-work-stop-day">
-          <option value="">Next time it comes round</option>
-          <option value="today">Today</option>
-          <option value="tomorrow">Tomorrow</option>
-        </select>
-      </div>
-      {keepTime ? <p className="text-[11px] text-muted">Now {stop.no_later_than_label}. Leave the time empty to keep it.</p> : null}
-      <div className="flex gap-2">
-        <button type="submit" className="kb-open text-[11px]" disabled={!condition.trim() && !time && !keepTime} data-testid="self-work-stop-save">Save</button>
-        <button type="button" className="kb-open text-[11px]" onClick={() => setEditing(false)}>Cancel</button>
-      </div>
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="text-[11px] text-muted">No later than
+            <input type="time" className="ml-1 h-8 rounded-md border border-line bg-transparent px-1 text-xs text-ink" value={time}
+              onChange={event => setTime(event.target.value)} data-testid="self-work-stop-time" />
+          </label>
+          <select className="rounded border border-line bg-transparent px-1 text-xs text-ink" aria-label="Which day" value={day}
+            onChange={event => setDay(event.target.value)} data-testid="self-work-stop-day">
+            <option value="">Next time it comes round</option>
+            <option value="today">Today</option>
+            <option value="tomorrow">Tomorrow</option>
+          </select>
+        </div>
+        {keepTime && !time ? <p className="text-[11px] text-muted">This draft keeps {base.no_later_than_label}.</p> : null}
+        {failure ? <p className="text-xs text-danger" role="alert" data-testid="self-work-stop-error">{failure}</p> : null}
+        <div className="flex gap-2">
+          <button type="submit" className="ui-button ui-button--sm ui-button--primary" disabled={changed || (!condition.trim() && !time && !keepTime)} data-testid="self-work-stop-save">{saving ? "Saving…" : "Save"}</button>
+          <button type="button" className="ui-button ui-button--sm" onClick={() => setBase(null)}>Cancel</button>
+        </div>
+      </fieldset>
     </form> : <div className="flex gap-2">
       {stop.active || on ? <button type="button" className="kb-open text-[11px]" onClick={open} data-testid="self-work-stop-edit">{stop.active ? "Edit" : "Set when to stop"}</button> : null}
       {stop.active ? <button type="button" className="kb-open text-[11px]" title="Self-work runs until you turn it off or its window ends"
@@ -204,7 +234,7 @@ function SelfWorkStop({ stop, on, send }) {
 
 // Timed self-work: the window running now and the ones coming up, each with a button that
 // ends or drops it, then what the last period did. Rem sets windows from the user's words.
-function SelfWorkWindows({ windows, onCancel }) {
+function SelfWorkWindows({ windows, chatEnabled, onCancel }) {
   const { active, upcoming, last } = windows;
   if (!active && !upcoming.length && !last) return null;
   const row = (item, current) => <li key={item.id} className="flex items-start gap-2" data-window={current ? "active" : "upcoming"}>
@@ -214,16 +244,38 @@ function SelfWorkWindows({ windows, onCancel }) {
     </div>
     <button type="button" className="kb-open shrink-0 text-[11px]" title={current ? "Self-work stops now and Rem posts what it did" : "Drop this window"} onClick={() => onCancel(item.id)}>{current ? "End now" : "Cancel"}</button>
   </li>;
-  const ended = last ? relativeWhen(last.ended_at, new Date(), { past: true }) : "";
   return <div className="space-y-2" data-testid="self-work-windows">
     {active || upcoming.length ? <ul className="space-y-2" aria-label="Self-work windows">
       {active ? row(active, true) : null}
       {upcoming.map(item => row(item, false))}
     </ul> : null}
-    {last ? <div data-testid="self-work-last-period">
-      <p className="text-xs font-medium text-ink">Last self-work period{ended ? <span className="font-normal text-muted"> · ended {ended}</span> : null}</p>
-      <p className="text-[11px] text-muted">{last.summary}</p>
-    </div> : null}
+    {last ? <LastSelfWorkPeriod key={last.message_id} last={last} chatEnabled={chatEnabled} /> : null}
+  </div>;
+}
+
+function LastSelfWorkPeriod({ last, chatEnabled }) {
+  const ended = relativeWhen(last.ended_at, new Date(), { past: true });
+  const id = last.message_id?.trim();
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    if (status !== "opening") return;
+    let current = true;
+    void loadSelfWorkReportMessage(id).then(loaded => {
+      if (!current) return;
+      setStatus(loaded ? "" : "unavailable");
+      if (loaded) showRemMessage(id, { reveal: true });
+    });
+    return () => { current = false; };
+  }, [status, id]);
+  return <div data-testid="self-work-last-period">
+    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+      <p className="text-xs font-medium text-ink">Last self-work period</p>
+      {id && chatEnabled ? <button type="button" className="py-1 text-xs font-medium text-brand underline-offset-2 hover:underline"
+        onClick={() => setStatus("opening")} disabled={status === "opening"}>{status === "opening" ? "Opening…" : "Open report"}</button> : null}
+    </div>
+    <p className="text-[11px] text-muted">{ended ? <span>Ended {ended} · </span> : null}{last.summary}</p>
+    {id && !chatEnabled ? <p className="text-[11px] text-muted">Turn on the Rem plugin to open the report in chat.</p> : null}
+    {status === "unavailable" ? <p role="status" className="text-xs text-ink">This report is unavailable in Rem’s chat.</p> : null}
   </div>;
 }
 
@@ -231,12 +283,13 @@ function SelfWorkWindows({ windows, onCancel }) {
 // rate-limit window may be. Past one, Rem starts nothing new; work already running finishes.
 function SelfWorkLimits({ settings, limits, reason, today, paced, save }) {
   const tokenMax = limits.token_limit_max || 1e12;
-  const row = (key, label, hint, max, suffix, min = 0) => <div className="flex items-start gap-3" key={key}>
-    <div className="min-w-0 flex-1">
+  const row = (key, label, hint, max, suffix, min = 0) => <div className="grid grid-cols-[1fr_7rem] items-start gap-x-3 gap-y-1" key={key}>
+    <div className="min-w-0">
       <p className="text-xs font-medium text-ink">{label}</p>
       <p className="text-[11px] text-muted">{hint}</p>
     </div>
-    <div className="w-28 shrink-0"><NumberControl value={settings[key]} min={min} max={max} suffix={suffix} onCommit={value => { const next = Math.round(value); if (next !== settings[key]) save({ [key]: next }); }} /></div>
+    <NumberControl wholeNumber label={label} value={settings[key]} min={min} max={max} suffix={suffix}
+      onCommit={value => { if (value !== settings[key]) save({ [key]: value }); }} />
   </div>;
   return <fieldset className="space-y-2" data-testid="self-work-limits">
     <legend className="text-xs font-medium text-ink">Limits</legend>

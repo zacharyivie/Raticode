@@ -1,28 +1,40 @@
 import { useId } from "react";
 import { Dialog } from "./Dialog.jsx";
 import { lifecycleVerb } from "../lib/allWorkflowRuns.js";
+import { andList } from "../lib/listText.js";
 
 const SHOWN = 6;
 
-function title(paths, runs) {
-  if (!runs.length) return "Unsaved file changes";
-  if (paths.length) return "Unsaved files and running workflows";
-  return runs.length === 1 ? "A workflow run is still going" : `${runs.length} workflow runs are still going`;
+function title(paths, runs, terminals) {
+  const kinds = [
+    paths.length ? "unsaved files" : "",
+    runs.length ? "running workflows" : "",
+    terminals.length ? "busy terminals" : "",
+  ].filter(Boolean);
+  if (kinds.length > 1) {
+    const joined = andList(kinds);
+    return joined[0].toUpperCase() + joined.slice(1);
+  }
+  if (runs.length) return runs.length === 1 ? "A workflow run is still going" : `${runs.length} workflow runs are still going`;
+  if (terminals.length) return terminals.length === 1 ? "A program is still running in a terminal" : `Programs are still running in ${terminals.length} terminals`;
+  return "Unsaved file changes";
 }
 
 function More({ count }) {
   return count > SHOWN ? <li className="text-muted">and {count - SHOWN} more</li> : null;
 }
 
-// What Quit, Restart to update and other backend restarts would lose: unsaved files and
-// workflow runs that are still going. One dialog for the whole check; Cancel keeps
-// Raticode open. prompt: { reason, paths, runs, busy, error }.
+// What Quit, Restart to update and other backend restarts would lose: unsaved files,
+// workflow runs that are still going and, when the window closes, terminals running a
+// program. One dialog for the whole check; Cancel keeps Raticode open.
+// prompt: { reason, paths, runs, terminals: [{ id, name, program }], busy, error }.
 export function LifecycleDialog({ prompt, onCancel, onKeepDrafts, onSaveAll, onContinue }) {
   const messageId = useId();
-  const { reason, paths, runs = [], busy, error } = prompt;
+  const terminalsHeadingId = useId();
+  const { reason, paths, runs = [], terminals = [], busy, error } = prompt;
   const verb = lifecycleVerb(reason);
-  const then = runs.length ? ` and ${verb.toLowerCase()}` : "";
-  const heading = title(paths, runs);
+  const then = runs.length || terminals.length ? ` and ${verb.toLowerCase()}` : "";
+  const heading = title(paths, runs, terminals);
   return (
     <Dialog
       title={heading}
@@ -48,6 +60,18 @@ export function LifecycleDialog({ prompt, onCancel, onKeepDrafts, onSaveAll, onC
             <More count={runs.length} />
           </ul>
           <p className="mt-1.5">If you {reason} now, {runs.length === 1 ? "this run stops" : "these runs stop"}. <strong>Resume</strong> in Runs starts {runs.length === 1 ? "it" : "each one"} again from the step it was on.</p>
+        </section> : null}
+        {terminals.length ? <section aria-labelledby={terminalsHeadingId}>
+          <h3 id={terminalsHeadingId} className="text-xs font-semibold text-ink">Running in terminals</h3>
+          <ul className="mt-1 space-y-1 text-xs">
+            {terminals.slice(0, SHOWN).map(terminal => <li key={terminal.id}>
+              <span className="font-medium text-ink">{terminal.name}</span>
+              <span className="text-muted"> · </span>
+              <span className="font-mono text-muted">{terminal.program}</span>
+            </li>)}
+            <More count={terminals.length} />
+          </ul>
+          <p className="mt-1.5">If you {reason} now, {terminals.length === 1 ? "this program stops" : "these programs stop"} and {terminals.length === 1 ? "its terminal closes" : "their terminals close"}.</p>
         </section> : null}
       </div>
       {error ? <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{error}</p> : null}

@@ -2,13 +2,53 @@ package dev.raticode.mobile.live
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.random.Random
 
 /**
  * One of the user's Rems: the default Rem (id `rem`, always named Rem) or one they added on the desktop. [picture] is a
  * built-in colour of Rem's rat. A desktop from before several Rems sends none, and the phone then knows only Rem.
  */
 data class RemPerson(val id: String, val name: String, val picture: String, val isDefault: Boolean = false,
-                     val removed: Boolean = false)
+                     val removed: Boolean = false, val pictureParts: RemPictureParts? = null) {
+    val isAddedRem get() = id != Rems.DEFAULT_ID && !isDefault && !removed
+}
+
+/** Keep the original colour-only artwork distinct from custom parts with the same fur. */
+data class RemPictureChoice(val colour: String, val parts: RemPictureParts? = null) {
+    constructor(parts: RemPictureParts) : this(parts.fur, parts)
+
+    companion object {
+        fun parse(row: JSONObject): RemPictureChoice? {
+            val colour = row.optString("picture").takeIf { it in Rems.pictureColours } ?: return null
+            if (!row.has("picture_parts")) return RemPictureChoice(colour)
+            return RemPictureParts.parse(row)?.takeIf { it.fur == colour }?.let { RemPictureChoice(it) }
+        }
+    }
+}
+
+data class RemPictureParts(val face: String, val ears: String, val fur: String, val background: String) {
+    fun toJson() = JSONObject().put("version", VERSION).put("face", face).put("ears", ears)
+        .put("fur", fur).put("background", background)
+
+    companion object {
+        const val VERSION = 1
+        val faces = listOf("cheerful", "sleepy", "curious")
+        val earShapes = listOf("round", "pointed", "folded")
+
+        /** Use the colour alone for an older desktop or a picture version this phone can't edit. */
+        fun parse(row: JSONObject): RemPictureParts? {
+            val parts = row.optJSONObject("picture_parts") ?: return null
+            if (parts.opt("version") != VERSION || parts.length() != 5) return null
+            val face = parts.optString("face")
+            val ears = parts.optString("ears")
+            val fur = parts.optString("fur")
+            val background = parts.optString("background")
+            if (face !in faces || ears !in earShapes) return null
+            if (fur !in Rems.pictureColours || background !in Rems.pictureColours) return null
+            return RemPictureParts(face, ears, fur, background)
+        }
+    }
+}
 
 /**
  * An added Rem's own reply while it is written: [cancelReply] names the message Cancel stops, or is blank. [answering] is
@@ -33,11 +73,56 @@ data class RemsSettings(val revision: Int, val rems: List<RemSettingsRow>, val p
                         /** A random unused rat name the desktop picked for Add a Rem's blank Name box; blank from an older desktop. */
                         val suggestedName: String = "",
                         /** What "Same as Rem" runs: Rem's own [Rems.CONFIG_KEYS]; empty from an older desktop. */
-                        val defaults: Map<String, String> = emptyMap())
-/** One Rem's own settings. [config] holds its chat and work providers and models and its accounts, blank for Rem's own. */
+                        val defaults: Map<String, String> = emptyMap(),
+                        /** How long a fallback stands in and how many one Rem lists, as the desktop says. */
+                        val fallbackHours: Int = RemFallbacks.DEFAULT_HOURS,
+                        val fallbackMax: Int = RemFallbacks.DEFAULT_MAX,
+                        val supportsPictureParts: Boolean = false,
+                        val supportsColourOnlyPicture: Boolean = false,
+                        val pictureQueued: Boolean = false,
+                        val fallbackReadiness: Map<String, Boolean> = emptyMap()) {
+    /** An older listing can omit the picture, and a newer one can name a colour the phone can't draw. */
+    fun initialPicture(colour: String): RemPictureParts {
+        val selected = colour.takeIf { it in pictures } ?: pictures.first()
+        return RemPictureParts("cheerful", "round", selected, selected)
+    }
+
+    fun pictureMatch(draft: RemPictureParts, editingId: String?): RemPerson? =
+        rems.firstOrNull { (person) ->
+            person.id != editingId && person.isAddedRem &&
+                (person.pictureParts ?: initialPicture(person.picture)) == draft
+        }?.person
+
+    /** A custom draft is all or nothing. A plain colour edit lets the desktop keep any other saved choices. */
+    fun pictureChange(colour: String, draft: RemPictureParts? = null, params: JSONObject = JSONObject()): JSONObject? {
+        if (draft != null && !supportsPictureParts) return null
+        if (draft != null) params.put("picture_parts", draft.toJson())
+        return params.put("picture", draft?.fur ?: colour)
+    }
+
+    fun pictureChange(choice: RemPictureChoice, params: JSONObject = JSONObject()): JSONObject? {
+        if (choice.parts != null) return pictureChange(choice.colour, choice.parts, params)
+        if (!supportsPictureParts || !supportsColourOnlyPicture) return null
+        return params.put("colour_only_picture", choice.colour)
+    }
+}
+/**
+ * One Rem's own settings. [config] holds its chat and work providers and models and its accounts, blank for Rem's own.
+ * [openTickets], [tasks] and [openObjectives] are what Remove's confirmation names; 0 from an older desktop. [ticketsGoTo] is the
+ * Rem the desktop reads its instructions as handing the tickets it files to, blank when they name none and null from an
+ * older desktop. [fallbackProviders] is its ordered list of fallback providers, null from a desktop without them; [fallback]
+ * is the fallback standing in now or why its self-work stopped.
+ */
 data class RemSettingsRow(val person: RemPerson, val instructions: String, val projects: List<String>, val hiddenProjects: Int,
                           val maxThreads: Int, val selfWork: Boolean, val pullBacklog: Boolean, val approveOwn: Boolean,
-                          val config: Map<String, String>, val accounts: Map<String, String>, val running: Int)
+                          val config: Map<String, String>, val accounts: Map<String, String>, val running: Int,
+                          val openTickets: Int = 0, val openObjectives: Int = 0, val ticketsGoTo: String? = null,
+                          val tasks: Int = 0, val fallbackProviders: List<RemFallbackEntry>? = null,
+                          val fallback: RemFallbackItem? = null, val previousPicture: RemPictureChoice? = null,
+                          /** The work model after inheritance and provider defaults. Null on older desktops. */
+                          val workModel: String? = null,
+                          /** Its "Retry blocked tasks" switch; null from a desktop without it, which shows none. */
+                          val retryBlocked: Boolean? = null)
 data class RemProjectChoice(val id: String, val name: String, val rems: List<String>)
 data class RemAccountChoice(val provider: String, val label: String, val accounts: List<String>)
 
@@ -59,12 +144,25 @@ object Rems {
     fun forRem(params: JSONObject, remId: String?): JSONObject =
         params.apply { if (!remId.isNullOrBlank() && remId != DEFAULT_ID) put("rem_id", remId) }
 
-    /** Rems whose own objectives the self-work page can show, Rem first; none with only Rem or a desktop without Rems. */
-    fun objectiveChoices(rems: List<RemPerson>, desktopRems: Boolean): List<RemPerson> {
+    /**
+     * The Rems a menu offers, Rem first: whose objectives the self-work page shows, and who owns a task in Edit. None with
+     * only Rem or a desktop without Rems, so the menu shows only with two or more.
+     */
+    fun choices(rems: List<RemPerson>, desktopRems: Boolean): List<RemPerson> {
         if (!desktopRems) return emptyList()
         val listed = rems.filterNot { it.removed }
         val ordered = listOf(listed.firstOrNull { it.isDefault } ?: DEFAULT) + listed.filterNot { it.isDefault }
         return if (ordered.size > 1) ordered else emptyList()
+    }
+
+    /**
+     * Edit's Rem menu for a task owned by [remId]: [choices], plus its own Rem when that one was removed, by the name it had
+     * ([former]) or "Removed Rem". Empty with only Rem.
+     */
+    fun taskChoices(rems: List<RemPerson>, former: Map<String, RemPerson>, remId: String, desktopRems: Boolean): List<RemPerson> {
+        val listed = choices(rems, desktopRems)
+        if (listed.isEmpty() || listed.any { it.id == remId }) return listed
+        return listed + (former[remId]?.copy(id = remId, removed = true) ?: RemPerson(remId, "Removed Rem", "rem", removed = true))
     }
 
     /** The objectives card's title: "Objectives" for Rem, "Hamtaro's objectives" for an added Rem. */
@@ -78,9 +176,46 @@ object Rems {
     fun approveOwnWarning(name: String) = "Ideas its self-work research finds go to Backlog already approved, for as long as self-work " +
         "runs, without you reading them first. With backlog pulls on, $name then works on them."
 
+    /**
+     * What Remove asks before an added Rem goes, as the desktop's removeQuestion: its open tickets, tasks and objectives,
+     * which go to Rem, and its list of projects (the folders stay) and its self-work settings, deleted for good. A part
+     * with nothing in it is left out.
+     */
+    fun removeQuestion(row: RemSettingsRow): String {
+        fun plural(count: Int, one: String, many: String) = "$count ${if (count == 1) one else many}"
+        fun joined(parts: List<String>) = if (parts.size <= 1) parts.firstOrNull() else parts.dropLast(1).joinToString(", ") + " and " + parts.last()
+        val moved = listOfNotNull(
+            if (row.openTickets > 0) plural(row.openTickets, "open ticket", "open tickets") else null,
+            if (row.tasks > 0) plural(row.tasks, "task", "tasks") else null,
+            if (row.openObjectives > 0) plural(row.openObjectives, "objective", "objectives") else null)
+        val single = moved.size == 1 && listOf(row.openTickets, row.tasks, row.openObjectives).sum() == 1
+        val projects = row.projects.size + row.hiddenProjects
+        val deleted = listOfNotNull(
+            if (projects > 0) "its list of ${plural(projects, "project", "projects")}" else null,
+            if (row.selfWork) "its self-work settings" else null)
+        val verb = if (deleted.size > 1 || projects == 0) "are" else "is"
+        return listOfNotNull(
+            "Remove ${row.person.name}?",
+            joined(moved)?.let { "Its $it ${if (single) "goes" else "go"} to Rem." },
+            joined(deleted)?.let { "${it.replaceFirstChar(Char::uppercaseChar)} $verb deleted and won't come back if you add a Rem with this name again." },
+            "Running work finishes, and old messages keep its name.",
+        ).joinToString(" ")
+    }
+
+    /**
+     * The line under an added Rem's What it's for, as the desktop's ticketsGoToLine: the Rem the desktop says gets the
+     * tickets it files, by name. Null from a desktop too old to say.
+     */
+    fun ticketsGoToLine(row: RemSettingsRow, rems: List<RemSettingsRow>): String? {
+        val to = row.ticketsGoTo ?: return null
+        if (to.isBlank()) return "No Rem named: tickets it files stay with it, or go to a Rem that has their project."
+        return "Tickets it files go to ${rems.firstOrNull { it.person.id == to }?.person?.name ?: to}."
+    }
+
     /** Each picture's hue turn from Rem's indigo, in degrees; slate is grey. Same numbers as the desktop. */
     val HUES = mapOf("rem" to 0f, "teal" to -70f, "amber" to 160f, "rose" to 95f, "violet" to 30f, "lime" to -130f,
         "sky" to -35f, "coral" to 125f, "slate" to 0f)
+    val pictureColours = HUES.keys.filter { it != "rem" }
 
     /** The rat's fur in the desktop's picture of Rem, before any hue turn. */
     private val FUR = intArrayOf(104, 110, 163)
@@ -136,7 +271,7 @@ object Rems {
                 val id = item.optString("id")
                 if (id.isBlank()) continue
                 add(RemPerson(id, item.optString("name").ifBlank { "Rem" }, item.optString("picture").ifBlank { "rem" },
-                    isDefault = id == DEFAULT_ID))
+                    isDefault = id == DEFAULT_ID, pictureParts = RemPictureParts.parse(item)))
             }
         }
         return if (found.any { it.id == DEFAULT_ID }) found else listOf(DEFAULT) + found
@@ -187,27 +322,44 @@ object Rems {
                 val config = r.optJSONObject("config")
                 val accounts = config?.optJSONObject("provider_accounts")
                 add(RemSettingsRow(RemPerson(id, r.optString("name").ifBlank { "Rem" }.take(40), r.optString("picture").ifBlank { "rem" }.take(20),
-                    isDefault = id == DEFAULT_ID), r.optString("instructions").take(2000), strings(r.optJSONArray("projects")),
+                    isDefault = id == DEFAULT_ID, removed = r.optBoolean("removed"), pictureParts = RemPictureParts.parse(r)),
+                    r.optString("instructions").take(2000), strings(r.optJSONArray("projects")),
                     r.optInt("hidden_projects").coerceAtLeast(0), r.optInt("max_threads", 2).coerceIn(1, 16),
                     work?.optBoolean("enabled") == true, work?.optBoolean("auto_pull_backlog") == true,
                     work?.optBoolean("auto_approve_proposals") == true,
                     CONFIG_KEYS.associateWith { config?.optString(it).orEmpty().take(160) },
                     accounts?.keys()?.asSequence()?.associate { it.take(40) to accounts.optString(it).take(80) }.orEmpty(),
-                    r.optInt("running").coerceAtLeast(0)))
+                    r.optInt("running").coerceAtLeast(0), r.optInt("open_tickets").coerceAtLeast(0),
+                    r.optInt("open_objectives").coerceAtLeast(0),
+                    if (!r.has("tickets_go_to")) null else if (r.isNull("tickets_go_to")) "" else r.optString("tickets_go_to").take(64),
+                    r.optInt("tasks").coerceAtLeast(0), RemFallbacks.parseList(r), RemFallbacks.parseItem(r.optJSONObject("fallback")),
+                    r.optJSONObject("previous_picture")?.let { RemPictureChoice.parse(it) },
+                    workModel = (r.opt("work_model") as? String)?.take(256),
+                    retryBlocked = work?.opt("retry_blocked") as? Boolean))
             }
         }
         val projects = json.optJSONArray("projects")
         val accounts = json.optJSONArray("accounts")
         val providers = json.optJSONArray("providers")
+        val readiness = json.optJSONObject("fallback_readiness")
         return RemsSettings(json.optInt("revision"), rows,
             (0 until (projects?.length() ?: 0)).mapNotNull { i -> projects?.optJSONObject(i)?.let {
                 RemProjectChoice(it.optString("project_id"), it.optString("name").take(160), strings(it.optJSONArray("rems"))) } },
-            strings(json.optJSONArray("pictures")).ifEmpty { HUES.keys.filter { it != "rem" } },
+            // A newer desktop can offer colours missing from this phone's picture layers.
+            strings(json.optJSONArray("pictures")).filter { it in pictureColours }.distinct().ifEmpty { pictureColours },
             (0 until (accounts?.length() ?: 0)).mapNotNull { i -> accounts?.optJSONObject(i)?.let {
                 RemAccountChoice(it.optString("provider"), it.optString("label"), strings(it.optJSONArray("accounts"))) } },
-            (0 until (providers?.length() ?: 0)).mapNotNull { i -> providers?.optJSONObject(i)?.let { it.optString("id") to it.optString("label") } },
+            (0 until (providers?.length() ?: 0)).mapNotNull { i -> providers?.optJSONObject(i)?.let { it.optString("id") to it.optString("label") } }
+                // Older desktops included API providers that reject Rem selections.
+                .filterNot { it.first.isBlank() || it.first == "openai_api" || it.first == "anthropic_api" },
             json.optJSONObject("added")?.optString("id").orEmpty(), json.optString("suggested_name").trim().take(40),
-            json.optJSONObject("defaults")?.let { d -> CONFIG_KEYS.associateWith { d.optString(it).take(160) } }.orEmpty())
+            json.optJSONObject("defaults")?.let { d -> CONFIG_KEYS.associateWith { d.optString(it).take(160) } }.orEmpty(),
+            json.optInt("fallback_hours", RemFallbacks.DEFAULT_HOURS).takeIf { it in 1..100 } ?: RemFallbacks.DEFAULT_HOURS,
+            json.optInt("fallback_max", RemFallbacks.DEFAULT_MAX).takeIf { it in 0..10 } ?: RemFallbacks.DEFAULT_MAX,
+            supportsPictureParts = json.opt("picture_parts_version") == RemPictureParts.VERSION,
+            supportsColourOnlyPicture = json.opt("supports_colour_only_picture") == true,
+            fallbackReadiness = readiness?.keys()?.asSequence()?.filter { readiness.opt(it) is Boolean }
+                ?.associateWith { readiness.getBoolean(it) }.orEmpty())
     }
 
     /** A work or chat provider, model and effort; a blank model is the provider's own default. */
@@ -236,6 +388,15 @@ object Rems {
         if (inherited.provider.isBlank()) "" else listOf(providers.firstOrNull { it.first == inherited.provider }?.second ?: inherited.provider,
             inherited.model.ifBlank { "Default model" }, inherited.effort).filter { it.isNotBlank() }.joinToString(" · ")
 
+    /** Choose once when Add a Rem opens, including unused colours in the count. */
+    fun suggestPicture(view: RemsSettings, random: Random = Random.Default): String {
+        val counts = view.pictures.associateWith { picture ->
+            view.rems.count { (person) -> person.isAddedRem && person.picture == picture }
+        }
+        val least = counts.values.minOrNull() ?: return ""
+        return view.pictures.filter { counts[it] == least }.random(random)
+    }
+
     /**
      * Add a Rem's name fields, as the desktop's newRemName: the name the user typed, kept as typed, or, left blank,
      * the suggested rat name the form showed. The desktop keeps that one if it is still free, else picks another.
@@ -252,7 +413,8 @@ object Rems {
     fun parseFormer(json: JSONObject?): Map<String, RemPerson> = buildMap {
         json?.keys()?.forEach { id ->
             val item = json.optJSONObject(id) ?: return@forEach
-            put(id, RemPerson(id, item.optString("name").ifBlank { "Rem" }, item.optString("picture").ifBlank { "slate" }, removed = true))
+            put(id, RemPerson(id, item.optString("name").ifBlank { "Rem" }, item.optString("picture").ifBlank { "slate" },
+                removed = true, pictureParts = RemPictureParts.parse(item)))
         }
     }
 
@@ -269,13 +431,29 @@ object Rems {
         return authorOf(remId) == filter
     }
 
-    /** "Auto-routed to Hamtaro" under a message Rem routed on its own; blank when the user named the Rem. */
+    /**
+     * The line under your message about who has it: "Auto-routed to Hamtaro" when Rem routed it on its own, saying so when
+     * Rem couldn't decide ([routeGuess]), and "Sent to Pax by you" after Send to… ([sentByYou]). Blank when you named the Rem.
+     */
     fun routedNote(routedTo: List<String>, autoRouted: Boolean, rems: List<RemPerson>,
-                   former: Map<String, RemPerson> = emptyMap()): String {
+                   former: Map<String, RemPerson> = emptyMap(), routeGuess: Boolean = false, sentByYou: Boolean = false): String {
+        fun named(ids: List<String>) = ids.joinToString(", ") { byId(rems, it, former).name }
+        if (sentByYou && routedTo.isNotEmpty()) return "Sent to ${named(routedTo)} by you"
         val targets = routedTo.filter { it != DEFAULT_ID }
         if (!autoRouted || targets.isEmpty()) return ""
-        return "Auto-routed to " + targets.joinToString(", ") { byId(rems, it, former).name }
+        if (routeGuess) return "Auto-routed to ${named(targets)}, the first Rem with this project; Rem couldn't decide"
+        return "Auto-routed to ${named(targets)}"
     }
+
+    /** The Rems Send to… beside [message]'s note offers: every Rem it isn't with, Rem included; none without a note or from an older desktop. */
+    fun sendToChoices(message: RemMessage, home: RemHome): List<RemPerson> {
+        if (!home.sendTo || message.id.isBlank() || message.id.length > 128) return emptyList()
+        if (routedNote(message.routedTo, message.autoRouted, home.rems, home.remsFormer, message.routeGuess, message.sentByYou).isEmpty()) return emptyList()
+        return home.rems.filter { it.id !in message.routedTo }
+    }
+
+    /** What Send to… sends to have [remId] answer [message] instead. */
+    fun sendToParams(message: RemMessage, remId: String): JSONObject = JSONObject().put("message_id", message.id).put("rem_id", remId)
 
     /** The line under an added Rem's reply while it writes: "Pax is replying…", or its own label. */
     fun laneLine(person: RemPerson, lane: RemLane): String =
@@ -287,6 +465,15 @@ object Rems {
 
     /** The message box's hint: "Message your Rems" once there are several, as on the desktop. */
     fun hint(several: Boolean): String = if (several) "Message your Rems · @ to pick one" else "Message Rem"
+
+    /**
+     * The message box's words in an opened conversation thread, as the desktop's open conversation says them, while it
+     * replies to the thread rather than to one of its messages.
+     */
+    fun threadHint(several: Boolean): String = if (several) "Message this conversation · @ to pick a Rem" else THREAD_HINT
+
+    /** What TalkBack calls the message box in an opened conversation thread. */
+    const val THREAD_HINT = "Message this conversation"
 
     /** The "@" fragment the caret ends, as its start index and the letters typed after "@"; null for none. */
     data class Mention(val start: Int, val query: String)

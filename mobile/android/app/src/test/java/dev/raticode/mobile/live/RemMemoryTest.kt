@@ -23,11 +23,13 @@ class RemMemoryTest {
 
     @Test fun memoryListAndModeParse() {
         val json = JSONObject("""{"mode":"paused","memories":[
-            {"id":"a","text":"Works in Eastern time","created_at":"2026-11-01T00:00:00+00:00","edited_at":"","added_by_user":true},
+            {"id":"a","revision":4,"text":"Works in Eastern time","created_at":"2026-11-01T00:00:00+00:00","edited_at":"","added_by_user":true},
             {"id":"b","text":"Prefers HTML reports","created_at":"2026-10-08T00:00:00+00:00","edited_at":"2026-10-09T00:00:00+00:00","project":"Raticode"},
             {"id":"c","text":"In Lisbon this week","created_at":"2026-11-01T00:00:00+00:00","until":"2026-11-08T12:00:00+00:00","ended":true}]}""")
         val parsed = DesktopViews.parse("rem.memories", json) as RemMemories
         assertEquals("paused", parsed.mode)
+        assertEquals(4L, parsed.memories.first().revision)
+        assertEquals(0L, parsed.memories.last().revision)
         assertEquals(listOf("a", "b", "c"), parsed.memories.map { it.id })
         // A dated memory carries its end, and whether it has passed; others carry neither.
         assertEquals("2026-11-08T12:00:00+00:00", parsed.memories[2].until)
@@ -40,6 +42,33 @@ class RemMemoryTest {
         assertEquals("Raticode", parsed.memories[1].project)
         assertEquals("", parsed.memories[0].project)
         assertEquals("on", (DesktopViews.parse("rem.memories", JSONObject()) as RemMemories).mode)
+        assertTrue(parsed.complete)
+    }
+
+    @Test fun continuationsStaySeparateFromPolledMemoriesAndMustFinishAtTheTotal() {
+        val first = DesktopViews.parse("rem.memories", JSONObject(
+            """{"total":3,"next_cursor":"older","memories":[{"id":"a"},{"id":"b"}]}""")) as RemMemories
+        val key = DesktopViews.key("rem.memories", JSONObject().put("cursor", first.nextCursor))
+        assertEquals(RemMemories.PAGE, key)
+        val last = DesktopViews.parse(key, JSONObject("""{"total":3,"memories":[{"id":"c"}]}""")) as RemMemories
+        assertFalse(first.complete)
+        assertFalse(last.complete)
+        assertNull(first.append(last.copy(total = 4)))
+        assertNull(first.append(last.copy(memories = first.memories.take(1))))
+        assertNull(first.append(last.copy(nextCursor = "older")))
+        assertNull(first.append(last.copy(nextCursor = "still-more")))
+        assertNull(first.copy(total = 4).append(last.copy(total = 4)))
+        val all = checkNotNull(first.append(last))
+        assertEquals(listOf("a", "b", "c"), all.memories.map { it.id })
+        assertTrue(all.complete)
+        assertNull(all.append(last))
+    }
+
+    @Test fun anOlderComputerMayHaveStoppedAtFiveHundred() {
+        val legacy = RemMemories("on", List(500) { RemMemory("id-$it", "Fact $it", "", "", false) })
+        assertFalse(legacy.complete)
+        assertTrue(legacy.copy(total = 500).complete)
+        assertTrue(legacy.copy(memories = legacy.memories.dropLast(1)).complete)
     }
 
     @Test fun replyNotesSayWhatChangedAndOfferUndoOnce() {
@@ -59,6 +88,8 @@ class RemMemoryTest {
         assertEquals(listOf("Saved to memory: “Prefers tea”", "Forgot: a memory you later forgot",
             "Didn’t save 2 items that looked like passwords, keys or tokens."), memoryNoteLines(note))
         assertFalse(second.memory!!.undoable)
+        assertNull(second.memory!!.undoResult)
+        assertEquals(listOf("“Lives in Ohio”"), memoryNoteLines(second.memory!!))
         assertNull(third.memory)
         // An older desktop says nothing about memory, so the phone shows no memory controls.
         assertFalse((DesktopViews.parse("rem.home", JSONObject("""{"messages":[]}""")) as RemHome).memories)
@@ -67,8 +98,8 @@ class RemMemoryTest {
 
     @Test fun endDaysShowTheYearOnlyWhenItDiffers() {
         val today = LocalDate.of(2026, 11, 20)
-        assertEquals("Dec 1", endDay("2026-12-01T12:00:00+00:00", today).replace(Regex("[^A-Za-z0-9 ,]"), ""))
-        assertTrue(endDay("2027-01-05T12:00:00+00:00", today).endsWith("2027"))
+        assertEquals("Dec 1", endDay("2026-12-01T12:00:00+00:00", today = today).replace(Regex("[^A-Za-z0-9 ,]"), ""))
+        assertTrue(endDay("2027-01-05T12:00:00+00:00", today = today).endsWith("2027"))
         assertEquals("not-a-date", endDay("not-a-date"))
     }
 }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import difflib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -28,6 +28,11 @@ class SourceSpan:
 
     start: SourcePosition
     end: SourcePosition
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> SourceSpan:
+        """The span ``to_json`` wrote, as the parser stores it in the AST and source map."""
+        return cls(SourcePosition(**value["start"]), SourcePosition(**value["end"]))
 
     def to_json(self) -> dict[str, dict[str, int]]:
         return {"start": self.start.to_json(), "end": self.end.to_json()}

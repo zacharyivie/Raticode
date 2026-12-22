@@ -2,14 +2,13 @@
 // The backend works the numbers out (gofer/ui/rem_verified_work.py); this only words them.
 
 import { monthName, shortDate } from "./timeText.js";
+import { plural } from "./numbers.js";
 
 function count(value) {
   return Number.isFinite(value) && value >= 0 ? Math.round(value) : 0;
 }
 
-function plural(value, one, many) {
-  return `${value.toLocaleString()} ${value === 1 ? one : many}`;
-}
+const localized = value => value.toLocaleString();
 
 function percent(value) {
   return Number.isFinite(value) ? ` (${Math.round(value)}%)` : "";
@@ -39,7 +38,7 @@ export function verifiedStats(numbers) {
       key: "repairs",
       label: "Repairs per ticket",
       value: repairs.toLocaleString(undefined, { maximumFractionDigits: 2 }),
-      note: `${plural(count(numbers.repairs), "repair", "repairs")} over ${plural(accepted, "accepted ticket", "accepted tickets")}`,
+      note: `${plural(count(numbers.repairs), "repair", "repairs", localized)} over ${plural(accepted, "accepted ticket", "accepted tickets", localized)}`,
     });
   }
   const finished = count(numbers.finished);
@@ -75,15 +74,15 @@ export function verifiedStats(numbers) {
       key: "tokens",
       label: "Tokens per accepted ticket",
       value: Math.round(tokens.per_accepted).toLocaleString(),
-      note: tokens.partial ? "Some calls didn't report their tokens, so this is a floor." : `across ${plural(count(tokens.tickets), "ticket", "tickets")} with recorded calls`,
+      note: tokens.partial ? "Some calls didn't report their tokens, so this is a floor." : `across ${plural(count(tokens.tickets), "ticket", "tickets", localized)} with recorded calls`,
     });
   }
   const steps = numbers.step_ins || {};
   stats.push({
     key: "steps",
     label: "You stepped in",
-    value: plural(count(steps.total), "time", "times"),
-    note: `${plural(count(steps.request_changes), "change request", "change requests")}, ${plural(count(steps.manual_moves), "move", "moves")} by hand`,
+    value: plural(count(steps.total), "time", "times", localized),
+    note: `${plural(count(steps.request_changes), "change request", "change requests", localized)}, ${plural(count(steps.manual_moves), "move", "moves", localized)} by hand`,
   });
   return stats;
 }

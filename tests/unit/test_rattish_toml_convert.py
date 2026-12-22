@@ -630,6 +630,28 @@ API_TOKEN = "tok-plain-12345"
     assert _check(tmp_path, conversion.source) == []
 
 
+def test_toml_secret_fields_become_request_field_entries(tmp_path: Path) -> None:
+    # TOML matched a bare name in any field; Rattish refuses an entry naming no field.
+    toml = """
+[workflow]
+id = "secret-fields"
+name = "Secret fields"
+
+[[nodes]]
+id = "call"
+type = "http_request"
+url = "https://example.com/api"
+secret_fields = ["Authorization", "URL", "json.auth.key", "Headers.X-Key"]
+"""
+    conversion = convert_toml_workflow(_toml(tmp_path, "secret-fields", toml))
+
+    assert (
+        'secret-fields: ["headers.Authorization", "params.Authorization", "url", "json", '
+        '"headers.X-Key"]'
+    ) in conversion.source
+    assert _check(tmp_path, conversion.source) == []
+
+
 def test_schedules_watches_and_webhooks_become_trigger_commands(tmp_path: Path) -> None:
     toml = """
 [workflow]

@@ -300,3 +300,45 @@ def test_phone_sees_approval_options_only_when_it_asks(application, tmp_path):
         },
     )
     assert decided[1][1]["notes"] == "Looks good" and decided[1][1]["reply"] == ""
+
+
+def test_phone_sees_what_each_answer_runs_next_only_when_it_asks(application, tmp_path):
+    app, peer = application
+    remote = app.remote
+    remote.data_dir = tmp_path / "data"
+    store = ApprovalStore(remote.data_dir)
+    next_steps: list[dict[str, Any]] = [
+        {"answer": "approve", "runs": ["publish"], "mayRun": ["notify"]},
+        {"answer": "reject", "runs": [], "mayRun": []},
+        {"answer": "timeout", "runs": ["record"], "mayRun": []},
+    ]
+    store.create_or_update(
+        ApprovalRequest(
+            workflow_id="deploy",
+            run_id="run1",
+            node_id="plain",
+            message="Ship it?",
+            next_steps=next_steps,
+        )
+    )
+    remote.enable(peer, True)
+
+    # An older phone rejects unknown fields, so it never gets the list.
+    [old] = app.handle(peer, request("approval.request", 10, {}))[-1]["payload"]["approvals"]
+    assert "next" not in old
+    [mid] = app.handle(peer, request("approval.request", 11, {"include_choices": True}))[-1][
+        "payload"
+    ]["approvals"]
+    assert "next" not in mid
+
+    reply = app.handle(
+        peer, request("approval.request", 12, {"include_choices": True, "include_next": True})
+    )[-1]
+    [item] = reply["payload"]["approvals"]
+    assert item["next"] == [
+        {"answer": "approve", "runs": ["publish"], "may_run": ["notify"]},
+        {"answer": "reject", "runs": [], "may_run": []},
+        {"answer": "timeout", "runs": ["record"], "may_run": []},
+    ]
+    # The list doesn't change what the phone must confirm.
+    assert item["action_digest"] == old["action_digest"]

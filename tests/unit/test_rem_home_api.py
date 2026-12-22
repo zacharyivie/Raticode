@@ -351,6 +351,37 @@ def test_rem_memories_can_be_listed_corrected_and_forgotten(api):
         assert set(service.store.setting(db, "memories")) == {"old"}
 
 
+def test_delayed_forget_preserves_a_newer_memory(api):
+    request, service = api
+    path = "/api/rem/memories"
+    service.add_memory({"text": "Send the digest at six."})
+    (shown,) = request("GET", path).json()["memories"]
+    target = f"{path}/{shown['id']}"
+    # The dialog still quotes six when a correction arrives from the other screen.
+    confirm = {"expected_revision": shown["revision"]}
+    edit = {**confirm, "text": "Send the digest at seven."}
+    updated = request("PATCH", target, body=edit).json()["memories"][0]
+    assert updated["revision"] != shown["revision"]
+    assert request("DELETE", target, body=confirm).status == 409
+    assert request("PATCH", target, body={**confirm, "until": None}).status == 409
+    assert request("GET", path).json()["memories"] == [updated]
+
+    reviewed = {"expected_revision": updated["revision"]}
+    for _ in range(2):
+        assert request("DELETE", target, body=reviewed).json()["memories"] == []
+
+
+def test_invalid_memory_revisions_do_not_bypass_the_check(api):
+    request, service = api
+    (shown,) = service.add_memory({"text": "Keep this memory."})["memories"]
+    target = f"/api/rem/memories/{shown['id']}"
+    for malformed in (True, 0, "1", None):
+        body = {"expected_revision": malformed}
+        assert request("DELETE", target, body=body).status == 400
+        assert request("PATCH", target, body={**body, "text": "Changed."}).status == 400
+    assert service.memories()["memories"] == [shown]
+
+
 def test_rem_api_retries_only_an_interrupted_review(api):
     request, service = api
     task = request(
@@ -774,6 +805,64 @@ def test_dismiss_all_reads_only_tasks_that_can_need_attention(api, monkeypatch):
     assert response.status == 200, response.json()
     assert [item["run_id"] for item in response.json()["dismissed"]] == [runs[0]]
     assert len(built) == 1, f"built {len(built)} task views for one update"
+
+
+def test_dismiss_all_skips_dismissed_and_superseded_runs(api, monkeypatch):
+    """Only a task whose newest run still shows an update is read in full.
+
+    Runs the user already dismissed and a failure under a newer success have nothing left
+    to dismiss, so they shouldn't hold Dismiss all's write lock however many there are.
+    """
+    request, service = api
+
+    def task_with_run(title: str, **run_fields: Any) -> tuple[str, str]:
+        created = request(
+            "POST",
+            "/api/rem/tasks",
+            body={
+                "request_id": f"create-{title}",
+                "title": title,
+                "type": "errand",
+                "prompt": "Check",
+                "schedule": {"kind": "daily", "local_time": "09:00", "timezone": "UTC"},
+            },
+        ).json()["task"]
+        run = request(
+            "POST", f"/api/rem/tasks/{created['id']}/run", body={"request_id": f"run-{title}"}
+        ).json()["run"]
+        force_run(service, run["id"], **run_fields)
+        return created["id"], run["id"]
+
+    for index in range(50):
+        state = "failed" if index % 2 else "blocked"
+        task_with_run(f"Seen {index}", state=state, acknowledged=True)
+    task, old = task_with_run("Fixed later", state="failed")
+    newer = request(
+        "POST", f"/api/rem/tasks/{task}/run", body={"request_id": "run-fixed-again"}
+    ).json()["run"]
+    force_run(service, newer["id"], state="succeeded")
+    _, fresh = task_with_run("Fresh", state="failed")
+
+    store = service.store
+    built: list[str] = []
+    real_view = store.task_view
+
+    def counted(db: Any, task: dict[str, Any], **options: Any) -> dict[str, Any]:
+        built.append(task["id"])
+        view: dict[str, Any] = real_view(db, task, **options)
+        return view
+
+    monkeypatch.setattr(store, "task_view", counted)
+    response = request("POST", "/api/rem/runs/acknowledge", body={"request_id": "dismiss-all"})
+    assert response.status == 200, response.json()
+    result = response.json()
+    assert [item["run_id"] for item in result["dismissed"]] == [fresh]
+    assert result["count"] == 1 and result["needs_you"] == 0
+    assert len(built) <= 1, f"built {len(built)} task views for one update"
+    with store.read() as db:
+        assert store.get(db, "runs", fresh).get("acknowledged") is True
+        # The failure under the newer success stays as it was.
+        assert not store.get(db, "runs", old).get("acknowledged")
 
 
 def test_attention_matches_the_apps_needs_you_group():

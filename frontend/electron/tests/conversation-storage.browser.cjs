@@ -21,7 +21,7 @@ function finish(error) {
 app.whenReady().then(async () => {
   const source = fs.readFileSync(path.join(__dirname, "../../src/lib/conversationStorage.js"));
   server = http.createServer((request, response) => {
-    const modules = { "/storage.js": source, "/conversationStorage.js": source, "/repository.js": fs.readFileSync(path.join(__dirname, "../../src/lib/conversationRepository.js")), "/conversationPages.js": fs.readFileSync(path.join(__dirname, "../../src/lib/conversationPages.js")) };
+    const modules = { "/storage.js": source, "/conversationStorage.js": source, "/repository.js": fs.readFileSync(path.join(__dirname, "../../src/lib/conversationRepository.js")), "/conversationPages.js": fs.readFileSync(path.join(__dirname, "../../src/lib/conversationPages.js")), "/threadStorage.js": fs.readFileSync(path.join(__dirname, "../../src/lib/threadStorage.js")) };
     response.setHeader("Content-Type", modules[request.url] ? "text/javascript" : "text/html");
     response.end(modules[request.url] || "<!doctype html><title>Conversation storage regression</title>");
   });

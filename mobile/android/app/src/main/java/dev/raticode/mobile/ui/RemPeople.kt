@@ -25,11 +25,13 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -51,17 +53,22 @@ import org.json.JSONObject
  * rat face in its own colour, the row of pictures filters the chat, and each added Rem's own reply shows with its name.
  */
 
-/**
- * One Rem's picture, as the desktop's RemPicture.jsx: Rem's rat face from the same artwork (res/drawable-nodpi/rem_picture.png,
- * made by scripts/build-avatar-assets.sh with the desktop's black key already applied), in that Rem's colour, cut to a
- * circle on the sage the desktop puts behind it (grey for slate). The artwork is cropped so the face sits in the middle.
- */
+/** Colour-only pictures keep the keyed sprite and theme background. */
 @Composable
 internal fun RemPicture(person: RemPerson, size: Dp = 28.dp) {
+    val modifier = Modifier.size(size).clip(CircleShape).testTag("remPicture-${person.picture}")
+    val parts = person.pictureParts
+    if (parts != null) {
+        val resources = LocalResources.current
+        val image = remember(parts) { RemPictureArt.image(resources, parts) }
+        // Keep enlarged pixels crisp, but sample the whole drawing for tiny badges.
+        val enlarged = with(LocalDensity.current) { size.roundToPx() >= 2 * image.width }
+        Image(image, null, modifier, filterQuality = if (enlarged) FilterQuality.None else FilterQuality.High)
+        return
+    }
     val back = if (person.picture == "slate") MaterialTheme.colorScheme.surfaceVariant else LocalRemColors.current.sage
     val filter = remember(person.picture) { Rems.pictureColorMatrix(person.picture)?.let { ColorFilter.colorMatrix(ColorMatrix(it)) } }
-    Image(painterResource(R.drawable.rem_picture), null, Modifier.size(size).clip(CircleShape).background(back)
-        .testTag("remPicture-${person.picture}"), contentScale = ContentScale.Crop, colorFilter = filter)
+    Image(painterResource(R.drawable.rem_picture), null, modifier.background(back), contentScale = ContentScale.Crop, colorFilter = filter)
 }
 
 /** A Rem beside its messages, as the desktop chat's Face: that Rem's picture, the default Rem's as well as an added Rem's. */
@@ -139,13 +146,16 @@ private fun RemWorkingPicture(person: RemPerson, count: Int, busy: Boolean) {
     }
 }
 
-/** "Showing Cody · Show everyone" under the header while the chat shows one Rem. */
+/** The current filter, or a way back to it after a search result showed everyone. */
 @Composable
-internal fun RemShowing(home: RemHome, selected: String?, onSelect: (String?) -> Unit) {
-    val shown = selected?.let { Rems.byId(home.rems, it, home.remsFormer) } ?: return
+internal fun RemShowing(home: RemHome, selected: String?, onSelect: (String?) -> Unit, previous: String? = null) {
+    val shown = selected?.let { Rems.byId(home.rems, it, home.remsFormer) }
+    val back = home.rems.firstOrNull { it.id == previous }
+    if (shown == null && back == null) return
     Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Showing ${shown.name}", style = MaterialTheme.typography.labelMedium, color = LocalRemColors.current.muted)
-        TextButton(onClick = { onSelect(null) }, modifier = Modifier.testTag("remShowEveryone")) { Text("Show everyone") }
+        Text("Showing ${shown?.name ?: "everyone"}", style = MaterialTheme.typography.labelMedium, color = LocalRemColors.current.muted)
+        if (back != null) TextButton(onClick = { onSelect(back.id) }) { Text("Back to ${back.name}") }
+        else TextButton(onClick = { onSelect(null) }, modifier = Modifier.testTag("remShowEveryone")) { Text("Show everyone") }
     }
 }
 
@@ -207,6 +217,24 @@ internal fun RemMentionList(matches: List<RemPerson>, onPick: (RemPerson) -> Uni
                     RemPicture(person, 24.dp)
                     Text(person.name, style = if (index == 0) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
                 }
+            }
+        }
+    }
+}
+
+/** Send to… beside a routed message's note: [choices] each with its picture; picking one has that Rem answer the message instead. */
+@Composable
+internal fun RemSendTo(choices: List<RemPerson>, enabled: Boolean, onSend: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }, enabled = enabled, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            modifier = Modifier.heightIn(min = 32.dp).testTag("remSendTo")) {
+            Text("Send to…", style = MaterialTheme.typography.labelMedium)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            choices.forEach { person ->
+                DropdownMenuItem(text = { Text(person.name) }, leadingIcon = { RemPicture(person, 24.dp) },
+                    onClick = { open = false; onSend(person.id) }, modifier = Modifier.testTag("remSendTo:${person.id}"))
             }
         }
     }

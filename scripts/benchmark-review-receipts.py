@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from gofer.subscriptions.tool_trace import per_call_receipts
-from gofer.ui.rem_home_store import encode
+from gofer.ui.rem_home_store import encode, run_field_sql
 
 
 def default_database() -> Path:
@@ -29,11 +29,12 @@ def default_database() -> Path:
 def recent_traces(path: Path, runs: int) -> list[list[dict[str, Any]]]:
     import sqlite3
 
+    # Traces sit in run_internals, or in the body of a run saved before they moved there.
+    traces = run_field_sql("$.worker_traces")
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         rows = db.execute(
-            "SELECT json_extract(body, '$.worker_traces') FROM runs "
-            "WHERE json_array_length(json_extract(body, '$.worker_traces')) > 0 "
+            f"SELECT {traces} FROM runs WHERE json_array_length({traces}) > 0 "
             "ORDER BY json_extract(body, '$.created_at') DESC LIMIT ?",
             (runs,),
         ).fetchall()

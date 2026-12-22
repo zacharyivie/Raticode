@@ -27,13 +27,19 @@ import javax.net.ssl.SSLEngine
 import javax.security.auth.x500.X500Principal
 
 /** Independent protected device state; reset explicitly revokes local access to pairing material. */
-class DeviceStore(context: Context) {
+class DeviceStore(context: Context) : TransferBlobs, ConnectionStore {
     private val generation = synchronized(lock) { generations.incrementAndGet() }
     @Volatile private var closed = false
     fun close() = synchronized(lock) { closed = true }
     private fun checkOwner() { check(!closed && generation == generations.get()) { "Device owner replaced" } }
     private val blobs = File(context.noBackupFilesDir, "device-files-v2").apply { mkdirs() }
     private val file = AtomicFile(File(context.noBackupFilesDir, "device-v2.bin"))
+    /** The desktop screens kept for the next start ([SavedViews]), apart from the journal so its saves stay small. */
+    private val views = AtomicFile(File(context.noBackupFilesDir, "device-views-v2.bin"))
+    /** Moves on each [reset] and [clearViews], so a write of screens copied before them ([writeViews]) is dropped. */
+    private var viewsEpoch = 0L
+    /** Called after each journal save with its size in bytes and how long it took, to measure what a save costs. */
+    @Volatile var onSave: ((bytes: Int, millis: Long) -> Unit)? = null
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private fun encryptionKey(): SecretKey {
         val ks = store()
@@ -57,22 +63,61 @@ class DeviceStore(context: Context) {
         val plain = cipher.doFinal(bytes, 13, bytes.size - 13)
         return try { JSONObject(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
     }
-    fun save(state: JSONObject) = synchronized(lock) {
-        checkOwner()
-        val plain = state.toString().toByteArray()
-        if (plain.size > LiveJournal.MAX_JOURNAL_BYTES) {
-            plain.fill(0)
-            throw LiveStorageLimit("Protected live storage is full. Clear completed history and remove finished files. Pending work and replay protection are retained.")
+    override fun save(state: JSONObject) {
+        val started = System.nanoTime()
+        val size = synchronized(lock) {
+            checkOwner()
+            val plain = state.toString().toByteArray()
+            if (plain.size > LiveJournal.MAX_JOURNAL_BYTES) {
+                plain.fill(0)
+                throw LiveStorageLimit("Protected live storage is full. Clear completed history and remove finished files. Pending work and replay protection are retained.")
+            }
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, encryptionKey()); cipher.updateAAD("device-v2".toByteArray())
+                val bytes = byteArrayOf(2) + cipher.iv + cipher.doFinal(plain)
+                val out = file.startWrite()
+                try { out.write(bytes); file.finishWrite(out) } catch (error: Exception) { file.failWrite(out); throw error }
+                plain.size
+            } finally { plain.fill(0) }
         }
-        try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, encryptionKey()); cipher.updateAAD("device-v2".toByteArray())
-            val bytes = byteArrayOf(2) + cipher.iv + cipher.doFinal(plain)
-            val out = file.startWrite()
-            try { out.write(bytes); file.finishWrite(out) } catch (error: Exception) { file.failWrite(out); throw error }
-        } finally { plain.fill(0) }
+        onSave?.invoke(size, (System.nanoTime() - started) / 1_000_000)
     }
-    fun identity(state: JSONObject): Array<KeyManager> = synchronized(lock) {
+    /**
+     * Writes the kept desktop screens ([SavedViews]). It encrypts outside the lock, so a journal save on the sync thread
+     * waits only for the file write, not for a large encryption. [epoch] is [viewsEpoch] from before the screens were
+     * copied: after a [reset] or [clearViews] since then they belong to an old pairing or a desktop that turned desktop
+     * control off, so nothing is written and this returns false.
+     */
+    fun writeViews(plain: ByteArray, epoch: Long): Boolean {
+        require(plain.size <= MAX_VIEWS_BYTES)
+        val key = synchronized(lock) { checkOwner(); if (epoch != viewsEpoch) return false; encryptionKey() }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key); cipher.updateAAD(VIEWS_AAD)
+        val bytes = byteArrayOf(2) + cipher.iv + cipher.doFinal(plain)
+        return synchronized(lock) {
+            checkOwner()
+            if (epoch != viewsEpoch) return false
+            val out = views.startWrite()
+            try { out.write(bytes); views.finishWrite(out) } catch (error: Exception) { views.failWrite(out); throw error }
+            true
+        }
+    }
+    /** Read before copying the screens to write; see [writeViews]. */
+    fun viewsEpoch(): Long = synchronized(lock) { viewsEpoch }
+    /** The kept desktop screens, or null when there are none. A file this key can't open fails, and the caller clears it. */
+    fun readViews(): ByteArray? = synchronized(lock) {
+        checkOwner()
+        if (!views.baseFile.exists() && !File(views.baseFile.path + ".bak").exists()) return null
+        val bytes = views.readFully()
+        require(bytes.size in 29..MAX_VIEWS_BYTES + 29 && bytes[0] == 2.toByte())
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, bytes.copyOfRange(1,13)))
+        cipher.updateAAD(VIEWS_AAD)
+        return cipher.doFinal(bytes, 13, bytes.size - 13)
+    }
+    fun clearViews() = synchronized(lock) { checkOwner(); viewsEpoch++; views.delete() }
+    override fun identity(state: JSONObject): Array<KeyManager> = synchronized(lock) {
         checkOwner()
         var ks = store()
         if (!ks.containsAlias(IDENTITY)) {
@@ -103,7 +148,7 @@ class DeviceStore(context: Context) {
         require(name.matches(Regex("[a-f0-9-]{36}(-[0-9]+)?")))
         return AtomicFile(File(blobs, name))
     }
-    fun writeBlob(name: String, plain: ByteArray) = synchronized(lock) {
+    override fun writeBlob(name: String, plain: ByteArray) = synchronized(lock) {
         checkOwner(); require(plain.size <= 10 * 1024 * 1024)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, encryptionKey()); cipher.updateAAD(("device-file-v2:" + name).toByteArray())
@@ -111,7 +156,7 @@ class DeviceStore(context: Context) {
         val atomic = blob(name); val out = atomic.startWrite()
         try { out.write(bytes); atomic.finishWrite(out) } catch (error: Exception) { atomic.failWrite(out); throw error }
     }
-    fun readBlob(name: String): ByteArray = synchronized(lock) {
+    override fun readBlob(name: String): ByteArray = synchronized(lock) {
         checkOwner(); val atomic = blob(name)
         require(atomic.baseFile.length() <= 10 * 1024 * 1024 + 29)
         val bytes = atomic.readFully(); require(bytes.size >= 29 && bytes[0] == 2.toByte())
@@ -120,7 +165,7 @@ class DeviceStore(context: Context) {
         cipher.updateAAD(("device-file-v2:" + name).toByteArray())
         return cipher.doFinal(bytes, 13, bytes.size - 13)
     }
-    fun cleanupTransfers(removed: Set<String>, completed: Set<String>) = synchronized(lock) {
+    override fun cleanupTransfers(removed: Set<String>, completed: Set<String>) = synchronized(lock) {
         checkOwner()
         (removed + completed).forEach { require(java.util.UUID.fromString(it).toString() == it) }
         blobs.listFiles().orEmpty().forEach { candidate ->
@@ -133,6 +178,9 @@ class DeviceStore(context: Context) {
             }
         }
     }
-    fun reset() = synchronized(lock) { checkOwner(); file.delete(); blobs.listFiles().orEmpty().forEach { it.delete() }; store().apply { deleteEntry(DATA); deleteEntry(IDENTITY) } }
-    companion object { private val lock = Any(); private val generations = java.util.concurrent.atomic.AtomicLong(); private const val DATA = "raticode.device.data.v2"; private const val IDENTITY = "raticode.device.identity.v2" }
+    fun reset() = synchronized(lock) { checkOwner(); viewsEpoch++; file.delete(); views.delete(); blobs.listFiles().orEmpty().forEach { it.delete() }; store().apply { deleteEntry(DATA); deleteEntry(IDENTITY) } }
+    companion object { private val lock = Any(); private val generations = java.util.concurrent.atomic.AtomicLong(); private const val DATA = "raticode.device.data.v2"; private const val IDENTITY = "raticode.device.identity.v2"
+        /** The kept desktop screens' file limit, above [SavedViews.MAX_TOTAL_CHARS] for multi-byte text. */
+        const val MAX_VIEWS_BYTES = 12 * 1024 * 1024
+        private val VIEWS_AAD = "device-views-v2".toByteArray() }
 }

@@ -21,14 +21,19 @@ time, so tests that replace a method on the instance still reach this code.
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from pydantic import ValidationError
 
@@ -67,11 +72,77 @@ if TYPE_CHECKING:
     from gofer.ui.brain_library import BrainLibrary
     from gofer.ui.rem_kanban import RemKanban
     from gofer.ui.rem_self_work import SelfWork
+    from gofer.ui.rem_task_list import TaskViews
 
 log = logging.getLogger(__name__)
+Read = TypeVar("Read")
 
 # Desktop context that changes from call to call, written after the rest of it.
 WORKSPACE_LAST = ("running_threads", "knowledge", "at")
+
+# How long the reply to a spoken phrase waits for recall before going on without it. The
+# first phrase of a session waited 25-28 s for recall; a voice reply's other reads take
+# about 3 s.
+VOICE_RECALL_SECONDS = 4.0
+# Reads made early for a spoken phrase are used only this soon after they were made.
+EARLY_READS_SECONDS = 60.0
+# What recall gives when a spoken phrase's reply went on without it.
+NO_RECALL: dict[str, Any] = {
+    "history": [],
+    "threads": [],
+    "linked_threads": [],
+    "linked_threads_total": 0,
+}
+
+
+def in_background(read: Callable[[], Read], name: str) -> Future[Read]:
+    """[read] on a daemon thread of its own, with the caller's context variables.
+
+    A daemon thread, not a pool: a read left behind (recall over its budget) never
+    holds up the backend's exit.
+    """
+    future: Future[Read] = Future()
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(context.run(read))
+        except BaseException as exc:  # handed to whoever reads the result
+            future.set_exception(exc)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return future
+
+
+def voice_read_key(session: str, query: str, interruption: int = 0) -> str:
+    """The tag of reads made for [query], said in live voice session [session] after its
+    [interruption]th takeover or question: reads from before one never fit after it."""
+    digest = hashlib.sha256(query.encode("utf-8")).hexdigest()
+    return f"{session}:{interruption}:{digest}"
+
+
+def voice_interruption(message: dict[str, Any]) -> int:
+    """The live voice interruption count a spoken phrase was heard in (0 when unknown)."""
+    value = message.get("voice_interruption")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+@dataclass(frozen=True)
+class EarlyReads:
+    """Recall and the workspace, read early for a spoken phrase while Rem answered another.
+
+    ``key`` (voice_read_key) says which words, in which live voice session, they were read
+    for; ``reads`` resolves to ``{"recall": ..., "workspace": ...}``. A reply uses them only
+    for exactly those words in that session (``ReplyPrompt``); anything else drops them.
+    Reads that change with each reply (the chat's last messages, RT Computer Use's status,
+    the tasks, board, setups and self-work) are never read early.
+    """
+
+    key: str
+    at: float
+    reads: Future[dict[str, Any]]
 
 
 class InOrder(dict[str, Any]):
@@ -351,6 +422,7 @@ class ReplyHome(Protocol):
     brain_library: BrainLibrary | None
     kanban: RemKanban
     self_work: SelfWork
+    prompt_tasks: TaskViews
     conversation_cancel: threading.Event
     authorize: Callable[[dict[str, Any], dict[str, Any]], None]
     context: Callable[[str], dict[str, Any]]
@@ -364,6 +436,15 @@ class ReplyHome(Protocol):
     def landing_for_prompt(self, book: dict[str, Any], roots: list[str]) -> dict[str, Any]: ...
 
     def _turn_label(self, label: str) -> None: ...
+
+    def commit_landing(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        project: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any]: ...
 
     def _rem_call_failed(self) -> None: ...
 
@@ -414,7 +495,16 @@ class ReplyPrompt:
         now: Callable[[], str],
         system: str,
         turn_rules: Callable[..., str],
+        started: float | None = None,
+        early: EarlyReads | None = None,
     ) -> None:
+        # When this reply began (time.monotonic) and how long each slow read of its
+        # preparation took, in seconds, for the log line before the first model call.
+        self.started = time.monotonic() if started is None else started
+        self.steps: dict[str, float] = {}
+        self._steps_lock = threading.Lock()
+        # Notes after the step times: reads made early, recall given up for a spoken phrase.
+        self.read_notes: list[str] = []
         self.home, self.config, self.query, self.projects = home, config, query, projects
         self.memories, self.memory_settings = memories, memory_settings
         self.decided_book = decided_book
@@ -448,20 +538,69 @@ class ReplyPrompt:
             if self.handed_plan is not None:
                 current_request["plan"] = plans.for_prompt(plan_book, self.handed_plan)
                 self.plan_decided = plans.decided_ids(plan_book, self.handed_plan)
-        recalled = self.recall_reader.gather(
-            Recall(
-                message_ids=[refers_to] if self.replying_to and "body" in self.replying_to else [],
-                threads=[
-                    ThreadRead(thread_id=str(item["thread_id"]))
-                    for item in queued_after
-                    if item.get("thread_id")
-                ][:5],
-            ),
-            query,
-            brief_notices=True,
-            # Worker threads only when they bear on this message; the index lists more.
-            focused=True,
+        # The slow reads run side by side, each on a thread of its own: recall and the
+        # tasks here, the setups, board, workspace and self-work for the first build. Each
+        # reads its own snapshot of the store, as it did one after another.
+        roots = [p["root"] for p in projects]
+        lane = rems.current()
+        spoken = incoming.get("source") == "voice"
+        recall_request = Recall(
+            message_ids=([refers_to] if self.replying_to and "body" in self.replying_to else []),
+            threads=[
+                ThreadRead(thread_id=str(item["thread_id"]))
+                for item in queued_after
+                if item.get("thread_id")
+            ][:5],
         )
+        reused = self._early_reads(early, incoming, query, recall_request)
+        began = time.monotonic()
+        recall_read: Future[dict[str, Any]] = (
+            self._from_early(reused, "recall")
+            if reused is not None
+            else self._started(
+                "recall",
+                lambda: self.recall_reader.gather(
+                    recall_request,
+                    query,
+                    brief_notices=True,
+                    # Worker threads only when they bear on this message; the index lists more.
+                    focused=True,
+                ),
+            )
+        )
+        tasks_read = self._started("tasks", lambda: self.home.prompt_tasks.read().tasks)
+        # Read again by each later build (a reply without the phone's screen).
+        self._first_reads: dict[str, Future[Any]] = {
+            "setups": self._started("setups", lambda: self.home._worktree_setups(roots)),
+            "board": self._started("board", self.home.kanban.for_prompt),
+            "workspace": (
+                self._from_early(reused, "workspace")
+                if reused is not None
+                else self._started("workspace", lambda: self.home.context(self.query))
+            ),
+            "self_work": self._started(
+                "self_work", lambda: self.home.self_work_for(lane).for_prompt()
+            ),
+        }
+        if spoken:
+            try:
+                recalled = recall_read.result(timeout=VOICE_RECALL_SECONDS)
+            except FutureTimeout:
+                # The words were said aloud: answer them now, without the older context.
+                # The read goes on and warms what it reads for the next phrase.
+                recalled = {
+                    key: list(value) if isinstance(value, list) else value
+                    for key, value in NO_RECALL.items()
+                }
+                self.read_notes.append(f"recall over {VOICE_RECALL_SECONDS:.0f} s, left out")
+                log.info(
+                    "Rem answered spoken words without recall, which took over %.0f s",
+                    VOICE_RECALL_SECONDS,
+                )
+        else:
+            recalled = recall_read.result()
+        if reused is not None:
+            self.read_notes.append("recall and workspace read early")
         self.recall_requests: list[dict[str, Any]] = [
             {
                 "threads": [{"thread_id": t["thread_id"]} for t in recalled["threads"]],
@@ -484,7 +623,11 @@ class ReplyPrompt:
         self.auto_on = self.home.auto_mode()
         # One read of the tasks serves this whole reply: the prompt's list, lookups and
         # both checks of the decision's controls. Controls reread their task when applied.
-        self.task_views = self.home.store.tasks()
+        # Kept between replies, so only tasks whose rows changed are read again.
+        self.task_views = tasks_read.result()
+        # How long the reads took together, beside the sum of their own times.
+        self._together_from = began
+        self._together: float | None = None
         self.known = {t["id"]: t for t in self.task_views}
         self.listing = task_listing(self.task_views, datetime.now(UTC))
         # Each built prompt's part sizes, for the record of each request (sizes only).
@@ -524,10 +667,12 @@ class ReplyPrompt:
             # Questions waiting for the user (rem_decisions).
             "waiting_decisions": decision_book.waiting_for_prompt(self.decided_book),
             # Worktree setup files waiting for the user's okay (worktree_setup).
-            "worktree_setups": self.home._worktree_setups(roots),
-            "board": self.home.kanban.for_prompt(),
+            "worktree_setups": self._read("setups", lambda: self.home._worktree_setups(roots)),
+            "board": self._read("board", self.home.kanban.for_prompt),
             **self.listing,
-            "workspace": ordered_workspace(self.home.context(self.query)),
+            "workspace": ordered_workspace(
+                self._read("workspace", lambda: self.home.context(self.query))
+            ),
         }
         turn = {
             "recalled_context": self.recalled,
@@ -535,7 +680,9 @@ class ReplyPrompt:
             # The replying Rem's own self-work and objectives: an added Rem changes only its
             # own list (rem_home applies decision.objectives to self_work_for(lane)), so it
             # must never be shown the default Rem's.
-            "self_work": self.home.self_work_for(rems.current()).for_prompt(),
+            "self_work": self._read(
+                "self_work", lambda: self.home.self_work_for(rems.current()).for_prompt()
+            ),
             "current_request": request,
             "at": self.now(),
         }
@@ -543,11 +690,85 @@ class ReplyPrompt:
         short = self.handles.shorten
         text, sizes = measured_reply_prompt(short(stable), short(work), short(turn), rules)
         self.prompt_sizes[text] = sizes
+        self.together()
         return text
+
+    def _timed(self, step: str, read: Callable[[], Read]) -> Read:
+        """[read]'s result, adding how long it took to ``steps[step]``."""
+        began = time.monotonic()
+        try:
+            return read()
+        finally:
+            spent = time.monotonic() - began
+            with self._steps_lock:
+                self.steps[step] = round(self.steps.get(step, 0.0) + spent, 2)
+
+    def together(self) -> float:
+        """Seconds from the start of the side-by-side reads to the first build's end."""
+        if self._together is None:
+            self._together = round(time.monotonic() - self._together_from, 2)
+        return self._together
+
+    def _started(self, step: str, read: Callable[[], Read]) -> Future[Read]:
+        """[read] started now beside the others, timed as ``steps[step]``."""
+        return in_background(lambda: self._timed(step, read), f"rem-reply-{step}")
+
+    def _read(self, step: str, read: Callable[[], Read]) -> Read:
+        """The first build's read of [step], started beside the others; later builds read again."""
+        first = self._first_reads.pop(step, None)
+        return first.result() if first is not None else self._timed(step, read)
+
+    @staticmethod
+    def _from_early(reused: Future[dict[str, Any]], part: str) -> Future[Any]:
+        """The [part] of reads made early, as a read of its own."""
+        return in_background(lambda: reused.result()[part], f"rem-reply-early-{part}")
+
+    def _early_reads(
+        self, early: EarlyReads | None, incoming: dict[str, Any], query: str, request: Recall
+    ) -> Future[dict[str, Any]] | None:
+        """Reads made early for exactly these words in this live voice session, or None.
+
+        Reads made for other words (a later phrase joined them, or the reply reads a
+        message it refers to), in another session, or too long ago are dropped, never used.
+        """
+        if early is None:
+            return None
+        session = str(incoming.get("voice_session") or "")
+        plain = not request.message_ids and not request.threads
+        if (
+            incoming.get("source") != "voice"
+            or not session
+            or not plain
+            or early.key != voice_read_key(session, query, voice_interruption(incoming))
+            or time.monotonic() - early.at > EARLY_READS_SECONDS
+        ):
+            log.debug("Rem dropped reads made early for other words")
+            return None
+        with self._steps_lock:
+            self.steps["recall"] = 0.0
+        return early.reads
 
     def decide(self, prompt: str, seen_screen: bool = False) -> Decision:
         """Rem's decision for [prompt], after any recall reads and one repair."""
         config, query = self.config, self.query
+        # Which part of a slow reply's preparation was slow.
+        together = self.together()
+        # Times only, never text. The reads ran side by side, so they add up to more than
+        # the time they took together, which follows the parentheses.
+        order = ("recall", "tasks", "setups", "board", "workspace", "self_work")
+        with self._steps_lock:
+            taken = dict(self.steps)
+        steps = sorted(
+            taken.items(),
+            key=lambda item: order.index(item[0]) if item[0] in order else len(order),
+        )
+        log.info(
+            "Rem prepared a reply's prompt in %.1f s (%s), side by side %.1f s%s",
+            time.monotonic() - self.started,
+            ", ".join(f"{step} {seconds:.1f} s" for step, seconds in steps),
+            together,
+            "".join(f"; {note}" for note in self.read_notes),
+        )
         sizes = self.prompt_sizes.get(prompt)
         self.left_out = []
         # Reads chosen while the model saw phone screen text may quote it, and the reads
@@ -588,6 +809,7 @@ class ReplyPrompt:
                     brain_library=self.home.brain_library,
                     data_dir=self.home.data_dir,
                     linked_threads=self.recall_reader.linked_threads,
+                    commit_landing=self.home.commit_landing,
                 ).run(request.lookups)
             if not request.reads_chat():
                 # Lookups alone: fresh facts for this answer, never replayed for a

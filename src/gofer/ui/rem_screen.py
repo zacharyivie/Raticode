@@ -141,6 +141,8 @@ def acts(decision: Any) -> bool:
         or getattr(decision, "decision_edits", None)
         or getattr(decision, "landing_changes", None)
         or getattr(decision, "plan", None)
+        or getattr(decision, "computer_use", None)
+        or getattr(decision, "computer_use_order", "add") == "stop"
         # Asking whether self-work is on, or for its report, changes nothing; the rest do.
         or (
             getattr(decision, "self_work", None)

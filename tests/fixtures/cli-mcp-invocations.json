@@ -1,0 +1,658 @@
+{
+  "cursor": {
+    "read-only": {
+      "argv": [
+        "cursor",
+        "--plugin-dir",
+        "<session>/raticode-session",
+        "--disable-project-configs",
+        "--allowed-tools",
+        "read_tool_call,glob_tool_call,grep_tool_call,ls_tool_call,read_lints_tool_call,update_todos_tool_call,read_todos_tool_call,mcp_tool_call,get_mcp_tools_tool_call,task_tool_call"
+      ],
+      "env": [
+        "CURSOR_CONFIG_DIR",
+        "KEEP"
+      ],
+      "files": {
+        "raticode-session/.cursor-plugin/plugin.json": {
+          "name": "raticode-session",
+          "version": "1.0.0"
+        },
+        "raticode-session/.mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "enabledTools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        },
+        "raticode-session/config/cli-config.json": {
+          "version": 1,
+          "editor": {
+            "vimMode": false
+          },
+          "permissions": {
+            "allow": [
+              "Read(*)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:rules)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:search)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:read_note)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:save_note)",
+              "Mcp(plugin-raticode-session-raticode-session-search:*)"
+            ],
+            "deny": [
+              "Write(*)",
+              "Shell(*)",
+              "WebFetch(*)"
+            ]
+          },
+          "approvalMode": "allowlist",
+          "autoAcceptWebSearch": false
+        }
+      },
+      "CURSOR_CONFIG_DIR": "<session>/raticode-session/config",
+      "kept": [
+        "raticode-session/.cursor-plugin/plugin.json",
+        "raticode-session/config/cli-config.json"
+      ]
+    },
+    "write": {
+      "argv": [
+        "cursor",
+        "--plugin-dir",
+        "<session>/raticode-session",
+        "--disable-project-configs",
+        "--allowed-tools",
+        "read_tool_call,edit_tool_call,delete_tool_call,glob_tool_call,grep_tool_call,ls_tool_call,read_lints_tool_call,update_todos_tool_call,read_todos_tool_call,mcp_tool_call,get_mcp_tools_tool_call,task_tool_call"
+      ],
+      "env": [
+        "CURSOR_CONFIG_DIR",
+        "KEEP"
+      ],
+      "files": {
+        "raticode-session/.cursor-plugin/plugin.json": {
+          "name": "raticode-session",
+          "version": "1.0.0"
+        },
+        "raticode-session/.mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "enabledTools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        },
+        "raticode-session/config/cli-config.json": {
+          "version": 1,
+          "editor": {
+            "vimMode": false
+          },
+          "permissions": {
+            "allow": [
+              "Read(*)",
+              "Write(*)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:rules)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:search)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:read_note)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:save_note)",
+              "Mcp(plugin-raticode-session-raticode-session-search:*)"
+            ],
+            "deny": [
+              "Shell(*)",
+              "WebFetch(*)"
+            ]
+          },
+          "approvalMode": "allowlist",
+          "autoAcceptWebSearch": false
+        }
+      },
+      "CURSOR_CONFIG_DIR": "<session>/raticode-session/config",
+      "kept": [
+        "raticode-session/.cursor-plugin/plugin.json",
+        "raticode-session/config/cli-config.json"
+      ]
+    },
+    "shell": {
+      "argv": [
+        "cursor",
+        "--plugin-dir",
+        "<session>/raticode-session",
+        "--disable-project-configs",
+        "--allowed-tools",
+        "read_tool_call,edit_tool_call,delete_tool_call,glob_tool_call,grep_tool_call,ls_tool_call,read_lints_tool_call,update_todos_tool_call,read_todos_tool_call,mcp_tool_call,get_mcp_tools_tool_call,shell_tool_call,write_shell_stdin_tool_call,task_tool_call"
+      ],
+      "env": [
+        "CURSOR_CONFIG_DIR",
+        "KEEP"
+      ],
+      "files": {
+        "raticode-session/.cursor-plugin/plugin.json": {
+          "name": "raticode-session",
+          "version": "1.0.0"
+        },
+        "raticode-session/.mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "enabledTools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        },
+        "raticode-session/config/cli-config.json": {
+          "version": 1,
+          "editor": {
+            "vimMode": false
+          },
+          "permissions": {
+            "allow": [
+              "Read(*)",
+              "Write(*)",
+              "Shell(*)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:rules)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:search)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:read_note)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:save_note)",
+              "Mcp(plugin-raticode-session-raticode-session-search:*)"
+            ],
+            "deny": [
+              "WebFetch(*)"
+            ]
+          },
+          "approvalMode": "allowlist",
+          "autoAcceptWebSearch": false
+        }
+      },
+      "CURSOR_CONFIG_DIR": "<session>/raticode-session/config",
+      "kept": [
+        "raticode-session/.cursor-plugin/plugin.json",
+        "raticode-session/config/cli-config.json"
+      ]
+    },
+    "web": {
+      "argv": [
+        "cursor",
+        "--plugin-dir",
+        "<session>/raticode-session",
+        "--disable-project-configs",
+        "--allowed-tools",
+        "read_tool_call,edit_tool_call,delete_tool_call,glob_tool_call,grep_tool_call,ls_tool_call,read_lints_tool_call,update_todos_tool_call,read_todos_tool_call,mcp_tool_call,get_mcp_tools_tool_call,web_search_tool_call,fetch_tool_call,web_fetch_tool_call,task_tool_call"
+      ],
+      "env": [
+        "CURSOR_CONFIG_DIR",
+        "KEEP"
+      ],
+      "files": {
+        "raticode-session/.cursor-plugin/plugin.json": {
+          "name": "raticode-session",
+          "version": "1.0.0"
+        },
+        "raticode-session/.mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "enabledTools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        },
+        "raticode-session/config/cli-config.json": {
+          "version": 1,
+          "editor": {
+            "vimMode": false
+          },
+          "permissions": {
+            "allow": [
+              "Read(*)",
+              "Write(*)",
+              "WebFetch(*)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:rules)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:search)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:read_note)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:save_note)",
+              "Mcp(plugin-raticode-session-raticode-session-search:*)"
+            ],
+            "deny": [
+              "Shell(*)"
+            ]
+          },
+          "approvalMode": "allowlist",
+          "autoAcceptWebSearch": true
+        }
+      },
+      "CURSOR_CONFIG_DIR": "<session>/raticode-session/config",
+      "kept": [
+        "raticode-session/.cursor-plugin/plugin.json",
+        "raticode-session/config/cli-config.json"
+      ]
+    },
+    "tool-free": {
+      "argv": [
+        "cursor",
+        "--plugin-dir",
+        "<session>/raticode-session",
+        "--disable-project-configs",
+        "--allowed-tools",
+        ""
+      ],
+      "env": [
+        "CURSOR_CONFIG_DIR",
+        "KEEP"
+      ],
+      "files": {
+        "raticode-session/.cursor-plugin/plugin.json": {
+          "name": "raticode-session",
+          "version": "1.0.0"
+        },
+        "raticode-session/.mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "enabledTools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        },
+        "raticode-session/config/cli-config.json": {
+          "version": 1,
+          "editor": {
+            "vimMode": false
+          },
+          "permissions": {
+            "allow": [
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:rules)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:search)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:read_note)",
+              "Mcp(plugin-raticode-session-raticode-session-second_brain:save_note)",
+              "Mcp(plugin-raticode-session-raticode-session-search:*)"
+            ],
+            "deny": [
+              "Read(*)",
+              "Write(*)",
+              "Shell(*)",
+              "WebSearch(*)",
+              "Mcp(*)",
+              "Shell(*)",
+              "WebFetch(*)"
+            ]
+          },
+          "approvalMode": "allowlist",
+          "autoAcceptWebSearch": false
+        }
+      },
+      "CURSOR_CONFIG_DIR": "<session>/raticode-session/config",
+      "kept": [
+        "raticode-session/.cursor-plugin/plugin.json",
+        "raticode-session/config/cli-config.json"
+      ]
+    }
+  },
+  "copilot": {
+    "read-only": {
+      "argv": [
+        "copilot",
+        "--additional-mcp-config",
+        "@<session>/mcp.json",
+        "--allow-tool",
+        "read",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "shell",
+        "--deny-tool",
+        "url",
+        "--allow-tool",
+        "raticode-session-second_brain(rules)",
+        "--allow-tool",
+        "raticode-session-second_brain(search)",
+        "--allow-tool",
+        "raticode-session-second_brain(read_note)",
+        "--allow-tool",
+        "raticode-session-second_brain(save_note)",
+        "--allow-tool",
+        "raticode-session-search"
+      ],
+      "env": [
+        "KEEP"
+      ],
+      "files": {
+        "mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "tools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "tools": [
+                "*"
+              ],
+              "type": "http",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        }
+      },
+      "kept": []
+    },
+    "write": {
+      "argv": [
+        "copilot",
+        "--additional-mcp-config",
+        "@<session>/mcp.json",
+        "--allow-tool",
+        "read",
+        "--allow-tool",
+        "write",
+        "--deny-tool",
+        "shell",
+        "--deny-tool",
+        "url",
+        "--allow-tool",
+        "raticode-session-second_brain(rules)",
+        "--allow-tool",
+        "raticode-session-second_brain(search)",
+        "--allow-tool",
+        "raticode-session-second_brain(read_note)",
+        "--allow-tool",
+        "raticode-session-second_brain(save_note)",
+        "--allow-tool",
+        "raticode-session-search"
+      ],
+      "env": [
+        "KEEP"
+      ],
+      "files": {
+        "mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "tools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "tools": [
+                "*"
+              ],
+              "type": "http",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        }
+      },
+      "kept": []
+    },
+    "shell": {
+      "argv": [
+        "copilot",
+        "--additional-mcp-config",
+        "@<session>/mcp.json",
+        "--allow-tool",
+        "read",
+        "--allow-tool",
+        "write",
+        "--allow-tool",
+        "shell",
+        "--deny-tool",
+        "url",
+        "--allow-tool",
+        "raticode-session-second_brain(rules)",
+        "--allow-tool",
+        "raticode-session-second_brain(search)",
+        "--allow-tool",
+        "raticode-session-second_brain(read_note)",
+        "--allow-tool",
+        "raticode-session-second_brain(save_note)",
+        "--allow-tool",
+        "raticode-session-search"
+      ],
+      "env": [
+        "KEEP"
+      ],
+      "files": {
+        "mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "tools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "tools": [
+                "*"
+              ],
+              "type": "http",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        }
+      },
+      "kept": []
+    },
+    "web": {
+      "argv": [
+        "copilot",
+        "--additional-mcp-config",
+        "@<session>/mcp.json",
+        "--allow-tool",
+        "read",
+        "--allow-tool",
+        "write",
+        "--deny-tool",
+        "shell",
+        "--allow-tool",
+        "url",
+        "--allow-tool",
+        "raticode-session-second_brain(rules)",
+        "--allow-tool",
+        "raticode-session-second_brain(search)",
+        "--allow-tool",
+        "raticode-session-second_brain(read_note)",
+        "--allow-tool",
+        "raticode-session-second_brain(save_note)",
+        "--allow-tool",
+        "raticode-session-search"
+      ],
+      "env": [
+        "KEEP"
+      ],
+      "files": {
+        "mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "tools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "tools": [
+                "*"
+              ],
+              "type": "http",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        }
+      },
+      "kept": []
+    },
+    "tool-free": {
+      "argv": [
+        "copilot",
+        "--additional-mcp-config",
+        "@<session>/mcp.json",
+        "--allow-tool",
+        "read",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "shell",
+        "--deny-tool",
+        "url",
+        "--available-tools",
+        "",
+        "--deny-tool",
+        "read",
+        "--allow-tool",
+        "raticode-session-second_brain(rules)",
+        "--allow-tool",
+        "raticode-session-second_brain(search)",
+        "--allow-tool",
+        "raticode-session-second_brain(read_note)",
+        "--allow-tool",
+        "raticode-session-second_brain(save_note)",
+        "--allow-tool",
+        "raticode-session-search"
+      ],
+      "env": [
+        "KEEP"
+      ],
+      "files": {
+        "mcp.json": {
+          "mcpServers": {
+            "raticode-session-second_brain": {
+              "command": "/opt/raticode/Raticode",
+              "args": [
+                "ui",
+                "second-brain"
+              ],
+              "tools": [
+                "rules",
+                "search",
+                "read_note",
+                "save_note"
+              ]
+            },
+            "raticode-session-search": {
+              "url": "https://search.example/mcp",
+              "tools": [
+                "*"
+              ],
+              "type": "http",
+              "headers": {
+                "X-Api-Key": "search-key-value"
+              }
+            }
+          }
+        }
+      },
+      "kept": []
+    }
+  }
+}

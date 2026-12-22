@@ -21,7 +21,7 @@ const SOURCE_NAMES = {
   terminal: "Terminal",
 };
 
-// The renderer keeps at most this many entries of this session in memory.
+// Both the live list and the snapshot held while paused have this limit.
 const MAX_LIVE_ENTRIES = 5000;
 
 export function levelName(level) {

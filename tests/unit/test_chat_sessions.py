@@ -13,7 +13,7 @@ import pytest
 
 from gofer.subscriptions import antigravity, cli_providers
 from gofer.ui import chat
-from gofer.ui.chat_sessions import with_chat_session
+from gofer.ui.chat_sessions import ResendRequired, with_chat_session
 from gofer.utils.process import stream_subprocess as real_stream_subprocess
 
 
@@ -50,6 +50,9 @@ def native_cli(monkeypatch, tmp_path):
         )
         if resume_flag in command and not forking:
             native = command[command.index(resume_flag) + 1]
+        elif provider == "claude_code" and "--session-id" in command:
+            # Raticode names a new or forked Claude Code session itself.
+            native = command[command.index("--session-id") + 1]
         else:
             ids[provider] = ids.get(provider, 0) + 1
             native = f"{provider}-{ids[provider]}"
@@ -171,12 +174,18 @@ async def test_fork_copies_parent_session_instead_of_resending_history(
 
     prompt = native_cli[-1][2]
     assert _resumed_from(provider, native_cli[-1][1]) == (parent_id, True)
+    if provider == "claude_code":
+        fork_command = native_cli[-1][1]
+        named = fork_command[fork_command.index("--session-id") + 1]
+        assert fork_command.index("--fork-session") < fork_command.index("--session-id")
     assert "Fork request" in prompt
     assert "Parent request" not in prompt and "Parent reply" not in prompt
     assert "You are Rem" not in prompt
     assert first[-1]["sessionResumed"] is True
     fork_id = first[-1]["sessionId"]
     assert fork_id != parent_id
+    if provider == "claude_code":
+        assert fork_id == named
 
     await turn(
         tmp_path,
@@ -448,12 +457,17 @@ async def test_failed_foreign_provider_does_not_discard_original_session(
     assert "Original goal" not in native_cli[-1][2]
 
 
+def test_a_resend_refusal_is_still_a_value_error():
+    # Callers that catch ValueError keep catching the refusals the user fixes by resending.
+    assert issubclass(ResendRequired, ValueError)
+
+
 async def test_threads_are_isolated_and_duplicate_requests_do_not_run(native_cli, tmp_path):
     messages = [{"role": "user", "body": "Goal"}]
     first = await turn(tmp_path, "codex", messages)
     other = await turn(tmp_path, "codex", messages, conversation_id="thread-b")
     assert other[-1]["sessionId"] != first[-1]["sessionId"]
-    with pytest.raises(ValueError, match="already sent"):
+    with pytest.raises(ResendRequired, match="already sent"):
         await turn(tmp_path, "codex", messages)
     assert len(native_cli) == 2
 
@@ -784,17 +798,125 @@ async def test_explicit_resend_restarts_native_session(native_cli, tmp_path):
 
 
 async def test_missing_identity_does_not_silently_replay_history(native_cli, monkeypatch, tmp_path):
+    # Claude Code wrote output, so it may have worked in a session Rem can't name.
     async def unidentified(command, **kwargs):
+        record = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Edit"}]}}
+        yield {"type": "chunk", "stream": "stdout", "text": json.dumps(record) + "\n"}
         yield {"type": "exit", "returncode": 1}
 
     monkeypatch.setattr(chat, "stream_subprocess", unidentified)
     first = [{"role": "user", "body": "May have changed files"}]
-    assert (await turn(tmp_path, "codex", first))[-1]["type"] == "error"
+    assert (await turn(tmp_path, "claude_code", first))[-1]["type"] == "error"
+    monkeypatch.setattr(chat, "stream_subprocess", cli_providers.stream_subprocess)
+    with pytest.raises(ResendRequired, match="without a native session ID"):
+        await turn(tmp_path, "claude_code", first + [{"role": "user", "body": "Next"}])
+    with pytest.raises(ValueError, match="without a native session ID"):
+        await turn(tmp_path, "claude_code", first)
+    assert not native_cli
+    resent = await turn(tmp_path, "claude_code", first, reset_session=True)
+    assert resent[-1]["type"] == "final"
+
+
+async def test_codex_answer_without_thread_id_still_waits_for_resend(
+    native_cli, monkeypatch, tmp_path
+):
+    async def unnamed_answer(command, **kwargs):
+        record = {"type": "item.completed", "item": {"type": "agent_message", "text": "Done"}}
+        yield {"type": "chunk", "stream": "stdout", "text": json.dumps(record) + "\n"}
+        yield {"type": "exit", "returncode": 0}
+
+    monkeypatch.setattr(chat, "stream_subprocess", unnamed_answer)
+    first = [{"role": "user", "body": "Changed files"}]
+    with pytest.raises(ValueError, match="did not report a native session ID"):
+        await turn(tmp_path, "codex", first)
     monkeypatch.setattr(chat, "stream_subprocess", cli_providers.stream_subprocess)
     with pytest.raises(ValueError, match="without a native session ID"):
         await turn(tmp_path, "codex", first + [{"role": "user", "body": "Next"}])
     assert not native_cli
-    assert (await turn(tmp_path, "codex", first, reset_session=True))[-1]["type"] == "final"
+
+
+@pytest.mark.parametrize(
+    ("provider", "startup"),
+    [
+        # Codex refused its settings at startup, before it named a thread.
+        ("codex", True),
+        ("codex", False),
+        # Claude Code wrote nothing at all before it stopped.
+        ("claude_code", False),
+    ],
+)
+async def test_turn_that_never_started_lets_follow_up_start_a_new_session(
+    native_cli, monkeypatch, tmp_path, provider, startup
+):
+    async def refused(command, **kwargs):
+        if startup:
+            # Codex's own error records come before any thread.
+            error = {"type": "error", "message": "unknown configuration field tools.view_image"}
+            yield {"type": "chunk", "stream": "stdout", "text": json.dumps(error) + "\n"}
+        message = "Error: unknown configuration field tools.view_image\n"
+        yield {"type": "chunk", "stream": "stderr", "text": message}
+        yield {"type": "exit", "returncode": 1}
+
+    monkeypatch.setattr(chat, "stream_subprocess", refused)
+    first = [{"role": "user", "body": "Task prompt"}]
+    failed = await turn(tmp_path, provider, first)
+    assert failed[-1]["type"] == "error" and not failed[-1]["resumeAvailable"]
+    monkeypatch.setattr(chat, "stream_subprocess", cli_providers.stream_subprocess)
+    # A retry of the same message starts a new session too.
+    followup = first + [
+        {"role": "assistant", "body": "unknown configuration field tools.view_image"},
+        {"role": "user", "body": "Follow-up message"},
+    ]
+    answered = await turn(tmp_path, provider, followup)
+    assert answered[-1]["type"] == "final" and answered[-1]["sessionResumed"] is False
+    assert len(native_cli) == 1
+    command, prompt = native_cli[-1][1], native_cli[-1][2]
+    assert "Task prompt" in prompt and "Follow-up message" in prompt
+    assert "resume" not in command and "--resume" not in command
+    # The new session is the thread's from now on.
+    later = await turn(tmp_path, provider, followup + [{"role": "user", "body": "Later"}])
+    assert later[-1]["sessionResumed"] is True
+    assert later[-1]["sessionId"] == answered[-1]["sessionId"]
+
+
+async def test_retry_after_turn_that_never_started(native_cli, monkeypatch, tmp_path):
+    async def refused(command, **kwargs):
+        yield {"type": "exit", "returncode": 1}
+
+    monkeypatch.setattr(chat, "stream_subprocess", refused)
+    first = [{"role": "user", "body": "Task prompt"}]
+    assert (await turn(tmp_path, "claude_code", first))[-1]["type"] == "error"
+    monkeypatch.setattr(chat, "stream_subprocess", cli_providers.stream_subprocess)
+    retried = await turn(tmp_path, "claude_code", first)
+    assert retried[-1]["type"] == "final" and "Task prompt" in native_cli[-1][2]
+
+
+@pytest.mark.parametrize(("provider", "blocked"), [("codex", False), ("claude_code", True)])
+async def test_record_saved_before_the_reason_was_kept(native_cli, tmp_path, provider, blocked):
+    # Before this change every turn without a native ID was saved as just uncertain.
+    project = str(tmp_path / "project")
+    first = [{"role": "user", "body": "Task prompt"}]
+    await turn(tmp_path, provider, first)
+    path = next((tmp_path / "data/chat-provider-sessions").glob("*/session.json"))
+    document = json.loads(path.read_text())
+    document.pop("lastProvider")
+    document["sessions"] = {
+        provider: {
+            "provider": provider,
+            "project": project,
+            "generation": "0" * 32,
+            "deliveryUncertain": True,
+        }
+    }
+    path.write_text(json.dumps(document))
+    followup = first + [{"role": "user", "body": "Follow-up message"}]
+    if blocked:
+        with pytest.raises(ValueError, match="without a native session ID"):
+            await turn(tmp_path, provider, followup)
+        return
+    answered = await turn(tmp_path, provider, followup)
+    assert answered[-1]["type"] == "final" and answered[-1]["sessionResumed"] is False
+    assert "Task prompt" in native_cli[-1][2] and "Follow-up message" in native_cli[-1][2]
 
 
 async def test_resource_changes_keep_context_and_apply_current_permissions(native_cli, tmp_path):
@@ -1110,3 +1232,47 @@ async def test_a_user_steer_after_a_stopped_turn_resumes_with_only_that_message(
     prompt = native_cli[-1][2]
     assert "User: Use the new parser instead" in prompt
     assert "Rem: Implement the feature" not in prompt
+
+
+@pytest.mark.parametrize(
+    "provider", ["codex", "claude_code", "cursor", "copilot", "opencode", "antigravity"]
+)
+async def test_live_voice_resumes_the_conversation_with_fresh_instructions(
+    provider, native_cli, tmp_path, monkeypatch
+):
+    reviewed = []
+
+    def attach(workflow, cli, data_dir, requests, provider=""):
+        reviewed.append((workflow["remVoicePlan"], requests))
+        return workflow
+
+    monkeypatch.setattr(chat, "with_agent_computer", attach)
+    workflow = {
+        "projectRoot": str(tmp_path / "project"),
+        "remComputerVoice": True,
+        "remResources": {"computer": True},
+        "remVoicePlan": "press:1",
+    }
+    messages = [{"role": "user", "body": "Live voice: “Open Calendar”"}]
+    initial = await turn(tmp_path, provider, messages, workflow=workflow)
+    # The worker takes instructions from the queue, one at a time, without ending its turn.
+    assert "Call computer_next to take the first instruction" in native_cli[-1][2]
+    assert "only when computer_next says the queue is empty" in native_cli[-1][2]
+    assert "Observe again before acting" in native_cli[-1][2]
+    messages = [
+        *messages,
+        {"role": "assistant", "body": "Calendar is open."},
+        {"role": "user", "body": "Live voice: “Use Mail instead”"},
+    ]
+    workflow.update(remVoicePlan="press:3")
+    second = await turn(tmp_path, provider, messages, workflow=workflow)
+    assert second[-1]["sessionResumed"] is True
+    assert second[-1]["sessionId"] == initial[-1]["sessionId"]
+    # The rules didn't change, so the resumed conversation gets only the new words.
+    assert "Use Mail instead" in native_cli[-1][2]
+    assert "computer_next" not in native_cli[-1][2]
+    assert "Open Calendar" not in native_cli[-1][2]
+    assert reviewed == [
+        ("press:1", ["Live voice: “Open Calendar”"]),
+        ("press:3", ["Live voice: “Use Mail instead”"]),
+    ]

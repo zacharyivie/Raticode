@@ -165,6 +165,23 @@ Node call:
     assert result.diagnostics[0].details["field"] == "headers.Authorization"
 
 
+def test_http_request_credentials_filled_from_a_placeholder_do_not_warn(tmp_path: Path) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: Bound request credential
+Node call:
+  type: http-request
+  url: https://example.com/api?token={{token}}
+  headers: {"Authorization": "Bearer {{token}}", "X-Api-Key": "plain-key-value"}
+  with:
+    token: secret["API_TOKEN"]
+"""
+
+    result = compiler().compile(source, CompileContext("http-bound", tmp_path))
+
+    assert [item.details["field"] for item in result.diagnostics] == ["headers.X-Api-Key"]
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "100.64.0.1", "[::ffff:100.64.0.1]"])
 def test_http_request_preflight_blocks_local_network_targets(tmp_path: Path, host: str) -> None:
     source = f"""Rattish: 1
@@ -553,3 +570,221 @@ Node upper:
         b"application/json",
     ]
     assert result.outputs == {"lower": "application/json", "upper": "application/json"}
+
+
+@pytest.mark.anyio
+async def test_http_request_url_output_redacts_a_url_encoded_secret(tmp_path: Path) -> None:
+    # urlencode turns + / = into %2B %2F %3D, so the raw secret alone never matches the url.
+    secret = "sk_live+Ab/Cd=="
+    source = """Rattish: 1
+Workflow:
+  name: Secret query parameter
+  inputs:
+    query:
+      schema: {"type": "object", "additionalProperties": {"type": "string", "format": "password"}}
+      required: true
+Node call:
+  type: http-request
+  url: https://example.com/api
+  with:
+    params: input.query
+"""
+    client = RecordingHttpClient([HttpResponse(200, {}, b"ok")])
+
+    result = await execute_node(
+        compile_source(source, tmp_path),
+        "call",
+        workflow_inputs={"query": {"key": secret}},
+        http_client=client,
+    )
+
+    assert result.outcome == "success", result.error
+    assert client.requests[0].url == "https://example.com/api?key=sk_live%2BAb%2FCd%3D%3D"
+    assert result.output["url"] == "https://example.com/api?key=[REDACTED]"
+    assert "sk_live%2BAb%2FCd%3D%3D" not in json.dumps(result.output)
+
+
+class EchoingHttpClient:
+    """A stand-in server: /login hands out a token, and any other path echoes it back."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.requests: list[HttpRequest] = []
+
+    async def send(self, request: HttpRequest) -> HttpResponse:
+        self.requests.append(request)
+        if request.url.endswith("/login"):
+            return HttpResponse(200, {}, json.dumps({"token": self.token}).encode())
+        key = next(
+            (value for name, value in request.headers.items() if name.lower() == "x-api-key"), ""
+        )
+        echo = {"you_sent": key, "query": request.url, "body": (request.body or b"").decode()}
+        return HttpResponse(401, {"X-Echo": key}, json.dumps(echo).encode())
+
+
+@pytest.mark.anyio
+async def test_http_request_secret_fields_redact_a_header_the_server_echoes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The token comes from an earlier step's output, not secret[...], so only
+    # secret-fields marks it as sensitive.
+    token = "tok_live+Ab/Cd=="
+    source = """Rattish: 1
+Workflow:
+  name: Echoed token
+Node login:
+  type: http-request
+  url: https://example.com/login
+  response-mode: json
+  to: call
+Node call:
+  type: http-request
+  url: https://example.com/api
+  needs: login
+  headers: {"X-Api-Key": "{{token}}"}
+  expected-statuses: [200, 401]
+  secret-fields: ["headers.X-Api-Key"]
+  with:
+    token: node.login.output.json.token
+"""
+    client = EchoingHttpClient(token)
+    monkeypatch.setattr(runtime, "UrllibHttpClient", lambda: client)
+    events: list[dict[str, Any]] = []
+
+    result = await execute_workflow(
+        compile_source(source, tmp_path),
+        data_dir=tmp_path,
+        on_node_event=lambda event, _record: events.append(event),
+    )
+
+    assert result.outcome == "pass", result.error
+    assert client.requests[1].headers["X-Api-Key"] == token
+    stored = result.latest_node_outputs["call"]
+    assert json.loads(stored["body"])["you_sent"] == "[REDACTED]"
+    assert stored["json"]["you_sent"] == "[REDACTED]"
+    assert stored["headers"]["x-echo"] == "[REDACTED]"
+    call_events = [event for event in events if event.get("node_id") == "call"]
+    assert call_events
+    for recorded in (stored, call_events):
+        assert token not in json.dumps(recorded)
+        assert "tok_live" not in json.dumps(recorded)
+
+
+@pytest.mark.parametrize(
+    "secret_fields,fields",
+    [
+        ('["params.ApiKey"]', '  params: {"apikey": "{{token}}"}\n'),
+        ('["url"]', '  url: "https://example.com/{{token}}"\n'),
+        ('["body"]', '  method: POST\n  body: "key={{token}}"\n'),
+        ('["json"]', '  method: POST\n  json: {"auth": {"key": "{{token}}"}, "n": 1}\n'),
+    ],
+)
+@pytest.mark.anyio
+async def test_http_request_secret_fields_redact_each_named_request_field(
+    tmp_path: Path, secret_fields: str, fields: str
+) -> None:
+    token = "earlier-step-token-7731"
+    url_line = "" if "url:" in fields else "  url: https://example.com/api\n"
+    source = f"""Rattish: 1
+Workflow:
+  name: Named request fields
+  inputs:
+    token:
+      schema: {{"type": "string"}}
+      required: true
+Node call:
+  type: http-request
+{url_line}{fields}  expected-statuses: [200]
+  secret-fields: {secret_fields}
+  with:
+    token: input.token
+"""
+    client = EchoingHttpClient(token)
+
+    result = await execute_node(
+        compile_source(source, tmp_path),
+        "call",
+        workflow_inputs={"token": token},
+        http_client=client,
+    )
+
+    # The echo answers 401, so the step fails and its error is redacted too.
+    assert result.outcome == "failure"
+    assert result.error is not None and result.error.code == "RATTISH_HTTP_UNEXPECTED_STATUS"
+    assert token in json.dumps(client.requests[0].__dict__, default=str)
+    assert token not in json.dumps(result.output)
+    assert token not in str(result.error)
+    assert "[REDACTED]" in result.output["body"]
+
+
+@pytest.mark.anyio
+async def test_http_request_secret_fields_redact_a_transport_error_message(
+    tmp_path: Path,
+) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: Secret url
+Node call:
+  type: http-request
+  url: https://example.com/hooks/private-hook-path
+  secret-fields: ["url"]
+"""
+    client = RecordingHttpClient(
+        [OSError("could not reach https://example.com/hooks/private-hook-path")]
+    )
+
+    result = await execute_node(compile_source(source, tmp_path), "call", http_client=client)
+
+    assert result.outcome == "failure"
+    assert result.error is not None
+    assert result.error.code == "RATTISH_HTTP_TRANSPORT_ERROR"
+    assert "private-hook-path" not in str(result.error)
+    assert "[REDACTED]" in result.error.message
+
+
+def test_http_request_secret_fields_entry_naming_no_request_field_is_refused(
+    tmp_path: Path,
+) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: Unknown secret field
+Node call:
+  type: http-request
+  url: https://example.com/api
+  secret-fields:
+    - headers.X-Api-Key
+    - cookies.sid
+    - Authorization
+"""
+
+    with pytest.raises(RattishCompileError) as caught:
+        compile_source(source, tmp_path)
+
+    refused = [
+        item for item in caught.value.diagnostics if item.code == "RATTISH_INVALID_FIELD_VALUE"
+    ]
+    assert [item.details["entry"] for item in refused] == ["cookies.sid", "Authorization"]
+    assert "'cookies.sid'" in refused[0].message
+    assert refused[0].span.start.line == 9
+    assert "headers.Authorization" in refused[1].suggestions[0]
+
+
+def test_http_request_secret_fields_accept_every_request_field(tmp_path: Path) -> None:
+    source = """Rattish: 1
+Workflow:
+  name: Known secret fields
+Node call:
+  type: http-request
+  url: https://example.com/api
+  secret-fields: ["headers.X-Api-Key", "params.key", "url", "json", "body"]
+"""
+
+    ir = compile_source(source, tmp_path)
+
+    assert ir["nodes"][0]["configuration"]["secret_fields"] == [
+        "headers.X-Api-Key",
+        "params.key",
+        "url",
+        "json",
+        "body",
+    ]

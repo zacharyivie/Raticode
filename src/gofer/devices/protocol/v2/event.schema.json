@@ -2378,6 +2378,10 @@
             "properties": {
               "include_choices": {
                 "type": "boolean"
+              },
+              "include_next": {
+                "$comment": "Asks for each approval's next list. Phones before it reject an approval with that field, so the desktop sends it only to a phone that asks.",
+                "type": "boolean"
               }
             },
             "required": [],
@@ -2460,6 +2464,53 @@
                         "optional",
                         "required"
                       ]
+                    },
+                    "next": {
+                      "$comment": "What each answer runs next: approve and reject, or one entry per option, then timeout when the gate has a deadline. runs are the workflow nodes that start for that answer; may_run are those whose condition also reads something other than the answer. Both empty means the run ends there. Sent only to a phone whose approval.request had include_next.",
+                      "type": "array",
+                      "maxItems": 10,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "answer": {
+                            "enum": [
+                              "approve",
+                              "reject",
+                              "option",
+                              "timeout"
+                            ]
+                          },
+                          "option": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 60
+                          },
+                          "runs": {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 160
+                            }
+                          },
+                          "may_run": {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 160
+                            }
+                          }
+                        },
+                        "required": [
+                          "answer",
+                          "runs",
+                          "may_run"
+                        ],
+                        "additionalProperties": false
+                      }
                     }
                   },
                   "required": [
@@ -2507,6 +2558,7 @@
               "op": {
                 "enum": [
                   "browser.tabs",
+                  "computer.status",
                   "computers.list",
                   "computers.placement",
                   "developer.log",
@@ -2567,7 +2619,63 @@
         },
         "allOf": [
           {
-            "$comment": "rem.notices names the alert switches that are on in include, and the desktop's opaque position in mark. workflow is the notices notification nodes with channel: phone stored for the phone; phones send it only to desktops whose overview has rem_notices_workflow. The answer (fixture desktop.result.rem-notices-workflow) gives each workflow notice workflow_id, workflow_name, run_id and more_from_run, which is N on a run's one 'And N more from this run' notice past the desktop's per-run cap; a read with include also returns dropped, the workflow messages removed from the desktop's store before this phone read them. A question of Rem's that waits for the user while no task is stopped for it (auto mode) is one needs_you notice of kind decision (fixture desktop.result.rem-notices-decision) with project_name and decision: id, question, recommended and fallback; one per decision ID.",
+            "$comment": "When rem.home reports conversation_search, rem.search with scope conversations searches saved names. It returns up to 30 conversation_threads by newest activity after filtering, with next (send as before) or null. Without this scope rem.search still searches messages.",
+            "if": { "properties": { "payload": { "properties": {
+              "op": { "const": "rem.search" },
+              "params": { "required": ["scope"], "properties": { "scope": { "const": "conversations" } } }
+            } } } },
+            "then": { "properties": { "payload": { "properties": {
+              "params": {
+                "required": ["query"],
+                "properties": {
+                  "scope": { "const": "conversations" },
+                  "query": { "type": "string", "maxLength": 200 },
+                  "mine": { "type": "boolean" },
+                  "rem_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "before": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+                },
+                "additionalProperties": false
+              }
+            } } } }
+          },
+          {
+            "$comment": "With conversation_search, rem.history can read one conversation by root_id. Use the first returned reply ID as before to read omitted replies. This does not advance the chat history cursor.",
+            "if": { "properties": { "payload": { "properties": {
+              "op": { "const": "rem.history" }, "params": { "required": ["root_id"] }
+            } } } },
+            "then": { "properties": { "payload": { "properties": {
+              "params": {
+                "properties": {
+                  "root_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "before": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "additionalProperties": false
+              }
+            } } } }
+          },
+          {
+            "$comment": "rem.memories and rem.memory.* return the first page, newest first, with total and, only if more remain, next_cursor. Send next_cursor unchanged as cursor on rem.memories for the next page. A conflict means the list changed and paging must restart. Pages fit the encoded result limit and contain at most 500 memories. Older computers omit both fields and may truncate at 500.",
+            "if": {
+              "properties": {
+                "payload": { "properties": { "op": { "const": "rem.memories" } } }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "properties": {
+                        "cursor": { "type": "string", "minLength": 1, "maxLength": 64 }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "$comment": "rem.notices names the alert switches that are on in include, and the desktop's opaque position in mark. workflow is the notices notification nodes with channel: phone stored for the phone; phones send it only to desktops whose overview has rem_notices_workflow. The answer (fixture desktop.result.rem-notices-workflow) gives each workflow notice workflow_id, workflow_name, run_id, source (notification for a notification node, social for a Posts notice, which names no workflow and opens Posts) and more_from_run, which is N on a run's one 'And N more from this run' notice past the desktop's per-run cap; a read with include also returns dropped, the workflow messages removed from the desktop's store before this phone read them. A question of Rem's that waits for the user while no task is stopped for it (auto mode) is one needs_you notice of kind decision (fixture desktop.result.rem-notices-decision) with project_name and decision: id, question, recommended and fallback; one per decision ID.",
             "if": {
               "properties": {
                 "payload": {
@@ -2956,7 +3064,7 @@
             }
           },
           {
-            "$comment": "source_control.history reads the branch graph of one open project: refs (the branches, remote branches and tags it shows, each with id, name, hash, type, current, upstream, upstream_gone, ahead and behind), head, commits (newest first in topological order, each with hash, short, author, at, subject, body, parents, insertions, deletions, binary_files, labels and is_head) and has_more. unavailable lists each branch or tag whose commit isn't in the repository yet, as id, name and type (local, remote or tag): a worker's sandboxed turn keeps its new commits in an objects folder of its own until it ends. History leaves those out and shows the rest; the phone names them above the graph (fixture desktop.result.source-control-history). An older desktop sends no unavailable and fails the whole read instead. refs picks ref IDs from refs or unavailable, HEAD, or the categories local, remote and tag; a picked ref that is unavailable reads as empty.",
+            "$comment": "source_control.history reads the branch graph of one open project: refs (the branches, remote branches and tags it shows, each with id, name, hash, type, current, upstream, upstream_gone, ahead and behind), head, commits (newest first in topological order, each with hash, short, author, at, subject, body, parents, insertions, deletions, binary_files, labels and is_head, and rem with id, name and picture when Raticode recorded the Rem whose task made it) and has_more. unavailable lists each branch or tag whose commit isn't in the repository yet, as id, name and type (local, remote or tag): a worker's sandboxed turn keeps its new commits in an objects folder of its own until it ends. History leaves those out and shows the rest; the phone names them above the graph (fixture desktop.result.source-control-history). An older desktop sends no unavailable and fails the whole read instead. refs picks ref IDs from refs or unavailable, HEAD, or the categories local, remote and tag; a picked ref that is unavailable reads as empty.",
             "if": {
               "properties": {
                 "payload": {
@@ -3019,6 +3127,7 @@
               "op": {
                 "enum": [
                   "browser.open",
+                  "computer.control",
                   "computers.place",
                   "computers.run_there",
                   "computers.set",
@@ -3030,6 +3139,7 @@
                   "provider.account.sign_in",
                   "rem.attachment",
                   "rem.conversation_thread",
+                  "rem.conversation_threads.read",
                   "rem.decision.change",
                   "rem.instruct",
                   "rem.memory.add",
@@ -3048,9 +3158,11 @@
                   "rem.run.resume",
                   "rem.run.retry_review",
                   "rem.run.wake",
+                  "rem.send_to",
                   "rem.take_back",
                   "rem.task.create",
                   "rem.task.delete",
+                  "rem.task.edit",
                   "rem.task.pause",
                   "rem.task.resume",
                   "rem.task.run",
@@ -3060,6 +3172,7 @@
                   "selfwork.report.seen",
                   "selfwork.settings",
                   "selfwork.stop",
+                  "selfwork.window",
                   "settings.update",
                   "workflows.rerun",
                   "workflows.resume",
@@ -3092,6 +3205,135 @@
           }
         },
         "allOf": [
+          {
+            "$comment": "rem.memories and rem.memory.* results include a revision on each memory. The result and each rem.home memory note with a dated saved entry also include timezone, the computer's IANA zone for displaying until instants and interpreting a picked YYYY-MM-DD. Older computers omit timezone. Edit (including end dates and Keep) and Forget send the revision shown when editing or confirming. A conflict leaves the memory intact and the phone reads rem.memories again. Repeating Forget after removal succeeds. Older peers omit the revision. In rem.home, undone on a reply's memory note means Undo has run. undo_result says how much it reversed (complete, partial or none). Each entry it left alone has skipped (edited, forgotten or unverified). Older replies and older desktops can omit undo_result, in which case the outcome is unknown.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "enum": ["rem.memory.edit", "rem.memory.forget"]
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "properties": {
+                        "expected_revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "$comment": "When overview reports rem_conversation_reads, Mark all read sends one read_seq per displayed For you or Unread thread. The result refreshes rem.home. Older desktops receive individual rem.conversation_thread actions.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {"op": {"const": "rem.conversation_threads.read"}},
+                  "required": ["op"]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "reads": {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 60,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "root_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                              "read_seq": {"type": "integer", "minimum": 1}
+                            },
+                            "required": ["root_id", "read_seq"],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": ["reads"],
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "$comment": "rem.conversation_thread sends the seq shown in rem.home conversation_threads as read_seq when marking read. For automatic reads, latest_id on the same row identifies the message to show first. Older desktops omit latest_id. Older phones omit read_seq and mark through the latest message. When overview reports rem_conversation_renames, send the name displayed when editing began as expected_title with title. A conflict leaves the saved name unchanged and reports it in detail. Older clients omit expected_title.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "rem.conversation_thread"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "root_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "pinned": {
+                          "type": "boolean"
+                        },
+                        "title": {
+                          "type": "string",
+                          "maxLength": 200
+                        },
+                        "expected_title": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200
+                        },
+                        "read": {
+                          "type": "boolean"
+                        },
+                        "read_seq": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      },
+                      "required": [
+                        "root_id"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            }
+          },
           {
             "$comment": "workflows.run names the workflow, the saved revision the phone was shown, and typed run inputs from the phone's Run form. The desktop checks the inputs against the workflow's input schema. file_ids maps a file input to a file the phone already uploaded on its Rem file channel, as Share to Rem does; the desktop copies it into the run.",
             "if": {
@@ -3330,6 +3572,56 @@
                         "workflow_id",
                         "trigger_id",
                         "fingerprint"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "$comment": "computer.control is the user's answer from the phone's RT Computer Use remote: answer settles one approval or question from computer.status by approval_id with value allow or deny (an app or action approval) or one of the question's choices; resume lets Rem continue after the user took over the mouse; stop ends the turn's access, as Stop on the on-screen bar does. The phone can't click, type or see the screen through it. Phones send it only to desktops whose overview has computer_use. Like every phone request it passes the phone guard first.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "computer.control"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "control": {
+                          "enum": [
+                            "answer",
+                            "resume",
+                            "stop"
+                          ]
+                        },
+                        "approval_id": {
+                          "type": "string",
+                          "pattern": "^a[0-9]{1,9}$"
+                        },
+                        "value": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 40
+                        }
+                      },
+                      "required": [
+                        "control"
                       ],
                       "additionalProperties": false
                     }
@@ -3817,6 +4109,59 @@
             }
           },
           {
+            "$comment": "selfwork.window is End now on the self-work window running now and Cancel on one coming up, as Settings > Rem > Self-work does: action cancel and the window's id from the selfwork.read view's schedule. rem_id acts on an added Rem's own windows. A window that already ended is refused as a conflict with 'That self-work window already ended.' The answer is the selfwork.read view. Phones send it only to desktops whose selfwork.read schedule has cancellable.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "selfwork.window"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "action": {
+                          "enum": [
+                            "cancel"
+                          ]
+                        },
+                        "window_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "rem_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "window_id"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "params"
+                  ]
+                }
+              }
+            }
+          },
+          {
             "$comment": "selfwork.objectives changes the self-work objectives, as Rem's side pane does: add (text, done_when, and project_id for one of Rem's projects' own objectives, or none for a global one), edit (id, text, done_when, and project_id to move it to that project or global true to move it to the global ones; with neither it stays where it is), remove, check or uncheck (id). expected_revision is the objectives' revision the phone showed; a stale one is refused (conflict). The desktop refuses a project that isn't one of Rem's projects (invalid) an objective no longer on the list (not_found), and a move into a list that is full (invalid) or already has the same open objective (conflict); a refused move leaves the objective where it was. Only a desktop whose objectives view has movable true takes project_id or global with edit. ask (project_id) is the Ask Rem button: the desktop starts Rem writing three to five broad, open-ended objectives for that project in the background and refuses one already under way for it (conflict) or a full list (invalid); only a desktop whose objectives view has askable true takes it. The objectives view's asking holds each project's latest ask by project ID: state asking, added or failed, a message for the user, added (how many) and at. The answer is the selfwork.read view; a desktop whose selfwork.read view has no projects field doesn't take this op. rem_id names an added Rem whose own objectives change (none is the default Rem's); its answer is that Rem's selfwork.read view, the one selfwork.read with the same rem_id reads, and a removed Rem is refused (invalid). Only a desktop whose overview has rems true takes rem_id.",
             "if": {
               "properties": {
@@ -4040,6 +4385,121 @@
             }
           },
           {
+            "$comment": "rem.rems.change adds, changes or removes a Rem as the user, as Settings > Rems does: action add, edit or remove, rem_id for edit and remove, revision (the rem.rems view's, refused when the Rems changed since), and the fields that change. fallback_providers is the Rem's whole ordered list of fallback providers (rem_provider_fallbacks on the desktop): up to the rem.rems view's fallback_max entries, each a provider ID and an optional model (blank runs that provider's default model); the desktop checks it with the same rules as its own settings and refuses a provider it doesn't know, a model that doesn't run there or an entry listed twice (invalid). stop_fallback true, with action edit, is Stop using fallback model: the Rem's work goes back to its own provider at once; it needs no revision. The rem.rems view's rows carry fallback_providers and fallback (the fallback standing in now or why the Rem's self-work stopped, as in rem.home, or null), with fallback_hours and fallback_max beside them. Each Rem's optional work_model is its named work model after inheritance and provider defaults, or blank for the CLI default. fallback_readiness maps checked provider IDs to booleans. Only true allows automatic selection. rem.home carries provider_fallbacks: each Rem's fallback standing in (rem_id, kind fallback, provider, model, label, from_provider, from_label, cause, reason and until, when its work goes back) or its stopped self-work (rem_id, kind stopped, provider, label, cause, text, retry_at, empty or when self-work tries again, has_fallbacks and self_work_revision, the revision of that Rem's self-work settings, which Try again now sends back as expected_revision with selfwork.settings start_now true and that rem_id). A desktop without provider_fallbacks in rem.home has no fallback providers, and phones show no banner then. The answer is the rem.rems view.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "rem.rems.change"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "colour_only_picture": {
+                          "$comment": "On edit with the displayed revision, restore a colour-only picture without picture or picture_parts. Send only when rem.rems advertises supports_colour_only_picture.",
+                          "enum": ["teal", "amber", "rose", "violet", "lime", "sky", "coral", "slate"]
+                        },
+                        "picture_parts": {
+                          "$comment": "Optional for added Rems. Send only when the current rem.rems view advertises picture_parts_version 1. The desktop sets picture to fur for older clients. A change with only picture updates fur and keeps the other choices.",
+                          "type": "object",
+                          "properties": {
+                            "version": {
+                              "const": 1
+                            },
+                            "face": {
+                              "enum": [
+                                "cheerful",
+                                "sleepy",
+                                "curious"
+                              ]
+                            },
+                            "ears": {
+                              "enum": [
+                                "round",
+                                "pointed",
+                                "folded"
+                              ]
+                            },
+                            "fur": {
+                              "enum": [
+                                "teal",
+                                "amber",
+                                "rose",
+                                "violet",
+                                "lime",
+                                "sky",
+                                "coral",
+                                "slate"
+                              ]
+                            },
+                            "background": {
+                              "enum": [
+                                "teal",
+                                "amber",
+                                "rose",
+                                "violet",
+                                "lime",
+                                "sky",
+                                "coral",
+                                "slate"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "version",
+                            "face",
+                            "ears",
+                            "fur",
+                            "background"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "stop_fallback": {
+                          "const": true
+                        },
+                        "fallback_providers": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "provider": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 40,
+                                "pattern": "^[a-z0-9_]+$"
+                              },
+                              "model": {
+                                "type": "string",
+                                "maxLength": 160
+                              }
+                            },
+                            "required": [
+                              "provider"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
             "$comment": "computers.place saves one consumer's placement: consumer is rem, from computers.placement, strategy is overflow (fill one computer, then the next), balanced (spread evenly) or manual (only the computers listed in computers). Only manual takes computers, at least one, each from computers.placement; shared lists the computers others may also be assigned, and a computer in two manual placements must be shared in both. The desktop refuses an unknown consumer or computer, or a computer assigned elsewhere without sharing (invalid, with the reason). The answer is the computers.placement view. Phones send it only to desktops whose overview has computer_placement.",
             "if": {
               "properties": {
@@ -4108,6 +4568,173 @@
                 }
               }
             }
+          },
+          {
+            "$comment": "rem.task.create takes criteria, the New task form's Done when lines, only on desktops whose overview has rem_task_edit; each becomes one of the task's criteria, written by the user.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "rem.task.create"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "criteria": {
+                          "type": "array",
+                          "maxItems": 40,
+                          "items": {
+                            "type": "string",
+                            "maxLength": 600
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "$comment": "rem.task.edit is Edit on a Rem task's page, the desktop's Save on its task sheet: task_id and expected_revision (the revision the phone's rem.task read showed) with only the fields the user changed: title, type, prompt, project_id (a catalog project from the overview, or \"\" for none, never a folder), rem_id (the Rem that owns the task from its next run, sent only while the user has two or more Rems), schedule (once, daily, weekly or interval; a Custom cron schedule stays as it is, since the phone shows it as text) and criteria (the Done when lines: a line sent back as rem.task showed it keeps its criterion, a new or changed line is the user's, and the list replaces the old one). A prompt sent back as rem.task showed it, cut at 8000 characters, keeps the whole prompt. The desktop refuses a stale expected_revision as a conflict with 'This task changed on the computer. Here is its newest version.', and the phone reads the task again. The answer is the rem.task view at the new revision, whose project_id names the task's project. Phones send it, and criteria with rem.task.create (the New task form's Done when lines, each the user's), only to desktops whose overview has rem_task_edit. Like every phone request it passes the phone guard first.",
+            "if": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "op": {
+                      "const": "rem.task.edit"
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "payload": {
+                  "properties": {
+                    "params": {
+                      "type": "object",
+                      "properties": {
+                        "task_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "expected_revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "title": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 160
+                        },
+                        "type": {
+                          "enum": [
+                            "research",
+                            "maintain",
+                            "develop",
+                            "errand",
+                            "reminder"
+                          ]
+                        },
+                        "prompt": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 8000
+                        },
+                        "project_id": {
+                          "type": "string",
+                          "maxLength": 128
+                        },
+                        "rem_id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64
+                        },
+                        "schedule": {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "once",
+                                "daily",
+                                "weekly",
+                                "interval"
+                              ]
+                            },
+                            "at": {
+                              "type": "string",
+                              "maxLength": 80
+                            },
+                            "local_time": {
+                              "type": "string",
+                              "pattern": "^([01]?\\d|2[0-3]):[0-5]\\d$"
+                            },
+                            "weekdays": {
+                              "type": "array",
+                              "maxItems": 7,
+                              "items": {
+                                "enum": [
+                                  "monday",
+                                  "tuesday",
+                                  "wednesday",
+                                  "thursday",
+                                  "friday",
+                                  "saturday",
+                                  "sunday"
+                                ]
+                              }
+                            },
+                            "every_minutes": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 525600
+                            },
+                            "timezone": {
+                              "type": "string",
+                              "maxLength": 80
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "criteria": {
+                          "type": "array",
+                          "maxItems": 40,
+                          "items": {
+                            "type": "string",
+                            "maxLength": 600
+                          }
+                        }
+                      },
+                      "required": [
+                        "task_id",
+                        "expected_revision"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                }
+              }
+            }
           }
         ]
       }
@@ -4129,6 +4756,8 @@
                 "enum": [
                   "browser.open",
                   "browser.tabs",
+                  "computer.control",
+                  "computer.status",
                   "computers.list",
                   "computers.place",
                   "computers.placement",
@@ -4152,6 +4781,7 @@
                   "provider.accounts",
                   "rem.attachment",
                   "rem.conversation_thread",
+                  "rem.conversation_threads.read",
                   "rem.decision.change",
                   "rem.decisions",
                   "rem.draft",
@@ -4178,10 +4808,12 @@
                   "rem.run.retry_review",
                   "rem.run.wake",
                   "rem.search",
+                  "rem.send_to",
                   "rem.take_back",
                   "rem.task",
                   "rem.task.create",
                   "rem.task.delete",
+                  "rem.task.edit",
                   "rem.task.pause",
                   "rem.task.resume",
                   "rem.task.run",
@@ -4193,6 +4825,7 @@
                   "selfwork.report.seen",
                   "selfwork.settings",
                   "selfwork.stop",
+                  "selfwork.window",
                   "settings.get",
                   "settings.update",
                   "source_control.commit",
@@ -4233,6 +4866,10 @@
                 "maximum": 48
               },
               "body": {
+                "$comment": "The assembled JSON view for rem.rems and rem.rems.change includes picture_parts_version (integer 1) beside pictures even if only the default Rem exists. Missing or unsupported versions allow colour-only edits with picture. Never reduce an unsaved custom picture to a colour. An added Rem's previous_picture holds its preceding distinct picture and optional picture_parts. supports_colour_only_picture true allows restoring a picture without parts.",
+                "examples": [
+                  "{\"revision\":0,\"rems\":[{\"id\":\"rem\",\"name\":\"Rem\",\"picture\":\"rem\"}],\"pictures\":[\"teal\",\"amber\",\"rose\",\"violet\",\"lime\",\"sky\",\"coral\",\"slate\"],\"picture_parts_version\":1}"
+                ],
                 "type": "string",
                 "maxLength": 24000
               },

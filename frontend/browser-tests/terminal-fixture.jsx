@@ -16,15 +16,35 @@ Terminal.prototype.open = function openAndRecord(element) {
 };
 
 let sendData = null;
+let sendExit = null;
 window.shellInput = [];
+// What each create was asked for, the session it gave, and the errors the next creates
+// throw instead (window.createErrors.push("message")).
+window.createCalls = [];
+window.createErrors = [];
+window.closedSessions = [];
+window.sessionId = "";
+// The program each session runs, as the main process's busy query reports it:
+// window.busyPrograms[sessionId] = "node". A session missing here sits at its prompt.
+window.busyPrograms = {};
 window.goferTerminal = {
-  close: async () => {},
-  create: async () => ({ cwd: "/fixture", id: "fixture-session", shell: "bash" }),
+  busy: async () => Object.entries(window.busyPrograms).map(([id, program]) => ({ id, program })),
+  close: async (id) => { window.closedSessions.push(id); },
+  create: async (options) => {
+    window.createCalls.push(options);
+    const error = window.createErrors.shift();
+    if (error) throw new Error(`Error invoking remote method 'gofer:terminal-create': Error: ${error}`);
+    window.sessionId = window.createCalls.length === 1 ? "fixture-session" : `fixture-session-${window.createCalls.length}`;
+    return { cwd: options.cwd, id: window.sessionId, shell: "bash" };
+  },
   onData(listener) {
     sendData = listener;
     return () => { sendData = null; };
   },
-  onExit: () => () => {},
+  onExit(listener) {
+    sendExit = listener;
+    return () => { sendExit = null; };
+  },
   onOpenEditor: () => () => {},
   resize: async () => {},
   write: async (_id, data) => { window.shellInput.push(data); },
@@ -33,8 +53,13 @@ window.goferTerminal = {
 window.printInTerminal = (data) => new Promise((resolve) => {
   const terminal = window.terminals.at(-1);
   const parsed = terminal.onWriteParsed(() => { parsed.dispose(); resolve(true); });
-  sendData({ data, id: "fixture-session" });
+  sendData({ data, id: window.sessionId });
 });
+// Ends the shell as if it exited with exitCode.
+window.exitShell = (exitCode) => sendExit({ exitCode, id: window.sessionId, signal: 0 });
+// Settings › Terminal, as the app opens it.
+window.terminalSettingsRequests = 0;
+window.addEventListener("raticode:open-terminal-settings", () => { window.terminalSettingsRequests += 1; });
 window.sessionReady = () => Boolean(sendData && window.terminals.length);
 // Terminal links: the one file that exists, and what Ctrl+click opened.
 const existingFiles = new Set(["/fixture/src/a.py"]);
@@ -49,8 +74,16 @@ window.addEventListener("keydown", (event) => window.keysReachingWindow.push(eve
 window.keysPressed = [];
 window.addEventListener("keydown", (event) => window.keysPressed.push(event.key), true);
 
+// window.remountTerminals() unmounts the terminal pane and mounts a new one, as a
+// Terminal location switch does.
+function Workspace() {
+  const [mount, setMount] = React.useState(0);
+  window.remountTerminals = () => setMount((value) => value + 1);
+  return <TerminalWorkspace key={mount} active projectRoot="/fixture" settings={DEFAULT_APP_SETTINGS} theme="light" />;
+}
+
 createRoot(document.getElementById("root")).render(
   <div style={{ height: 420, position: "relative", width: 900 }}>
-    <TerminalWorkspace active projectRoot="/fixture" settings={DEFAULT_APP_SETTINGS} theme="light" />
+    <Workspace />
   </div>,
 );

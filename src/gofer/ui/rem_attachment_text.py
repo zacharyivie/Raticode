@@ -1,11 +1,12 @@
 """The readable text of files attached in Rem's chat, one bounded part at a time.
 
 Rem's chat model has no file tools, so the backend reads an attached text file for it.
-HTML becomes plain text: styles, scripts and drawings are dropped, and headings, list
-items and table rows stay readable (tables as ``| a | b |`` rows). The request a file
-came with carries its first part (``first_part``); an ``attachment`` lookup reads any
-later part, or the part where some words first appear (``read_part``). Both say how long
-the whole text is and where the next part starts, so Rem knows what it hasn't seen yet.
+HTML becomes Markdown through read-web-page's reader (``web_page.read_html``) with the
+whole page kept: styles, scripts and drawings are dropped, and headings, list items,
+links and tables stay readable. The request a file came with carries its first part
+(``first_part``); an ``attachment`` lookup reads any later part, or the part where some
+words first appear (``read_part``). Both say how long the whole text is and where the
+next part starts, so Rem knows what it hasn't seen yet.
 """
 
 from __future__ import annotations
@@ -15,10 +16,10 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
+from gofer.rattish.web_page import read_html
 from gofer.utils.atomic_output import open_binary_input
 
 # Files attached in Rem's chat are uploaded under this chat attachment thread.
@@ -180,200 +181,17 @@ def read_part(
 
 # HTML ------------------------------------------------------------------------------
 
-_HIDDEN = {"script", "style", "noscript", "template", "svg", "head", "math", "object"}
-_BLOCKS = {
-    "p", "div", "section", "article", "header", "footer", "main", "aside", "nav",
-    "blockquote", "figure", "figcaption", "details", "summary", "dl", "dt", "dd",
-    "form", "fieldset", "address", "hr", "caption",
-}  # fmt: skip
-_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
-_LABELS = {"span", "b", "strong", "em", "i", "small", "label", "time", "code", "kbd", "mark"}
-
-
-class _Readable(HTMLParser):
-    """HTML as plain text that keeps headings, list items and table rows apart."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.out: list[str] = []
-        self.hidden = 0
-        self.pre = 0
-        self.in_title = False
-        # Only the page's own <title>; a drawing's <title> elements are captions.
-        self.title_done = False
-        self.title: list[str] = []
-        self.row: list[str] | None = None
-        self.row_header = True
-        self.cell: list[str] | None = None
-        # Rows written so far in each open table, innermost last.
-        self.tables: list[int] = []
-        self.links: list[str | None] = []
-        # An inline label just opened or closed: ``<b>Ledger</b>13 Nov`` reads
-        # "Ledger 13 Nov" when the next text runs straight on from a word.
-        self.label_edge = False
-
-    # Writing -------------------------------------------------------------------------
-
-    def _write(self, value: str) -> None:
-        if self.cell is not None:
-            self.cell.append(value)
-        else:
-            self.out.append(value)
-
-    def _at_line_start(self) -> bool:
-        target = self.cell if self.cell is not None else self.out
-        for piece in reversed(target):
-            if piece:
-                return piece.endswith("\n")
-        return True
-
-    def _last_char(self) -> str:
-        target = self.cell if self.cell is not None else self.out
-        last = next((piece for piece in reversed(target) if piece), "")
-        return last[-1:] if last else ""
-
-    def _break(self, value: str = "\n\n") -> None:
-        self._write(" " if self.cell is not None else value)
-
-    def _end_cell(self) -> None:
-        if self.cell is None:
-            return
-        value = re.sub(r"\s+", " ", "".join(self.cell)).strip().replace("|", "\\|")
-        self.cell = None
-        if self.row is None:
-            self.row = []
-        self.row.append(value)
-
-    def _end_row(self) -> None:
-        self._end_cell()
-        if self.row is None:
-            return
-        cells, header, self.row = self.row, self.row_header, None
-        self.row_header = True
-        if not any(cells):
-            return
-        if not self._at_line_start():
-            self.out.append("\n")
-        self.out.append("| " + " | ".join(cells) + " |\n")
-        if self.tables:
-            if self.tables[-1] == 0 and header:
-                self.out.append("|" + " --- |" * len(cells) + "\n")
-            self.tables[-1] += 1
-
-    # Parsing -------------------------------------------------------------------------
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "title" and not self.title_done:
-            self.in_title = True
-        if tag in _HIDDEN:
-            self.hidden += 1
-            return
-        if self.hidden:
-            return
-        if tag in _HEADINGS:
-            self._break()
-            if self.cell is None:
-                self._write("#" * int(tag[1]) + " ")
-        elif tag in _BLOCKS:
-            self._break()
-        elif tag == "pre":
-            self.pre += 1
-            self._break()
-        elif tag in {"ul", "ol"}:
-            self._break("\n")
-        elif tag == "li":
-            self._write(" " if self.cell is not None else "\n- ")
-        elif tag == "br":
-            self._break("\n")
-        elif tag == "table":
-            self._end_row() if self.cell is None else self._end_cell()
-            self.tables.append(0)
-            self.out.append("\n\n")
-        elif tag == "tr":
-            self._end_row()
-            self.row = []
-        elif tag in {"td", "th"}:
-            self._end_cell()
-            if self.row is None:
-                self.row = []
-            if tag == "td":
-                self.row_header = False
-            self.cell = []
-        elif tag == "a":
-            href = dict(attrs).get("href") or ""
-            keep = href.startswith(("http://", "https://", "file:", "/", "./", "../"))
-            self.links.append(href if keep else None)
-        elif tag in _LABELS:
-            self.label_edge = True
-        elif tag == "img":
-            alt = (dict(attrs).get("alt") or "").strip()
-            if alt:
-                self._write(f"[image: {alt}]")
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "title" and self.in_title:
-            self.in_title = False
-            self.title_done = True
-        if tag in _HIDDEN:
-            self.hidden = max(0, self.hidden - 1)
-            return
-        if self.hidden:
-            return
-        if tag in _HEADINGS or tag in _BLOCKS:
-            self._break()
-        elif tag == "pre":
-            self.pre = max(0, self.pre - 1)
-            self._break()
-        elif tag in {"ul", "ol"}:
-            self._break("\n")
-        elif tag in {"td", "th"}:
-            self._end_cell()
-        elif tag == "tr":
-            self._end_row()
-        elif tag == "table":
-            self._end_row()
-            if self.tables:
-                self.tables.pop()
-            self.out.append("\n\n")
-        elif tag in _LABELS:
-            self.label_edge = True
-        elif tag == "a" and self.links:
-            href = self.links.pop()
-            if href:
-                self._write(f" ({href})")
-
-    def handle_data(self, data: str) -> None:
-        if self.in_title:
-            self.title.append(data)
-        if self.hidden:
-            return
-        if self.pre and self.cell is None:
-            self._write(data)
-            return
-        value = re.sub(r"\s+", " ", data)
-        if self.label_edge and value[:1].isalnum() and self._last_char().isalnum():
-            value = " " + value
-        if value.strip():
-            self.label_edge = False
-        if value.startswith(" ") and self._at_line_start():
-            value = value[1:]
-        if value:
-            self._write(value)
-
-    def text(self) -> str:
-        self._end_row()
-        body = "".join(self.out)
-        body = re.sub(r"[ \t]+\n", "\n", body)
-        body = re.sub(r"\n{3,}", "\n\n", body).strip()
-        title = re.sub(r"\s+", " ", "".join(self.title)).strip()
-        if title and not body.startswith(f"# {title}"):
-            return f"Title: {title}\n\n{body}"
-        return body
-
 
 def html_to_text(content: str) -> str:
-    """Readable text of an HTML page: headings as ``#`` lines, tables as ``|`` rows."""
-    reader = _Readable()
-    reader.feed(content)
-    reader.close()
-    return reader.text()
+    """Readable text of a whole HTML page, as read-web-page reads it in Markdown.
+
+    Headings are ``#`` lines, tables ``|`` rows under a ``| --- |`` delimiter row, links
+    ``[text](href)`` and images ``[image: alt]``. Navigation, sidebars, headers and
+    footers stay; scripts, styles and drawings don't. The page's title comes first
+    unless the text already starts with it as a heading.
+    """
+    page = read_html(content, "", whole_page=True)
+    body = page.text
+    if page.title and not body.startswith(f"# {page.title}"):
+        return f"Title: {page.title}\n\n{body}"
+    return body

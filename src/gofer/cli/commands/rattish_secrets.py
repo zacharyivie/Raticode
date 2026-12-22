@@ -100,10 +100,13 @@ def list_secrets(
     data_dir: Path | None = _DATA_DIR_OPTION,
 ) -> None:
     """List saved workflow secret names. Values are never shown."""
-    from gofer.rattish.workflow_secrets import list_workflow_secrets
+    from gofer.rattish.workflow_secrets import WorkflowSecretError, list_workflow_secrets
 
     require_format(output_format)
-    secrets = list_workflow_secrets(data_dir or get_data_dir())
+    try:
+        secrets = list_workflow_secrets(data_dir or get_data_dir())
+    except WorkflowSecretError as exc:
+        raise fail(str(exc), output_format) from None
     if output_format == "json":
         typer.echo(json.dumps({"ok": True, "secrets": secrets}, sort_keys=True))
         return

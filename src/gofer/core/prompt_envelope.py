@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
+import stat
 import sys
 import threading
 import tomllib
@@ -12,13 +15,139 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+
+from gofer.core.provider_profiles import is_loopback_base_url
+
+logger = logging.getLogger(__name__)
 
 
 class SkillReference(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=4096)
     enabled: bool = True
+
+
+MAX_MCP_SECRETS = 20
+# The names Raticode's workflow secrets take (gofer.rattish.workflow_secrets).
+_SECRET_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}")
+# A header name is an HTTP token (RFC 9110).
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}")
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+# A local server's secret variable is set in the provider's own process too (Codex
+# passes it on by name), so it can't replace one that process or Raticode relies on.
+_RESERVED_VARIABLES = frozenset(
+    {
+        "HOME", "LANG", "LANGUAGE", "LOGNAME", "NODE_OPTIONS", "PATH", "PWD", "PYTHONHOME",
+        "PYTHONPATH", "SHELL", "TEMP", "TERM", "TMP", "TMPDIR", "USER", "USERPROFILE",
+    }
+)  # fmt: skip
+_RESERVED_VARIABLE_PREFIXES = (
+    "CLAUDE_", "CODEX_", "CURSOR_", "DYLD_", "GOFER_", "LC_", "LD_", "RATICODE_", "XDG_",
+)  # fmt: skip
+# A Codex turn passes every local server's secret variables in Codex's own environment
+# (codex_mcp_env), so they also reach Codex and each command it runs. These say where
+# Codex and those commands send requests, which certificates they trust, how git and
+# shells start, where packages come from and which model account Codex uses. Claude
+# Code, Cursor and Copilot hand each server its own variables, so only a Codex turn
+# leaves out a server that names one (gofer.core.mcp_secrets).
+_CODEX_SHARED_VARIABLES = frozenset(
+    {
+        "ALL_PROXY", "BASHOPTS", "BASH_ENV", "CDPATH", "CURL_CA_BUNDLE", "EDITOR", "ENV",
+        "FTP_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "IFS", "NODE_EXTRA_CA_CERTS", "NODE_PATH",
+        "NODE_TLS_REJECT_UNAUTHORIZED", "NO_PROXY", "PAGER", "PERL5LIB", "PERL5OPT",
+        "PROMPT_COMMAND", "PS4", "PYTHONSTARTUP", "REQUESTS_CA_BUNDLE", "RUBYLIB", "RUBYOPT",
+        "SHELLOPTS", "SSLKEYLOGFILE", "SSL_CERT_DIR", "SSL_CERT_FILE", "VISUAL", "ZDOTDIR",
+    }
+)  # fmt: skip
+_CODEX_SHARED_PREFIXES = (
+    "ANTHROPIC_", "AZURE_OPENAI_", "GIT_", "NPM_CONFIG_", "OPENAI_", "PIP_", "UV_",
+)  # fmt: skip
+
+
+def shared_with_codex(name: str) -> bool:
+    """Whether a local server's secret variable ``name`` would also change how Codex, or
+    a command it runs, connects, trusts certificates, starts a shell or git, installs
+    packages or signs in. Case doesn't matter: curl and git read lower-case proxies too."""
+    upper = name.upper()
+    return upper in _CODEX_SHARED_VARIABLES or upper.startswith(_CODEX_SHARED_PREFIXES)
+
+
+def _secret_name(value: str) -> str:
+    if not _SECRET_NAME.fullmatch(value):
+        raise ValueError(
+            f"{value!r} isn't a workflow secret name: it starts with a letter or underscore "
+            "and uses only letters, digits, _, . and -, such as SEARCH_KEY"
+        )
+    return value
+
+
+class McpSecretHeader(BaseModel):
+    """An HTTP header whose value is a saved workflow secret, named, never stored here."""
+
+    model_config = ConfigDict(extra="forbid")
+    header: str
+    secret: str
+
+    @field_validator("header")
+    @classmethod
+    def header_name(cls, value: str) -> str:
+        if not _HEADER_NAME.fullmatch(value):
+            raise ValueError(f"{value!r} isn't a header name, such as X-Api-Key")
+        return value
+
+    @field_validator("secret")
+    @classmethod
+    def secret_name(cls, value: str) -> str:
+        return _secret_name(value)
+
+
+class McpSecretVariable(BaseModel):
+    """A local server's environment variable whose value is a saved workflow secret."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    secret: str
+
+    @field_validator("name")
+    @classmethod
+    def variable_name(cls, value: str) -> str:
+        if not _VARIABLE_NAME.fullmatch(value):
+            raise ValueError(
+                f"{value!r} isn't an environment variable name: use letters, digits and "
+                "underscores, not starting with a digit"
+            )
+        upper = value.upper()
+        if upper in _RESERVED_VARIABLES or upper.startswith(_RESERVED_VARIABLE_PREFIXES):
+            raise ValueError(
+                f"{value} is a variable the provider or Raticode itself uses; name the one "
+                "the server reads its key from"
+            )
+        return value
+
+    @field_validator("secret")
+    @classmethod
+    def secret_name(cls, value: str) -> str:
+        return _secret_name(value)
+
+
+SECRET_HEADERS_NEED_HTTPS = (
+    "A server that takes a key from a workflow secret needs an https:// address unless it "
+    "runs on this computer"
+)
+
+
+def secret_headers_allowed(url: str) -> bool:
+    """Whether a server at ``url`` may get a workflow secret in a header.
+
+    Over plain http:// the key would cross the network readable by anyone on the way,
+    so only https:// or a server on this computer qualifies.
+    """
+    try:
+        scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        return False
+    return scheme == "https" or (scheme == "http" and is_loopback_base_url(url))
 
 
 class McpReference(BaseModel):
@@ -31,9 +160,67 @@ class McpReference(BaseModel):
     enabled: bool = True
     # Resolve the definition from the Rem resource library when the turn starts.
     library: bool = False
+    # Keys from saved workflow secrets: headers for an HTTP server, environment variables
+    # for a local one. Only names are kept; a turn reads the values when it starts
+    # (gofer.core.mcp_secrets) and holds them in _secret_values, which is never saved.
+    secretHeaders: list[McpSecretHeader] = Field(default_factory=list, max_length=MAX_MCP_SECRETS)
+    secretEnv: list[McpSecretVariable] = Field(default_factory=list, max_length=MAX_MCP_SECRETS)
+    _secret_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    # The folder an unattended Codex turn starts this local server in, as its cwd
+    # (gofer.core.mcp_start); never saved. Other providers get a launcher instead.
+    _start_folder: str = PrivateAttr(default="")
+
+    @property
+    def secret_names(self) -> list[tuple[str, str]]:
+        """(header or variable name, workflow secret name) pairs."""
+        return [(item.header, item.secret) for item in self.secretHeaders] + [
+            (item.name, item.secret) for item in self.secretEnv
+        ]
+
+    def with_secret_values(self, values: dict[str, str]) -> McpReference:
+        """A copy carrying this turn's secret values, keyed by header or variable name."""
+        copy = self.model_copy()
+        copy._secret_values = dict(values)
+        return copy
+
+    def with_start_folder(self, folder: str) -> McpReference:
+        """A copy that Codex starts in ``folder`` (its ``cwd`` field)."""
+        copy = self.model_copy()
+        copy._start_folder = folder
+        return copy
+
+    @property
+    def start_folder(self) -> str:
+        return self._start_folder
+
+    def secret_headers(self) -> dict[str, str]:
+        """Header values read for this turn; empty until with_secret_values."""
+        return {
+            item.header: self._secret_values[item.header]
+            for item in self.secretHeaders
+            if item.header in self._secret_values
+        }
+
+    def secret_env(self) -> dict[str, str]:
+        """Variable values read for this turn; empty until with_secret_values."""
+        return {
+            item.name: self._secret_values[item.name]
+            for item in self.secretEnv
+            if item.name in self._secret_values
+        }
 
     @model_validator(mode="after")
     def validate_connection(self) -> McpReference:
+        if self.secretHeaders and self.type != "http":
+            raise ValueError("Only an HTTP server takes secret headers")
+        if self.secretEnv and self.type != "stdio":
+            raise ValueError("Only a local program server takes secret environment variables")
+        headers = [item.header.lower() for item in self.secretHeaders]
+        if len(headers) != len(set(headers)):
+            raise ValueError("Name each secret header once")
+        variables = [item.name for item in self.secretEnv]
+        if len(variables) != len(set(variables)):
+            raise ValueError("Name each secret environment variable once")
         if self.type == "stdio":
             if not self.command.strip():
                 raise ValueError("Enter an executable for the stdio server")
@@ -47,6 +234,8 @@ class McpReference(BaseModel):
                 or endpoint.fragment
             ):
                 raise ValueError("Use an HTTP endpoint without credentials or fragments")
+            if self.secretHeaders and not secret_headers_allowed(self.url):
+                raise ValueError(SECRET_HEADERS_NEED_HTTPS)
         return self
 
 
@@ -57,6 +246,9 @@ class AgentResources(BaseModel):
     web: bool = True
     agents: bool = True
     browser: bool = False
+    # RT Computer Use (Feature Preview): the screen, mouse and keyboard, through
+    # Raticode's own MCP server (gofer.ui.computer_tools). Ignored while the preview is off.
+    computer: bool = False
     skills: list[SkillReference] = Field(default_factory=list, max_length=100)
     mcpServers: list[McpReference] = Field(default_factory=list, max_length=100)
 
@@ -70,7 +262,7 @@ class AgentResources(BaseModel):
     @classmethod
     def none(cls) -> AgentResources:
         """No built-in tools, for narrow provider calls such as drafting or review."""
-        return cls(shell=False, web=False, agents=False, browser=False)
+        return cls(shell=False, web=False, agents=False, browser=False, computer=False)
 
 
 BROWSER_MCP_NAME = "browser"
@@ -121,6 +313,22 @@ def with_browser(
         )
     servers = [item for item in resources.mcpServers if item.name != BROWSER_MCP_NAME]
     servers.append(server)
+    return resources.model_copy(update={"mcpServers": servers})
+
+
+COMPUTER_MCP_NAME = "computer"
+
+
+def with_computer(resources: AgentResources, server: McpReference) -> AgentResources:
+    """Back the Computer switch with Raticode's one computer MCP server, for every provider.
+
+    It replaces any server the user named the same, so the switch always means
+    Raticode's gated tools.
+    """
+    if not resources.computer:
+        return resources
+    servers = [item for item in resources.mcpServers if item.name != COMPUTER_MCP_NAME]
+    servers.append(server.model_copy(update={"name": COMPUTER_MCP_NAME, "enabled": True}))
     return resources.model_copy(update={"mcpServers": servers})
 
 
@@ -256,6 +464,8 @@ _tool_server_lock = threading.Lock()
 # Codex reads each Raticode server's token from one of these variables, set only
 # in that Codex process's environment, so no token reaches its command line.
 CODEX_MCP_TOKEN_ENV_PREFIX = "RATICODE_MCP_TOKEN_"
+# Likewise each secret header value (McpReference.secretHeaders).
+CODEX_MCP_SECRET_ENV_PREFIX = "RATICODE_MCP_SECRET_"
 
 
 def add_tool_server_host(host: str) -> None:
@@ -299,11 +509,34 @@ def _codex_bearer_servers(resources: AgentResources) -> dict[str, tuple[str, str
     return servers
 
 
-def codex_mcp_token_env(resources: AgentResources | None) -> dict[str, str]:
-    """Token variables for a Codex process whose arguments came from resource_cli_args."""
+def _codex_secret_headers(resources: AgentResources) -> dict[str, dict[str, tuple[str, str]]]:
+    """Map enabled HTTP servers' secret headers to (variable, value), by server name."""
+    servers: dict[str, dict[str, tuple[str, str]]] = {}
+    count = 0
+    for server in resources.mcpServers:
+        if not server.enabled or server.type != "http" or server.name in servers:
+            continue
+        headers = {}
+        for header, value in server.secret_headers().items():
+            count += 1
+            headers[header] = (f"{CODEX_MCP_SECRET_ENV_PREFIX}{count}", value)
+        if headers:
+            servers[server.name] = headers
+    return servers
+
+
+def codex_mcp_env(resources: AgentResources | None) -> dict[str, str]:
+    """The variables a Codex process whose arguments came from resource_cli_args reads:
+    Raticode's tool tokens, secret header values and local servers' secret variables."""
     if resources is None:
         return {}
-    return {variable: token for _, variable, token in _codex_bearer_servers(resources).values()}
+    env = {variable: token for _, variable, token in _codex_bearer_servers(resources).values()}
+    for headers in _codex_secret_headers(resources).values():
+        env.update(dict(headers.values()))
+    for server in resources.mcpServers:
+        if server.enabled and server.type == "stdio":
+            env.update(server.secret_env())
+    return env
 
 
 def prompt_envelope(*, instructions: str, context: str, request: str) -> str:
@@ -348,9 +581,10 @@ def resource_cli_args(
             "features.computer_use=false",
             "-c",
             "features.image_generation=false",
-            # Viewing images is part of reading files.
+            # Viewing images is part of reading files. Codex 0.156 took this as
+            # features.view_image or tools.view_image; 0.177 refuses the tools. key.
             "-c",
-            "tools.view_image=true",
+            "features.view_image=true",
         ]
         if resources.skills:
             skills = ", ".join(
@@ -376,6 +610,8 @@ def resource_cli_args(
         # Any account on the computer can read a process's command line, so Raticode's
         # tool servers get a tokenless URL and Codex sends the token as a Bearer header.
         bearer = _codex_bearer_servers(resources)
+        # Secret values likewise reach Codex only through its environment, by name.
+        secret_headers = _codex_secret_headers(resources)
         for server in resources.mcpServers:
             # A fresh name prevents Codex from merging inherited transport or credentials.
             fields = [f"enabled={str(server.enabled).lower()}"]
@@ -384,8 +620,31 @@ def resource_cli_args(
                     f"command={json.dumps(server.command)}",
                     f"args={json.dumps(server.args)}",
                 ]
-                if server.name in {"reports", "second_brain"}:
-                    fields += ['env_vars=["RATICODE_REPORT_PDF_URL","RATICODE_REPORT_PDF_TOKEN"]']
+                if server.start_folder:
+                    fields += [f"cwd={json.dumps(server.start_folder)}"]
+                if server.name == COMPUTER_MCP_NAME and resources.computer:
+                    # Codex's non-interactive runs cancel MCP calls that would need its
+                    # approval. RT Computer Use asks the user on the desktop itself.
+                    fields += ['default_tools_approval_mode="approve"']
+                env_vars = (
+                    ["RATICODE_REPORT_PDF_URL", "RATICODE_REPORT_PDF_TOKEN"]
+                    if server.name in {"reports", "second_brain"}
+                    else []
+                )
+                if server.enabled:
+                    env_vars += list(server.secret_env())
+                if env_vars:
+                    fields += [f"env_vars={json.dumps(env_vars, separators=(',', ':'))}"]
+            elif server.name in secret_headers:
+                fields += [
+                    f"url={json.dumps(server.url)}",
+                    "env_http_headers={"
+                    + ",".join(
+                        f"{json.dumps(header)}={json.dumps(variable)}"
+                        for header, (variable, _value) in secret_headers[server.name].items()
+                    )
+                    + "}",
+                ]
             elif server.name in bearer:
                 base_url, variable, _token = bearer[server.name]
                 fields += [
@@ -397,18 +656,30 @@ def resource_cli_args(
                 split = split_tool_server_url(server.url)
                 fields += [f"url={json.dumps(split[0] if split else server.url)}"]
             args += ["-c", f"mcp_servers.{server_names[server.name]}={{" + ",".join(fields) + "}"]
+        # Codex keeps every variable in its environment by default, KEY, SECRET and TOKEN
+        # names too, so its shell commands would see these. MCP servers get only the ones
+        # they name, whatever this filter says.
+        for variable in sorted(codex_mcp_env(resources)):
+            args += ["-c", f'shell_environment_policy.filters.{variable}="exclude"']
         return args
     if provider == "claude_code":
         tools = claude_native_tools(resources, read_only=read_only)
-        servers: dict[str, Any] = {
-            item.name: (
+        # Secret values go in the inline configuration, which chat._private_mcp_config
+        # moves into a file only this account can read before Claude Code starts.
+        servers: dict[str, Any] = {}
+        for item in resources.mcpServers:
+            if not item.enabled:
+                continue
+            entry: dict[str, Any] = (
                 {"type": "stdio", "command": item.command, "args": item.args}
                 if item.type == "stdio"
                 else {"type": "http", "url": item.url}
             )
-            for item in resources.mcpServers
-            if item.enabled
-        }
+            if item.secret_headers():
+                entry["headers"] = item.secret_headers()
+            if item.secret_env():
+                entry["env"] = item.secret_env()
+            servers[item.name] = entry
         # Explicit MCP configuration prevents ambient servers leaking between threads.
         return [
             "--tools",
@@ -438,7 +709,11 @@ def codex_mcp_server_names(
     resources: AgentResources, working_dir: Path | None = None, codex_home: Path | None = None
 ) -> dict[str, str]:
     """Map selected servers to invocation names free of inherited configuration."""
-    inherited = set(_codex_mcp_names(working_dir, codex_home))
+    found, complete = _read_codex_mcp_names(working_dir, codex_home)
+    inherited = set(found)
+    if not complete:
+        # A file Raticode couldn't read may name any server, so no selected name is safe.
+        inherited |= {server.name for server in resources.mcpServers}
     occupied = inherited | {server.name for server in resources.mcpServers}
     names: dict[str, str] = {}
     for server in resources.mcpServers:
@@ -463,6 +738,35 @@ def _codex_mcp_names(working_dir: Path | None, codex_home: Path | None = None) -
     ``codex_home`` is the folder the turn's Codex reads its config from: a Codex
     account's own folder, else Raticode's own CODEX_HOME.
     """
+    return _read_codex_mcp_names(working_dir, codex_home, strict=True)[0]
+
+
+_CODEX_CONFIG_MAX_BYTES = 2 * 1024 * 1024
+_codex_config_logged: set[str] = set()
+
+
+class CodexConfigUnchecked(ValueError):
+    """A Codex config file Codex itself may still load, too large to check here.
+
+    Its MCP servers can't be named, so they can't be turned off for the turn.
+    """
+
+
+def _read_codex_mcp_names(
+    working_dir: Path | None, codex_home: Path | None = None, *, strict: bool = False
+) -> tuple[list[str], bool]:
+    """Return the MCP server names Codex's config files define, and whether all were read.
+
+    A file that isn't a TOML table with an ``mcp_servers`` table (malformed, not UTF-8,
+    nested too deeply, not a regular file, over 2 MiB, or ``mcp_servers`` of another
+    type) makes the answer
+    incomplete instead of raising, so callers can pick names no file could hold.
+
+    ``strict`` is for turning inherited servers off: a file over 2 MiB may still be valid
+    TOML that Codex loads, with servers nobody turned off, so it raises
+    CodexConfigUnchecked and the turn doesn't start. (A file too deeply nested for
+    tomllib is past Codex's own TOML nesting limit too, so Codex doesn't load it.)
+    """
     codex_dir = codex_home or Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     configs = [codex_dir / "config.toml", Path("/etc/codex/config.toml")]
     if working_dir:
@@ -470,12 +774,56 @@ def _codex_mcp_names(working_dir: Path | None, codex_home: Path | None = None) -
             parent / ".codex" / "config.toml" for parent in [working_dir, *working_dir.parents]
         ]
     names: set[str] = set()
+    complete = True
     for config in configs:
         try:
-            if config.stat().st_size > 2 * 1024 * 1024:
-                raise ValueError("Codex configuration exceeds the supported size")
-            document = tomllib.loads(config.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+            servers = _codex_config_servers(config)
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        names.update(document.get("mcp_servers", {}).keys())
-    return sorted(names)
+        # tomllib recurses once per nesting level, so a small file of nested arrays
+        # raises RecursionError; MemoryError covers what still fits under 2 MiB.
+        except (OSError, ValueError, RecursionError, MemoryError) as error:
+            if strict and isinstance(error, _ConfigTooLarge):
+                raise CodexConfigUnchecked(
+                    f"The Codex configuration {config} is over 2 MiB, too large for Raticode "
+                    "to find its tool servers, so it can't turn them off for this turn. "
+                    "Shorten or remove the file to use Codex here."
+                ) from None
+            complete = False
+            if str(config) not in _codex_config_logged:
+                _codex_config_logged.add(str(config))
+                # Name the file and the kind of fault, never its contents.
+                logger.info(
+                    "Codex configuration %s can't be read (%s); selected MCP servers get "
+                    "raticode_ names",
+                    config,
+                    type(error).__name__,
+                )
+            continue
+        names.update(servers)
+    return sorted(names), complete
+
+
+class _ConfigTooLarge(ValueError):
+    pass
+
+
+def _codex_config_servers(config: Path) -> list[str]:
+    status = config.stat()
+    if stat.S_ISDIR(status.st_mode):
+        raise IsADirectoryError(config)
+    if not stat.S_ISREG(status.st_mode):
+        # A FIFO or device could block the read or never end.
+        raise ValueError("Codex configuration is not a regular file")
+    if status.st_size > _CODEX_CONFIG_MAX_BYTES:
+        raise _ConfigTooLarge("Codex configuration exceeds the supported size")
+    with config.open("rb") as handle:
+        # The file may grow after stat; never read past the limit.
+        data = handle.read(_CODEX_CONFIG_MAX_BYTES + 1)
+    if len(data) > _CODEX_CONFIG_MAX_BYTES:
+        raise _ConfigTooLarge("Codex configuration exceeds the supported size")
+    document = tomllib.loads(data.decode("utf-8"))  # Decode errors are ValueErrors.
+    servers = document.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("mcp_servers is not a table")
+    return list(servers)

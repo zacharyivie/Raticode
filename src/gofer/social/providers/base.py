@@ -106,6 +106,14 @@ class Adapter(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def text_with_link(request: PublishRequest) -> str:
+    """The post's text with its link on a line of its own, unless the text already has it."""
+    text = request.text
+    if request.link and request.link not in text:
+        text = f"{text}\n{request.link}" if text else request.link
+    return text
+
+
 def redact(text: str) -> str:
     text = _SECRETISH.sub(lambda m: f"{m.group(1)}=[hidden]", text)
     text = _WEBHOOK.sub("/webhooks/[hidden]", text)

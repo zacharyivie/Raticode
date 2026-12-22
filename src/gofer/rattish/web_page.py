@@ -1,22 +1,19 @@
 """Fetch one web page and turn it into readable Markdown or plain text for read-web-page.
 
-The fetch pins each hop to an address checked by ``link_previews.public_address``, so a
-page or a redirect can't reach this computer or the local network unless the node's
-network-allowlist names the host or address. No cookies or credentials are sent. No
-JavaScript runs unless ``render`` asks for a headless browser (``web_render``), whose
-requests pass the same check. Extraction builds on the Second Brain's stdlib
-``ReadableHTML`` parser.
+The fetch goes through ``public_fetch``, which pins each hop to an address checked by
+``public_fetch.public_address``, so a page or a redirect can't reach this computer or the
+local network unless the node's network-allowlist names the host or address. No cookies
+or credentials are sent. No JavaScript runs unless ``render`` asks for a headless browser
+(``web_render``), whose requests pass the same check. Extraction builds on the Second
+Brain's stdlib ``ReadableHTML`` parser.
 """
 
 from __future__ import annotations
 
-import http.client
 import re
 import socket
-import ssl
 import tempfile
 import threading
-import time
 import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -24,14 +21,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from gofer.core import public_fetch
 from gofer.ui.brain_documents import ReadableHTML
-from gofer.ui.link_previews import PreviewError, PrivateAddressError, public_address
-from gofer.utils.http_read import read_before, response_before
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
 MAX_REDIRECTS = 5
 MAX_LINKS = 200
-REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 TEXT_TYPES = {"text/plain"}
 USER_AGENT = "Mozilla/5.0 (compatible; RaticodeReadWebPage/1.0)"
@@ -89,54 +84,6 @@ def _safe_origin(url: str) -> str:
     return urlunsplit((parsed.scheme, netloc, "/", "", ""))
 
 
-def _parse_target(url: str) -> tuple[str, str, int, str]:
-    try:
-        parsed = urlsplit(url.strip())
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        raise WebPageError(
-            "configuration", "RATTISH_WEB_PAGE_INVALID_URL", "The URL is not valid."
-        ) from None
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not host:
-        raise WebPageError(
-            "configuration",
-            "RATTISH_WEB_PAGE_INVALID_URL",
-            "read-web-page needs an http or https URL with a host.",
-            {"url": _safe_origin(url)},
-        )
-    if parsed.username or parsed.password:
-        raise WebPageError(
-            "configuration",
-            "RATTISH_WEB_PAGE_INVALID_URL",
-            "The URL contains a user name or password. read-web-page doesn't send credentials.",
-            {"url": _safe_origin(url)},
-        )
-    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    return scheme, host, port or (443 if scheme == "https" else 80), path
-
-
-def _remaining(deadline: float) -> float:
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise WebPageError(
-            "timeout", "RATTISH_WEB_PAGE_TIMEOUT", "The site took too long to send the page."
-        )
-    return left
-
-
-def _content_type(value: str) -> tuple[str, str | None]:
-    parts = [part.strip() for part in value.split(";")]
-    mime = parts[0].lower()
-    charset = None
-    for part in parts[1:]:
-        key, _, raw = part.partition("=")
-        if key.strip().lower() == "charset" and raw.strip():
-            charset = raw.strip().strip("\"'")
-    return mime, charset
-
-
 def _sniff_mime(body: bytes) -> str:
     start = body[:1024].lstrip().lower()
     if start.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
@@ -168,6 +115,88 @@ def _decompress(body: bytes, encoding: str, limit: int) -> tuple[bytes, bool]:
     return data[:limit], len(data) > limit
 
 
+def _fetch_error(exc: public_fetch.PublicFetchError, url: str) -> WebPageError:
+    """The read-web-page error for a failed shared fetch of ``url``."""
+    origin = _safe_origin(exc.url or url)
+    host = exc.host
+    if exc.code == public_fetch.BAD_URL:
+        if exc.reason == "credentials":
+            message = (
+                "The URL contains a user name or password. read-web-page doesn't send credentials."
+            )
+        elif exc.reason == "scheme":
+            message = "read-web-page needs an http or https URL with a host."
+        else:
+            return WebPageError(
+                "configuration", "RATTISH_WEB_PAGE_INVALID_URL", "The URL is not valid."
+            )
+        return WebPageError(
+            "configuration", "RATTISH_WEB_PAGE_INVALID_URL", message, {"url": origin}
+        )
+    if exc.code == public_fetch.PRIVATE_ADDRESS:
+        return WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_ADDRESS_REFUSED",
+            f"Refused {host}: it resolves to the private or loopback address "
+            f"{exc.address}. Add the host or address to network-allowlist to read it.",
+            {"url": origin, "address": exc.address},
+        )
+    if exc.code == public_fetch.NOT_FOUND:
+        return WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_HOST_NOT_FOUND",
+            f"The host {host} could not be found.",
+            {"url": origin},
+        )
+    if exc.code == public_fetch.NO_LOCATION:
+        return WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_HTTP_STATUS",
+            f"The site answered HTTP {exc.status} without a Location.",
+            {"status": exc.status},
+        )
+    if exc.code == public_fetch.TOO_MANY_REDIRECTS:
+        return WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_TOO_MANY_REDIRECTS",
+            f"The page redirected more than {MAX_REDIRECTS} times.",
+            {"url": _safe_origin(url)},
+        )
+    if exc.code == public_fetch.HTTP_STATUS:
+        return WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_HTTP_STATUS",
+            f"The site answered HTTP {exc.status}.",
+            {"status": exc.status, "url": origin},
+        )
+    if exc.code == public_fetch.TIMEOUT:
+        return WebPageError(
+            "timeout", "RATTISH_WEB_PAGE_TIMEOUT", "The site took too long to send the page."
+        )
+    if exc.code == public_fetch.TLS:
+        return WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_TLS",
+            f"The secure connection to {host} failed: {exc.detail or 'TLS error'}.",
+        )
+    return WebPageError(
+        "network",
+        "RATTISH_WEB_PAGE_UNREACHABLE",
+        f"{host} did not answer: {exc.detail or 'no answer'}.",
+    )
+
+
+def _check_type(mime: str) -> None:
+    if mime and mime not in HTML_TYPES | TEXT_TYPES:
+        raise WebPageError(
+            "network",
+            "RATTISH_WEB_PAGE_UNSUPPORTED_TYPE",
+            f"The address returned {mime}, not an HTML page or plain text. "
+            "read-web-page reads only HTML and plain text.",
+            {"content_type": mime},
+        )
+
+
 def fetch_page(
     url: str,
     *,
@@ -176,148 +205,43 @@ def fetch_page(
     resolver: Resolver = socket.getaddrinfo,
     max_bytes: int = MAX_BODY_BYTES,
 ) -> FetchedPage:
-    """GET ``url``, following up to MAX_REDIRECTS redirects within one overall deadline."""
-    entries = tuple(str(entry) for entry in allowlist)
-    deadline = time.monotonic() + timeout_seconds
-    current = url.strip()
-    for hop in range(MAX_REDIRECTS + 1):
-        scheme, host, port, path = _parse_target(current)
-        try:
-            address = public_address(host, port, resolver, allowlist=entries)
-        except PrivateAddressError as exc:
-            raise WebPageError(
-                "network",
-                "RATTISH_WEB_PAGE_ADDRESS_REFUSED",
-                f"Refused {host}: it resolves to the private or loopback address "
-                f"{exc.address}. Add the host or address to network-allowlist to read it.",
-                {"url": _safe_origin(current), "address": exc.address},
-            ) from None
-        except PreviewError:
-            raise WebPageError(
-                "network",
-                "RATTISH_WEB_PAGE_HOST_NOT_FOUND",
-                f"The host {host} could not be found.",
-                {"url": _safe_origin(current)},
-            ) from None
-        # The connection gets a socket pinned to the checked address; it never resolves the
-        # host itself. The class only sets the Host header's default port.
-        connection_class = (
-            http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    """GET ``url``, following up to MAX_REDIRECTS redirects within one overall deadline.
+
+    Any port is allowed: network-allowlist decides which private addresses a run reaches.
+    """
+    try:
+        page = public_fetch.fetch(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+                "Accept-Encoding": "gzip, deflate",
+                "Accept-Language": "en;q=0.9, *;q=0.5",
+            },
+            limit=max_bytes,
+            deadline_seconds=timeout_seconds,
+            idle_seconds=timeout_seconds,
+            max_redirects=MAX_REDIRECTS,
+            resolver=resolver,
+            allowlist=allowlist,
+            check_type=_check_type,
         )
-        connection = connection_class(host, port=port, timeout=_remaining(deadline))
-        # getresponse() reads the status line and headers a socket read at a time; each of
-        # those reads, like the body's, waits only for the time left before the deadline.
-        connection.response_class = response_before(deadline, timeout_seconds)
-        try:
-            try:
-                sock = socket.create_connection((address, port), timeout=_remaining(deadline))
-                if scheme == "https":
-                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-                connection.sock = sock
-                connection.request(
-                    "GET",
-                    path,
-                    headers={
-                        "User-Agent": USER_AGENT,
-                        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
-                        "Accept-Encoding": "gzip, deflate",
-                        "Accept-Language": "en;q=0.9, *;q=0.5",
-                    },
-                )
-                response = connection.getresponse()
-                if response.status in REDIRECT_STATUSES:
-                    location = (response.getheader("Location") or "").strip()
-                    if not location:
-                        raise WebPageError(
-                            "network",
-                            "RATTISH_WEB_PAGE_HTTP_STATUS",
-                            f"The site answered HTTP {response.status} without a Location.",
-                            {"status": response.status},
-                        )
-                    if hop == MAX_REDIRECTS:
-                        raise WebPageError(
-                            "network",
-                            "RATTISH_WEB_PAGE_TOO_MANY_REDIRECTS",
-                            f"The page redirected more than {MAX_REDIRECTS} times.",
-                            {"url": _safe_origin(url)},
-                        )
-                    current = urljoin(current, location)
-                    continue
-                if not 200 <= response.status < 300:
-                    raise WebPageError(
-                        "network",
-                        "RATTISH_WEB_PAGE_HTTP_STATUS",
-                        f"The site answered HTTP {response.status}.",
-                        {"status": response.status, "url": _safe_origin(current)},
-                    )
-                declared = response.getheader("Content-Type") or ""
-                mime, charset = _content_type(declared)
-                if mime and mime not in HTML_TYPES | TEXT_TYPES:
-                    raise WebPageError(
-                        "network",
-                        "RATTISH_WEB_PAGE_UNSUPPORTED_TYPE",
-                        f"The address returned {mime}, not an HTML page or plain text. "
-                        "read-web-page reads only HTML and plain text.",
-                        {"content_type": mime},
-                    )
-                encoding = (response.getheader("Content-Encoding") or "").strip().lower()
-                # http.client closes its socket object after a Connection: close response,
-                # and the response keeps reading through its own file, each read limited to
-                # the time left. The deadline is also checked between chunks.
-                live_sock = None if response.will_close else sock
-                raw = read_before(response, max_bytes + 1, deadline, live_sock)
-            except TimeoutError:
-                raise WebPageError(
-                    "timeout",
-                    "RATTISH_WEB_PAGE_TIMEOUT",
-                    "The site took too long to send the page.",
-                ) from None
-            except ssl.SSLError as exc:
-                raise WebPageError(
-                    "network",
-                    "RATTISH_WEB_PAGE_TLS",
-                    f"The secure connection to {host} failed: {exc.reason or 'TLS error'}.",
-                ) from None
-            except (OSError, http.client.HTTPException) as exc:
-                raise WebPageError(
-                    "network",
-                    "RATTISH_WEB_PAGE_UNREACHABLE",
-                    f"{host} did not answer: {type(exc).__name__}.",
-                ) from None
-        finally:
-            connection.close()
-        truncated = len(raw) > max_bytes
-        body, cut = _decompress(raw[:max_bytes], encoding, max_bytes)
-        truncated = truncated or cut
-        if not mime:
-            mime = _sniff_mime(body)
-            if mime not in HTML_TYPES | TEXT_TYPES:
-                raise WebPageError(
-                    "network",
-                    "RATTISH_WEB_PAGE_UNSUPPORTED_TYPE",
-                    "The address returned something that isn't an HTML page or plain text.",
-                    {"content_type": ""},
-                )
-        return FetchedPage(current, mime, charset, body, truncated)
-    raise AssertionError("unreachable")  # pragma: no cover
-
-
-def decode_body(body: bytes, charset: str | None) -> str:
-    candidates: list[str] = []
-    if charset:
-        candidates.append(charset)
-    if body.startswith(b"\xef\xbb\xbf"):
-        candidates.append("utf-8-sig")
-    meta = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", body[:4096], re.IGNORECASE)
-    if meta:
-        candidates.append(meta.group(1).decode("ascii", "ignore"))
-    candidates.append("utf-8")
-    for candidate in candidates:
-        try:
-            return body.decode(candidate, errors="replace")
-        except LookupError:
-            continue
-    return body.decode("utf-8", errors="replace")  # pragma: no cover
+    except public_fetch.PublicFetchError as exc:
+        raise _fetch_error(exc, url) from None
+    encoding = (page.headers.get("Content-Encoding") or "").strip().lower()
+    body, cut = _decompress(page.body, encoding, max_bytes)
+    truncated = page.truncated or cut
+    mime = page.mime
+    if not mime:
+        mime = _sniff_mime(body)
+        if mime not in HTML_TYPES | TEXT_TYPES:
+            raise WebPageError(
+                "network",
+                "RATTISH_WEB_PAGE_UNSUPPORTED_TYPE",
+                "The address returned something that isn't an HTML page or plain text.",
+                {"content_type": ""},
+            )
+    return FetchedPage(page.url, mime, page.charset, body, truncated)
 
 
 _VOID = {
@@ -325,13 +249,19 @@ _VOID = {
     "source", "track", "wbr",
 }  # fmt: skip
 _BLOCK = {
-    "address", "article", "details", "dd", "div", "dl", "dt", "fieldset", "figcaption",
-    "figure", "form", "main", "p", "section", "summary", "table",
+    "address", "article", "caption", "details", "dd", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "form", "main", "p", "section", "summary", "table",
 }  # fmt: skip
 # ReadableHTML already hides script, style, noscript, template and svg.
-_ALWAYS_SKIPPED = {"nav", "aside", "button", "select", "dialog", "iframe", "object", "canvas"}
-_SKIPPED_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search"}
+_ALWAYS_SKIPPED = {"button", "select", "dialog", "iframe", "object", "canvas"}
+# Page chrome: left out of a page's main text, kept when the whole page is read.
+_CHROME = {"nav", "aside", "header", "footer"}
+_CHROME_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search"}
 _HEADINGS = {f"h{level}": level for level in range(1, 7)}
+# Inline labels: "<b>Ledger</b>13 Nov" reads "Ledger 13 Nov", not "Ledger13 Nov".
+_LABELS = {"span", "b", "strong", "em", "i", "small", "label", "time", "code", "kbd", "mark"}
+_MARKS = {"**", "*", "`"}
+_WORD = re.compile(r"\w")
 
 
 @dataclass
@@ -346,14 +276,24 @@ class _PageReader(ReadableHTML):
     """ReadableHTML that also writes Markdown and remembers article and main regions.
 
     Each emitted piece of text carries whether it sat in an <article> and in <main>, so the
-    reader can keep only the article (or main) once parsing ends. nav and aside are always
-    left out, as are footers and the page's header; an article's own header stays so its
-    title isn't lost.
+    reader can keep only the article (or main) once parsing ends. nav and aside are left
+    out, as are footers and the page's header; an article's own header stays so its title
+    isn't lost. With ``whole_page`` (a file attached in Rem's chat) every region is kept,
+    page chrome included; scripts, styles, templates and drawings stay hidden either way.
+    Markdown tables get a ``| --- |`` delimiter row after their first row, and an image
+    reads as ``[image: alt]``.
     """
 
-    def __init__(self, markdown: bool) -> None:
+    def __init__(self, markdown: bool, whole_page: bool = False) -> None:
         super().__init__()
         self.markdown = markdown
+        self.whole_page = whole_page
+        # [rows written, cells in the open row] for each open table, innermost last.
+        self.tables: list[list[int]] = []
+        self.cells = 0
+        # Where a space goes if the next text runs straight on from a word across an
+        # inline label: the index of the label's opening mark, or the end of pieces.
+        self.label_edge: int | None = None
         self.pieces: list[tuple[str, bool, bool]] = []
         self.pre_blocks: list[str] = []
         self.stack: list[_Open] = []
@@ -384,13 +324,50 @@ class _PageReader(ReadableHTML):
         if text and not self.skip and not self.hidden:
             self.pieces.append((text, self.article > 0, self.main > 0))
 
+    def _last_word_char(self) -> str:
+        """The last character of text written, past any bold, italic or code marks."""
+        for text, _a, _m in reversed(self.pieces):
+            if text and text not in _MARKS:
+                return text[-1]
+        return "\n"
+
+    def _space(self) -> None:
+        if self._last_char() not in {" ", "\n"}:
+            self._emit(" ")
+
     def _break(self, count: int = 2) -> None:
-        # Paragraphs inside a list item stay on the item's line.
-        if self.li_depth and count == 2:
-            if self._last_char() not in {" ", "\n"}:
-                self._emit(" ")
+        # Paragraphs inside a list item stay on the item's line, and anything inside a
+        # table cell stays in its row.
+        if self.cells or (self.li_depth and count == 2):
+            self._space()
             return
         self._emit("\n" * count)
+
+    def _mark(self, text: str, opening: bool) -> None:
+        """Bold, italic or code marks around an inline label (none in text format)."""
+        if opening and self.label_edge is None:
+            self.label_edge = len(self.pieces)
+        if self.markdown and text:
+            self._emit(text)
+        if not opening:
+            self.label_edge = len(self.pieces)
+
+    def _forget_edge(self, start: int) -> None:
+        """Pieces from [start] were replaced, so a label edge inside them no longer holds."""
+        if self.label_edge is not None and self.label_edge >= start:
+            self.label_edge = None
+
+    def _close_through(self, tags: set[str], stop: set[str]) -> None:
+        """Close an open element in ``tags`` whose end tag is missing, as a browser does
+        when the next row or cell starts; never past an element in ``stop``."""
+        for index in range(len(self.stack) - 1, -1, -1):
+            tag = self.stack[index].tag
+            if tag in stop:
+                return
+            if tag in tags:
+                while len(self.stack) > index:
+                    self._close(self.stack.pop())
+                return
 
     # Parser callbacks -------------------------------------------------------------------
 
@@ -411,13 +388,20 @@ class _PageReader(ReadableHTML):
         if tag in _VOID:
             self._void(tag, values)
             return
+        if tag == "tr":
+            self._close_through({"tr"}, {"table"})
+        elif tag in {"td", "th"}:
+            self._close_through({"td", "th"}, {"tr", "table"})
         effects: list[str] = []
         role = values.get("role", "").strip().lower()
-        if (
-            tag in _ALWAYS_SKIPPED
-            or tag == "footer"
+        chrome = not self.whole_page and (
+            tag in {"nav", "aside", "footer"}
             or (tag == "header" and not self.article)
-            or role in _SKIPPED_ROLES
+            or role in _CHROME_ROLES
+        )
+        if (
+            chrome
+            or tag in _ALWAYS_SKIPPED
             or "hidden" in values
             or values.get("aria-hidden", "").strip().lower() == "true"
         ):
@@ -432,7 +416,7 @@ class _PageReader(ReadableHTML):
         entry = _Open(tag, ())
         if tag in _HEADINGS:
             self._break()
-            if self.markdown:
+            if self.markdown and not self.cells:
                 self._emit("#" * _HEADINGS[tag] + " ")
         elif tag in {"ul", "ol"}:
             self.lists.append([1 if tag == "ol" else 0])
@@ -446,42 +430,75 @@ class _PageReader(ReadableHTML):
             if counter[0]:
                 marker = f"{counter[0]}. "
                 counter[0] += 1
-            self._emit("\n" + "  " * depth + marker)
+            if self.cells:
+                self._space()
+            else:
+                self._emit("\n" + "  " * depth + marker)
             effects.append("li")
             self.li_depth += 1
-        elif tag == "pre":
+        elif tag == "pre" and not self.cells:
             self.pre += 1
             effects.append("pre")
             entry.start = len(self.pieces)
             self._break()
-        elif tag == "blockquote":
+        elif tag == "blockquote" and not self.cells:
             self._break()
             effects.append("quote")
             entry.start = len(self.pieces)
+        elif tag == "table":
+            self._break()
+            self.tables.append([0, 0])
+            effects.append("table")
         elif tag == "tr":
+            effects.append("row")
+            entry.start = len(self.pieces)
+            if self.tables:
+                self.tables[-1][1] = 0
             self._emit("\n|" if self.markdown else "\n")
-        elif tag in {"td", "th"} and self.markdown:
-            self._emit(" ")
+        elif tag in {"td", "th"}:
+            if self.tables:
+                self.tables[-1][1] += 1
+            self.cells += 1
+            effects.append("cell")
+            if self.markdown:
+                self._emit(" ")
         elif tag == "a":
             effects.append("link")
             entry.start = len(self.pieces)
             entry.href = values.get("href", "").strip()
-        elif self.markdown and tag in {"strong", "b"}:
-            self._emit("**")
-        elif self.markdown and tag in {"em", "i"}:
-            self._emit("*")
-        elif self.markdown and tag == "code" and not self.pre:
-            self._emit("`")
-        elif tag in _BLOCK or tag in {"header", "footer"}:
+        elif tag in _LABELS:
+            self._mark(self._label_mark(tag), opening=True)
+        elif tag in _BLOCK or tag in _CHROME:
             self._break()
         entry.effects = tuple(effects)
         self.stack.append(entry)
 
+    def _label_mark(self, tag: str) -> str:
+        if tag in {"strong", "b"}:
+            return "**"
+        if tag in {"em", "i"}:
+            return "*"
+        return "`" if tag == "code" and not self.pre else ""
+
     def _void(self, tag: str, values: dict[str, str]) -> None:
         if tag == "br":
-            self._emit("\n")
+            self._break(1)
         elif tag == "hr":
-            self._emit("\n\n---\n\n" if self.markdown else "\n\n")
+            if self.cells:
+                self._space()
+            else:
+                self._emit("\n\n---\n\n" if self.markdown else "\n\n")
+        elif tag == "img":
+            alt = _clean(values.get("alt", ""))
+            if alt and not self.skip and not self.hidden:
+                if _WORD.match(self._last_char()):
+                    self._emit(" ")
+                self._emit(self._cell_text(f"[image: {alt}]"))
+                self.label_edge = None
+
+    def _cell_text(self, text: str) -> str:
+        """Text inside a Markdown table cell, with its | escaped so the row holds."""
+        return text.replace("|", "\\|") if self.markdown and self.cells else text
 
     def handle_endtag(self, tag: str) -> None:
         super().handle_endtag(tag)
@@ -499,20 +516,22 @@ class _PageReader(ReadableHTML):
 
     def _close(self, entry: _Open) -> None:
         tag = entry.tag
-        if tag in _HEADINGS or tag in _BLOCK or tag in {"header", "footer"}:
+        if tag in {"td", "th"}:
+            self._end_cell()
+        elif tag in _HEADINGS or tag in _BLOCK or tag in _CHROME:
             self._break()
-        elif tag in {"td", "th"}:
-            self._emit(" |" if self.markdown else "\t")
         elif tag == "a":
             self._close_link(entry)
-        elif self.markdown and tag in {"strong", "b"}:
-            self._emit("**")
-        elif self.markdown and tag in {"em", "i"}:
-            self._emit("*")
-        elif self.markdown and tag == "code" and not self.pre:
-            self._emit("`")
+        elif tag in _LABELS:
+            self._mark(self._label_mark(tag), opening=False)
         for effect in reversed(entry.effects):
-            if effect == "skip":
+            if effect == "cell":
+                self.cells = max(0, self.cells - 1)
+            elif effect == "row":
+                self._end_row(entry.start)
+            elif effect == "table" and self.tables:
+                self.tables.pop()
+            elif effect == "skip":
                 self.skip = max(0, self.skip - 1)
             elif effect == "article":
                 self.article = max(0, self.article - 1)
@@ -531,6 +550,32 @@ class _PageReader(ReadableHTML):
             elif effect == "quote":
                 self._close_quote(entry.start)
 
+    def _end_cell(self) -> None:
+        if not self.markdown:
+            self._emit("\t")
+            return
+        # "<td>a </td>" reads "| a |", not "| a  |".
+        if not self.skip and not self.hidden and self.pieces:
+            text, in_article, in_main = self.pieces[-1]
+            self.pieces[-1] = (text.rstrip(" "), in_article, in_main)
+        self._emit(" |")
+
+    def _end_row(self, start: int) -> None:
+        """Drop a row with no text; after a table's first row, write its delimiter row."""
+        if not self.markdown:
+            return
+        row = "".join(text for text, _a, _m in self.pieces[start:])
+        if not row.replace("|", "").strip():
+            del self.pieces[start:]
+            self._forget_edge(start)
+            return
+        if not self.tables:
+            return
+        table = self.tables[-1]
+        if table[0] == 0 and table[1]:
+            self._emit("\n|" + " --- |" * table[1])
+        table[0] += 1
+
     def _close_link(self, entry: _Open) -> None:
         if not self.markdown or not entry.href:
             return
@@ -545,6 +590,7 @@ class _PageReader(ReadableHTML):
         label = label.replace("[", "\\[").replace("]", "\\]")
         target = target.replace(" ", "%20").replace(")", "%29")
         self.pieces[entry.start :] = [(f"[{label}]({target})", in_article, in_main)]
+        self._forget_edge(entry.start)
 
     def _close_pre(self, start: int) -> None:
         inner = self.pieces[start:]
@@ -556,6 +602,7 @@ class _PageReader(ReadableHTML):
         self.pre_blocks.append(block)
         token = f"\x00{len(self.pre_blocks) - 1}\x00"
         self.pieces[start:] = [(f"\n\n{token}\n\n", in_article, in_main)]
+        self._forget_edge(start)
 
     def _close_quote(self, start: int) -> None:
         inner = self.pieces[start:]
@@ -568,6 +615,7 @@ class _PageReader(ReadableHTML):
         quoted = "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
         _text, in_article, in_main = inner[0]
         self.pieces[start:] = [(f"\n\n{quoted}\n\n", in_article, in_main)]
+        self._forget_edge(start)
 
     def handle_data(self, data: str) -> None:
         was_title = self.in_title
@@ -578,16 +626,31 @@ class _PageReader(ReadableHTML):
             return
         if self.pre:
             self._emit(data)
+            self.label_edge = None
             return
-        text = re.sub(r"\s+", " ", data)
+        text = self._cell_text(re.sub(r"\s+", " ", data))
         if self._last_char() in {"\n", " "}:
             text = text.lstrip(" ")
+        if not text.strip():
+            self._emit(text)
+            return
+        edge, self.label_edge = self.label_edge, None
+        if edge is not None and _WORD.match(text) and _WORD.match(self._last_word_char()):
+            # The space goes before an opening mark ("Total **12**") or after a closing
+            # one ("**Ledger** 13 Nov").
+            if edge < len(self.pieces):
+                mark, in_article, in_main = self.pieces[edge]
+                self.pieces[edge] = (" " + mark, in_article, in_main)
+            else:
+                text = " " + text
         self._emit(text)
 
     # Results ----------------------------------------------------------------------------
 
     def body_text(self) -> str:
-        if any(text.strip() for text, in_article, _m in self.pieces if in_article):
+        if self.whole_page:
+            chosen = [text for text, _a, _m in self.pieces]
+        elif any(text.strip() for text, in_article, _m in self.pieces if in_article):
             chosen = [text for text, in_article, _m in self.pieces if in_article]
         elif any(text.strip() for text, _a, in_main in self.pieces if in_main):
             chosen = [text for text, _a, in_main in self.pieces if in_main]
@@ -630,8 +693,13 @@ def _clean(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
-def read_html(html: str, url: str, *, markdown: bool = True) -> PageText:
-    reader = _PageReader(markdown)
+def read_html(html: str, url: str, *, markdown: bool = True, whole_page: bool = False) -> PageText:
+    """A page's title, description, text and links.
+
+    ``text`` is the page's article, else its main region, else its body, without page
+    chrome. ``whole_page`` keeps every region, nav, aside, header and footer included.
+    """
+    reader = _PageReader(markdown, whole_page)
     # A first pass finds <base href> so links resolve against it.
     base = re.search(r"<base\s[^>]*href=[\"']?([^\"'\s>]+)", html[:65536], re.IGNORECASE)
     reader.base_url = urljoin(url, base.group(1)) if base else url
@@ -717,7 +785,7 @@ def read_web_page(
             f"render must be one of {', '.join(RENDER_MODES)}.",
         )
     page = fetch_page(url, allowlist=allowlist, timeout_seconds=timeout_seconds, resolver=resolver)
-    decoded = decode_body(page.body, page.charset)
+    decoded = public_fetch.decode_text(page.body, page.charset)
     truncated = page.truncated
     rendered = False
     if page.mime in HTML_TYPES:

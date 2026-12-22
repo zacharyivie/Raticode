@@ -10,24 +10,12 @@ import pytest
 
 from gofer.devices.application import DeviceApplication
 from gofer.devices.registry import DeviceRegistry, PairingError
-
-
-class TestSecrets:
-    __test__ = False
-
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
+from tests.helpers.stand_ins import MemorySecrets
 
 
 @pytest.fixture
 def application(tmp_path):
-    registry = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     peer, pin = str(uuid4()), secrets.token_bytes(32)
     registry.propose(peer, pin, "controller", registry.clock() + 300)
     registry.confirm(peer, pin.hex())
@@ -189,8 +177,8 @@ async def test_real_desktop_exchange_dispatches_once_and_returns_response(tmp_pa
     from gofer.devices.pairing import Invitations
     from gofer.devices.service import DeviceListener
 
-    source = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
-    target = DeviceRegistry(tmp_path / "b", TestSecrets(), initialize=True)
+    source = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
+    target = DeviceRegistry(tmp_path / "b", MemorySecrets(), initialize=True)
     application = DeviceApplication(target)
     invitations = Invitations(target)
     listener = DeviceListener(target, invitations, application)

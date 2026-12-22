@@ -59,15 +59,3 @@ def parse_run_time(text: str) -> int | None:
             raise ValueError(f"Time limit {text!r} has an unknown unit {unit!r}. Use s, m, h or d.")
         seconds += float(number) * _RUN_TIME_UNITS[unit]
     return round(seconds) if seconds else None
-
-
-def format_run_time(seconds: float) -> str:
-    """A length of time as people read it: ``45 s``, ``12 min``, ``6 h`` or ``7 h 12 min``."""
-    whole = max(0, int(seconds))
-    if whole < 60:
-        return f"{whole} s"
-    if whole < 3600:
-        minutes, rest = divmod(whole, 60)
-        return f"{minutes} min" + (f" {rest} s" if rest else "")
-    hours, rest = divmod(whole, 3600)
-    return f"{hours} h" + (f" {rest // 60} min" if rest // 60 else "")

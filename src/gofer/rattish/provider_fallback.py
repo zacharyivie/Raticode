@@ -54,7 +54,10 @@ _SIGNED_OUT = re.compile(
     r"sign ?in (?:again|required)|re-?authenticate|authentication (?:failed|required|error)|"
     r"(?:oauth |access |auth )?token (?:has )?(?:expired|been revoked)|session (?:has )?expired|"
     r"invalid (?:api[ _-]?key|x-api-key|credentials|bearer token)|\bunauthori[sz]ed\b|"
-    r"\b401\b|credentials? (?:have |has )?(?:expired|are invalid|is invalid)",
+    r"\b401\b|credentials? (?:have |has )?(?:expired|are invalid|is invalid)|"
+    # Claude Code, 11 Dec 2026: "Failed to authenticate: this login reached its time limit
+    # and cannot be renewed. Run `claude auth login` to sign in again."
+    r"failed to authenticate|login (?:has )?(?:reached its time limit|expired)",
     re.IGNORECASE,
 )
 _RATE_LIMIT = re.compile(

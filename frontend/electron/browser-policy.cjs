@@ -98,7 +98,8 @@ function normalizeSitePattern(value) {
   input = input.replace(/^\*\./, "");
   const url = urlOf(/^[a-z][a-z\d+.-]*:\/\//.test(input) ? input : `https://${input}`);
   if (!url || !url.hostname || url.username || url.password) return "";
-  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (url.hostname.startsWith("[")) return url.hostname; // IPv6 brackets are part of URL.hostname.
+  const host = url.hostname.replace(/\.$/, "");
   if (!/^[a-z\d.:-]+$/.test(host) || host.startsWith(".") || host.includes("..")) return "";
   return host;
 }
@@ -110,7 +111,8 @@ function normalizeSiteList(value, limit = 200) {
 
 // A pattern covers the host itself and every subdomain.
 function hostMatches(host, pattern) {
-  const target = String(host ?? "").toLowerCase();
+  // "evil.com." is the same site as "evil.com": drop the root dot the way patterns do.
+  const target = String(host ?? "").toLowerCase().replace(/\.+$/, "");
   const site = normalizeSitePattern(pattern);
   return Boolean(target && site && (target === site || target.endsWith(`.${site}`)));
 }

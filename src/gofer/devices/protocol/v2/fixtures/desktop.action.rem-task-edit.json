@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000247",
+  "id": "10000000-0000-4000-8000-000000000247",
+  "sequence": 247,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.task.edit",
+    "params": {
+      "task_id": "task-1",
+      "expected_revision": 3,
+      "prompt": "Check for failed workflow runs and flaky tests",
+      "criteria": [
+        "Failed runs listed",
+        "Flaky tests named"
+      ],
+      "rem_id": "cody-f70f"
+    }
+  }
+}

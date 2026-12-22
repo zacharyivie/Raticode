@@ -421,7 +421,10 @@ def test_ui_provider_profile_api_rejects_invalid_payloads(tmp_path: Path) -> Non
         with pytest.raises(ProviderProfileError, match=snippet):
             upsert_provider_profile_payload(payload, tmp_path)
 
-    assert provider_profiles_payload(tmp_path) == {"profiles": []}
+    catalog = provider_profiles_payload(tmp_path)
+    assert catalog["profiles"] == []
+    assert "gpt-6.1-terra" in catalog["speedModels"]["openai_api"]["fast"]
+    assert "gpt-6.1-terra" not in catalog["speedModels"]["openai_api"]["ultrafast"]
 
 
 def test_ui_provider_profile_api_upsert_replaces_existing_profile(tmp_path: Path) -> None:

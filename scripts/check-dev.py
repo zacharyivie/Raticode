@@ -46,7 +46,10 @@ PASS or FAIL line for each, then the output of any check that failed:
     importers only), or that read one as text by a path built from their own folder
     and string literals only: ``path.join(__dirname, "../main.js")``,
     ``path.resolve(__dirname, "..", "preload.cjs")`` or the same with
-    ``import.meta.dirname``
+    ``import.meta.dirname``, or with ``fs.readFileSync(new URL("../pages/App.jsx",
+    import.meta.url))``. A template literal there with a fixed folder prefix, such as
+    ``new URL(`../components/${file}`, import.meta.url)``, counts as reading every
+    file in that folder.
   - the guards in ``FRONTEND_GUARDS``, tests that read every file in a folder (such
     as ``background-display.test.cjs``, which reads each ``.cjs`` file in
     ``electron/tests``, ``browser-tests``, ``benchmarks`` and ``electron``), when the
@@ -69,7 +72,9 @@ that workflow stay CI-only.
 
 The tools run with the first Python found among ``--python``, this checkout's
 ``.venv``, the main checkout's ``.venv`` (when run from a git worktree) and the
-Python running this script. The script itself needs only the standard library.
+Python running this script. When nvm has the Node version in ``.nvmrc``, every check
+runs with that Node's folder first on ``PATH``, so tests that run ``node`` use it instead
+of nvm's default. The script itself needs only the standard library.
 
 Usage:
     python3 scripts/check-dev.py                  # changes compared with dev
@@ -88,7 +93,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,6 +108,8 @@ REPO_WIDE_TESTS = (
     "tests/unit/test_cli_api_commands.py",
     "tests/unit/test_website_address.py",
     "tests/unit/test_website_mobile_download.py",
+    # Every website page: a {{placeholder}} outside v-pre breaks the VitePress build.
+    "tests/unit/test_website_placeholders.py",
     "tests/unit/test_device_protocol.py",
     "tests/unit/test_mobile_contract.py",
     "tests/unit/test_protocol_released_compat.py",
@@ -119,6 +126,8 @@ REPO_WIDE_TESTS = (
     "tests/unit/test_cli_client.py::test_no_command_accepts_a_credential_on_the_command_line",
     # Scans every module in src/gofer for provider groups typed out beside provider_groups.
     "tests/unit/test_provider_groups.py::test_no_provider_group_is_typed_out_beside_provider_groups",
+    # Walks every module in src/gofer for HTTP connections opened outside public_fetch.
+    "tests/unit/test_public_fetch.py::test_only_the_listed_modules_construct_http_connections",
     # These walk every module in src/gofer, so no single change imports them: whole-file
     # writes, data folder names, the one git runner, the retired TOML engine's modules and
     # SQLite connections that close.
@@ -127,6 +136,9 @@ REPO_WIDE_TESTS = (
     "tests/unit/test_git_repository_programs.py::test_backend_git_commands_all_go_through_the_one_runner",
     "tests/unit/test_legacy_import_boundary.py",
     "tests/unit/test_sqlite_connections_close.py",
+    # Every tracked file against the repository's own ignore rules: efa098e3 committed a
+    # generated VitePress cache that no changed module would have picked this test for.
+    "tests/unit/test_tracked_files.py",
 )
 
 PYTEST_WORKERS = "4"
@@ -181,6 +193,14 @@ FRONTEND_PATH_CALL = re.compile(
     r"""((?:\s*,\s*(['"`])[^'"`\n]*\3)+)\s*,?\s*\)"""
 )
 FRONTEND_PATH_PART = re.compile(r"""(['"`])([^'"`\n]*)\1""")
+# A file read by a URL relative to the test's own module, as ES module tests write it:
+# fs.readFileSync(new URL("../pages/App.jsx", import.meta.url)). A template literal such
+# as `../components/${file}` names its fixed folder prefix.
+FRONTEND_URL_READ = re.compile(
+    r"""\breadFileSync\(\s*new\s+URL\(\s*(['"`])([^'"`\n]*)\1\s*,\s*import\.meta\.url\s*\)"""
+)
+# A URL with a scheme, such as file:///etc/x or data:, isn't relative to the test.
+URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 # Guards: tests that read every file in a folder (every Electron entry script must
 # start on the hidden display, every test must clean up its temporary folders), so a
 # file a branch adds or renames there can break them without changing a file they
@@ -405,9 +425,30 @@ def frontend_imports(test_file: str, source: str) -> set[str]:
     return named
 
 
+def frontend_url_read(folder: str, literal: str, template: bool = False) -> str | None:
+    """The checkout path ``readFileSync(new URL(literal, import.meta.url))`` reads from a
+    test in ``folder``, or, for a ``template`` literal with a value in it, the folder
+    ending in ``/`` that its fixed prefix names. None when the URL isn't relative or has
+    no fixed folder."""
+    whole_folder = template and "${" in literal
+    if whole_folder:
+        # Only the text before the first value is fixed, up to its last /.
+        literal = literal.split("${", 1)[0]
+        if "/" not in literal:
+            return None
+        literal = literal.rsplit("/", 1)[0] + "/"
+    path = re.split(r"[?#]", literal, maxsplit=1)[0]
+    if not path or path.startswith("/") or URL_SCHEME.match(path):
+        return None
+    target = posixpath.normpath(posixpath.join(folder, path))
+    return f"{target}/" if whole_folder and path == literal else target
+
+
 def frontend_reads(test_file: str, source: str) -> set[str]:
     """The checkout paths ``source`` builds from its own folder and string literals
-    with ``path.join`` or ``path.resolve``, as a test that reads a source as text does."""
+    with ``path.join`` or ``path.resolve``, or reads with
+    ``readFileSync(new URL(…, import.meta.url))``, as a test that reads a source as text
+    does. A path ending in ``/`` stands for every file in that folder."""
     folder = posixpath.dirname(test_file)
     named = set()
     for match in FRONTEND_PATH_CALL.finditer(source):
@@ -420,12 +461,18 @@ def frontend_reads(test_file: str, source: str) -> set[str]:
         else:
             target = "/".join([folder, *parts])
         named.add(posixpath.normpath(target))
+    for match in FRONTEND_URL_READ.finditer(source):
+        quote, literal = match.groups()
+        target = frontend_url_read(folder, literal, template=quote == "`")
+        if target is not None:
+            named.add(target)
     return named
 
 
 def frontend_tests_importing(root: Path, modules: set[str]) -> list[str]:
     """Frontend test files that import one of ``modules`` (checkout paths) directly or
-    read it by a path built from their own folder."""
+    read it, or every file in its folder, by a path built from their own folder."""
+    folders = {posixpath.dirname(module) + "/" for module in modules}
     found = []
     for folder, ending in FRONTEND_TEST_FOLDERS:
         for path in sorted((root / folder).rglob(f"*{ending}")):
@@ -434,7 +481,7 @@ def frontend_tests_importing(root: Path, modules: set[str]) -> list[str]:
                 continue
             source = path.read_text(encoding="utf-8", errors="replace")
             named = frontend_imports(test_file, source) | frontend_reads(test_file, source)
-            if named & modules:
+            if named & modules or named & folders:
                 found.append(test_file)
     return found
 
@@ -646,14 +693,20 @@ def changed_module_tests_check(
     return Check(name, command)
 
 
-def check_env() -> dict[str, str]:
-    env = dict(os.environ)
+def check_env(root: Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment every check runs with, from ``base`` (``os.environ`` by default)."""
+    env = dict(os.environ if base is None else base)
     env.pop("FORCE_COLOR", None)
     env["NO_COLOR"] = "1"
     # npm otherwise asks the registry for a newer npm on every run.
     env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
-    source = str(ROOT / "src")
+    source = str(root / "src")
     env["PYTHONPATH"] = os.pathsep.join(p for p in (source, env.get("PYTHONPATH")) if p)
+    # Tests that run Node find it on PATH: the .nvmrc version, not nvm's default.
+    node = find_node(root, env)
+    if node != "node":
+        bin_folder = str(Path(node).parent)
+        env["PATH"] = os.pathsep.join(p for p in (bin_folder, env.get("PATH")) if p)
     return env
 
 
@@ -746,7 +799,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         frontend_lint_check(ROOT, args.base),
         frontend_tests_check(ROOT, args.base, find_node(ROOT)),
     ]
-    env = check_env()
+    env = check_env(ROOT)
     print(f"Checking {ROOT} with {python}", flush=True)
     return run_all(
         checks,

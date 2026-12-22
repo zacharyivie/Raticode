@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any, cast
 
 import pytest
 
+from gofer.core.http import HttpRequest, HttpResponse, UrllibHttpClient
 from gofer.rattish import workflow_secrets
 from gofer.rattish.preflight import run_preflight
 from gofer.rattish.run_service import run_rattish_file
@@ -486,6 +489,400 @@ def test_routes_save_list_and_remove_without_returning_values(
     assert missing.status == 400
 
 
+def _assert_add_refused(tmp_path: Path, store: MemoryStore) -> None:
+    from tests.unit.test_ui_server import _request
+
+    original = store.values.copy()
+    for query in ("", "?workflowId=digest"):
+        for name in ("DEPLOY_TOKEN", "NEW_TOKEN"):
+            result = _request(
+                tmp_path,
+                "POST",
+                f"/api/rattish/secrets{query}",
+                body={"name": name, "value": "fake-attempted-key"},
+            )
+            assert result.status == 400
+            assert "workflow-secrets.json" in result.text()
+            for private in (VALUE, "fake-other-key", "fake-attempted-key", "private-detail"):
+                assert private not in result.text()
+            assert store.values == original
+
+
+@pytest.fixture
+def saved_index(tmp_path: Path, store: MemoryStore) -> Path:
+    workflow_secrets.save_workflow_secret("DEPLOY_TOKEN", VALUE, tmp_path)
+    workflow_secrets.save_workflow_secret("OTHER", "fake-other-key", tmp_path)
+    return tmp_path / workflow_secrets.INDEX_FILE
+
+
+@pytest.mark.parametrize("kind", ["metadata", pytest.param("link", marks=posix_only)])
+def test_runtime_keeps_the_saved_key_when_index_changes_are_unsafe(
+    tmp_path: Path, store: MemoryStore, saved_index: Path, kind: str
+) -> None:
+    if kind == "link":
+        target = saved_index.rename(tmp_path / "saved-names.json")
+        saved_index.symlink_to(target)
+    else:
+        index = json.loads(saved_index.read_bytes())
+        index["metadata"] = {"origin": "private-detail"}
+        saved_index.write_text(json.dumps(index), encoding="utf-8")
+
+    before = saved_index.read_bytes()
+    env = {"DEPLOY_TOKEN": "fake-environment-key"}
+    assert workflow_secrets.workflow_secret_value("DEPLOY_TOKEN", tmp_path, env) == VALUE
+    assert workflow_secrets.secret_status("DEPLOY_TOKEN", tmp_path, env) == "saved"
+    assert workflow_secrets.saved_workflow_secret_value("DEPLOY_TOKEN", tmp_path) == VALUE
+    _assert_add_refused(tmp_path, store)
+    assert saved_index.read_bytes() == before
+    assert saved_index.is_symlink() == (kind == "link")
+
+
+@pytest.mark.parametrize("missing", ["entry", "file"])
+def test_add_preserves_a_keychain_entry_missing_from_the_index(
+    tmp_path: Path, store: MemoryStore, saved_index: Path, missing: str
+) -> None:
+    from tests.unit.test_ui_server import _request
+
+    # A keychain write can succeed before the updated index reaches disk.
+    original = store.values.copy()
+    if missing == "file":
+        saved_index.unlink()
+    else:
+        index = json.loads(saved_index.read_bytes())
+        del index["secrets"]["DEPLOY_TOKEN"]
+        saved_index.write_text(json.dumps(index), encoding="utf-8")
+    before = saved_index.read_bytes() if saved_index.exists() else None
+    result = _request(
+        tmp_path,
+        "POST",
+        "/api/rattish/secrets",
+        body={"name": "DEPLOY_TOKEN", "value": "fake-attempted-key", "replace": False},
+    )
+    assert result.status == 409
+    assert "DEPLOY_TOKEN" in result.text() and "Replace" in result.text()
+    assert VALUE not in result.text() and "fake-attempted-key" not in result.text()
+    assert store.values == original
+    assert (saved_index.read_bytes() if saved_index.exists() else None) == before
+
+
+@posix_only
+def test_add_refuses_an_unreadable_index(
+    tmp_path: Path, store: MemoryStore, saved_index: Path
+) -> None:
+    before = saved_index.read_bytes()
+    saved_index.chmod(0)
+    try:
+        if os.access(saved_index, os.R_OK):
+            pytest.skip("This user can read mode 000 files")
+        _assert_add_refused(tmp_path, store)
+        assert saved_index.stat().st_mode & 0o777 == 0
+    finally:
+        saved_index.chmod(0o600)
+    assert saved_index.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        b'{"private-detail":',
+        b"\xff",
+        b"[]",
+        b'{"version":1,"secrets":[]}',
+        b'{"version":true,"secrets":{}}',
+        b'{"version":2,"secrets":{}}',
+        b'{"version":1,"secrets":{"private-detail":null,"private-detail":null}}',
+        b'{"version":1,"secrets":{"DEPLOY_TOKEN":null},"secrets":{}}',
+    ],
+    ids=[
+        "truncated",
+        "encoding",
+        "root",
+        "entries",
+        "boolean",
+        "version",
+        "duplicate-name",
+        "duplicate-map",
+    ],
+)
+def test_add_refuses_a_malformed_index(
+    tmp_path: Path, store: MemoryStore, saved_index: Path, damaged: bytes
+) -> None:
+    saved_index.write_bytes(damaged)
+    _assert_add_refused(tmp_path, store)
+    assert saved_index.read_bytes() == damaged
+    assert workflow_secrets.workflow_secret_value("FROM_ENV", tmp_path, {"FROM_ENV": "ok"}) == "ok"
+
+
+@pytest.mark.parametrize("field", ["revision", "updatedAt"])
+def test_add_refuses_an_index_with_one_damaged_entry(
+    tmp_path: Path, store: MemoryStore, saved_index: Path, field: str
+) -> None:
+    index = json.loads(saved_index.read_bytes())
+    index["secrets"]["DEPLOY_TOKEN"][field] = "private-detail"
+    damaged = json.dumps(index).encode()
+    saved_index.write_bytes(damaged)
+    _assert_add_refused(tmp_path, store)
+    assert saved_index.read_bytes() == damaged
+    assert workflow_secrets.workflow_secret_value("OTHER", tmp_path) == "fake-other-key"
+
+
+@posix_only
+def test_add_refuses_a_dangling_index_link(
+    tmp_path: Path, store: MemoryStore, saved_index: Path
+) -> None:
+    saved_index.rename(tmp_path / "original")
+    saved_index.symlink_to(tmp_path / "missing")
+    _assert_add_refused(tmp_path, store)
+    assert saved_index.is_symlink() and not saved_index.exists()
+
+
+def test_competing_adds_cannot_replace_a_saved_secret(tmp_path: Path, store: MemoryStore) -> None:
+    from tests.unit.test_ui_server import HandlerResult, _request
+
+    start = Barrier(2)
+    values = (VALUE, "fake-competing-value")
+
+    def add(query: str, value: str) -> HandlerResult:
+        start.wait(timeout=10)
+        return _request(
+            tmp_path,
+            "POST",
+            f"/api/rattish/secrets{query}",
+            body={"name": "DEPLOY_TOKEN", "value": value},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # Settings and the workflow inspector share the same saved names.
+        results = list(pool.map(add, ("", "?workflowId=digest"), values))
+
+    assert sorted(result.status for result in results) == [200, 409]
+    for value, result in zip(values, results, strict=True):
+        assert all(candidate not in result.text() for candidate in values)
+        if result.status == 200:
+            assert workflow_secrets.workflow_secret_value("DEPLOY_TOKEN", tmp_path) == value
+        else:
+            assert "DEPLOY_TOKEN" in result.text() and "Replace" in result.text()
+
+
+def test_only_explicit_replace_changes_a_saved_secret(tmp_path: Path, store: MemoryStore) -> None:
+    from tests.unit.test_ui_server import _request
+
+    workflow_secrets.save_workflow_secret("DEPLOY_TOKEN", VALUE, tmp_path)
+    original = store.values.copy()
+    index = tmp_path / workflow_secrets.INDEX_FILE
+    before = index.read_bytes()
+    replacement = "fake-replacement-value"
+    for replace, status in [(False, 409), ("true", 400), (1, 400), (None, 400), (True, 200)]:
+        result = _request(
+            tmp_path,
+            "POST",
+            "/api/rattish/secrets?workflowId=digest",
+            body={"name": "DEPLOY_TOKEN", "value": replacement, "replace": replace},
+        )
+        assert result.status == status
+        assert VALUE not in result.text() and replacement not in result.text()
+        if status != 200:
+            assert store.values == original and index.read_bytes() == before
+    assert workflow_secrets.workflow_secret_value("DEPLOY_TOKEN", tmp_path) == replacement
+
+
+@pytest.fixture
+def server_requests(monkeypatch: pytest.MonkeyPatch) -> list[HttpRequest]:
+    requests: list[HttpRequest] = []
+
+    def send(self: UrllibHttpClient, request: HttpRequest) -> HttpResponse:
+        requests.append(request)
+        return HttpResponse(200, {}, b'{"data":[]}')
+
+    monkeypatch.setattr(UrllibHttpClient, "_send_sync", send)
+    return requests
+
+
+def test_local_server_reuse_refuses_a_locked_keychain(
+    tmp_path: Path,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    server_requests: list[HttpRequest],
+) -> None:
+    from gofer.core.provider_profiles import load_provider_profiles
+    from gofer.ui.api import (
+        ProviderProfileError,
+        check_provider_profile_payload,
+        upsert_provider_profile_payload,
+    )
+
+    name = "GPU_BOX_API_KEY"
+    other = "fake-unrelated-environment-key"
+    monkeypatch.setenv("GOFER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(name, other)
+    workflow_secrets.save_workflow_secret(name, VALUE, tmp_path)
+    profile = {
+        "name": "gpu-box",
+        "local": True,
+        "api_base_url": "https://models.example.test/v1",
+        "api_key_secret": name,
+        "api_key_source": "keychain",
+    }
+    saved = upsert_provider_profile_payload(profile, tmp_path)
+    # The keychain can lock between saving the profile and checking the server.
+    store.fail = True
+    check = check_provider_profile_payload("gpu-box", data_dir=tmp_path)["check"]
+    assert not server_requests
+    assert not check["reachable"] and name in check["error"] and "keychain" in check["error"]
+    with pytest.raises(ProviderProfileError, match="keychain") as exc:
+        upsert_provider_profile_payload({**profile, "name": "another"}, tmp_path)
+    assert "another" not in load_provider_profiles(tmp_path)
+    assert all(value not in str((saved, check, exc.value)) for value in (VALUE, other))
+
+    store.fail = False
+    assert check_provider_profile_payload("gpu-box", data_dir=tmp_path)["check"]["reachable"]
+    assert [request.headers["Authorization"] for request in server_requests] == [f"Bearer {VALUE}"]
+
+
+def test_local_server_cli_secret_keeps_environment_fallback(
+    tmp_path: Path,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    server_requests: list[HttpRequest],
+) -> None:
+    from typer.testing import CliRunner
+
+    from gofer.cli.main import app
+
+    name = "GPU_BOX_API_KEY"
+    other = "fake-cli-environment-key"
+    monkeypatch.setenv("GOFER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(name, other)
+    workflow_secrets.save_workflow_secret(name, VALUE, tmp_path)
+    store.fail = True
+    command = ["provider", "profile"]
+    data = ["--data-dir", str(tmp_path)]
+    runner = CliRunner()
+    created = runner.invoke(
+        app,
+        [
+            *command,
+            "create",
+            "cli",
+            "--local",
+            "--api-base-url",
+            "https://models.example.test/v1",
+            "--api-key-secret",
+            name,
+            *data,
+        ],
+    )
+    assert created.exit_code == 0
+    checked = runner.invoke(app, [*command, "check", "cli", *data])
+    assert checked.exit_code == 0
+    assert server_requests[-1].headers["Authorization"] == f"Bearer {other}"
+    assert other not in checked.output
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "changes_secret"),
+    [
+        ("--api-key-secret", "ALT_NAME", True),
+        ("--api-key-secret", "GPU_BOX_API_KEY", False),
+        ("--timeout", "90", False),
+    ],
+)
+def test_cli_edit_only_clears_keychain_source_for_a_different_secret(
+    tmp_path: Path,
+    store: MemoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+    server_requests: list[HttpRequest],
+    option: str,
+    value: str,
+    changes_secret: bool,
+) -> None:
+    from typer.testing import CliRunner
+
+    from gofer.cli.main import app
+    from gofer.core.provider_profiles import load_provider_profiles
+    from gofer.ui.api import upsert_provider_profile_payload
+
+    name = "GPU_BOX_API_KEY"
+    other = "fake-cli-environment-key"
+    monkeypatch.setenv("GOFER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(name, "fake-unrelated-key")
+    monkeypatch.setenv("ALT_NAME", other)
+    workflow_secrets.save_workflow_secret(name, VALUE, tmp_path)
+    upsert_provider_profile_payload(
+        {
+            "name": "gpu",
+            "local": True,
+            "api_base_url": "https://models.example.test/v1",
+            "api_key_secret": name,
+            "api_key_source": "keychain",
+        },
+        tmp_path,
+    )
+    store.fail = True
+    runner = CliRunner()
+    command = ["provider", "profile"]
+    data = ["--data-dir", str(tmp_path)]
+    edited = runner.invoke(app, [*command, "edit", "gpu", option, value, *data])
+    assert edited.exit_code == 0
+    profile = load_provider_profiles(tmp_path)["gpu"]
+    checked = runner.invoke(app, [*command, "check", "gpu", *data])
+    assert all(
+        key not in edited.output + checked.output for key in (VALUE, other, "fake-unrelated-key")
+    )
+    if changes_secret:
+        assert profile.api_key_secret == "ALT_NAME" and profile.api_key_source is None
+        assert checked.exit_code == 0
+        assert [request.headers["Authorization"] for request in server_requests] == [
+            f"Bearer {other}"
+        ]
+    else:
+        assert profile.api_key_secret == name and profile.api_key_source == "keychain"
+        assert checked.exit_code == 1 and "keychain" in checked.output
+        assert not server_requests
+
+
+@posix_only
+def test_local_server_reuse_never_substitutes_a_folder_key(
+    tmp_path: Path, store: MemoryStore, secrets_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.core.provider_profiles import (
+        resolve_provider_settings,
+        resolved_provider_env,
+        unresolved_provider_secret_refs,
+    )
+    from gofer.ui.api import upsert_provider_profile_payload
+
+    name = "GPU_BOX_API_KEY"
+    data = tmp_path / "profiles"
+    put_secret(secrets_dir, name, FOLDER_VALUE)
+    monkeypatch.setenv(f"GOFER_SECRET_{name}", "another-fake-key")
+    workflow_secrets.save_workflow_secret(name, VALUE, data)
+    upsert_provider_profile_payload(
+        {
+            "name": "gpu-box",
+            "local": True,
+            "api_base_url": "https://models.example.test/v1",
+            "api_key_secret": name,
+            "api_key_source": "keychain",
+        },
+        data,
+    )
+    settings = resolve_provider_settings(
+        agent_subscription="openai_api", profile_name="gpu-box", data_dir=data
+    )
+    assert resolved_provider_env(settings)["GOFER_DIRECT_API_KEY"] == VALUE
+    # Even a warm workflow cache must not mask a locked keychain.
+    assert workflow_secrets.workflow_secret_value(name, data) == VALUE
+    store.fail = True
+    with pytest.raises(ValueError, match="keychain"):
+        resolved_provider_env(settings)
+    store.fail = False
+    workflow_secrets.remove_workflow_secret(name, data)
+    assert unresolved_provider_secret_refs(settings) == [name]
+    with pytest.raises(ValueError, match="keychain"):
+        resolved_provider_env(settings)
+
+
 def test_routes_report_which_secrets_a_workflow_uses(
     tmp_path: Path, store: MemoryStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -534,6 +931,29 @@ def user_shell(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+def test_cli_reports_an_invalid_index_without_changing_secrets(
+    tmp_path: Path, store: MemoryStore, saved_index: Path, user_shell: None
+) -> None:
+    from typer.testing import CliRunner
+
+    from gofer.cli.main import app
+
+    original = store.values.copy()
+    damaged = b'{"private-detail":'
+    saved_index.write_bytes(damaged)
+    for args in (["list"], ["set", "DEPLOY_TOKEN", "--stdin"], ["remove", "DEPLOY_TOKEN"]):
+        result = CliRunner().invoke(
+            app,
+            ["rattish", "secrets", *args, "--format", "json", "--data-dir", str(tmp_path)],
+            input="fake-attempted-key",
+        )
+        assert result.exit_code == 1
+        payload = json.loads(result.output)
+        assert payload["ok"] is False and "workflow-secrets.json" in payload["error"]
+        assert all(s not in result.output for s in (VALUE, "private-detail", "fake-attempted-key"))
+        assert store.values == original and saved_index.read_bytes() == damaged
+
+
 def test_cli_sets_lists_and_removes_without_printing_values(
     tmp_path: Path, store: MemoryStore, user_shell: None
 ) -> None:
@@ -550,6 +970,13 @@ def test_cli_sets_lists_and_removes_without_printing_values(
     assert VALUE not in saved.output
     assert 'secret["DEPLOY_TOKEN"]' in saved.output
     assert workflow_secrets.workflow_secret_value("DEPLOY_TOKEN", tmp_path) == VALUE
+
+    replaced = runner.invoke(
+        app, ["rattish", "secrets", "set", "DEPLOY_TOKEN", "--stdin", *data], input="rotated-key"
+    )
+    assert replaced.exit_code == 0
+    assert VALUE not in replaced.output and "rotated-key" not in replaced.output
+    assert workflow_secrets.workflow_secret_value("DEPLOY_TOKEN", tmp_path) == "rotated-key"
 
     listed = runner.invoke(app, ["rattish", "secrets", "list", "--format", "json", *data])
     assert listed.exit_code == 0, listed.output

@@ -5,7 +5,9 @@ from collections.abc import Callable, Iterable
 import pytest
 
 from gofer.core.network_policy import (
+    AddressRefused,
     NetworkPolicyViolation,
+    checked_address,
     resolve_http_request_target,
     validate_http_request_url,
 )
@@ -141,15 +143,69 @@ def test_name_that_resolves_only_to_garbage_is_refused():
     assert "did not resolve to a usable address" in str(caught.value)
 
 
-def test_rebinding_to_loopback_on_the_second_lookup_is_refused():
+def test_one_lookup_picks_the_address_it_connects_to_so_a_rebind_cannot_swap_it():
     resolver = answers_in_turn((PUBLIC,), ("127.0.0.1",))
+
+    target = resolve_http_request_target("https://rebind.example.com/", resolver=resolver)
+
+    # The host is looked up once; a second, rebound answer is never asked for.
+    assert resolver.calls == ["rebind.example.com"]  # type: ignore[attr-defined]
+    assert target.connect_host == PUBLIC
+
+
+def test_a_loopback_answer_is_refused_from_the_single_lookup():
+    resolver = answers_in_turn(("127.0.0.1",))
 
     with pytest.raises(NetworkPolicyViolation) as caught:
         resolve_http_request_target("https://rebind.example.com/", resolver=resolver)
 
     assert caught.value.reason == "blocked private or local address '127.0.0.1'"
-    # Both lookups happened: the address it would connect to is the one it checked.
-    assert resolver.calls == ["rebind.example.com", "rebind.example.com"]  # type: ignore[attr-defined]
+    assert resolver.calls == ["rebind.example.com"]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("address", ["239.255.255.250", "ff02::1", "224.0.0.251", "ff0e::1"])
+def test_multicast_answers_are_refused(address):
+    # Python counts multicast as global, so is_global alone would let these through.
+    with pytest.raises(NetworkPolicyViolation) as caught:
+        resolve_http_request_target("http://ssdp.example.com/", resolver=answers(address))
+
+    assert caught.value.reason == f"blocked private or local address '{address}'"
+    with pytest.raises(AddressRefused) as refused:
+        checked_address("ssdp.example.com", 80, answers(PUBLIC, address))
+    assert refused.value.address == address
+
+
+def test_ipv6_carrying_ipv4_is_judged_by_the_ipv4_address():
+    # NAT64 of a public address passes, as it does for public_fetch.
+    target = resolve_http_request_target(
+        "https://v6only.example.com/", resolver=answers("64:ff9b::5db8:d70e")
+    )
+    assert target.connect_host == "64:ff9b::5db8:d70e"
+    for address in ("::ffff:239.255.255.250", "64:ff9b::a00:1", "::ffff:127.0.0.1"):
+        with pytest.raises(AddressRefused):
+            checked_address("sneaky.example.com", 443, answers(address))
+
+
+def test_multicast_answer_passes_only_when_the_allowlist_admits_it():
+    assert (
+        checked_address("ssdp.lan.example", 1900, answers("239.255.255.250"), ["239.0.0.0/8"])
+        == "239.255.255.250"
+    )
+    assert (
+        checked_address("ssdp.lan.example", 1900, answers("ff02::1"), ["ssdp.lan.example"])
+        == "ff02::1"
+    )
+
+
+def test_checked_address_pins_the_first_answer_and_skips_lookups_for_literals():
+    assert checked_address("example.com", 443, answers(PUBLIC, "2606:4700::1111")) == PUBLIC
+    assert checked_address("[2606:4700::1111]", 443, no_lookup) == "2606:4700::1111"
+    with pytest.raises(AddressRefused) as refused:
+        checked_address("127.0.0.1", 80, no_lookup)
+    assert refused.value.address == "127.0.0.1"
+    with pytest.raises(AddressRefused) as missing:
+        checked_address("nowhere.example.com", 443, answers("not-an-ip"))
+    assert missing.value.address == ""
 
 
 def test_host_allowlist_admits_its_host_and_connects_to_the_resolved_private_address():
@@ -287,7 +343,7 @@ SECRET_PARTS = ("alice", "hunter2", "secret-path", "tok3n", "frag-secret")
         ),
         (
             "https://alice:hunter2@rebind.example.com/secret-path?token=tok3n#frag-secret",
-            answers_in_turn((PUBLIC,), ("10.0.0.1",)),
+            answers("10.0.0.1"),
             resolve_http_request_target,
         ),
         (

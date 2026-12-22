@@ -35,14 +35,19 @@ test("cross-volume moves keep the original when copying fails", async t => {
   fs.writeFileSync(source, "keep the original");
   const rename = fs.promises.rename;
   const open = fs.promises.open;
-  fs.promises.rename = async () => { throw Object.assign(new Error("Cross-device"), { code: "EXDEV" }); };
+  // Only the direct move crosses volumes; installing the staged copy is a same-folder rename.
+  fs.promises.rename = async (from, to) => {
+    if (path.basename(from).endsWith(".incoming")) return rename(from, to);
+    throw Object.assign(new Error("Cross-device"), { code: "EXDEV" });
+  };
   try {
     fs.promises.open = async (target, flags, ...options) => {
-      if (path.basename(target) === "destination" && (flags & fs.constants.O_CREAT)) throw new Error("Copy denied");
+      if (path.basename(target).endsWith(".incoming") && (flags & fs.constants.O_CREAT)) throw new Error("Copy denied");
       return open(target, flags, ...options);
     };
     await assert.rejects(movePath(source, destination, authorize), /Copy denied/);
     assert.equal(fs.readFileSync(source, "utf8"), "keep the original");
+    assert.deepEqual(fs.readdirSync(root), ["source"]);
     fs.promises.open = open;
     await movePath(source, destination, authorize);
     assert.equal(fs.existsSync(source), false);
@@ -50,11 +55,14 @@ test("cross-volume moves keep the original when copying fails", async t => {
   } finally { fs.promises.rename = rename; fs.promises.open = open; }
 });
 
-test("cross-volume moves retain originals changed after the copy, including nested files", async t => {
+test("cross-volume moves retain originals changed during the copy, including nested files, and install nothing", async t => {
   const root = fixture(t), source = path.join(root, "source"), destination = path.join(root, "destination");
   fs.mkdirSync(source); fs.writeFileSync(path.join(source, "nested.txt"), "original");
   const rename = fs.promises.rename, open = fs.promises.open;
-  fs.promises.rename = async () => { throw Object.assign(new Error("Cross-device"), { code: "EXDEV" }); };
+  fs.promises.rename = async (from, to) => {
+    if (path.basename(from).endsWith(".incoming")) return rename(from, to);
+    throw Object.assign(new Error("Cross-device"), { code: "EXDEV" });
+  };
   fs.promises.open = async (...args) => {
     const handle = await open(...args);
     if (path.basename(args[0]) === "nested.txt" && (args[1] & fs.constants.O_CREAT)) {
@@ -64,9 +72,9 @@ test("cross-volume moves retain originals changed after the copy, including nest
     return handle;
   };
   try {
-    await assert.rejects(movePath(source, destination, authorize), /Source changed while moving/);
+    await assert.rejects(movePath(source, destination, authorize), /Source changed while moving. The original was kept/);
     assert.equal(fs.readFileSync(path.join(source, "nested.txt"), "utf8"), "changed after copy");
-    assert.equal(fs.readFileSync(path.join(destination, "nested.txt"), "utf8"), "original");
+    assert.deepEqual(fs.readdirSync(root), ["source"]);
   } finally { fs.promises.rename = rename; fs.promises.open = open; }
 });
 

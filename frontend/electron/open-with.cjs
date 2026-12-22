@@ -217,7 +217,7 @@ function createOpenWith({
   }
 
   const provider = { linux: linuxProvider, darwin: macProvider, win32: windowsProvider }[platform];
-  return { listApps, openWith };
+  return { listApps, openWith, desktopEntries };
 }
 
 // text/* files can always be read by plain text editors.
@@ -256,6 +256,7 @@ function parseDesktopEntry(text) {
     name: entry.Name || "",
     exec: entry.Exec || "",
     tryExec: entry.TryExec || "",
+    startupClass: entry.StartupWMClass || "",
     hidden: truthy(entry.Hidden),
     noDisplay: truthy(entry.NoDisplay),
     terminal: truthy(entry.Terminal),

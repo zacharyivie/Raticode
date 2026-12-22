@@ -73,4 +73,30 @@ class LanCarrierTest {
             } finally { worker.shutdownNow() }
         }
     }
+
+    @Test fun wakeEndsAWaitingReceiveAtOnceSoATapIsSentWithoutWaitingForTheDesktop() {
+        ServerSocket(0).use { server ->
+            val worker = Executors.newSingleThreadExecutor()
+            try {
+                val accepted = worker.submit<java.net.Socket> { server.accept() }
+                LanCarrier("127.0.0.1", server.localPort) {}.use { carrier ->
+                    accepted.get(5, TimeUnit.SECONDS).use {
+                        val reading = Executors.newSingleThreadExecutor()
+                        try {
+                            // The sync thread waits for the desktop, which has nothing to say; the user taps Stop.
+                            val waiting = reading.submit<ByteArray?> { carrier.receive() }
+                            Thread.sleep(100)
+                            val tapped = System.nanoTime()
+                            carrier.wake()
+                            assertNull(waiting.get(5, TimeUnit.SECONDS))
+                            val millis = (System.nanoTime() - tapped) / 1_000_000.0
+                            println("LanCarrier wake to free sync thread: %.2f ms".format(millis))
+                            // Before the reader thread this wait could last up to the 1 s socket timeout.
+                            assertTrue("took $millis ms", millis < 100)
+                        } finally { reading.shutdownNow() }
+                    }
+                }
+            } finally { worker.shutdownNow() }
+        }
+    }
 }

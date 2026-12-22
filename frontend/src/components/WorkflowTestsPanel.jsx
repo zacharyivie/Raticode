@@ -1,5 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { Check, CircleSlash, Clock, Loader2, Pencil, Play, Plus, Shuffle, Square, Trash2, TriangleAlert, X } from "lucide-react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Check, CircleSlash, Clock, Loader2, Pencil, Play, Plus, Shuffle, Square, Trash2, TriangleAlert, X, Zap } from "lucide-react";
 import {
   CASE_STATUS_LABELS,
   CHANGE_LABELS,
@@ -21,12 +21,15 @@ import {
   rattishProviderId,
   shortRevision,
   starterInputs,
+  triggerEventCount,
   useModelMutations as modelChangeMutations,
   variantLabel,
   workflowTestsApi,
   SHELL_CHOICES,
 } from "../lib/workflowTests.js";
 import { useProviderCapabilities } from "./ProviderModelEffortFields.jsx";
+import { RunParameterField } from "./RunParameterField.jsx";
+import { runParameterDraftValue } from "../lib/workflowRunSetup.js";
 import { SourceDiff } from "./SourceDiff.jsx";
 
 const BUTTON =
@@ -37,6 +40,9 @@ const INPUT =
   "h-7 w-full rounded-md border border-line bg-white px-2 text-[12px] text-ink outline-none focus:border-indigo-500";
 const TEXTAREA =
   "w-full rounded-md border border-line bg-white px-2 py-1.5 font-mono text-[11px] text-ink outline-none focus:border-indigo-500";
+
+// The judge's provider when neither the check, the test set nor a step names one.
+const DEFAULT_JUDGE_PROVIDER = "claude-code";
 
 const STATUS_TONE = {
   passed: "text-emerald-700 dark:text-emerald-300",
@@ -86,7 +92,9 @@ function JsonBlock({ value }) {
   );
 }
 
-export default function WorkflowTestsPanel({ active = true, workflowId = "", workflowName = "", refreshKey = "", dirty = false, onUseModel = null }) {
+// caseFromRun ({workflowId, runId, key}) is Add to tests from a run's menu: the panel
+// reads that run into a new case and opens it in the form. Nothing is saved until Save case.
+export default function WorkflowTestsPanel({ active = true, workflowId = "", workflowName = "", refreshKey = "", dirty = false, onUseModel = null, caseFromRun = null }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -130,6 +138,33 @@ export default function WorkflowTestsPanel({ active = true, workflowId = "", wor
   useEffect(() => {
     if (!active) setDeleted(null);
   }, [active]);
+
+  // Each Add to tests request opens its case once, after the test set has loaded.
+  const handledRunRequest = useRef(null);
+  const currentWorkflowId = useRef(workflowId);
+  useEffect(() => {
+    currentWorkflowId.current = workflowId;
+  }, [workflowId]);
+  const testSetLoaded = Boolean(data);
+  const declaredInputs = data?.inputs ?? null;
+  useEffect(() => {
+    if (!caseFromRun?.runId || !testSetLoaded || caseFromRun.workflowId !== workflowId) return;
+    if (handledRunRequest.current === caseFromRun) return;
+    handledRunRequest.current = caseFromRun;
+    workflowTestsApi.caseFromRun(workflowId, caseFromRun.runId).then((payload) => {
+      if (currentWorkflowId.current !== workflowId) return;
+      setDeleted(null);
+      setError("");
+      setEditing({
+        originalId: null,
+        draft: draftFromCase(payload.case, declaredInputs),
+        fromRun: { shortId: payload.run?.shortId ?? "", withheldInputs: payload.withheldInputs ?? [] },
+        error: "",
+      });
+    }, (readError) => {
+      if (currentWorkflowId.current === workflowId) setError(readError.message);
+    });
+  }, [caseFromRun, declaredInputs, testSetLoaded, workflowId]);
 
   // Another save or a new workflow revision turns Undo off, so it never overwrites newer edits.
   useEffect(() => {
@@ -277,7 +312,7 @@ export default function WorkflowTestsPanel({ active = true, workflowId = "", wor
   function addCase() {
     const id = nextCaseId(cases);
     setDeleted(null);
-    setEditing({ originalId: null, draft: draftFromCase({ id, inputs: starterInputs(selected), checks: [] }), error: "" });
+    setEditing({ originalId: null, draft: draftFromCase({ id, inputs: starterInputs(declaredInputs), checks: [] }, declaredInputs), error: "" });
   }
 
   if (!workflowId) {
@@ -455,13 +490,15 @@ export default function WorkflowTestsPanel({ active = true, workflowId = "", wor
             <CaseEditor
               busy={busy}
               editing={editing}
+              judgeProvider={data.testSet?.judge?.provider || data.modelNodes?.[0]?.provider || DEFAULT_JUDGE_PROVIDER}
+              targets={data.targets ?? null}
               onCancel={() => setEditing(null)}
-              onChange={(draft) => setEditing((current) => ({ ...current, draft, error: "" }))}
+              onChange={(draft) => setEditing((current) => ({ ...current, draft, error: "", inputErrors: undefined }))}
               onSave={async () => {
                 const otherIds = cases.map((item) => item.id).filter((id) => id !== editing.originalId);
-                const converted = caseFromDraft(editing.draft, otherIds);
+                const converted = caseFromDraft(editing.draft, otherIds, data.targets ?? null);
                 if (converted.error) {
-                  setEditing((current) => ({ ...current, error: converted.error }));
+                  setEditing((current) => ({ ...current, error: converted.error, inputErrors: converted.inputErrors }));
                   return;
                 }
                 const nextCases = editing.originalId == null
@@ -479,7 +516,7 @@ export default function WorkflowTestsPanel({ active = true, workflowId = "", wor
               onDelete={() => deleteCase(selected)}
               onEdit={() => {
                 setDeleted(null);
-                setEditing({ originalId: selected.id, draft: draftFromCase(selected), error: "" });
+                setEditing({ originalId: selected.id, draft: draftFromCase(selected, declaredInputs), error: "" });
               }}
               onRun={() => run([selected.id])}
             />
@@ -540,8 +577,9 @@ function CaseDetail({ busy, change, onDelete, onEdit, onRun, outcome, testCase }
   );
 }
 
-function CaseEditor({ busy, editing, onCancel, onChange, onSave }) {
+function CaseEditor({ busy, editing, judgeProvider, onCancel, onChange, onSave, targets }) {
   const { draft } = editing;
+  const targetListId = useId();
   const update = (patch) => onChange({ ...draft, ...patch });
   const updateCheck = (index, patch) => update({ checks: draft.checks.map((check, at) => (at === index ? { ...check, ...patch } : check)) });
   return (
@@ -555,14 +593,29 @@ function CaseEditor({ busy, editing, onCancel, onChange, onSave }) {
           </select>
         </label>
       </div>
-      <label className="block"><span className="text-muted">Inputs (JSON object)</span>
-        <textarea className={TEXTAREA} rows={3} value={draft.inputs} onChange={(event) => update({ inputs: event.target.value })} />
-      </label>
+      <CaseInputs draft={draft} errors={editing.inputErrors} onChange={update} />
+      {editing.fromRun?.withheldInputs?.length ? (
+        <p className="rounded-md bg-amber-500/10 px-2 py-1.5 text-amber-800 dark:text-amber-200" role="note">
+          Password inputs aren&apos;t saved with runs, so fill in {editing.fromRun.withheldInputs.join(", ")} if the case needs {editing.fromRun.withheldInputs.length === 1 ? "it" : "them"}. The test set file keeps inputs as plain text.
+        </p>
+      ) : null}
+      {draft.triggerEvents?.length ? (
+        <div className="flex items-center gap-2 rounded-md border border-line px-2 py-1">
+          <Zap aria-hidden="true" className="shrink-0 text-muted" size={12} />
+          <span className="min-w-0 flex-1 text-ink">
+            Starts with {triggerEventCount(draft.triggerEvents)}{editing.fromRun?.shortId ? ` from run ${editing.fromRun.shortId}` : ""}
+          </span>
+          <button className={BUTTON} title="Start the case without trigger events" type="button" onClick={() => update({ triggerEvents: undefined })}>Remove</button>
+        </div>
+      ) : null}
       <div className="space-y-2">
         <p className="font-medium text-muted">Checks</p>
         {draft.checks.map((check, index) => (
-          <CheckEditor key={index} check={check} index={index} onChange={(patch) => updateCheck(index, patch)} onRemove={() => update({ checks: draft.checks.filter((_, at) => at !== index) })} />
+          <CheckEditor key={index} check={check} index={index} judgeProvider={judgeProvider} targetListId={targetListId} onChange={(patch) => updateCheck(index, patch)} onRemove={() => update({ checks: draft.checks.filter((_, at) => at !== index) })} />
         ))}
+        <datalist id={targetListId}>
+          {(targets ?? []).map((item) => <option key={item} value={item} />)}
+        </datalist>
         <div className="flex flex-wrap gap-1.5">
           {CHECK_TYPES.map(([type, label]) => (
             <button key={type} className={BUTTON} type="button" onClick={() => update({ checks: [...draft.checks, newCheckDraft(type)] })}>
@@ -580,11 +633,50 @@ function CaseEditor({ busy, editing, onCancel, onChange, onSave }) {
   );
 }
 
-function CheckEditor({ check, index, onChange, onRemove }) {
+// One field per declared input, like the Run dialog, and a JSON box for every other key.
+function CaseInputs({ draft, errors, onChange }) {
+  const specs = Object.entries(draft.inputSpecs ?? {});
+  return (
+    <div className="space-y-2">
+      <p className="font-medium text-muted">Inputs</p>
+      {specs.length ? (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-2">
+          {specs.map(([name, spec]) => (
+            <RunParameterField
+              key={name}
+              compact
+              error={errors?.[name]}
+              idPrefix="case-input"
+              name={name}
+              note={spec.password ? "Stored as plain text in workflow.tests.json." : ""}
+              placeholder={spec.default !== undefined && spec.default !== null && !spec.password ? `Default: ${runParameterDraftValue(spec, spec.default)}` : ""}
+              spec={spec}
+              value={draft.inputValues[name]}
+              onChange={(value) => onChange({ inputValues: { ...draft.inputValues, [name]: value } })}
+            />
+          ))}
+        </div>
+      ) : draft.inputSpecs ? <p className="text-muted">This workflow has no inputs.</p> : null}
+      {draft.showOtherInputs ? (
+        <label className="block"><span className="text-muted">Other inputs (JSON)</span>
+          <textarea className={TEXTAREA} rows={3} value={draft.otherInputs} onChange={(event) => onChange({ otherInputs: event.target.value })} />
+          <span className="mt-0.5 block text-[11px] text-muted">
+            {draft.inputSpecs
+              ? "The workflow doesn't declare these, so its run refuses them. Rename or remove them."
+              : "The workflow doesn't compile, so every input is kept as JSON until it does."}
+          </span>
+        </label>
+      ) : null}
+    </div>
+  );
+}
+
+function CheckEditor({ check, index, judgeProvider, onChange, onRemove, targetListId }) {
   const typeLabel = CHECK_TYPES.find(([type]) => type === check.type)?.[1] ?? check.type;
+  // Suggests the workflow's outputs and steps; .key and [0] steps after them are typed.
   const target = (
     <label className="block min-w-0 flex-1"><span className="text-muted">Looks at</span>
-      <input className={`${INPUT} font-mono`} placeholder="outputs.answer" title="status, error, outputs.NAME or nodes.NODE-ID, with .key and [0] steps" value={check.target} onChange={(event) => onChange({ target: event.target.value })} />
+      <input className={`${INPUT} font-mono`} list={targetListId} placeholder="outputs.answer" title="status, error, outputs.NAME or nodes.NODE-ID, with .key and [0] steps" value={check.target} onChange={(event) => onChange({ target: event.target.value })} />
     </label>
   );
   return (
@@ -634,12 +726,17 @@ function CheckEditor({ check, index, onChange, onRemove }) {
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-end gap-2">
             {target}
-            <label className="block w-36"><span className="text-muted">Provider</span>
-              <input className={INPUT} placeholder="workflow's" value={check.provider} onChange={(event) => onChange({ provider: event.target.value })} />
-            </label>
-            <label className="block w-40"><span className="text-muted">Model</span>
-              <input className={INPUT} placeholder="default" value={check.model} onChange={(event) => onChange({ model: event.target.value })} />
-            </label>
+            {/* Workflow's is the judge's provider when the check names none (judgeProvider). */}
+            <ProviderModelPickers
+              defaultLabel="Workflow's"
+              model={check.model}
+              modelClassName="block w-44"
+              modelPlaceholder="Default"
+              modelProvider={judgeProvider}
+              provider={check.provider}
+              providerClassName="block w-44"
+              onChange={onChange}
+            />
           </div>
           <label className="block"><span className="text-muted">The model passes the case when the value meets these criteria</span>
             <textarea className={TEXTAREA} rows={2} value={check.criteria} onChange={(event) => onChange({ criteria: event.target.value })} />
@@ -654,12 +751,44 @@ function CheckEditor({ check, index, onChange, onRemove }) {
   );
 }
 
-function TryModelForm({ busy, modelNodes, onCancel, onChange, onEstimate, onRun, skipJudge, trial }) {
+// The provider menu and model box Try another model and the judge check share. The menu
+// lists the providers this computer has; the box suggests the chosen provider's models
+// (modelProvider's while the menu is on defaultLabel, the empty choice) and takes any name.
+function ProviderModelPickers({ defaultLabel = "", model, modelClassName, modelPlaceholder, modelProvider = "", onChange, provider, providerClassName }) {
   const { capabilities, loading } = useProviderCapabilities();
-  const current = modelNodes.find((item) => item.node === trial.node) ?? modelNodes[0];
+  const listId = useId();
   const providers = capabilities.filter((item) => item.available !== false);
+  const named = (id) => capabilities.find((item) => rattishProviderId(item.id) === id);
+  const suggested = named(provider || modelProvider)?.models ?? [];
+  const defaultName = modelProvider ? named(modelProvider)?.displayName || modelProvider : "";
+  return (
+    <>
+      <label className={providerClassName}><span className="text-muted">Provider</span>
+        <select className={INPUT} value={provider} onChange={(event) => onChange({ provider: event.target.value, model: "" })}>
+          {defaultLabel ? <option value="">{defaultName ? `${defaultLabel} (${defaultName})` : defaultLabel}</option> : null}
+          {provider && !providers.some((item) => rattishProviderId(item.id) === provider) ? <option value={provider}>{provider}</option> : null}
+          {providers.map((item) => <option key={item.id} value={rattishProviderId(item.id)}>{item.displayName || rattishProviderId(item.id)}</option>)}
+        </select>
+      </label>
+      <label className={modelClassName}><span className="text-muted">Model</span>
+        <input
+          className={`${INPUT} font-mono`}
+          list={listId}
+          placeholder={loading ? "Loading models..." : modelPlaceholder}
+          value={model}
+          onChange={(event) => onChange({ model: event.target.value })}
+        />
+        <datalist id={listId}>
+          {suggested.map((item) => <option key={item.id} value={item.id}>{item.displayName ?? item.id}</option>)}
+        </datalist>
+      </label>
+    </>
+  );
+}
+
+function TryModelForm({ busy, modelNodes, onCancel, onChange, onEstimate, onRun, skipJudge, trial }) {
+  const current = modelNodes.find((item) => item.node === trial.node) ?? modelNodes[0];
   const provider = trial.provider || current?.provider || "";
-  const providerModels = capabilities.find((item) => rattishProviderId(item.id) === provider)?.models ?? [];
   const models = trial.node && provider && trial.model.trim()
     ? [{ node: trial.node, provider, model: trial.model.trim() }]
     : null;
@@ -677,24 +806,14 @@ function TryModelForm({ busy, modelNodes, onCancel, onChange, onEstimate, onRun,
         <span className="h-7 self-end truncate leading-7 text-muted" title="What this step uses now">
           now {current?.provider} {current?.model}
         </span>
-        <label className="block w-40"><span className="text-muted">Provider</span>
-          <select className={INPUT} value={provider} onChange={(event) => onChange({ provider: event.target.value, model: "" })}>
-            {provider && !providers.some((item) => rattishProviderId(item.id) === provider) ? <option value={provider}>{provider}</option> : null}
-            {providers.map((item) => <option key={item.id} value={rattishProviderId(item.id)}>{item.displayName || rattishProviderId(item.id)}</option>)}
-          </select>
-        </label>
-        <label className="block min-w-40 flex-1"><span className="text-muted">Model</span>
-          <input
-            className={`${INPUT} font-mono`}
-            list="try-model-options"
-            placeholder={loading ? "Loading models..." : "Model name"}
-            value={trial.model}
-            onChange={(event) => onChange({ model: event.target.value })}
-          />
-          <datalist id="try-model-options">
-            {providerModels.map((item) => <option key={item.id} value={item.id}>{item.displayName ?? item.id}</option>)}
-          </datalist>
-        </label>
+        <ProviderModelPickers
+          model={trial.model}
+          modelClassName="block min-w-40 flex-1"
+          modelPlaceholder="Model name"
+          provider={provider}
+          providerClassName="block w-40"
+          onChange={onChange}
+        />
         <button className={BUTTON} disabled={!models || unchanged || trial.estimating} type="button" onClick={() => onEstimate(models)}>
           {trial.estimating ? <Loader2 className="animate-spin" size={12} /> : null} Check cost
         </button>

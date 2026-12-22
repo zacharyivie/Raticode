@@ -39,7 +39,7 @@ Text from a run, the workflow source or a terminal is marked as untrusted inside
 
 New in Raticode 0.6.2 and Raticode Mobile 0.38.0.
 
-When one of Rem's messages links to a file on your computer, the file also shows at the bottom of that message, as a tile like the files you attach. This covers Rem's replies, the updates it posts when a task finishes, and each worker's replies in a task's work thread, such as its screenshots, recordings, reports and logs. It's built in for everyone, with no setting or memory to turn on.
+When one of Rem's messages links to a file on your computer, the file also shows at the bottom of that message. In Rem's chat and the Conversations pane it shows as a small chip with its name and a tiny picture or file-type icon, so a long conversation stays easy to scan; **Show previews** beside the chips shows them as tiles like the files you attach, and **Hide previews** folds them back (*changed in Raticode 0.8.0*; up to 0.7.2 they always showed as tiles). In a task's work thread they show as tiles. This covers Rem's replies, the updates it posts when a task finishes, and each worker's replies in a task's work thread, such as its screenshots, recordings, reports and logs. It's built in for everyone, with no setting or memory to turn on.
 
 - Only a Markdown link to a full path of a file that exists, such as `[screenshot](</home/me/shots/after.png>)`, gets a tile. Web addresses, folders, relative paths, symbolic links and files that are gone don't.
 - A file shows once per message, at most 8 per message. One that already shows on the message, as a file Rem sent or a saved report's card, doesn't get a second tile.
@@ -47,7 +47,7 @@ When one of Rem's messages links to a file on your computer, the file also shows
 - Nothing is copied or moved. The tile points at the file where it is: click it to preview the file, as with your own attachments. A file you've since deleted is listed under **No longer available**; see [How a message's files are laid out](#how-a-message-s-files-are-laid-out).
 - In a work thread, only the worker's replies get tiles, not the instructions from Rem or you. A file deleted since the reply also says it's no longer available.
 - The files a ticket's workers link are also collected on the ticket, under [Evidence](./board.md#evidence), so you can review them later with the rest of the ticket.
-- On the phone, the same tiles show under the message and under a worker's reply in a work thread. Tapping one fetches the file from the computer the same way tapping its link does, with the same checks. A work thread's file has to be inside an open project or the evidence folder of that thread's task. Linked pictures and videos are fetched that way by themselves, at most 10 MB each, so they show as thumbnails; other files wait for a tap (*new in Raticode Mobile 0.39.0*). See [Rem on the phone](../mobile/rem.md).
+- On the phone, the same files show under the message, as chips in Rem's chat and the Conversations screen with **Show previews** for tiles, and as tiles under a worker's reply in a work thread. A chip fetches nothing until you tap it (*changed in Raticode Mobile 0.42.0*). Tapping one fetches the file from the computer the same way tapping its link does, with the same checks. A work thread's file has to be inside an open project or the evidence folder of that thread's task. Linked pictures and videos are fetched that way by themselves, at most 10 MB each, so they show as thumbnails; other files wait for a tap (*new in Raticode Mobile 0.39.0*). See [Rem on the phone](../mobile/rem.md).
 
 ### How a message's files are laid out
 
@@ -83,11 +83,11 @@ Click a picture to open it over the whole window.
 
 ### Where workers save evidence
 
-A worker whose shell runs in Claude Code's sandbox, such as one doing self-work or a task another computer handed over, keeps its temp files in a private scratch folder, `<data>/rem-work/turn-scratch/<run>-execute`, in Raticode's [data folder](../advanced/security.md). Its instructions name an `evidence` folder inside it, and it saves the screenshots, recordings, logs and other evidence it links there. When the turn ends, the rest of the scratch folder is removed and the evidence folder stays, so the tiles under the worker's reply still open.
+Every worker's instructions name an `evidence` folder for its run, `<data>/rem-work/turn-scratch/<run>-execute/evidence`, in Raticode's [data folder](../advanced/security.md), and it saves the screenshots, recordings, logs and other evidence it links there. It's told never to save evidence anywhere else in the data folder, since links there can't be attached. A worker whose shell runs in Claude Code's sandbox, such as one doing self-work or a task another computer handed over, keeps its temp files in the folder above, its private scratch folder. When the turn ends, the rest of the scratch folder is removed and the evidence folder stays, so the tiles under the worker's reply still open.
 
 - Evidence files and your own attachments are the only parts of Raticode's data that get tiles. A file elsewhere in the scratch folder doesn't.
 - An evidence folder is kept for 30 days after its task's run ends, then removed. It goes sooner if the task and its work thread are deleted first.
-- A worker that doesn't run in Claude Code's sandbox, such as a Codex worker or one you're watching, has no scratch folder. Its evidence stays wherever it saved it.
+- A worker that doesn't run in Claude Code's sandbox, such as a Codex worker or one you're watching, has no scratch folder but gets the same evidence folder, and a Codex or Copilot worker may write it. An evidence folder it left empty is removed when the turn ends. Evidence it saved somewhere else outside the data folder, such as `/var/tmp`, stays there. Before, these workers got no evidence folder and often made one up in the data folder, where their links got no tiles and the [screenshot review](./home.md#ui-changes-are-checked-from-screenshots) couldn't count them. *Fixed in Raticode 0.8.0.*
 - With the screenshot review on, a reviewer checking [changed UI from screenshots](./home.md#ui-changes-are-checked-from-screenshots) saves its screenshots in an `evidence` folder in its own scratch folder. Raticode removes them once the review's result is settled. When the work is accepted, it first copies the final one into the worker's evidence folder, where it stays like the worker's own files. *New in Raticode 0.7.1. Off by default from Raticode 0.7.2.*
 - The [reviewer](./home.md#how-work-is-checked) of the same run can read that evidence folder, such as a spec the worker saved there, but can't change it. A Claude Code reviewer still can't see any other run's scratch folder or the rest of Raticode's data folder. A Codex reviewer can read the whole data folder apart from the [credential folders](../advanced/security.md#credential-folders-no-agent-can-reach), other runs' scratch folders included, as every Codex turn can. Before, a Claude Code reviewer's shell couldn't open the evidence folder, so a reply that pointed to a spec there couldn't be checked against it. *New in 0.7.0.*
 
@@ -124,7 +124,7 @@ On the phone, tapping an HTML file you attached shows the page in the same locke
 
 Rem's own chat replies run without tools, so Raticode reads an attached text file for it. This covers text, Markdown, CSV, JSON, logs, code and HTML, and any other file that turns out to be plain text.
 
-- **HTML is read as text.** Styles, scripts and drawings are left out, headings stay headings, list items stay on their own lines, and tables arrive row by row. A themed 33 KB report comes to about 14,000 characters of text.
+- **HTML is read as Markdown**, by the same reader as the [read-web-page](../nodes/read-web-page.md) node but over the whole page, navigation, sidebars, headers and footers included. Styles, scripts and drawings are left out, headings stay headings, list items stay on their own lines, links read as `[text](address)`, images as `[image: alt text]`, and tables arrive as Markdown tables. A themed 33 KB report comes to about 14,000 characters of text.
 - **The message carries up to 24,000 characters of each file**, and up to 48,000 for all its files together. A shorter file arrives whole.
 - **A longer file is marked as cut**, with its full length and where the part Rem has ends. Rem is told to read the rest before it answers, says the file is cut off, or starts a task about it. It asks Raticode for the next 24,000 characters, or for the part where some words first appear, such as a table's heading. The header shows "Reading the attached file" while it does. See [Quick answers](./home.md#quick-answers).
 - **Files from earlier messages** can be read the same way, as long as they're still stored.
@@ -201,6 +201,8 @@ A reply can show a picture from the web. Raticode fetches it for you, so the sit
 
 The click is there because the picture's address can carry text. A reply steered by a hostile page or file could hide your data in an image address and send it out just by being shown. Markdown files you open in the File explorer still show their pictures right away.
 
+The phone follows the same rule ([Rem on the phone](../mobile/rem.md#replies)). Your computer tells it which replies come from a turn that searched or read web pages, and only those show their pictures right away. In every other reply a picture shows as **Show image · loads from** *host*, and the phone asks your computer for it only when you tap. With a computer too old to say, every picture waits for a tap. A ticket's description, why, result, comments and status notes show only each picture's alt text on the phone, as they do on the computer, and so does the self-work report's summary; none of them loads a picture. A Markdown file you open on the phone shows its pictures right away. *Changed in Raticode 0.8.0 and Raticode Mobile 0.42.0; until then, the phone showed every picture in Rem's chat and a ticket right away.*
+
 ## Dictate a message
 
 1. Pick the microphone in **Settings > Devices** and check its signal level.
@@ -212,7 +214,11 @@ In **Settings > Devices**:
 - **Dictation** chooses **Press to start and stop** or **Hold to talk**.
 - **Send after dictation** sends the text as soon as you stop.
 
+*New in Raticode 0.8.0.* If you set a two-key sequence for **Dictate a message** in **Settings > Keybindings**, use **Hold to talk** by holding the second key while you speak. Release it or switch windows to stop. With **Press to start and stop**, repeat the whole sequence to stop.
+
 **Settings > Rem > Chat and threads > Tidy voice messages** (off by default) sends the heard text to a fast model from your chosen provider. It fixes punctuation, filler words and misheard names before you see it. Sending the message uses your AI provider either way.
+
+*Fixed in Raticode 0.8.0.* When you switch providers, the **Model** menu stays disabled until the new provider's models load. If they don't load, choose **Retry**. Raticode keeps the provider you picked.
 
 With tidying on, the desktop tidies while you talk: at each pause, or every 15 words or so. Each round sends only the words said since the last round, and adds its text to the end of the message, so text that was already tidied stays as it is. A round often ends partway through a sentence, so its closing full stop waits for the next round: if your next words carry the sentence on, they join it, and if they start a new sentence, the full stop goes in and they start with a capital. When you stop, the last sentence gets its full stop.
 

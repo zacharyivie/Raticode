@@ -67,12 +67,24 @@
 .kb-hint { margin: 0; opacity: .7; font-size: 11.5px; line-height: 1.35; }
 .kb-report, .kb-notes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .kb-report li { display: grid; gap: 1px; padding-left: 8px; border-left: 2px solid rgba(127, 127, 127, .35); min-width: 0; }
-.kb-report li[data-tone="done"] { border-left-color: #059669; }
-.kb-report li[data-tone="blocked"], .kb-report li[data-tone="still_blocked"] { border-left-color: #dc2626; }
-.kb-report li[data-tone="unblocked"] { border-left-color: #2563eb; }
+/* The edge takes the same theme tone as the row's outcome words (.kb-outcome). */
+.kb-report li:is([data-tone="done"], [data-tone="researched"], [data-tone="ranked"]) { border-left-color: rgb(var(--color-success)); }
+.kb-report li:is([data-tone="blocked"], [data-tone="still_blocked"]) { border-left-color: rgb(var(--color-warning)); }
+.kb-report li[data-tone="unblocked"] { border-left-color: rgb(var(--color-info)); }
 .kb-report li[data-tone="added"] { border-left-color: #4f46e5; }
+.kb-report-row { display: grid; gap: 1px; min-width: 0; }
+button.kb-report-row { width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+button.kb-report-row:hover strong { text-decoration: underline; }
+button.kb-report-row:focus-visible { outline: 2px solid rgb(var(--color-info)); outline-offset: 2px; border-radius: 2px; }
 .kb-report strong { font-weight: 600; overflow-wrap: anywhere; }
-.kb-report span, .kb-notes li { opacity: .75; overflow-wrap: anywhere; line-height: 1.35; }
+.kb-report-line { display: block; line-height: 1.35; overflow-wrap: anywhere; }
+.kb-report-detail, .kb-notes li { opacity: .75; overflow-wrap: anywhere; line-height: 1.35; }
+/* A row's outcome in words and an icon, coloured in the region's own tones like .kb-mode. */
+.kb-outcome { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; font-weight: 600; vertical-align: -1px; white-space: nowrap; }
+.kb-outcome svg { flex: none; }
+.kb-outcome[data-tone="success"] { color: rgb(var(--color-success)); }
+.kb-outcome[data-tone="attention"] { color: rgb(var(--color-warning)); }
+.kb-outcome[data-tone="active"] { color: rgb(var(--color-info)); }
 
 /* Rem's home: what happened while the user was away. */
 .rem-away { display: grid; gap: 4px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid rgba(127, 127, 127, .3); border-radius: 12px; font-size: 13px; }
@@ -80,6 +92,11 @@
 .rem-away p { margin: 0; line-height: 1.4; }
 .rem-away-actions { display: flex; gap: 10px; margin-top: 4px; }
 .rem-away-actions button { background: none; border: 0; padding: 0; cursor: pointer; color: inherit; text-decoration: underline; font: inherit; }
+.rem-away-needs { list-style: none; margin: 2px 0 0; padding: 0 0 0 8px; display: grid; gap: 2px; border-left: 2px solid rgb(var(--color-warning)); }
+.rem-away-needs li { min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
+.rem-away-needs button { background: none; border: 0; padding: 0; cursor: pointer; color: inherit; font: inherit; text-align: left; text-decoration: underline dotted; text-underline-offset: 3px; }
+.rem-away-needs button:hover { text-decoration-style: solid; }
+.rem-away-more { opacity: .75; }
 
 /* People: the board's participants, like users in ticket software. */
 .kb-stack { display: inline-flex; align-items: center; padding-left: 6px; }
@@ -142,7 +159,7 @@
 .kb-entry-title { margin: 0; font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
 .kb-entry.tone-bad .kb-entry-title { color: var(--blocked); }
 .kb-entry-move { margin: 0; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
-.kb-entry-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.kb-entry-body { width: 100%; min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
 .kb-entry-checks { display: grid; gap: 2px; font-size: 12px; }
 .kb-entry-checks p { margin: 0; color: var(--muted); }
 .kb-entry-checks ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
@@ -151,7 +168,7 @@
 .kb-entry-checks li.fail svg { color: var(--blocked); }
 .kb-entry-details { font-size: 12px; max-width: 100%; }
 .kb-entry-details summary { cursor: pointer; color: var(--accent); }
-.kb-entry-details p { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; padding: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); }
+.kb-entry-full { margin: 6px 0 0; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; padding: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); }
 .kb-comment { display: grid; gap: 6px; justify-items: end; }
 .kb-comment textarea { width: 100%; height: auto; min-height: 52px; padding: 6px 8px; resize: vertical; font: inherit; }
 
@@ -184,6 +201,17 @@
 /* A blocked or running card keeps its colored left edge. */
 .oh-card[aria-current="true"] { border-top-color: var(--accent); border-right-color: var(--accent); border-bottom-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
 .oh-card[aria-current="true"]:not(.flagged):not(.is-running) { border-left-color: var(--accent); }
+/* Several tickets selected: the chosen cards are tinted, and a bar under the board says how many
+   and offers what can be done to them. Notices rise above the bar. */
+.oh-card.is-picked { background: var(--soft); border-top-color: var(--accent); border-right-color: var(--accent); border-bottom-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.oh-card.is-picked:not(.flagged):not(.is-running) { border-left-color: var(--accent); }
+.kb .oh-main { position: relative; }
+.kb.has-selection .kb-view { padding-bottom: 72px; }
+.kb.has-selection .oh-toasts { bottom: 72px; }
+.kb-bulk { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 40; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px;
+  max-width: calc(100% - 32px); padding: 6px 6px 6px 14px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel); box-shadow: var(--shadow); animation: oh-up .18s ease; }
+.kb-bulk-count { margin-right: 6px; font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.kb-bulk-menu select { height: 26px; padding: 0 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); font-size: 12px; font-weight: 550; }
 .kb-facts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; font-size: 12.5px; }
 .kb-facts div { display: flex; gap: 6px; }
 .kb-facts dt { color: var(--muted); font-weight: 600; }
@@ -191,3 +219,26 @@
 .kb-edit { padding-top: 0; }
 .kb-edit-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .kb-edit-error { margin: 0; padding: 7px 10px; border-radius: 7px; color: var(--blocked); background: var(--blocked-soft); font-size: 12.5px; overflow-wrap: anywhere; }
+
+/* Proposed: one row per proposal waiting for the user, newest first, to decide on the spot. */
+.kb-proposals { gap: 12px; }
+.kb-proposals-lead { margin: 0; max-width: 860px; }
+.kb-proposals-empty { margin: 0; max-width: 860px; padding: 22px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); text-align: center; }
+.kb-proposal-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; max-width: 860px; }
+.kb-proposal { display: grid; gap: 8px; min-width: 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; line-height: 1.45; }
+.kb-proposal.is-open { border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
+.kb-proposal[aria-busy] { opacity: .6; }
+.kb-proposal-head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 11.5px; }
+.kb-proposal-head time { flex: none; }
+.kb-proposal-title { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+/* Why Rem suggests it stops at 4 lines, with no gaps between paragraphs while folded so all 4
+   are text; a fade over the last line shows only when there's more. */
+.kb-fold-short[data-folded] { max-height: 4lh; mask-image: none; }
+.oh .kb-fold-short[data-folded] .oh-md > * { margin-bottom: 0; }
+.kb-fold-short[data-overflow] { mask-image: linear-gradient(to bottom, #000 calc(100% - 1lh), transparent); }
+.kb-duplicate { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12.5px; color: var(--review); }
+.kb-duplicate svg { flex: none; }
+.kb-duplicate-key { font-family: ui-monospace, "JetBrains Mono", "SF Mono", Consolas, monospace; font-size: .92em; font-weight: 650; color: var(--accent); }
+.kb-duplicate-key:hover { text-decoration: underline; }
+.kb-proposal-actions { padding-top: 2px; }
+.kb-proposal-actions .kb-proposal-reason { flex: 0 1 240px; height: 28px; }

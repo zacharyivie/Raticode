@@ -75,8 +75,10 @@ async def stream_acp(
     session_dir: Path | None = None,
     hidden: Iterable[Path] = (),
     write_limit: WriteLimit | None = None,
+    grant_files: Iterable[Path] = (),
 ) -> AsyncGenerator[dict[str, Any], None]:
     # hidden: folders covered like the credential folders, such as private Second Brains.
+    # grant_files: the turn's own Computer grant, bound back read-only for its tool server.
     # write_limit: an unattended turn's writable folders (credential_mask.WriteLimit).
     require_acp_permissions(provider, permission_mode)
     command = acp_command(provider, executable)
@@ -110,6 +112,7 @@ async def stream_acp(
             request_handler=handle_permission,
             hidden=hidden,
             write_limit=write_limit,
+            grant_files=grant_files,
         ) as rpc:
             selected_effort = effort if effort != "cli-default" else None
             if selected_effort and provider != "grok":

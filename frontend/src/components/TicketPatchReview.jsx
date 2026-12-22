@@ -3,10 +3,10 @@ import { AlertTriangle, Check, ChevronDown, ChevronRight, GitBranch, GitMerge, M
 import CommitDiff from "./CommitDiff.jsx";
 import { landTicket, readPatch, requestChanges } from "../lib/remKanban.js";
 import { acceptLabel, commentKey, landedMessage, mergeStatus, patchSize } from "../lib/ticketReview.js";
+import { plural } from "../lib/numbers.js";
 import "./TicketPatchReview.css";
 
 const themeNow = () => (globalThis.document?.documentElement?.classList?.contains?.("dark") ? "dark" : "light");
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 // A ticket's full patch in its sheet, with the user's decision on it: Accept lands the
 // branch in its base after a clean-merge check; line comments and a note go back to the

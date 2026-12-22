@@ -132,6 +132,121 @@ def test_existing_nygard_and_madr_records_read_as_they_are():
     assert parsed["record"]["context"] == "We need records."
 
 
+def test_front_matter_lists_may_be_yaml_block_lists():
+    """A key with no value followed by ``- item`` lines, indented or at the key's column,
+    is that key's list: before, the items were dropped and the record forbade nothing."""
+    indented = records.parse('---\nstatus: accepted\nforbids:\n  - "**/*.toml"\n---\n')
+    assert indented["record"]["forbids"] == ["**/*.toml"]
+    column_zero = records.parse("---\nstatus: accepted\nforbids:\n- secrets/**\n---\n")
+    assert column_zero["record"]["forbids"] == ["secrets/**"]
+    text = (
+        "---\n"
+        "id: D-9\n"
+        "title: Workflows\n"
+        "status: superseded\n"
+        "supersedes:\n"
+        "  - D-3\n"
+        "  - 'D-4'  # the older one\n"
+        "applies_to:\n"
+        "- src/**\n"
+        "\n"
+        "-   './docs/**'\n"
+        "forbids:  # never these\n"
+        '    - "**/*.toml"   # TOML is gone\n'
+        "signals:\n"
+        "  - workflow toml\n"
+        "  - toml engine\n"
+        "superseded_by:\n"
+        "---\n"
+        "## Decision\n\nRattish only.\n"
+    )
+    parsed = records.parse(text)
+    assert parsed["supersedes"] == ["D-3", "D-4"]
+    assert parsed["record"]["applies_to"] == ["src/**", "docs/**"]
+    assert parsed["record"]["forbids"] == ["**/*.toml"]
+    assert parsed["record"]["signals"] == ["workflow toml", "toml engine"]
+    # A key with no items stays empty, and the next key ends the list.
+    assert parsed["superseded_by"] is None and parsed["status"] == "superseded"
+    assert parsed["decision"] == "Rattish only."
+    # Items never join a key that has a value of its own, and a stray item before any
+    # key is ignored.
+    stray = records.parse('---\n- "a/**"\nforbids: ["b/**"]\n  - c/**\n---\n')
+    assert stray["record"]["forbids"] == ["b/**"]
+    # Still linear in the front matter's size.
+    import time
+
+    started = time.monotonic()
+    huge = "---\nforbids:\n" + "  - a  # " * 20_000 + "\n" + "  - a #\n" * 20_000 + "---\n"
+    assert records.parse(huge)["record"]["forbids"] == ["a"]
+    assert time.monotonic() - started < 2
+
+
+def test_a_committed_block_list_record_forbids_its_globs(tmp_path: Path):
+    db, store = sqlite3.connect(":memory:"), Store()
+    root = repo(tmp_path)
+    folder = root / ".raticode" / "decisions"
+    folder.mkdir(parents=True)
+    (folder / "0001-no-toml.md").write_text(
+        "---\nstatus: accepted\ntitle: No TOML\nforbids:\n"
+        '  - "**/*.toml"\napplies_to:\n- src/**\n---\n## Decision\n\nRattish only.\n'
+    )
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "record")
+    files = records.folder_files(str(root), "dev", ".raticode/decisions")
+    assert files is not None
+    [changed] = records.sync(db, store, str(root), files=files, branch="dev")
+    [item] = decisions.read(db, store)["items"]
+    assert item["id"] == changed
+    assert item["record"]["forbids"] == ["**/*.toml"]
+    assert item["record"]["applies_to"] == ["src/**"]
+    assert records.any_match("workflows/a.toml", item["record"]["forbids"])
+
+
+def test_commit_file_moves_only_a_branch_no_checkout_holds(tmp_path: Path):
+    root = repo(tmp_path)
+    git(root, "branch", "records")
+    dev = git(root, "rev-parse", "dev").strip()
+    path = ".raticode/decisions/0001-a.md"
+    done = records.commit_file(str(root), "records", path, "hello\n", "chore: Add a record")
+    assert done["ok"] is True
+    assert git(root, "rev-parse", "records").strip() == done["commit"]
+    assert git(root, "rev-parse", f"{done['commit']}^").strip() == dev
+    assert git(root, "show", f"records:{path}") == "hello\n"
+    # The checked-out branch and its working tree are untouched.
+    assert git(root, "rev-parse", "dev").strip() == dev
+    assert git(root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert not (root / path).exists()
+
+
+def test_commit_file_refuses_when_the_branch_moves_or_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = repo(tmp_path)
+    git(root, "branch", "records")
+    (root / "other.txt").write_text("other\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "other")
+    other = git(root, "rev-parse", "HEAD").strip()
+    real = records._git
+
+    def racing(project: Any, *args: str, **kwargs: Any) -> Any:
+        if args[:1] == ("update-ref",):
+            # Someone else moves the branch between reading its tip and moving it.
+            git(root, "update-ref", "refs/heads/records", other)
+        return real(project, *args, **kwargs)
+
+    monkeypatch.setattr(records, "_git", racing)
+    done = records.commit_file(str(root), "records", "a.md", "x\n", "chore: Add a record")
+    assert done == {
+        "ok": False,
+        "reason": "records moved while the record was written; retried later.",
+    }
+    assert git(root, "rev-parse", "records").strip() == other
+    monkeypatch.setattr(records, "_git", real)
+    missing = records.commit_file(str(root), "nope", "a.md", "x\n", "chore: Add a record")
+    assert missing == {"ok": False, "reason": "The branch nope doesn't exist."}
+
+
 def test_path_globs():
     assert records.glob_match("src/gofer/a.py", "src/**")
     assert records.glob_match("a/b/workflow.toml", "**/*.toml")
@@ -159,6 +274,26 @@ def test_a_leading_slash_means_the_project_root_and_patterns_match_in_linear_tim
     assert records.glob_match("docs/a/b.md", "docs/")
     assert records.glob_match("x.toml", "**/*.toml")
     assert records.glob_match("a1.py", "a?.py") and not records.glob_match("a/.py", "a?.py")
+
+
+def test_front_matter_that_never_closes_reads_in_linear_time_and_fences_keep_their_meaning():
+    """Nightly audit, 9 December: a committed record of ``---`` and then 64 KB of blank
+    lines with no closing fence took 17.5 s to read, and up to 200 records are read with
+    the records lock held."""
+    import time
+
+    unclosed = ("---" + " \n" * (records.FILE_BYTES // 2))[: records.FILE_BYTES]
+    started = time.monotonic()
+    records.parse(unclosed)
+    assert time.monotonic() - started < 1
+    # The fence rules are unchanged: space after a fence, a fence at the very end, a
+    # closing fence on the opening run's last blank line, and text after a fence.
+    front = records._front_matter
+    assert front("--- \n\nstatus: x\n---  \n# T\n") == ("status: x", 22)
+    assert front("---\nstatus: x\n---") == ("status: x", 17)
+    assert front("---\n\n---\n## Status\n") == ("", 9)
+    assert front("---\nstatus: x\n--- y\n") is None
+    assert front(unclosed) is None
 
 
 def test_dot_paths_keep_their_dots():
@@ -618,7 +753,7 @@ def test_the_background_check_writes_a_waiting_record_at_most_once_a_minute(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    import gofer.ui.rem_home as rem_home_module
+    import gofer.ui.rem_home_records as records_module
 
     root = repo(tmp_path)
     decide(home, root, "branch.integration", "dev")
@@ -627,7 +762,7 @@ def test_the_background_check_writes_a_waiting_record_at_most_once_a_minute(
             db, home.store, record_request(), project=str(root), decides_alone=True
         )
     clock = [1000.0]
-    monkeypatch.setattr(rem_home_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(records_module.time, "monotonic", lambda: clock[0])
     written: list[str] = []
 
     # Not the shared file writer: records which project a stand-in wrote for.
@@ -635,11 +770,11 @@ def test_the_background_check_writes_a_waiting_record_at_most_once_a_minute(
         written.append(project)
         return []
 
-    monkeypatch.setattr(home, "write_records", write)
+    monkeypatch.setattr(home.record_writer, "write", write)
     home.check_records()
     home.check_records()
     assert written == [str(root)]
-    clock[0] += rem_home_module.RECORD_CHECK_SECONDS
+    clock[0] += records_module.RECORD_CHECK_SECONDS
     home.check_records()
     assert written == [str(root)] * 2
 

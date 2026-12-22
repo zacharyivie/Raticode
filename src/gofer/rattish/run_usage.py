@@ -18,6 +18,7 @@ import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from gofer.core.provider_groups import provider_label
 from gofer.core.usage_context import (
     CostBudget,
     ProviderCall,
@@ -49,7 +50,6 @@ _LIVE_OVERSHOOT = (
     "Usage counts as the provider reports it, so the call may have gone a little past the "
     "limit before it stopped."
 )
-_PROVIDER_NAMES = {"claude_code": "Claude Code"}
 
 
 def empty_usage() -> dict[str, Any]:
@@ -357,7 +357,7 @@ class RunUsageMeter:
             and call.cost_cap_run_id == self.run_id
             and self.max_cost_usd is not None
         ):
-            provider = _PROVIDER_NAMES.get(call.provider, call.provider)
+            provider = provider_label(call.provider)
             cap = call.cost_cap_usd
             cost = totals["cost_usd"]
             spent = f" The run's estimated cost is {format_usd(cost)}." if cost is not None else ""

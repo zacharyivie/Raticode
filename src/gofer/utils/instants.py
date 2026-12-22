@@ -14,7 +14,7 @@ def aware_instant(value: Any, label: str, *, future: bool = False) -> datetime:
     Rem's memory end dates use this check.
     """
     try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value))
     except ValueError as exc:
         raise ValueError(f"{label} must be an ISO 8601 date and time") from exc
     if parsed.tzinfo is None:
@@ -37,7 +37,7 @@ def stored_instant(value: Any, *, naive_as_utc: bool = True) -> datetime | None:
         return None
     else:
         try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(str(value))
         except ValueError:
             return None
     if parsed.tzinfo is not None:

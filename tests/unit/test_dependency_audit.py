@@ -3,10 +3,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+GECKOVIEW = "162.0.20261204170453"
 
 
 @pytest.fixture
@@ -17,9 +20,40 @@ def audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "ROOT", tmp_path)
+    # Engine pins with release feeds that have nothing newer, so the engine check passes
+    # offline unless a test changes a feed.
+    engines = module.engine_releases
+    versions = tmp_path / engines.GECKOVIEW_PIN_FILE
+    versions.parent.mkdir(parents=True)
+    versions.write_text(f'[versions]\ngeckoview = "{GECKOVIEW}"\n')
+    module.feeds = {
+        engines.GECKOVIEW_METADATA: (
+            f"<metadata><versioning><versions><version>{GECKOVIEW}</version>"
+            "</versions></versioning></metadata>"
+        ),
+        engines.FIREFOX_RELEASES: json.dumps(
+            {
+                "releases": {
+                    "firefox-162.0": {"category": "major", "date": "2026-12-08", "version": "162.0"}
+                }
+            }
+        ),
+        engines.ELECTRON_PACKAGE: json.dumps(
+            {"versions": {"45.6.1": {}}, "time": {"45.6.1": "2026-11-30T10:00:00.000Z"}}
+        ),
+    }
+
+    def get(url: str) -> str:
+        if url not in module.feeds:
+            raise engines.FeedError(f"Could not read {url}: HTTP Error 404")
+        return str(module.feeds[url])
+
+    monkeypatch.setattr(engines, "fetch", get)
     (tmp_path / "frontend").mkdir()
     (tmp_path / "frontend/package-lock.json").write_text(
-        json.dumps({"lockfileVersion": 3, "packages": {}})
+        json.dumps(
+            {"lockfileVersion": 3, "packages": {"node_modules/electron": {"version": "45.6.1"}}}
+        )
     )
     (tmp_path / "uv.lock").write_text(
         "\n".join(
@@ -111,3 +145,135 @@ def test_audit_failures_cannot_reuse_clean_evidence(
         assert len(json.loads(output.read_text())["dependencies"]) == 3
     else:
         assert not output.exists()
+
+
+@pytest.mark.parametrize("engine", [None, "geckoview", "electron", "unreadable"])
+def test_audit_fails_when_the_engine_check_fails_or_a_feed_cannot_be_read(
+    audit: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    engine: str | None,
+) -> None:
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        requirements = Path(command[command.index("--requirement") + 1]).read_text().splitlines()
+        Path(command[command.index("--output") + 1]).write_text(
+            json.dumps(
+                {
+                    "dependencies": [
+                        {"name": name, "version": version, "vulns": []}
+                        for name, version in (item.split("==") for item in requirements)
+                    ],
+                    "fixes": [],
+                }
+            )
+        )
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(audit.subprocess, "run", run)
+    engines = audit.engine_releases
+    long_ago = "2026-01-05"
+    if engine == "geckoview":
+        newer = "163.0.20260101120000"
+        audit.feeds[engines.GECKOVIEW_METADATA] = (
+            f"<metadata><versioning><versions><version>{GECKOVIEW}</version>"
+            f"<version>{newer}</version></versions></versioning></metadata>"
+        )
+        audit.feeds[engines.FIREFOX_RELEASES] = json.dumps(
+            {
+                "releases": {
+                    "firefox-163.0": {"category": "major", "date": long_ago, "version": "163.0"}
+                }
+            }
+        )
+    elif engine == "electron":
+        audit.feeds[engines.ELECTRON_PACKAGE] = json.dumps(
+            {
+                "versions": {"45.6.1": {}, "45.6.2": {}},
+                "time": {"45.6.1": f"{long_ago}T10:00:00Z", "45.6.2": f"{long_ago}T11:00:00Z"},
+            }
+        )
+        audit.feeds[engines.ELECTRON_RELEASE_NOTES.format(version="45.6.2")] = json.dumps(
+            {"body": "## Security\n* Backported fix for CVE-2026-0001."}
+        )
+    elif engine == "unreadable":
+        del audit.feeds[engines.FIREFOX_RELEASES]
+
+    assert audit.main() == int(engine is not None)
+    errors = capsys.readouterr().err
+    if engine == "geckoview":
+        assert f"GeckoView {GECKOVIEW} is behind {newer}" in errors
+    elif engine == "electron":
+        assert "Electron 45.6.1 is behind 45.6.2" in errors and "CVE-2026-0001" in errors
+    elif engine == "unreadable":
+        assert "GeckoView release check failed" in errors and engines.FIREFOX_RELEASES in errors
+    else:
+        assert "Engine check" not in errors
+
+
+@pytest.mark.parametrize(
+    ("exception", "fails"),
+    [
+        (None, True),
+        ({"version": "1.0", "expires": "2027-01-31"}, False),
+        ({"version": "1.0", "expires": "2026-12-01"}, True),
+        ({"version": "0.9", "expires": "2027-01-31"}, True),
+    ],
+)
+def test_a_reviewed_exception_allows_only_its_advisory_version_and_dates(
+    audit: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exception: dict[str, str] | None,
+    fails: bool,
+) -> None:
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        requirements = Path(command[command.index("--requirement") + 1]).read_text().splitlines()
+        dependencies: list[dict[str, Any]] = [
+            {"name": name, "version": version, "vulns": []}
+            for name, version in (item.split("==") for item in requirements)
+        ]
+        for item in dependencies:
+            if item["name"] == "example":
+                item["vulns"] = [
+                    {"id": "CVE-2026-1", "aliases": ["GHSA-test-test-test"], "fix_versions": []}
+                ]
+        Path(command[command.index("--output") + 1]).write_text(
+            json.dumps({"dependencies": dependencies, "fixes": []})
+        )
+        return subprocess.CompletedProcess(command, int(any(i["vulns"] for i in dependencies)))
+
+    monkeypatch.setattr(audit.subprocess, "run", run)
+    monkeypatch.setattr(audit, "today", lambda: date(2026, 12, 21))
+    if exception is not None:
+        (audit.ROOT / audit.EXCEPTIONS_FILE).write_text(
+            json.dumps(
+                {
+                    "exceptions": [
+                        {
+                            "advisory": "GHSA-test-test-test",
+                            "package": "Example",
+                            "reason": "Not reachable from Raticode.",
+                            **exception,
+                        }
+                    ]
+                }
+            )
+        )
+
+    assert audit.main() == int(fails)
+    errors = capsys.readouterr().err
+    if exception is None or exception["version"] != "1.0":
+        assert "CVE-2026-1 in example 1.0 has no reviewed exception." in errors
+    elif fails:
+        assert "expired on 2026-12-01" in errors
+    # The published evidence still lists the advisory, allowed or not.
+    report = json.loads((audit.ROOT / "audit-evidence/python-audit.json").read_text())
+    assert [v["id"] for d in report["dependencies"] for v in d["vulns"]] == ["CVE-2026-1"]
+
+
+def test_the_projects_python_exceptions_are_explained_exact_and_short_lived() -> None:
+    path = Path(__file__).resolve().parents[2] / "python-audit-exceptions.json"
+    for item in json.loads(path.read_text(encoding="utf8"))["exceptions"]:
+        assert item["advisory"].startswith("GHSA-")
+        assert item["package"] and item["version"] and len(item["reason"]) > 40
+        assert date.fromisoformat(item["expires"]) <= date(2027, 3, 1)

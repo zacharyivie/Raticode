@@ -232,6 +232,48 @@ def test_the_report_text_is_numbers_only_and_leaves_card_rows_out(home: RemHome)
     assert verified["value"] == "3 of 4 tickets (75%)" and verified["card"] is True
 
 
+def test_long_report_keeps_the_oldest_failure_and_the_newest_29_other_tasks(home: RemHome):
+    report = build(
+        home,
+        run("old", "failed", created_at=at(-1), finished_at=at(1), thread_id="worker"),
+        *(run(str(i), "succeeded", created_at=at(i), finished_at=at(i + 1)) for i in range(30)),
+    )
+    items = report["items"]
+    assert [item["run_id"] for item in items] == ["old", *map(str, range(29, 0, -1))]
+    assert items[0]["task_id"] == "task-old" and items[0]["thread_id"] == "worker"
+    counts = report["counts"]
+    assert counts["tasks_total"] == 31 and counts["attention_omitted"] == 0
+    assert counts["started"] == 30 and counts["finished"] == 30 and counts["failed"] == 1
+    assert shown(report)["success"] == "97% (30 of 31)"
+
+
+def test_long_report_counts_omitted_failures_and_blocks_on_desktop_and_phone(home: RemHome):
+    report = build(
+        home,
+        *(run(str(i), "failed" if i % 2 else "blocked", created_at=at(i)) for i in range(33)),
+        run("newest", "succeeded", created_at=at(34)),
+    )
+    sent = DesktopControl._rem_message({"kind": "self_work_report", "self_work_report": report})[
+        "self_work_report"
+    ]
+    for view in (report, sent):
+        assert [item["run_id"] for item in view["items"]] == list(map(str, range(32, 2, -1)))
+        assert view["counts"]["tasks_total"] == 34
+        assert view["counts"]["attention_omitted"] == 3
+        assert view["counts"]["blocked"] == 17 and view["counts"]["failed"] == 16
+
+
+@pytest.mark.parametrize("size", [0, 1, 29, 30])
+def test_short_reports_keep_every_task_in_order(home: RemHome, size: int):
+    report = build(
+        home,
+        *(run(str(i), "blocked" if i % 2 else "succeeded", created_at=at(i)) for i in range(size)),
+    )
+    assert [item["run_id"] for item in report["items"]] == list(map(str, range(size)))
+    assert report["counts"]["tasks_total"] == size
+    assert report["counts"]["attention_omitted"] == 0
+
+
 def test_the_phone_gets_the_report_rows_as_the_desktop_shows_them(home: RemHome):
     report = build(home, run("done", "succeeded", finished_at=at(30)))
     card = windows.card(report, END, "user")

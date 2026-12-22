@@ -86,6 +86,62 @@ async def test_grok_plugin_outlives_cancelled_process(tmp_path):
     assert not plugin.exists()
 
 
+@pytest.mark.parametrize(
+    "change",
+    [None, "builtin", "other_server", "variant", "namespace", "not_offered_once", "no_input"],
+)
+async def test_grok_use_tool_wrapper_reaches_only_this_turns_mcp_tools(change):
+    # Grok Build 1.0.92 sends MCP calls through its use_tool wrapper (seen live with
+    # RT Computer Use's server); before, every such call was cancelled.
+    handler = grok_mcp_permission_handler("session", {"raticode-run": {"*"}})
+    call: dict[str, Any] = {
+        "toolCallId": "call-1",
+        "kind": "other",
+        "title": "raticode-run__computer_observe",
+        "rawInput": {
+            "variant": "UseTool",
+            "tool_name": "raticode-run__computer_observe",
+            "tool_input": {"screenshot": True},
+        },
+        "_meta": {
+            "x.ai/tool": {
+                "version": 1,
+                "name": "use_tool",
+                "kind": "use_tool",
+                "namespace": "grok_build",
+                "label": "Use Tool",
+                "read_only": False,
+            }
+        },
+    }
+    options = [
+        {"optionId": "always-allow", "name": "always allow", "kind": "allow_always"},
+        {"optionId": "allow-once", "name": "allow once", "kind": "allow_once"},
+        {"optionId": "reject-once", "name": "reject once", "kind": "reject_once"},
+    ]
+    if change == "builtin":
+        call["rawInput"]["tool_name"] = "bash"
+    elif change == "other_server":
+        call["rawInput"]["tool_name"] = "someone-else__computer_observe"
+    elif change == "variant":
+        call["rawInput"]["variant"] = "Shell"
+    elif change == "namespace":
+        call["_meta"]["x.ai/tool"]["namespace"] = "native"
+    elif change == "not_offered_once":
+        options = options[:1]
+    elif change == "no_input":
+        call.pop("rawInput")
+    result = await handler(
+        "session/request_permission",
+        {"sessionId": "session", "toolCall": call, "options": options},
+    )
+    assert result == (
+        {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+        if change is None
+        else {"outcome": {"outcome": "cancelled"}}
+    )
+
+
 async def test_title_only_permission_is_denied_even_for_trusted_name():
     result = await deny_acp_permission(
         "session/request_permission",

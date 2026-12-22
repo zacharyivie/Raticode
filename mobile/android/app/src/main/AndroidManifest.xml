@@ -40,6 +40,8 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
   <!-- A page playing sound in Raticode's browser keeps playing after Raticode leaves the screen, with a notification and Stop. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+  <!-- RT Computer Use: while the user talks to Rem through this phone, started only from a tap in the app. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <!-- A normal permission Android requires to ask the clock app for a timer or alarm. Only a tapped card asks; the clock app shows what it set. -->
   <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
   <!-- Update Raticode: hands the downloaded, verified release APK to Android's installer, which asks the user to confirm.
@@ -59,6 +61,7 @@
     <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
     <service tools:targetApi="29" android:name=".live.DeviceSyncService" android:exported="false" android:foregroundServiceType="dataSync" />
     <service tools:targetApi="29" android:name=".browser.BrowserPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+    <service tools:targetApi="29" android:name=".live.ComputerMicService" android:exported="false" android:foregroundServiceType="microphone" />
     <activity android:name=".ui.SecureCaptureActivity" android:exported="false" />
     <!-- Where notifications and shortcuts land first. It has no window, closes at once, and leaves the child lock in place. -->
     <activity

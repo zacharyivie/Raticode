@@ -1,7 +1,8 @@
 // What a node printed or returned in a run, shown as readable text. Both node
 // inspectors use these: LegacyTomlInspector for TOML workflows and
 // RattishInspector in DagCanvas for Rattish ones.
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { useCopied } from "../lib/useCopied.js";
 import { Check, Copy } from "lucide-react";
 
 // Text a person reads: a string stays as it is, anything else is indented JSON.
@@ -80,9 +81,7 @@ function paneHeight(text) {
 // A failed activation opens on its Error unless another field was chosen.
 export function ScrollableFieldViewer({ fields, onSelectField, selectedFieldId }) {
   const [ownFieldId, setOwnFieldId] = useState(null);
-  const [copiedId, setCopiedId] = useState(null);
-  const copiedTimer = useRef(null);
-  useEffect(() => () => clearTimeout(copiedTimer.current), []);
+  const { copied: copiedId, copy: copyToClipboard } = useCopied({ resetMs: 1500 });
   if (!fields.length) return null;
   const chosenId = onSelectField ? selectedFieldId : ownFieldId;
   const selectedField =
@@ -91,16 +90,7 @@ export function ScrollableFieldViewer({ fields, onSelectField, selectedFieldId }
     fields[0];
   const errorTone = selectedField.tone === "error";
   const copied = copiedId === selectedField.id;
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(selectedField.text);
-    } catch {
-      return;
-    }
-    setCopiedId(selectedField.id);
-    clearTimeout(copiedTimer.current);
-    copiedTimer.current = setTimeout(() => setCopiedId(null), 1500);
-  };
+  const copy = () => void copyToClipboard(selectedField.text, selectedField.id);
   return (
     <div className="mt-2 overflow-hidden rounded-md border border-line bg-white">
       <div className="flex items-center gap-1 border-b border-line bg-slate-50 p-1">

@@ -43,6 +43,11 @@ from gofer.ui import rems
 from gofer.ui.rem_home_models import ACTIVE, ClockTime, SelfWorkRequest
 from gofer.utils.instants import stored_instant
 
+# In self_work_state: when the user asked self-work to start now. While it is set and self-work
+# is on, self-work doesn't wait for its quiet time (rem_self_work's IDLE_AFTER); it is cleared
+# when self-work goes off.
+STARTED_NOW = "start_now_at"
+
 SCHEDULE_KEY = "self_work_schedule"
 MAX_SPAN = timedelta(days=7)
 MAX_AHEAD = timedelta(days=7)
@@ -160,7 +165,7 @@ def _resolve(
     """
     if when.at:
         try:
-            moment = datetime.fromisoformat(when.at.replace("Z", "+00:00"))
+            moment = datetime.fromisoformat(when.at)
         except ValueError as exc:
             raise WindowRefused(f"“{when.at}” isn't a time I can read.") from exc
         if moment.tzinfo is None:
@@ -744,7 +749,7 @@ def build_report(
             counts["running"] += 1
         elif outcome == "stopped":
             counts["stopped"] += 1
-        counted.append({**run, "outcome": outcome, "new": new})
+        counted.append({**run, "outcome": outcome})
         # A title and how it went, to open its task: never what it did in words.
         items.append(
             {
@@ -826,6 +831,8 @@ def build_report(
         if r.get("kind") == "note" and r.get("limit") and r.get("text")
     ]
     counts.update(
+        tasks_total=len(items),
+        attention_omitted=max(0, counts["failed"] + counts["blocked"] - REPORT_ITEMS),
         tickets_created=len(tickets_created),
         tickets_moved=len(tickets_moved),
         proposals=len(proposals),
@@ -833,13 +840,20 @@ def build_report(
         duplicates_merged=len(merged),
         off_objective=len(off_objective),
     )
+    run_ids = {run["id"] for run in counted}
+    if len(items) > REPORT_ITEMS:
+        # Runs arrive oldest first. Keep the newest failures and blocks first, then
+        # the newest remaining tasks. Only the list is capped, never the statistics.
+        items = sorted(
+            reversed(items), key=lambda item: item["outcome"] not in {"failed", "blocked"}
+        )[:REPORT_ITEMS]
     return {
         "period_id": period["id"],
         "started_at": started_at.isoformat(),
         "ended_at": ended_at.isoformat(),
         "timezone": zone_name,
         "counts": counts,
-        "items": [{k: v for k, v in item.items() if k != "new"} for item in items][-REPORT_ITEMS:],
+        "items": [{k: v for k, v in item.items() if k != "new"} for item in items],
         "tickets_created": [c for c in tickets_created if c][:20],
         "proposals": [p for p in proposals if p][:20],
         "auto_approved": [a for a in auto_approved if a][:20],
@@ -848,17 +862,14 @@ def build_report(
         "limits": list(dict.fromkeys(limits))[-5:],
         # "31 of 40 tickets passed review first time" for the card. The user sees it; the
         # chat text (report_text), which Rem reads back as history, never carries it.
-        "verified_work": verified.report_numbers(db, started_at, ended_at),
+        "verified_work": verified.report_numbers(db, started_at, ended_at, run_ids),
         "stats": stats.compute(
+            counts,
             counted,
-            usage_ledger.run_usage(
-                [run["id"] for run in counted], data_dir, since=started_at, until=ended_at
-            ),
+            usage_ledger.run_usage(run_ids, data_dir, since=started_at, until=ended_at),
             started_at,
             ended_at,
-            usage_ledger.run_usage_by_account(
-                [run["id"] for run in counted], data_dir, since=started_at, until=ended_at
-            ),
+            usage_ledger.run_usage_by_account(run_ids, data_dir, since=started_at, until=ended_at),
         ),
     }
 
@@ -937,6 +948,7 @@ ENDED_BY = {
     "done_when": "its stop condition was met",
     "no_later_than": "it reached the latest stop time you set",
 }
+REPORT_EVEN_IF_QUIET = {"done_when", "no_later_than"}
 
 
 def headline(report: dict[str, Any], clock: datetime) -> str:
@@ -949,12 +961,17 @@ def headline(report: dict[str, Any], clock: datetime) -> str:
 
 def card(report: dict[str, Any], clock: datetime, ended_by: str) -> dict[str, Any]:
     """The report's headline and stat rows as every client shows them (rem_self_work_stats)."""
+    place = zone(report["timezone"])
+    end_day = (stored_instant(report["ended_at"]) or clock).astimezone(place).date()
     return {
         "headline": headline(report, clock),
         "rows": stats.rows(
             report,
             ENDED_BY.get(ended_by, "it stopped"),
             lambda moment, zone_name: when_label(moment, zone_name, clock),
+            allowance_day="today"
+            if end_day == clock.astimezone(place).date()
+            else f"on {end_day:%a %-d %b}",
         ),
     }
 
@@ -1012,7 +1029,7 @@ def close_period(
     if allowance:
         report["allowance"] = allowance
     message: dict[str, Any] = {}
-    if not quiet(report) or ended_by in {"done_when", "no_later_than"}:
+    if not quiet(report) or ended_by in REPORT_EVEN_IF_QUIET:
         message = {
             "id": f"self-work-period-{period['id']}",
             "body": report_text(report, clock, ended_by),

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, ChevronDown, ChevronUp, Copy, ExternalLink, Eye, EyeOff, FileClock, Highlighter, Library, ListTree, MessageSquareQuote, MoreHorizontal, PanelLeft, Plus, Quote, Search, Sparkles, Star, Trash2, X, ZoomIn, ZoomOut, Link2, CircleCheck } from "lucide-react";
 import { checkByDue, extractionLabel, formatCitation, libraryDay, isHeadingPassage, newerReports, originLabel, parseQuery, sectionName, sectionStarts, typeLabel, webSourceUrl } from "../lib/secondBrain.js";
 import { dateTime } from "../lib/timeText.js";
+import { loadOriginal, prefetchOriginal } from "../lib/detailPrefetch.js";
 import { htmlPreviewDocument, htmlWithNearbyPictures, nearbyPicturesNote } from "../lib/htmlPreview.js";
 import { activateTab, closeTab, pinTab, openDocument, toggleReading, saveCitation, removeCitation, addToCollection, evidenceItem, openDialog, notify, libraryFor, documentById, navigate, confirmReplacement, useDocumentHistory } from "../lib/secondBrainStore.js";
 import { Empty, Menu, Pill, Segmented, TypeIcon, askRem } from "./SecondBrainParts.jsx";
@@ -44,7 +45,8 @@ export function OriginalDocument({ doc }) {
     let active = true;
     let objectUrl;
     setOriginal(null); setError("");
-    import("../lib/secondBrainApi.js").then(({ brainRequest }) => brainRequest("original", { id: doc.id })).then(async result => {
+    // Read on hover of the view switch, or kept from an earlier open of this version.
+    loadOriginal({ id: doc.id, version: doc.version }).then(async result => {
       if (!active) return;
       if (result.mime === "application/pdf") {
         const bytes = Uint8Array.from(atob(result.data), value => value.charCodeAt(0));
@@ -206,7 +208,10 @@ export default function SecondBrainReader({ brain, view, store, search, collecti
         </div>
         <p className="sb-reader-meta"><span className="sb-mono">{doc.path}</span><span>Modified {libraryDay(doc.dates.modified)}</span><span title="Content version used by citations">Version <code className="sb-mono">{doc.version}</code></span>{doc.extraction !== "ready" ? <Pill tone={doc.extraction === "failed" ? "danger" : "warning"}>{extractionLabel(doc.extraction)}</Pill> : null}{doc.reading?.reviewed ? <Pill tone="brand">Reviewed</Pill> : null}{doc.replacedBy?.docId ? <Pill tone="warning">Replaced by {documentById(store, doc.replacedBy.docId)?.title || "a newer report"}</Pill> : null}{checkByDue(doc) ? <Pill tone="warning">Check due</Pill> : null}</p>
         <div className="sb-reader-tools">
-          <Segmented size="sm" label="Document view" value={mode} options={[["reading", "Reading"], ["original", "Original"], ["details", "Details"]]} onChange={setMode} />
+          {/* The original file starts loading when the pointer or focus reaches the view switch. */}
+          <span style={{ display: "contents" }} onPointerOver={() => prefetchOriginal(doc)} onFocus={() => prefetchOriginal(doc)}>
+            <Segmented size="sm" label="Document view" value={mode} options={[["reading", "Reading"], ["original", "Original"], ["details", "Details"]]} onChange={setMode} />
+          </span>
           <span className="sb-tool-sep" aria-hidden="true" />
           {mode === "reading" ? <>
             <button type="button" className="sb-icon-button" aria-label="Find in document" title="Find in document (Ctrl+F)" aria-pressed={find.open} onClick={() => setFind(current => ({ ...current, open: !current.open }))}><Search size={15} /></button>

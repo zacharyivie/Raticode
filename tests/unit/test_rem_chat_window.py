@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 
 import gofer.ui.rem_home_store as store_module
+from gofer.ui.rem_chat_replies import THREADS_SETTING
 from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_store import CHAT_WINDOW, RemHomeStore, encode
 from tests.unit.test_rem_home import home as home  # noqa: F401 - fixture
@@ -53,6 +56,111 @@ class CountingJson:
 
 def ids(messages: list[dict[str, Any]]) -> list[str]:
     return [message["id"] for message in messages]
+
+
+def test_late_conversation_read_keeps_new_replies_unread_and_never_moves_back(api):
+    request, service = api
+    store = service.store
+    path = "/api/rem/conversation-threads/ask"
+    with store.connect() as db:
+        store.message(db, "Any news?", identity="ask", role="user")
+        store.message(db, "Checking.", identity="reply-ask")
+    [shown] = request("GET", "/api/rem/conversation").json()["conversation_threads"]
+    assert shown["latest_id"] == "reply-ask"
+    earlier = {"read": True, "read_seq": shown["seq"]}
+    with store.connect() as db:
+        store.message(db, "Done.", identity="done", refers_to="reply-ask")
+    latest = request("POST", path, body=earlier).json()["thread"]
+    assert latest["latest_id"] == "done"
+    assert latest["seq"] > shown["seq"]
+    assert latest["unread"] and latest["for_you"]
+    with store.read() as db:
+        assert store.setting(db, THREADS_SETTING)["threads"]["ask"]["read_seq"] == shown["seq"]
+
+    current = {"read": True, "read_seq": latest["seq"]}
+    assert not request("POST", path, body=current).json()["thread"]["unread"]
+    assert not request("POST", path, body=earlier).json()["thread"]["unread"]
+    # A delayed read from the older snapshot cannot undo a manual unread on the new one.
+    assert request("POST", path, body={"read": False}).json()["thread"]["unread"]
+    assert request("POST", path, body=earlier).json()["thread"]["unread"]
+    assert not request("POST", path, body=current).json()["thread"]["unread"]
+
+
+def test_mark_all_read_writes_once_and_lists_once_for_60_conversations(api, monkeypatch):
+    request, service = api
+    store = service.store
+    with store.connect() as db:
+        for index in range(60):
+            root = f"ask-{index}"
+            store.message(db, root, identity=root, role="user")
+            for reply in range(10):
+                store.message(db, f"Reply {reply}", reply_root=root)
+    shown = request("GET", "/api/rem/conversation").json()["conversation_threads"]
+    assert len(shown) == 60 and all(t["unread"] for t in shown)
+    reads = [{"root_id": t["id"], "read_seq": t["seq"]} for t in shown]
+    with store.connect() as db:
+        store.message(db, "New reply", reply_root="ask-59")
+
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if Path(path) == store.path:
+            db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    with patch.object(store, "set_setting", wraps=store.set_setting) as save:
+        response = request("POST", "/api/rem/conversation-threads", body={"reads": reads})
+    assert response.status == 200, response.json()
+    listed = response.json()["conversation_threads"]
+    assert len(listed) == 60
+    assert [t["id"] for t in listed if t["unread"]] == ["ask-59"]
+    assert statements.count("BEGIN IMMEDIATE") == 1
+    save.assert_called_once()
+    # The query that ranks the newest groups runs once, after the writer commits.
+    ranking = [s for s in statements if "GROUP BY root ORDER BY max(seq)" in s]
+    assert len(ranking) == 1
+    assert statements.index("COMMIT") < statements.index(ranking[0])
+    assert sum(s.startswith("SELECT") for s in statements) < 20
+
+
+def test_batch_reads_keep_hidden_pinned_and_newer_marks_and_reject_invalid_batches(api):
+    request, service = api
+    store = service.store
+    path = "/api/rem/conversation-threads"
+    with store.connect() as db:
+        for root in ("visible", "hidden", "pinned", "newer"):
+            store.message(db, root, identity=root, work={"task_id": root})
+    shown = request("GET", "/api/rem/conversation").json()["conversation_threads"]
+    reads = [{"root_id": t["id"], "read_seq": t["seq"]} for t in shown if t["id"] != "hidden"]
+    store.change_conversation_thread("pinned", {"pinned": True})
+    store.change_conversation_thread("visible", {"title": "Keep my title", "read": False})
+    with store.connect() as db:
+        store.message(db, "Another reply", reply_root="newer")
+    latest = store.change_conversation_thread("newer", {"read": True})
+    store.change_conversation_thread("newer", {"read": False})
+
+    assert request("POST", path, body={"reads": reads}, authenticated=False).status == 401
+    for invalid in (
+        [],
+        reads * 21,
+        reads + reads,
+        [*reads, {"root_id": "x"}],
+        [*reads, {"root_id": "x", "read_seq": True}],
+    ):
+        assert request("POST", path, body={"reads": invalid}).status == 400
+    assert all(t["unread"] for t in store.conversation()["conversation_threads"])
+
+    response = request("POST", path, body={"reads": reads})
+    listed = {t["id"]: t for t in response.json()["conversation_threads"]}
+    assert listed["visible"]["title"] == "Keep my title" and not listed["visible"]["unread"]
+    assert listed["hidden"]["unread"] and listed["pinned"]["unread"] and listed["newer"]["unread"]
+    with store.read() as db:
+        marks = store.setting(db, THREADS_SETTING)["threads"]
+    assert "hidden" not in marks and marks["pinned"] == {"pinned": True}
+    assert marks["newer"] == {"read_seq": latest["seq"], "unread": True}
 
 
 def test_a_poll_at_10000_messages_reads_only_the_newest_window(api, monkeypatch):
@@ -132,6 +240,36 @@ def test_history_pages_back_to_the_first_message(api):
     assert request("GET", "/api/rem/history").status == 400
     assert request("GET", "/api/rem/history?before=m50&limit=x").status == 400
     assert request("GET", "/api/rem/history?before=m50", authenticated=False).status == 401
+
+
+def test_a_conversation_thread_reads_by_its_first_message_without_paging(api, monkeypatch):
+    request, service = api
+    seed(service.store, 250)
+    # m2 starts a conversation thread long before the window; its replies are spread
+    # through the chat, one inside the window.
+    with service.store.connect() as db:
+        db.execute(
+            "UPDATE messages SET body=json_set(body, '$.reply_root', 'm2', '$.refers_to', 'm2') "
+            "WHERE id IN ('m7', 'm40', 'm240')"
+        )
+    counter = CountingJson()
+    monkeypatch.setattr(store_module, "json", counter)
+    answer = request("GET", "/api/rem/conversation-threads/m2")
+    assert answer.status == 200, answer.json()
+    thread = answer.json()
+    # Only the thread's own messages are parsed: no page of the chat is read.
+    assert counter.parsed < 20
+    assert ids(thread["messages"]) == ["m2", "m7", "m40", "m240"]
+    assert thread["messages"][0]["replies"]["count"] == 3
+    assert thread["messages"][0]["replies"]["ids"] == ["m7", "m40", "m240"]
+    assert thread["messages"][1]["referenced"]["body"] == "Message 2"
+    assert thread["tickets"] == {}
+
+    # A thread with no replies yet is its first message alone.
+    assert ids(request("GET", "/api/rem/conversation-threads/m3").json()["messages"]) == ["m3"]
+    assert request("GET", "/api/rem/conversation-threads/gone").status == 404
+    assert request("GET", f"/api/rem/conversation-threads/{'x' * 129}").status == 400
+    assert request("GET", "/api/rem/conversation-threads/m2", authenticated=False).status == 401
 
 
 def test_file_links_and_ticket_pills_cover_the_window_and_each_page(api, tmp_path):

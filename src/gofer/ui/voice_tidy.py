@@ -206,20 +206,22 @@ def default_provider(rem: Any) -> str:
         return "codex"
 
 
-def current(default: str | None = None, rem: Any = None) -> dict[str, Any]:
-    """The saved preference resolved against the installed providers."""
+def provider_payload(provider: str) -> dict[str, Any] | None:
+    """A provider's catalog as the settings UI sees it, or None when it can't be read."""
     from gofer.core.provider_capabilities import provider_capability_service
 
-    def payload_for(provider: str) -> dict[str, Any] | None:
-        try:
-            return provider_capability_service().provider(provider).to_ui_payload()  # type: ignore[arg-type]
-        except Exception:  # noqa: BLE001 - shown as unavailable
-            return None
+    try:
+        return provider_capability_service().provider(provider).to_ui_payload()  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - shown as unavailable
+        return None
 
+
+def current(default: str | None = None, rem: Any = None) -> dict[str, Any]:
+    """The saved preference resolved against the installed providers."""
     return selection(
         voice_tidy_preference(),
         default if default is not None else default_provider(rem),
-        payload_for,
+        provider_payload,
     )
 
 

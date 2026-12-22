@@ -40,6 +40,11 @@ export function registerVoiceComposer(entry) {
   return () => composers.delete(entry);
 }
 
+// A phrase addressed to the computer must never also fill another composer.
+export function recordingInProgress(liveOnly = false) {
+  return [...composers].some(entry => liveOnly ? entry.live?.() : entry.dictating());
+}
+
 function visible(element) {
   if (!element || element.isConnected === false) return false;
   // A box inside a hidden pane (Rem toggled off, a background tab) doesn't take the shortcut.
@@ -130,6 +135,7 @@ export function pickRemComposer(active = globalThis.document?.activeElement) {
  * opened yet. Resolves to { ok, message }; message says why nothing started.
  */
 export function requestAnywhereDictation({ reveal = () => {}, waitMs = 5000, stepMs = 50 } = {}) {
+  if (recordingInProgress(true)) return Promise.resolve({ ok: false, message: "Stop live voice before dictating." });
   const now = pickRemComposer();
   if (now) {
     now.toggle({ anywhere: true });

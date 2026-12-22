@@ -5,11 +5,13 @@ The provider chat (``chat``), Rem's runs (``rem_home``) and Usage › Verified w
 Verified work finds the same phrases in a blocked ticket's status entry to name the cause. So a
 wording change here changes both sides together and can't silently break the match.
 
-Kept free of imports from the rest of Raticode so Verified work can read it without loading the
-provider chat.
+Kept free of imports from the rest of Raticode, apart from the provider error patterns (which
+load nothing else), so Verified work can read it without loading the provider chat.
 """
 
 from __future__ import annotations
+
+from gofer.rattish.provider_fallback import availability_reason
 
 # A turn stops when it shows no provider activity for the idle window, or when
 # it reaches the absolute limit even while active (rem_home.RemHome._await_turn).
@@ -31,8 +33,12 @@ PROVIDER_SIGNALLED = "The provider was stopped by"
 PROVIDER_FAILED = "The provider app stopped with an error:"
 # Temporary provider failures that were still failing after every retry (rem_home).
 PROVIDER_GAVE_UP = "The provider kept failing after"
+# A provider that stayed down or said it was under maintenance, with no fallback left (rem_home).
+PROVIDER_DOWN = "The provider was down or under maintenance:"
 # A usage limit still reached after every wait for it to reset (rem_home).
 USAGE_LIMIT_GAVE_UP = "The provider's usage limit was still reached after"
+# A run stopped after its sign-in check and its provider kept disagreeing (rem_sign_ins).
+SIGN_IN_DISPUTED = "but the task still failed to sign in"
 
 # The provider app couldn't be launched (chat), or Rem's turn couldn't (chat_jobs).
 CLI_START_FAILED = "Could not start"
@@ -80,13 +86,15 @@ def failure_cause(text: str) -> str:
     """
     if _has(text, (USAGE_LIMIT_GAVE_UP,)):
         return "usage_limit"
+    if _has(text, (PROVIDER_DOWN,)):
+        return "provider_down"
     if _has(text, (idle_stop(),)):
         return "no_activity"
     if _has(text, (turn_limit_stop(),)):
         return "turn_limit"
     if not_started(text):
         return "not_started"
-    if _has(
+    provider_failed = _has(
         text,
         (
             PROVIDER_FAILED,
@@ -96,6 +104,13 @@ def failure_cause(text: str) -> str:
             NO_FINAL_ANSWER,
             INCOMPLETE_JSON_RECORD,
         ),
+    )
+    # Only a provider's own failure that says its sign-in ran out or was refused: a task's
+    # text that mentions a login isn't the provider signing out.
+    if _has(text, (SIGN_IN_DISPUTED,)) or (
+        provider_failed and availability_reason(text) == "signed_out"
     ):
+        return "signed_out"
+    if provider_failed:
         return "provider_error"
     return ""

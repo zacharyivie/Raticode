@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000308",
+  "id": "10000000-0000-4000-8000-000000000308",
+  "sequence": 308,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.send_to",
+    "params": {
+      "message_id": "rem-msg-routed-1",
+      "rem_id": "pax-9f00"
+    }
+  }
+}

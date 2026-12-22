@@ -315,6 +315,12 @@ class AcpTransport:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         await self._stop_process()
+        # A reader stopped on a bad reply or a time limit leaves stdout open, so
+        # close every pipe here rather than leaving them to the garbage collector.
+        if self.process.stdin is not None:
+            self.process.stdin.close()
+        # The subprocess transport closes its stdin, stdout and stderr pipes.
+        self.process._transport.close()  # type: ignore[attr-defined]
 
 
 @asynccontextmanager
@@ -331,6 +337,7 @@ async def open_acp_transport(
     allow_missing_jsonrpc: bool = False,
     hidden: Iterable[Path] = (),
     write_limit: WriteLimit | None = None,
+    grant_files: Iterable[Path] = (),
 ) -> AsyncIterator[AcpTransport]:
     if (
         not command
@@ -344,7 +351,11 @@ async def open_acp_transport(
     # ACP providers have no sandbox: Raticode's credential folders are hidden, apart
     # from the provider account folder the child runs as (GROK_HOME).
     launched = masked_command(
-        command, keep=account_folders(child_env), hidden=hidden, write_limit=write_limit
+        command,
+        keep=account_folders(child_env),
+        hidden=hidden,
+        write_limit=write_limit,
+        grant_files=grant_files,
     )
     # The placeholder files its mask leaves go after the child ends.
     with placeholders_cleared(launched):

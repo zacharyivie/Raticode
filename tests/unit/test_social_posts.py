@@ -30,23 +30,10 @@ from gofer.social.providers.linkedin import API_VERSION_SUNSET, escape_little
 from gofer.social.publisher import Publisher
 from gofer.social.service import SocialError, SocialService
 from gofer.ui.headless import agent_request_refusal
+from tests.helpers.stand_ins import MemorySecrets
 
 FAKE_WEBHOOK = "https://discord.com/api/webhooks/123456/fake-webhook-token"
 START = datetime(2026, 11, 20, 15, 0, tzinfo=UTC)
-
-
-class FakeSecrets:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
-
-    def delete(self, account: str) -> None:
-        self.values.pop(account, None)
 
 
 class FakeHttp:
@@ -89,7 +76,7 @@ def clock() -> Clock:
 @pytest.fixture
 def service(tmp_path: Path, clock: Clock) -> SocialService:
     return SocialService(
-        tmp_path / "data", secrets=FakeSecrets(), clock=clock, media_roots=lambda: [tmp_path]
+        tmp_path / "data", secrets=MemorySecrets(), clock=clock, media_roots=lambda: [tmp_path]
     )
 
 
@@ -311,6 +298,78 @@ def test_rem_lists_posts_by_state_and_ignores_a_state_that_is_not_text(
     everything = {waiting["id"], scheduled["id"]}
     for arguments in ({}, {"state": 5}, {"state": ["proposed"]}, {"state": None}):
         assert {post["id"] for post in tools.call("list_posts", arguments)["posts"]} == everything
+
+
+def _add_closed_posts(
+    service: SocialService, like: dict[str, Any], count: int, *, after: datetime
+) -> list[str]:
+    """``count`` published copies of ``like``, each changed later than ``after``."""
+    ids = []
+    with service.connect() as db:
+        stored = json.loads(
+            db.execute("SELECT body FROM posts WHERE id = ?", (like["id"],)).fetchone()["body"]
+        )
+        for index in range(count):
+            changed = (after + timedelta(minutes=index + 1)).isoformat()
+            post_id = f"post-{index:012x}"
+            body = {**stored, "id": post_id, "state": "published", "updated_at": changed}
+            body["variants"] = [{**item, "state": "published"} for item in stored["variants"]]
+            db.execute(
+                "INSERT INTO posts (id, state, created_by, created_at, updated_at, body) "
+                "VALUES (?, 'published', ?, ?, ?, ?)",
+                (post_id, body["created_by"], changed, changed, json.dumps(body)),
+            )
+            ids.append(post_id)
+    return ids
+
+
+def test_open_posts_list_however_many_newer_posts_closed_after_them(
+    service: SocialService,
+) -> None:
+    account = discord(service)
+    waiting = propose(service, account)
+    copy_left = propose(service, account, variants=[{"account_id": account["id"], "text": "B"}])
+    with service.connect() as db:
+        stored = json.loads(
+            db.execute("SELECT body FROM posts WHERE id = ?", (copy_left["id"],)).fetchone()["body"]
+        )
+        stored["state"] = "published"
+        stored["_cancel_native"] = [{"account_id": account["id"], "platform_id": "m-1"}]
+        db.execute(
+            "UPDATE posts SET state = 'published', body = ? WHERE id = ?",
+            (json.dumps(stored), copy_left["id"]),
+        )
+    published = _add_closed_posts(service, waiting, 600, after=START + timedelta(days=1))
+
+    snapshot_ids = [post["id"] for post in service.snapshot()["posts"]]
+    assert waiting["id"] in snapshot_ids and copy_left["id"] in snapshot_ids
+    assert len(snapshot_ids) == 500
+    # The newest closed posts fill the rest, newest change first, open posts by their own time.
+    assert snapshot_ids[:498] == published[::-1][:498]
+
+    listed = service.list_posts()
+    listed_ids = [post["id"] for post in listed]
+    assert waiting["id"] in listed_ids and copy_left["id"] in listed_ids
+    assert len([post for post in listed if post["state"] == "published"]) <= 100
+    assert len(listed) == 100
+    assert [post["id"] for post in service.list_posts(state="proposed")] == [waiting["id"]]
+    by_state = [post["id"] for post in service.list_posts(state="published")]
+    assert copy_left["id"] in by_state and len(by_state) == 100
+
+
+def test_rem_list_says_when_more_posts_match_than_it_shows(service: SocialService) -> None:
+    account = discord(service)
+    waiting = propose(service, account)
+    tools = SocialActions(service)
+    assert "more" not in tools.call("list_posts", {})
+    _add_closed_posts(service, waiting, 60, after=START + timedelta(days=1))
+    answer = tools.call("list_posts", {})
+    assert len(answer["posts"]) == 50
+    assert answer["more"].startswith("More posts match than the 50")
+    assert [post["id"] for post in tools.call("list_posts", {"state": "proposed"})["posts"]] == [
+        waiting["id"]
+    ]
+    assert "more" not in tools.call("list_posts", {"state": "proposed"})
 
 
 def test_rem_reads_a_post_with_its_text_links_events_and_notes(service: SocialService) -> None:
@@ -609,6 +668,134 @@ def test_daily_cap_holds_the_post(
     publisher.tick(START + timedelta(minutes=60))
     assert http.requests == []
     assert service.get(post["id"])["variants"][0]["state"] == "held"
+
+
+# What the publisher refuses at send time --------------------------------------------------
+
+
+def _variant_shown(service: SocialService, post: dict[str, Any]) -> tuple[str, str]:
+    variant = service.get(post["id"])["variants"][0]
+    return variant["state"], variant["message"]
+
+
+def test_an_account_turned_off_holds_its_post_even_after_it_is_back_on(
+    service: SocialService, publisher: Publisher, http: FakeHttp
+) -> None:
+    account = discord(service)
+    post = approve(service, propose(service, account))
+    service.accounts.update(account["id"], {"enabled": False})
+    publisher.tick(START + timedelta(minutes=60))
+    assert _variant_shown(service, post) == ("held", "Test channel is off.")
+    # Turning it back on doesn't release the post: the user chooses Publish now.
+    service.accounts.update(account["id"], {"enabled": True})
+    publisher.tick(START + timedelta(minutes=61))
+    assert _variant_shown(service, post) == ("held", "Test channel is off.")
+    assert http.requests == []
+
+
+def test_an_account_that_needs_a_reconnect_sends_nothing(
+    service: SocialService, publisher: Publisher, http: FakeHttp
+) -> None:
+    account = discord(service)
+    post = approve(service, propose(service, account))
+    service.accounts.mark(account["id"], needs_reconnect=True)
+    publisher.tick(START + timedelta(minutes=60))
+    publisher.tick(START + timedelta(minutes=61))
+    assert _variant_shown(service, post) == (
+        "needs_reconnect",
+        "Reconnect Test channel to send this.",
+    )
+    assert http.requests == []
+
+
+def test_an_account_removed_after_approval_fails_its_post(
+    service: SocialService, publisher: Publisher, http: FakeHttp
+) -> None:
+    account = discord(service)
+    post = approve(service, propose(service, account))
+    service.accounts.disconnect(account["id"])
+    publisher.tick(START + timedelta(minutes=60))
+    assert _variant_shown(service, post) == ("failed", "The account was removed.")
+    assert http.requests == []
+
+
+def test_an_adapter_crash_is_outcome_unknown_and_never_sent_again(
+    service: SocialService,
+    publisher: Publisher,
+    http: FakeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gofer.social.providers import adapter_for
+
+    post = approve(service, propose(service, discord(service)))
+    calls: list[PublishRequest] = []
+
+    async def crash(request: PublishRequest, *args: Any) -> Any:
+        calls.append(request)
+        raise RuntimeError("adapter bug")
+
+    monkeypatch.setattr(adapter_for("discord"), "publish", crash)
+    publisher.tick(START + timedelta(minutes=60))
+    assert _variant_shown(service, post) == (
+        "outcome_unknown",
+        "Something went wrong while sending, so it may have posted.",
+    )
+    (attempt,) = service.get(post["id"], events=True)["attempts"]
+    assert attempt["error_class"] == "outcome_unknown"
+    assert attempt["message"] == "RuntimeError" and attempt["ended_at"]
+    publisher.tick(START + timedelta(minutes=61))
+    publisher.tick(START + timedelta(minutes=90))
+    assert len(calls) == 1
+    assert len(service.get(post["id"], events=True)["attempts"]) == 1
+    assert http.requests == []
+
+
+def test_a_missing_media_file_fails_the_post_before_sending(
+    service: SocialService, publisher: Publisher, http: FakeHttp, tmp_path: Path
+) -> None:
+    from PIL import Image
+
+    picture = tmp_path / "pic.png"
+    Image.new("RGB", (2, 2), "blue").save(picture)
+    account = discord(service)
+    post = approve(
+        service,
+        propose(
+            service,
+            account,
+            variants=[
+                {"account_id": account["id"], "text": "Look", "media": [{"path": str(picture)}]}
+            ],
+        ),
+    )
+    (media,) = post["variants"][0]["media"]
+    stored = service.media_path(media["sha256"])
+    assert stored is not None
+    stored.unlink()
+    publisher.tick(START + timedelta(minutes=60))
+    assert _variant_shown(service, post) == ("failed", "The file pic.png is missing.")
+    assert http.requests == []
+    assert service.get(post["id"], events=True)["attempts"] == []
+
+
+def test_a_post_changed_on_disk_after_approval_is_never_sent(
+    service: SocialService, publisher: Publisher, http: FakeHttp
+) -> None:
+    post = approve(service, propose(service, discord(service)))
+    with service.connect() as db:
+        row = db.execute("SELECT body FROM posts WHERE id = ?", (post["id"],)).fetchone()
+        body = json.loads(row["body"])
+        body["variants"][0]["text"] = "Text nobody approved"
+        db.execute("UPDATE posts SET body = ? WHERE id = ?", (json.dumps(body), post["id"]))
+    tampered = service.get(post["id"])
+    assert tampered["approval"]["content_hash"] == post["content_hash"]
+    assert tampered["content_hash"] != post["content_hash"]
+    publisher.tick(START + timedelta(minutes=60))
+    publisher.tick(START + timedelta(minutes=61))
+    assert http.requests == []
+    after = service.get(post["id"], events=True)
+    assert after["variants"][0]["state"] == "scheduled"
+    assert after["attempts"] == []
 
 
 def test_linkedin_waits_for_the_users_publish_tap(
@@ -986,6 +1173,19 @@ def _held_on_facebook(
     publisher.tick(START)
     assert service.get(post["id"])["variants"][0]["state"] == "held_by_platform"
     return account, post
+
+
+def test_a_post_facebook_holds_counts_as_published_once_its_time_passes(
+    service: SocialService, publisher: Publisher, http: FakeHttp
+) -> None:
+    _account, post = _held_on_facebook(service, publisher, http)
+    publisher.tick(START + timedelta(days=2) - timedelta(minutes=1))
+    assert service.get(post["id"])["variants"][0]["state"] == "held_by_platform"
+    publisher.tick(START + timedelta(days=2))
+    done = service.get(post["id"])
+    assert done["state"] == "published"
+    assert done["variants"][0]["state"] == "published"
+    assert len(http.requests) == 1  # only the hand-off: Facebook published it itself
 
 
 def _deletes(http: FakeHttp) -> int:
@@ -1380,7 +1580,7 @@ def test_proposers_attach_media_only_from_open_projects(tmp_path: Path, clock: C
     project.mkdir()
     private.mkdir()
     service = SocialService(
-        tmp_path / "data", secrets=FakeSecrets(), clock=clock, media_roots=lambda: [project]
+        tmp_path / "data", secrets=MemorySecrets(), clock=clock, media_roots=lambda: [project]
     )
     account = discord(service)
     for folder in (project, private, project / ".hidden"):
@@ -1434,7 +1634,7 @@ def test_a_proposer_file_swapped_after_the_project_check_is_refused(
     private.mkdir()
     Image.new("RGB", (2, 2), "green").save(private / "secret.png")
     service = SocialService(
-        tmp_path / "data", secrets=FakeSecrets(), clock=clock, media_roots=lambda: [project]
+        tmp_path / "data", secrets=MemorySecrets(), clock=clock, media_roots=lambda: [project]
     )
     account = discord(service)
     checked = project / "shot.png"

@@ -62,13 +62,6 @@ class SpendingRuns:
         )
 
 
-@pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
-
-
 def _workflow(tmp_path: Path, text: str = WORKFLOW, name: str = "project") -> Path:
     project = tmp_path / name
     project.mkdir()

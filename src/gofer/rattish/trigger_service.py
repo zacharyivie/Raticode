@@ -110,9 +110,11 @@ import asyncio
 import fnmatch
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
+import socket
 import sqlite3
 import sys
 import threading
@@ -120,7 +122,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -131,6 +133,7 @@ from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver, ObservedWatch
 
 from gofer.core import usage_limits
+from gofer.core.provider_groups import provider_label
 from gofer.core.resources import DEFAULT_RESOURCE_LIMITS
 from gofer.rattish.approved_files import ApprovedFiles
 from gofer.rattish.artifacts import RattishArtifactError, compile_rattish_file
@@ -160,7 +163,6 @@ from gofer.rattish.trigger_approval import (
     Snapshot,
     shown_path,
 )
-from gofer.rattish.trigger_defaults import format_run_time
 from gofer.rattish.triggers import (
     MAX_MISSED_COUNTED,
     PAUSED_SKIP_MESSAGE,
@@ -185,6 +187,8 @@ from gofer.rattish.triggers import (
     utc_now,
     webhook_path,
 )
+from gofer.utils.bounded_server import BoundedThreadingHTTPServer
+from gofer.utils.duration_text import format_run_time
 from gofer.utils.logging import get_logger
 
 if sys.platform == "win32":
@@ -246,6 +250,11 @@ DEBOUNCE_LIMIT_FACTOR = 10
 # A workflow that writes inside its own watched folder would start itself forever.
 SELF_TRIGGER_LIMIT = 10
 WEBHOOK_MAX_BODY_BYTES = 1024 * 1024
+# Webhook calls handled at once. A connection over this is closed before it gets a thread.
+WEBHOOK_MAX_HANDLERS = 8
+# One webhook call, from connecting to the end of its body, may take this long in total.
+WEBHOOK_REQUEST_SECONDS = 15
+_WEBHOOK_READ_CHUNK_BYTES = 64 * 1024
 _RUN_FILE_EVENTS = {"created", "modified", "deleted", "moved"}
 _NEVER_WATCH_DIRECTORIES = {".git", ".raticode", ".venv", "__pycache__", "node_modules"}
 _DUMMY_TOKEN_HASH = hash_token("no such trigger")
@@ -425,18 +434,8 @@ def usage_limit_failure(document: Mapping[str, Any]) -> UsageLimitHit | None:
         found = details.get("provider") if isinstance(details, Mapping) else None
         if not found and isinstance(provider, Mapping):
             found = provider.get("provider")
-        return UsageLimitHit(provider_name(str(found or "")), text)
+        return UsageLimitHit(provider_label(str(found or ""), default="The provider"), text)
     return None
-
-
-def provider_name(provider_id: str) -> str:
-    """A provider as people know it, such as Claude Code for ``claude-code``."""
-    from gofer.core.provider_usage import PROVIDER_LABELS
-
-    key = provider_id.strip().lower().replace("-", "_")
-    if not key:
-        return "The provider"
-    return PROVIDER_LABELS.get(key, provider_id)
 
 
 def usage_wait_message(provider: str, until: datetime, named: bool, now: datetime) -> str:
@@ -785,26 +784,72 @@ def _new_observer(on_overflow: OverflowCallback) -> BaseObserver:
     return Observer()
 
 
-class _WebhookServer(ThreadingHTTPServer):
+class _WebhookServer(BoundedThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, address: tuple[str, int], engine: TriggerEngine) -> None:
-        super().__init__(address, _WebhookHandler)
+        super().__init__(address, _WebhookHandler, max_handlers=WEBHOOK_MAX_HANDLERS)
         self.engine = engine
+
+
+class _WebhookCallTooLong(TimeoutError):
+    """The call reached its deadline before its headers or body arrived."""
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Reads a socket, each read limited to the time left before one fixed deadline.
+
+    A socket timeout alone limits each read, so a caller sending a byte every few
+    seconds would never reach it. This makes every read count against the whole call.
+    """
+
+    def __init__(self, connection: socket.socket, deadline: float) -> None:
+        super().__init__()
+        self._connection = connection
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise _WebhookCallTooLong
+        self._connection.settimeout(left)
+        try:
+            return self._connection.recv_into(buffer)
+        except TimeoutError:
+            raise _WebhookCallTooLong from None
 
 
 class _WebhookHandler(BaseHTTPRequestHandler):
     server: _WebhookServer
-    timeout = 10
     server_version = "Raticode"
     sys_version = ""
+
+    def setup(self) -> None:
+        self._deadline = time.monotonic() + WEBHOOK_REQUEST_SECONDS
+        super().setup()
+        # Header lines and the body are read through the deadline, never past it.
+        self.rfile.close()
+        self.rfile = io.BufferedReader(_DeadlineReader(self.connection, self._deadline))
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (_WebhookCallTooLong, ConnectionError):
+            # Out of time before the headers ended, or the caller hung up: close
+            # without an answer. Nothing was recorded.
+            self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
         return
 
     def _reply(self, status: int, payload: Mapping[str, Any]) -> None:
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        # The answer is small; give it what is left of the call, but at least a second.
+        self.connection.settimeout(max(self._deadline - time.monotonic(), 1.0))
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -864,7 +909,11 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         if length > WEBHOOK_MAX_BODY_BYTES:
             self._reply(413, {"error": "The webhook body is too large."})
             return
-        raw = self.rfile.read(length) if length else b""
+        try:
+            raw = self._read_body(length)
+        except _WebhookCallTooLong:
+            self._reply(408, {"error": "The webhook call took too long. Send it again."})
+            return
         try:
             payload = parse_webhook_body(raw)
         except WebhookBodyError as exc:
@@ -885,6 +934,17 @@ class _WebhookHandler(BaseHTTPRequestHandler):
                 "runId": outcome.run_id,
             },
         )
+
+    def _read_body(self, length: int) -> bytes:
+        chunks: list[bytes] = []
+        left = length
+        while left > 0:
+            chunk = self.rfile.read(min(left, _WEBHOOK_READ_CHUNK_BYTES))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
 
 
 class WebhookBodyError(ValueError):
@@ -1684,40 +1744,40 @@ class TriggerEngine:
             run_id, started = found.run_id, found.started_at
         return run_id, format_run_time((now - started).total_seconds())
 
+    def _skip(
+        self,
+        occurrence: _Occurrence,
+        at: datetime,
+        message: str,
+        event_id: int | None = None,
+    ) -> DispatchOutcome:
+        """Record a start as skipped: a new history row, or the given row turned skipped."""
+        if event_id is None:
+            event_id = self.store.add_event(
+                occurrence.trigger,
+                status="skipped",
+                at=at,
+                scheduled_for=occurrence.scheduled_for,
+                message=message,
+            )
+        else:
+            self.store.update_event(event_id, status="skipped", message=message)
+        return DispatchOutcome("skipped", event_id)
+
     def dispatch(self, occurrence: _Occurrence, *, now: datetime | None = None) -> DispatchOutcome:
         """Apply the overlap policy, then start the run or record why it didn't."""
         moment = now or self._clock()
         trigger = occurrence.trigger
         with self._lock:
             if self._stopping:
-                event_id = self.store.add_event(
-                    trigger,
-                    status="skipped",
-                    at=moment,
-                    scheduled_for=occurrence.scheduled_for,
-                    message="The scheduler was stopping.",
-                )
-                return DispatchOutcome("skipped", event_id)
+                return self._skip(occurrence, moment, "The scheduler was stopping.")
             if self._pause.paused:
-                event_id = self.store.add_event(
-                    trigger,
-                    status="skipped",
-                    at=moment,
-                    scheduled_for=occurrence.scheduled_for,
-                    message=PAUSED_SKIP_MESSAGE,
-                )
-                return DispatchOutcome("skipped", event_id)
+                return self._skip(occurrence, moment, PAUSED_SKIP_MESSAGE)
             reached = daily_allowance(self.store, trigger, moment).reached
             if reached is not None:
-                event_id = self.store.add_event(
-                    trigger,
-                    status="skipped",
-                    at=moment,
-                    scheduled_for=occurrence.scheduled_for,
-                    message=reached.reached_message(),
-                )
+                outcome = self._skip(occurrence, moment, reached.reached_message())
                 self._notify_limit(trigger, reached)
-                return DispatchOutcome("skipped", event_id)
+                return outcome
             if self._workflow_busy(trigger.source_path):
                 if trigger.overlap == "skip":
                     busy = self._busy_run(trigger.source_path, moment)
@@ -1733,14 +1793,7 @@ class TriggerEngine:
                         message = f"Skipped because run {busy[0]} was already running."
                     else:
                         message = f"Skipped because run {busy[0]} has been running for {busy[1]}."
-                    event_id = self.store.add_event(
-                        trigger,
-                        status="skipped",
-                        at=moment,
-                        scheduled_for=occurrence.scheduled_for,
-                        message=message,
-                    )
-                    return DispatchOutcome("skipped", event_id)
+                    return self._skip(occurrence, moment, message)
                 if trigger.overlap == "queue":
                     return self._queue(occurrence, moment)
             return self._start(occurrence, moment)
@@ -1902,48 +1955,17 @@ class TriggerEngine:
             return refused
         if sum(self._active.values()) >= MAX_ACTIVE_RUNS:
             message = f"Skipped because {MAX_ACTIVE_RUNS} triggered runs were already going."
-            if event_id is None:
-                event_id = self.store.add_event(
-                    trigger,
-                    status="skipped",
-                    at=now,
-                    scheduled_for=occurrence.scheduled_for,
-                    message=message,
-                )
-            else:
-                self.store.update_event(event_id, status="skipped", message=message)
-            return DispatchOutcome("skipped", event_id)
+            return self._skip(occurrence, now, message, event_id)
         full = _worktree_limit(trigger, self.data_dir)
         if full is not None:
-            message = f"Skipped. {full}"
-            if event_id is None:
-                event_id = self.store.add_event(
-                    trigger,
-                    status="skipped",
-                    at=now,
-                    scheduled_for=occurrence.scheduled_for,
-                    message=message,
-                )
-            else:
-                self.store.update_event(event_id, status="skipped", message=message)
-            return DispatchOutcome("skipped", event_id)
+            return self._skip(occurrence, now, f"Skipped. {full}", event_id)
         allowance = daily_allowance(self.store, trigger, now)
         reached = allowance.reached
         if reached is not None:
             # A queued start can find the day's limit used up by the run it waited for.
-            message = reached.reached_message()
-            if event_id is None:
-                event_id = self.store.add_event(
-                    trigger,
-                    status="skipped",
-                    at=now,
-                    scheduled_for=occurrence.scheduled_for,
-                    message=message,
-                )
-            else:
-                self.store.update_event(event_id, status="skipped", message=message)
+            outcome = self._skip(occurrence, now, reached.reached_message(), event_id)
             self._notify_limit(trigger, reached)
-            return DispatchOutcome("skipped", event_id)
+            return outcome
         run_id = new_run_id()
         message = "Started to catch up on a missed run." if occurrence.catching_up else ""
         if resume is not None:
@@ -2119,23 +2141,20 @@ class TriggerEngine:
             else APPROVAL_SKIP_MESSAGE
         )
         latest = self.store.latest_event(trigger.id)
-        if event_id is not None:
-            self.store.update_event(event_id, status="skipped", message=message)
-        elif latest is not None and latest.status == "skipped" and latest.message == message:
+        if (
+            event_id is None
+            and latest is not None
+            and latest.status == "skipped"
+            and latest.message == message
+        ):
             # One history line per change, counting the starts it stopped.
-            event_id = latest.id
-            self.store.update_event(event_id, count=latest.count + 1, at=now)
+            self.store.update_event(latest.id, count=latest.count + 1, at=now)
+            outcome = DispatchOutcome("skipped", latest.id)
         else:
-            event_id = self.store.add_event(
-                trigger,
-                status="skipped",
-                at=now,
-                scheduled_for=occurrence.scheduled_for,
-                message=message,
-            )
+            outcome = self._skip(occurrence, now, message, event_id)
         if status is not None:
             self._tell_phone(trigger, status)
-        return DispatchOutcome("skipped", event_id), None
+        return outcome, None
 
     def _file_changed_callback(
         self, trigger: TriggerRecord, run_id: str, approved_fingerprint: str
@@ -2629,10 +2648,14 @@ class TriggerEngine:
         if not self._enable_social or self._social_publisher is not None:
             return
         try:
+            from gofer.social.notices import PostNotices
             from gofer.social.publisher import Publisher
             from gofer.social.service import SocialService
 
-            self._social_publisher = Publisher(SocialService(self.data_dir))
+            service = SocialService(self.data_dir)
+            # Due and problem events become desktop notices and phone alerts.
+            notices = PostNotices(service, self.data_dir)
+            self._social_publisher = Publisher(service, notify=notices)
             self._social_publisher.start()
         except Exception:  # noqa: BLE001 - posts must not stop triggers from running
             log.exception("Couldn't start the social posts publisher")

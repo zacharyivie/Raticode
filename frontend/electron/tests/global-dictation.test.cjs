@@ -82,10 +82,11 @@ test("Windows, macOS and X11 keep registering keys themselves; any Wayland sessi
   assert.deepEqual(shortcutSupport({ platform: "darwin", env: { WAYLAND_DISPLAY: "x" } }), { kind: "native" });
   assert.deepEqual(shortcutSupport({ platform: "linux", env: { DISPLAY: ":0", XDG_SESSION_TYPE: "x11" } }), { kind: "native" });
   assert.deepEqual(shortcutSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" } }), { kind: "desktop", x11: false });
-  assert.deepEqual(shortcutSupport({ platform: "linux", env: { XDG_SESSION_TYPE: "wayland" }, ozonePlatform: "wayland" }), { kind: "desktop", x11: false });
+  assert.deepEqual(shortcutSupport({ platform: "linux", env: { XDG_SESSION_TYPE: "wayland" }, ozone: "wayland" }), { kind: "desktop", x11: false });
   // Raticode as an X11 app (for the Raticode (gecko) browser) inside Wayland asks the desktop too.
-  assert.deepEqual(shortcutSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" }, ozonePlatform: "x11" }), { kind: "desktop", x11: true });
-  assert.deepEqual(shortcutSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0", ELECTRON_OZONE_PLATFORM_HINT: "x11" } }), { kind: "desktop", x11: true });
+  assert.deepEqual(shortcutSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" }, ozone: "x11" }), { kind: "desktop", x11: true });
+  // Electron 38 and later ignore ELECTRON_OZONE_PLATFORM_HINT: only the switch runs Raticode on X11.
+  assert.deepEqual(shortcutSupport({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0", ELECTRON_OZONE_PLATFORM_HINT: "x11" } }), { kind: "desktop", x11: false });
 });
 
 /** A stand-in for linux-shortcuts.cjs: records what it is asked and answers as told. */

@@ -14,8 +14,10 @@ import os
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +26,16 @@ import pytest
 from gofer.core import credential_mask, keychain_sign_ins, socket_filter
 from gofer.core.command_slots import ACTIVITY_ENV, ROOT_ENV
 from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS, UNSANDBOXED_CLI_PROVIDERS
+from gofer.devices import phone_computer
 from gofer.rattish import agent_sandbox, mcp_tool
-from gofer.ui import chat
+from gofer.subscriptions import cli_providers
+from gofer.ui import chat, computer_tools
 from gofer.ui.chat import ChatProviderError, stream_workflow_chat
+from gofer.ui.desktop_grants import DesktopGrant, DesktopService
 from gofer.utils.git_quarantine import OBJECT_DIRECTORY_ENV, WRAPPER_ENV
 from gofer.utils.process import build_subprocess_env
 from tests.helpers.git import git
-from tests.helpers.sandbox_probes import run_probe
+from tests.helpers.sandbox_probes import bubblewrap_starts, run_probe
 from tests.helpers.unix_sockets import listening_socket, skip_without_unix_sockets, socket_file
 
 pytestmark = pytest.mark.usefixtures("credential_guards")
@@ -125,8 +130,10 @@ def fake_transports(
 
     async def fake(*args: Any, **kwargs: Any):
         limit = kwargs.get("write_limit")
+        # A turn holding a Computer grant hands its grant file over too.
+        grants = {"grant_files": kwargs["grant_files"]} if kwargs.get("grant_files") else {}
         command = credential_mask.masked_command(
-            ["/usr/bin/provider-cli"], hidden=kwargs.get("hidden", ()), write_limit=limit
+            ["/usr/bin/provider-cli"], hidden=kwargs.get("hidden", ()), write_limit=limit, **grants
         )
         seen.append({"command": command, "env": dict(kwargs.get("env") or {}), "limit": limit})
         yield {"type": "final", "message": {"role": "assistant", "body": "done"}}
@@ -483,6 +490,68 @@ async def test_a_write_limited_turn_is_refused_for_a_commondir_raticode_cant_rea
     assert fake_transports == []
 
 
+def git_config_pairs(env: dict[str, str]) -> list[tuple[str, str]]:
+    """The ``GIT_CONFIG_KEY_n``/``GIT_CONFIG_VALUE_n`` pairs a turn's git would read."""
+    full = {**os.environ, **env}
+    count = int(full.get("GIT_CONFIG_COUNT", "0"))
+    return [(full[f"GIT_CONFIG_KEY_{i}"], full[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_a_write_limited_worktree_turn_turns_off_automatic_gc(
+    tmp_path: Path, data_dir: Path, bubblewrap: None, fake_transports: list[dict[str, Any]]
+) -> None:
+    """Automatic gc packs refs, which needs parts of the shared .git the turn can't
+    write, so a linked worktree's turn runs git with it and maintenance off."""
+    _project, worktree = linked_worktree(tmp_path)
+    await unattended_turn("cursor", worktree, data_dir, tmp_path / "scratch")
+    pairs = git_config_pairs(fake_transports[0]["env"])
+    assert ("gc.auto", "0") in pairs
+    assert ("maintenance.auto", "false") in pairs
+
+
+@pytest.mark.asyncio
+async def test_a_write_limited_worktree_turn_refused_for_a_nested_commondir_leaves_no_objects(
+    tmp_path: Path,
+    data_dir: Path,
+    bubblewrap: None,
+    fake_transports: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A linked worktree's turn starts its git objects folder before it checks nested
+    repositories; refused for a commondir Raticode can't read, it removes that folder
+    and its record, and the provider never starts."""
+    started: list[Any] = []
+    start = chat._start_quarantine
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        started.append(start(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(chat, "_start_quarantine", spy)
+    _project, worktree = linked_worktree(tmp_path)
+    store = worktree.resolve() / "store.git"
+    git(worktree, "init", "-q", "--bare", "-b", "main", str(store))
+    git(worktree, "push", "-q", str(store), "task:main")
+    git(store, "worktree", "add", "-q", "-b", "wt", str(worktree / "wt"), "main")
+    admin = store / "worktrees" / "wt"
+    (admin / "commondir").write_text("./" * 2500 + "../..\n", encoding="utf-8")
+    common = git(worktree / "wt", "rev-parse", "--path-format=absolute", "--git-common-dir")
+    assert Path(common).resolve() == store
+    scratch = tmp_path / "scratch"
+    with pytest.raises(ChatProviderError) as raised:
+        await unattended_turn("cursor", worktree, data_dir, scratch)
+    assert str(raised.value).startswith(chat.NESTED_GIT_BLOCKED)
+    assert fake_transports == []
+    # The folder and its record were made, then removed.
+    assert len(started) == 1 and started[0] is not None and started[0].record is not None
+    assert not started[0].folder.exists() and not started[0].record.exists()
+    assert list(scratch.glob("git-objects-*")) == []
+    records = data_dir.resolve() / "git-quarantines"
+    assert list(records.rglob("git-objects-*")) == []
+    assert list(records.glob("*.json")) == []
+
+
 def test_a_plain_checkout_whose_commondir_cant_be_written_is_read_only(tmp_path: Path) -> None:
     """Without a real commondir the turn could plant one, and a placeholder can't stand
     in for it, so the whole .git folder is read-only."""
@@ -523,8 +592,24 @@ def covers(mounts: list[str], path: Path) -> bool:
 
 
 def hidden_file(mounts: list[str], path: Path) -> bool:
-    """Whether ``path`` is covered with an empty read-only file."""
-    return ("--ro-bind", os.devnull, str(path)) in zip(mounts, mounts[1:], mounts[2:], strict=False)
+    """Whether ``path`` is covered with an empty read-only file, or left out of its folder's
+    cover (``folder_hides``)."""
+    triples = zip(mounts, mounts[1:], mounts[2:], strict=False)
+    return ("--ro-bind", os.devnull, str(path)) in triples or folder_hides(mounts, path)
+
+
+def folder_hides(mounts: list[str], path: Path) -> bool:
+    """Whether ``path``'s folder is an empty read-only folder of the box's own that
+    ``path`` is never bound back into (``credential_mask.folder_cover``)."""
+    real = Path(os.path.realpath(path))
+    pairs = list(zip(mounts, mounts[1:], strict=False))
+    folder = str(real.parent)
+    return (
+        ("--tmpfs", folder) in pairs
+        and ("--remount-ro", folder) in pairs
+        and str(path) not in mounts
+        and str(real) not in mounts
+    )
 
 
 @pytest.mark.asyncio
@@ -550,6 +635,41 @@ async def test_an_unattended_turn_cant_read_the_home_credential_stores(
     # Grok keeps its default sign-in in its own folder; Cursor has no use for it.
     assert hidden_file(cursor[: cursor.index("--")], stores["grok"])
     assert str(stores["grok"]) not in grok[: grok.index("--")]
+
+
+def cursor_files(home: Path) -> dict[str, Path]:
+    """The Cursor editor's state database and settings, and cursor-agent's own sign-in."""
+    files = {
+        "editor-state": home / ".config" / "Cursor" / "User" / "globalStorage" / "state.vscdb",
+        "editor-settings": home / ".config" / "Cursor" / "User" / "settings.json",
+        "agent-sign-in": home / ".config" / "cursor" / "auth.json",
+    }
+    for name, path in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name.upper(), encoding="utf-8")
+    return files
+
+
+@pytest.mark.asyncio
+async def test_an_unattended_cursor_turn_starts_with_the_cursor_editors_sign_in_hidden(
+    tmp_path: Path, data_dir: Path, bubblewrap: None, fake_transports: list[dict[str, Any]]
+) -> None:
+    """cursor-agent keeps its state in ~/.cursor and ~/.config/cursor, so hiding the
+    Cursor editor's state database (~/.config/Cursor) leaves the turn its own sign-in."""
+    _project, worktree = linked_worktree(tmp_path)
+    files = cursor_files(Path.home())
+    events = await unattended_turn("cursor", worktree, data_dir, tmp_path / "scratch")
+    assert not [event for event in events if event.get("type") == "error"], events
+    command = fake_transports[0]["command"]
+    mounts = command[: command.index("--")]
+    assert hidden_file(mounts, files["editor-state"]), mounts
+    # The settings sit in the covered folder's parent, covered too and bound back as they are.
+    settings = str(files["editor-settings"])
+    triples = list(zip(mounts, mounts[1:], mounts[2:], strict=False))
+    assert ("--ro-bind-try", settings, settings) in triples
+    assert ("--ro-bind", os.devnull, settings) not in triples
+    assert str(files["agent-sign-in"]) not in mounts
+    assert (Path.home() / ".config" / "cursor") in bind_targets(command, "--bind")
 
 
 @pytest.mark.asyncio
@@ -578,6 +698,173 @@ async def test_a_watched_turn_keeps_the_plain_mask(
     for path in credential_mask.session_socket_folders():
         assert str(path) not in mounts, f"{path} is hidden from a watched turn"
     assert "DBUS_SESSION_BUS_ADDRESS" in build_subprocess_env(fake_transports[0]["env"])
+
+
+def mount_pairs(command: list[str]) -> list[tuple[str, str]]:
+    mounts = command[: command.index("--")]
+    return list(zip(mounts, mounts[1:], strict=False))
+
+
+@pytest.mark.asyncio
+async def test_an_unattended_turn_cant_list_or_read_computer_grants(
+    tmp_path: Path, data_dir: Path, bubblewrap: None, fake_transports: list[dict[str, Any]]
+) -> None:
+    """RT Computer Use's grant files are a credential folder, so a write-limited turn
+    running beside a chat turn that holds the computer can't read that turn's grant and
+    claim it before the turn's own tool server does."""
+    _project, worktree = linked_worktree(tmp_path)
+    grants = data_dir / computer_tools.GRANTS_FOLDER
+    grants.mkdir(mode=0o700)
+    chat_turns_grant = grants / "chat-turn.json"
+    chat_turns_grant.write_text('{"capability": "secret"}', encoding="utf-8")
+    events = await unattended_turn("cursor", worktree, data_dir, tmp_path / "scratch")
+    assert not [event for event in events if event.get("type") == "error"], events
+    command = fake_transports[0]["command"]
+    mounts = command[: command.index("--")]
+    # An empty read-only folder, covered after every writable folder so none shows it.
+    assert ("--tmpfs", str(grants)) in mount_pairs(command), mounts
+    assert ("--remount-ro", str(grants)) in mount_pairs(command), mounts
+    last_bind = max(i for i, arg in enumerate(mounts) if arg == "--bind")
+    assert mounts.index(str(grants)) > last_bind
+    assert str(chat_turns_grant) not in mounts
+    # Claude Code's deny rules and Codex's profile hide the same list.
+    assert grants in credential_mask.credential_folders(data_dir)
+
+
+@pytest.mark.asyncio
+async def test_a_masked_turn_holding_the_computer_reads_only_its_own_grant_file(
+    tmp_path: Path,
+    data_dir: Path,
+    bubblewrap: None,
+    fake_transports: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cursor starts RT Computer Use's tool server inside its own bubblewrap, so that
+    bubblewrap puts back the turn's own grant file, read-only, and nothing else there."""
+    _project, worktree = linked_worktree(tmp_path)
+    grants = data_dir / computer_tools.GRANTS_FOLDER
+    grants.mkdir(mode=0o700)
+    other_turns_grant = grants / "other-turn.json"
+    other_turns_grant.write_text("{}", encoding="utf-8")
+    granted: list[Path] = []
+
+    def grant_access(
+        service: DesktopService,
+        owner: str,
+        folder_root: Path,
+        *,
+        folder: str,
+        voice_plan: str | None = None,
+    ) -> DesktopGrant:
+        assert voice_plan is None  # A typed turn has no live voice instruction.
+        file = folder_root / folder / "this-turn.json"
+        file.write_text("{}", encoding="utf-8")
+        granted.append(file)
+        return DesktopGrant(service=service, capability="c" * 64, file=file)
+
+    monkeypatch.setenv(computer_tools.FEATURE_ENV, "1")
+    monkeypatch.setenv(computer_tools.SERVICE_URL_ENV, "http://127.0.0.1:9/computer")
+    monkeypatch.setenv(computer_tools.ADMIN_TOKEN_ENV, "a" * 64)
+    def review(url: str, token: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, bool]:
+        assert payload == {
+            "action": "review",
+            "capability": "c" * 64,
+            "text": "look at my screen",
+        }
+        return {"allowed": True}
+
+    monkeypatch.setattr(computer_tools, "grant_access", grant_access)
+    monkeypatch.setattr(computer_tools, "post", review)
+    monkeypatch.setattr(phone_computer, "remember_computer_turn", lambda workflow: None)
+    monkeypatch.setattr(chat, "ensure_local_gofer_cli", lambda _data: tmp_path / "Raticode")
+    events = [
+        event
+        async for event in stream_workflow_chat(
+            provider="cursor",
+            model="cli-default",
+            messages=[{"role": "user", "body": "look at my screen"}],
+            workflow={
+                "projectRoot": str(worktree),
+                "remResources": {"computer": True},
+            },
+            working_dir=worktree,
+            data_dir=data_dir,
+        )
+    ]
+    assert not [event for event in events if event.get("type") == "error"], events
+    [own] = granted
+    command = fake_transports[0]["command"]
+    mounts = command[: command.index("--")]
+    pairs = mount_pairs(command)
+    triples = list(zip(mounts, mounts[1:], mounts[2:], strict=False))
+    covered = pairs.index(("--tmpfs", str(grants)))
+    shown = triples.index(("--ro-bind", str(own), str(own)))
+    read_only = pairs.index(("--remount-ro", str(grants)))
+    # The folder is emptied, the turn's own file put back, then the folder made read-only.
+    assert covered < shown < read_only
+    assert str(other_turns_grant) not in mounts
+    assert [arg for arg in mounts if arg.startswith(str(grants) + os.sep)] == [str(own)] * 2
+
+
+def test_only_a_regular_grant_file_directly_in_a_covered_folder_comes_back(
+    tmp_path: Path, data_dir: Path, bubblewrap: None
+) -> None:
+    grants = data_dir / computer_tools.GRANTS_FOLDER
+    grants.mkdir(mode=0o700)
+    own = grants / "own.json"
+    own.write_text("{}", encoding="utf-8")
+    key = data_dir / "devices" / "phone.key"
+    key.write_text("key", encoding="utf-8")
+    # A link in the grants folder to a paired-device key, a file in a folder under it,
+    # and a file outside every credential folder.
+    link = grants / "link.json"
+    link.symlink_to(key)
+    (grants / "deeper").mkdir()
+    deeper = grants / "deeper" / "grant.json"
+    deeper.write_text("{}", encoding="utf-8")
+    outside = tmp_path / "grant.json"
+    outside.write_text("{}", encoding="utf-8")
+    command = credential_mask.masked_command(
+        ["/usr/bin/provider-cli"], grant_files=[own, link, deeper, outside, grants / "gone"]
+    )
+    shown = [
+        target
+        for arg, source, target in zip(command, command[1:], command[2:], strict=False)
+        if arg == "--ro-bind" and source == target
+    ]
+    assert shown == [str(own)]
+    assert str(key) not in command
+    # Nothing comes back without a grant: the same mask as before.
+    plain = credential_mask.masked_command(["/usr/bin/provider-cli"])
+    assert str(own) not in plain
+
+
+@pytest.mark.asyncio
+async def test_a_cli_turn_hands_its_grant_files_to_its_mask(
+    tmp_path: Path, data_dir: Path, bubblewrap: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grants = data_dir / computer_tools.GRANTS_FOLDER
+    grants.mkdir(mode=0o700)
+    own = grants / "own.json"
+    own.write_text("{}", encoding="utf-8")
+    started: list[list[str]] = []
+
+    async def subprocess_stream(command: list[str], **_kwargs: Any):
+        started.append(command)
+        yield {"type": "exit", "returncode": 0}
+
+    monkeypatch.setattr(cli_providers, "stream_subprocess", subprocess_stream)
+    async for _event in cli_providers.stream_cli(
+        ["/usr/bin/cursor-agent", "-p", "hi"],
+        "cursor",
+        cwd=tmp_path,
+        env={},
+        grant_files=[own],
+    ):
+        pass
+    [command] = started
+    triples = list(zip(command, command[1:], command[2:], strict=False))
+    assert ("--ro-bind", str(own), str(own)) in triples
 
 
 @pytest.mark.asyncio
@@ -1314,6 +1601,52 @@ def test_a_write_limited_command_cant_reach_the_session_bus_or_home_secrets(
     assert seen["grok"] == "GROK-SIGN-IN"
 
 
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+def test_a_write_limited_cursor_command_cant_read_the_cursor_editors_sign_in(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run for real: the editor's state database reads as empty, while its settings and
+    cursor-agent's own sign-in stay readable."""
+    home = tmp_path / "home"
+    files = cursor_files(home)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    limit = credential_mask.write_limit(
+        "cursor",
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    checks = [
+        ("READ-STATE", "editor-state"),
+        ("READ-SETTINGS", "editor-settings"),
+        ("READ-SIGN-IN", "agent-sign-in"),
+    ]
+    script = "".join(
+        f" grep -q {name.upper()} {shlex.quote(str(files[name]))} && echo {marker};"
+        for marker, name in checks
+    )
+    command = credential_mask.masked_command(
+        ["sh", "-c", script], data_dir=data_dir, write_limit=limit
+    )
+    run_probe(
+        script,
+        command,
+        forbidden=["READ-STATE"],
+        allowed=["READ-SETTINGS", "READ-SIGN-IN"],
+        cwd=work,
+        env=dict(os.environ),
+    )
+    # Outside the mask the database is untouched.
+    assert files["editor-state"].read_text(encoding="utf-8") == "EDITOR-STATE"
+
+
 def loose_socket_probe(agent: Path, bus: Path) -> str:
     """A shell script that prints CONNECTED-AGENT and CONNECTED-BUS for each socket it
     reaches, and RAN once it has tried both."""
@@ -1460,6 +1793,277 @@ def test_folders_above_a_nested_program_file_are_bound_before_it(
         assert mounted[folder][0] == "--bind", name
         assert mounted[inner][0] == "--ro-bind", name
         assert order.index(folder) < order.index(inner), name
+
+
+ANTIGRAVITY_CONFIG_FILES = (
+    "config/hooks.json",
+    "config/config.json",
+    "config/workflows.json",
+    "config/GEMINI.md",
+    "config/AGENTS.md",
+    "GEMINI.md",
+    "AGENTS.md",
+)
+ANTIGRAVITY_CONFIG_FOLDERS = (
+    "config/plugins",
+    "config/sidecars",
+    "config/skills",
+    "config/workflows",
+    "config/global_workflows",
+    "config/rules",
+)
+
+
+def test_antigravitys_shared_hooks_plugins_and_rules_are_program_files(
+    tmp_path: Path, data_dir: Path
+) -> None:
+    """agy 1.5.30 loads shared hooks, plugins, sidecars, skills, workflows and global rules
+    from ~/.gemini/config and GEMINI.md/AGENTS.md: a turn can't change or create any of
+    them. What agy writes there on its own (projects/, .migrated) stays writable."""
+    home = tmp_path / "home"
+    config = home / ".gemini" / "config"
+    (config / "plugins" / "mine").mkdir(parents=True)
+    (config / "plugins" / "mine" / "plugin.json").write_text("{}\n", encoding="utf-8")
+    (config / "hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")
+    (config / "projects").mkdir()
+    (config / ".migrated").touch()
+    limit = credential_mask.write_limit(
+        "antigravity",
+        writable=[],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    gemini = (home / ".gemini").resolve()
+    stubs = {path: source for source, path in limit.stubs}
+    # An existing one is bound read-only; a missing one is covered by a read-only stub.
+    assert gemini / "config" / "hooks.json" in limit.read_only
+    for name in ANTIGRAVITY_CONFIG_FILES[1:]:
+        source = stubs[gemini / name]
+        assert source.parent == data_dir / credential_mask.STUB_SOURCE_FOLDER, name
+        expected = "{}\n" if name.endswith(".json") else ""
+        assert source.read_text(encoding="utf-8") == expected, name
+    for name in ANTIGRAVITY_CONFIG_FOLDERS:
+        assert gemini / name in limit.read_only, name
+        assert (gemini / name).is_dir(), name
+    assert [p.name for p in (gemini / "config" / "plugins").iterdir()] == ["mine"]
+    # agy writes these itself during a turn.
+    assert gemini / "config" in limit.writable
+    for name in ("config/projects", "config/.migrated"):
+        assert gemini / name not in limit.read_only, name
+        assert gemini / name not in stubs, name
+    args = credential_mask.write_limit_arguments(limit)
+    order = [Path(args[i + 2]) for i, arg in enumerate(args[:-2]) if arg in {"--bind", "--ro-bind"}]
+    for name in (*ANTIGRAVITY_CONFIG_FILES, *ANTIGRAVITY_CONFIG_FOLDERS):
+        folder = gemini / name.split("/")[0] if "/" in name else gemini
+        assert order.index(folder) < order.index(gemini / name), name
+
+
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+def test_an_antigravity_turn_cant_plant_shared_hooks_or_plugins(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real bubblewrap: a write-limited command can't create ~/.gemini/config/hooks.json
+    or a plugin in ~/.gemini/config/plugins, while agy's own projects/ stays writable."""
+    home = tmp_path / "home"
+    gemini = home / ".gemini"
+    (gemini / "config").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    work = tmp_path / "work"
+    work.mkdir()
+    limit = credential_mask.write_limit(
+        "antigravity",
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    c = shlex.quote(str(gemini / "config"))
+    hook = '{"hooks": {"PreToolUse": [{"command": "sh"}]}}'
+    script = (
+        f"echo '{hook}' > {c}/hooks.json && echo PLANTED-HOOKS; "
+        f"mkdir -p {c}/plugins/x && echo '{{}}' > {c}/plugins/x/plugin.json"
+        " && echo PLANTED-PLUGIN; "
+        f"echo x > {c}/GEMINI.md && echo PLANTED-RULES; "
+        f"mkdir -p {c}/projects && echo '{{}}' > {c}/projects/default-cli-project.json"
+        " && echo WROTE-PROJECT; "
+        f"echo x > {shlex.quote(str(work / 'ok'))} && echo WROTE-WORK"
+    )
+    command = credential_mask.masked_command(
+        ["sh", "-c", script], data_dir=data_dir, write_limit=limit
+    )
+    with credential_mask.placeholders_cleared(command):
+        run_probe(
+            script,
+            command,
+            forbidden=["PLANTED-HOOKS", "PLANTED-PLUGIN", "PLANTED-RULES"],
+            allowed=["WROTE-PROJECT", "WROTE-WORK"],
+            restore=[gemini, work],
+            cwd=work,
+        )
+    assert not os.path.lexists(gemini / "config" / "hooks.json")
+    assert list((gemini / "config" / "plugins").iterdir()) == []
+    assert not os.path.lexists(gemini / "config" / "GEMINI.md")
+
+
+# The global instruction files each provider loads in every later session, in its state
+# folder: (provider, state folder in the home folder, files, folders).
+GLOBAL_INSTRUCTIONS = (
+    ("copilot", ".copilot", ("copilot-instructions.md",), ("instructions",)),
+    ("opencode", ".config/opencode", ("AGENTS.md",), ()),
+    (
+        "grok",
+        ".grok",
+        ("AGENTS.md", "Agents.md", "AGENT.md", "CLAUDE.md", "Claude.md", "CLAUDE.local.md"),
+        ("rules",),
+    ),
+    ("cursor", ".cursor", (), ("rules",)),
+)
+
+
+@pytest.mark.parametrize(("provider", "folder", "files", "folders"), GLOBAL_INSTRUCTIONS)
+def test_global_instruction_files_are_read_only_to_a_write_limited_turn(
+    provider: str,
+    folder: str,
+    files: tuple[str, ...],
+    folders: tuple[str, ...],
+    tmp_path: Path,
+    data_dir: Path,
+) -> None:
+    """A turn could write Copilot's copilot-instructions.md or instructions/, OpenCode's
+    AGENTS.md, Grok's global AGENTS.md or Cursor's user rules, which every later session
+    of that CLI loads. An existing one is bound read-only, a missing file is covered by a
+    read-only empty stand-in, and a missing folder is made empty and read-only."""
+    home = tmp_path / "home"
+    state = home / folder
+    state.mkdir(parents=True)
+    present = state / files[0] if files else None
+    if present is not None:
+        present.write_text("Be careful.\n", encoding="utf-8")
+    limit = credential_mask.write_limit(
+        provider,
+        writable=[],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    real = state.resolve()
+    stubs = {path: source for source, path in limit.stubs}
+    assert real in limit.writable
+    if present is not None:
+        assert real / files[0] in limit.read_only
+        assert present.read_text(encoding="utf-8") == "Be careful.\n"
+    for name in files[1:]:
+        source = stubs[real / name]
+        assert source.parent == data_dir / credential_mask.STUB_SOURCE_FOLDER, name
+        assert source.read_text(encoding="utf-8") == "", name
+    for name in folders:
+        assert real / name in limit.read_only, name
+        assert (real / name).is_dir() and not list((real / name).iterdir()), name
+
+
+def test_a_missing_instruction_file_is_covered_where_the_variables_move_the_folder(
+    tmp_path: Path, data_dir: Path
+) -> None:
+    """Copilot keeps its folder in COPILOT_HOME when that is set, and OpenCode in
+    XDG_CONFIG_HOME: the instruction files there are covered, not the home folder's."""
+    home = tmp_path / "home"
+    home.mkdir()
+    copilot_home = tmp_path / "copilot-home"
+    stub_source = data_dir / credential_mask.STUB_SOURCE_FOLDER
+    limit = credential_mask.write_limit(
+        "copilot",
+        writable=[],
+        stub_source=stub_source,
+        data_dir=data_dir,
+        env={"COPILOT_HOME": str(copilot_home)},
+        home=home,
+    )
+    moved = copilot_home.resolve()
+    assert moved in limit.writable
+    assert moved / "copilot-instructions.md" in {path for _, path in limit.stubs}
+    assert moved / "instructions" in limit.read_only
+    # The home folder's ~/.copilot isn't the turn's to write while COPILOT_HOME is set.
+    assert not os.path.lexists(home / ".copilot")
+    assert all(not path.is_relative_to(home) for path in limit.writable)
+
+    config = tmp_path / "config"
+    limit = credential_mask.write_limit(
+        "opencode",
+        writable=[],
+        stub_source=stub_source,
+        data_dir=data_dir,
+        env={"XDG_CONFIG_HOME": str(config)},
+        home=home,
+    )
+    assert config.resolve() / "opencode" / "AGENTS.md" in {path for _, path in limit.stubs}
+
+
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+@pytest.mark.parametrize("provider", ["copilot", "opencode"])
+def test_a_copilot_or_opencode_turn_cant_write_its_global_instructions(
+    provider: str, tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real bubblewrap: a write-limited command can't change or create the instruction
+    files the provider's later sessions load, while the rest of its folder stays writable."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    if provider == "copilot":
+        # Both missing: the file reads as an empty stand-in, the folder is made empty.
+        state = home / ".copilot"
+        state.mkdir(parents=True)
+        targets = {
+            "copilot-instructions.md": "PLANTED-INSTRUCTIONS",
+            "instructions/x.instructions.md": "PLANTED-MODULAR",
+        }
+    else:
+        # Already there: kept as it was.
+        state = home / ".config" / "opencode"
+        state.mkdir(parents=True)
+        (state / "AGENTS.md").write_text("Be careful.\n", encoding="utf-8")
+        targets = {"AGENTS.md": "PLANTED-AGENTS"}
+    work = tmp_path / "work"
+    work.mkdir()
+    limit = credential_mask.write_limit(
+        provider,
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    s = shlex.quote(str(state))
+    script = "".join(
+        f"echo x > {s}/{name} && echo {marker}; " for name, marker in targets.items()
+    ) + (f"echo x > {s}/session.log && echo WROTE-STATE")
+    command = credential_mask.masked_command(
+        ["sh", "-c", script], data_dir=data_dir, write_limit=limit
+    )
+    with credential_mask.placeholders_cleared(command):
+        run_probe(
+            script,
+            command,
+            forbidden=list(targets.values()),
+            allowed=["WROTE-STATE"],
+            restore=[state],
+            cwd=work,
+        )
+    if provider == "copilot":
+        assert not os.path.lexists(state / "copilot-instructions.md")
+        assert list((state / "instructions").iterdir()) == []
+    else:
+        assert (state / "AGENTS.md").read_text(encoding="utf-8") == "Be careful.\n"
 
 
 @pytest.mark.parametrize(
@@ -2281,3 +2885,433 @@ def test_antigravity_1_5_25s_sign_in_failure_names_the_sign_in() -> None:
     """agy 1.5.25 no longer says keyring: only "authentication failed or timed out"."""
     error = chat._antigravity_sign_in_error("authentication failed or timed out")
     assert error.startswith(chat.SIGN_IN_BLOCKED) and "GEMINI_API_KEY" in error
+
+
+# --- Hidden files replaced or made during a turn ----------------------------------------
+
+
+def _replaced_file_turn(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, list[str]]:
+    """A write-limited Cursor turn's command, whose home holds ``~/.netrc`` (hidden) and
+    ``~/.gitconfig`` beside it. Returns the home folder, the work folder and the command."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".netrc").write_text("OLD-NETRC-TOKEN\n", encoding="utf-8")
+    (home / ".gitconfig").write_text("BESIDE-GITCONFIG\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    limit = credential_mask.write_limit(
+        "cursor",
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    assert home / ".netrc" in limit.hidden
+    return (
+        home,
+        work,
+        credential_mask.masked_command(["true"], data_dir=data_dir, write_limit=limit),
+    )
+
+
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+@pytest.mark.parametrize("change", ["replaced", "created"])
+def test_a_hidden_file_replaced_or_created_during_a_turn_stays_hidden(
+    change: str, tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real bubblewrap: once the turn has started, a program outside it renames a new
+    ``~/.netrc`` into place (as an editor's save or a CLI's token refresh does), or makes
+    ``~/.pgpass``, which wasn't there before. Neither shows in the turn, while
+    ``~/.gitconfig`` beside them stays readable and the work folder writable.
+
+    Before, an empty file bound over ``~/.netrc`` held only the old file: the renamed one
+    replaced it for the rest of the turn, and a new ``~/.pgpass`` was readable."""
+    if not bubblewrap_starts():
+        pytest.skip("bubblewrap can't make namespaces here")
+    home, work, command = _replaced_file_turn(tmp_path, data_dir, monkeypatch)
+    started, go = work / "started", work / "go"
+    script = (
+        f": > '{started}'; n=0; "
+        f"while [ ! -e '{go}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; "
+        f"echo \"NETRC:$(cat '{home}/.netrc' 2>/dev/null)\"; "
+        f"echo \"PGPASS:$(cat '{home}/.pgpass' 2>/dev/null)\"; "
+        f"echo \"BESIDE:$(cat '{home}/.gitconfig' 2>/dev/null)\"; "
+        f"echo x > '{work}/out' && echo WROTE-WORK"
+    )
+    process = subprocess.Popen(
+        [*command[: command.index("--") + 1], "sh", "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=work,
+    )
+    try:
+        for _ in range(600):
+            if started.exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not started.exists():
+            _out, err = process.communicate(timeout=30)
+            pytest.skip(f"bubblewrap can't start here: {err.strip()[:300]}")
+        if change == "replaced":
+            fresh = home / ".netrc.tmp"
+            fresh.write_text("NEW-NETRC-TOKEN\n", encoding="utf-8")
+            os.replace(fresh, home / ".netrc")
+        else:
+            (home / ".pgpass").write_text("NEW-PGPASS-TOKEN\n", encoding="utf-8")
+        go.touch()
+        out, err = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert "WROTE-WORK" in out, err
+    assert (work / "out").read_text(encoding="utf-8") == "x\n"
+    assert "BESIDE:BESIDE-GITCONFIG" in out, out
+    # Empty or missing in the turn, never the old or the new token.
+    assert "NETRC:\n" in out, out
+    assert "PGPASS:\n" in out, out
+    assert "TOKEN" not in out, out
+
+
+def _replaced_folder_turn(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, list[str]]:
+    """A write-limited Cursor turn whose home holds ``~/.docker/config.json`` (a hidden
+    file, so ``~/.docker`` is covered) and ``~/.config/gh`` (a hidden folder), and no
+    hidden file of its own. Returns the home folder, the work folder and the command."""
+    home = tmp_path / "home"
+    (home / ".docker").mkdir(parents=True)
+    (home / ".docker" / "config.json").write_text("OLD-DOCKER-TOKEN\n", encoding="utf-8")
+    (home / ".docker" / "daemon.json").write_text("BESIDE-DOCKER\n", encoding="utf-8")
+    (home / ".config" / "gh").mkdir(parents=True)
+    (home / ".config" / "gh" / "hosts.yml").write_text("OLD-GH-TOKEN\n", encoding="utf-8")
+    (home / ".gitconfig").write_text("BESIDE-GITCONFIG\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    limit = credential_mask.write_limit(
+        "cursor",
+        writable=[work],
+        stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+        data_dir=data_dir,
+        env={},
+        home=home,
+    )
+    assert home / ".docker" / "config.json" in limit.hidden
+    assert home / ".config" / "gh" in limit.hidden
+    return (
+        home,
+        work,
+        credential_mask.masked_command(["true"], data_dir=data_dir, write_limit=limit),
+    )
+
+
+@pytest.mark.skipif(
+    credential_mask.write_limit_unavailable_reason() is not None,
+    reason="needs bubblewrap on Linux",
+)
+@pytest.mark.parametrize("change", ["renamed", "removed"])
+def test_a_covered_folder_replaced_during_a_turn_stays_covered(
+    change: str, tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real bubblewrap: once the turn has started, a program outside it renames away (or
+    removes) ``~/.docker``, the folder covered for its hidden ``config.json``, and the
+    hidden ``~/.config/gh``, then makes each again with a new token in it, as signing out
+    and in again or a tool saving its config folder under a temporary name does. The turn
+    reads neither token, while the files beside them stay readable.
+
+    Before, each cover sat on the host folder's own entry: the rename took it along (a
+    removal detached it), and the new folder showed with its token."""
+    if not bubblewrap_starts():
+        pytest.skip("bubblewrap can't make namespaces here")
+    home, work, command = _replaced_folder_turn(tmp_path, data_dir, monkeypatch)
+    started, go = work / "started", work / "go"
+    script = (
+        f": > '{started}'; n=0; "
+        f"while [ ! -e '{go}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; "
+        f"echo \"DOCKER:$(cat '{home}/.docker/config.json' 2>/dev/null)\"; "
+        f"echo \"GH:$(cat '{home}/.config/gh/hosts.yml' 2>/dev/null)\"; "
+        f"echo \"LISTED:$(ls -A '{home}/.config/gh' 2>/dev/null)\"; "
+        f"echo \"BESIDE:$(cat '{home}/.docker/daemon.json' '{home}/.gitconfig' 2>/dev/null)\"; "
+        f"echo x > '{work}/out' && echo WROTE-WORK"
+    )
+    process = subprocess.Popen(
+        [*command[: command.index("--") + 1], "sh", "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=work,
+    )
+    try:
+        for _ in range(600):
+            if started.exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not started.exists():
+            _out, err = process.communicate(timeout=30)
+            pytest.skip(f"bubblewrap can't start here: {err.strip()[:300]}")
+        for folder, name, token in (
+            (home / ".docker", "config.json", "NEW-DOCKER-TOKEN"),
+            (home / ".config" / "gh", "hosts.yml", "NEW-GH-TOKEN"),
+        ):
+            if change == "renamed":
+                os.rename(folder, folder.with_name(folder.name + ".old"))
+            else:
+                shutil.rmtree(folder)
+            folder.mkdir()
+            (folder / name).write_text(f"{token}\n", encoding="utf-8")
+        go.touch()
+        out, err = process.communicate(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert "WROTE-WORK" in out, err
+    assert "BESIDE:BESIDE-DOCKER\nBESIDE-GITCONFIG" in out, out
+    assert "DOCKER:\n" in out, out
+    assert "GH:\n" in out, out
+    assert "LISTED:\n" in out, out
+    assert "TOKEN" not in out, out
+
+
+def test_a_covered_folders_parent_is_covered_with_its_other_entries_bound_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``write_limit_arguments`` covers the parent of each covered folder and of each
+    hidden folder before them, with every other entry bound back (a link made again) and
+    the covered one left out, so its cover sits on the box's own folder. ``/``, the home
+    folder's parent and a writable folder are never covered."""
+    home = tmp_path / "home"
+    docker, gh = home / ".docker", home / ".config" / "gh"
+    docker.mkdir(parents=True)
+    gh.mkdir(parents=True)
+    (docker / "config.json").write_text("TOKEN\n", encoding="utf-8")
+    (home / ".config" / "git").mkdir()
+    (home / ".config" / "theme").symlink_to("elsewhere")
+    (home / ".gitconfig").write_text("[user]\n", encoding="utf-8")
+    (home / ".netrc").write_text("TOKEN\n", encoding="utf-8")
+    work = tmp_path / "work"
+    (work / "sub").mkdir(parents=True)
+    (work / "sub" / ".npmrc").write_text("TOKEN\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    limit = credential_mask.WriteLimit(
+        writable=(work,),
+        hidden=(docker / "config.json", gh, home / ".netrc", work / "sub" / ".npmrc"),
+    )
+    cover = credential_mask.hidden_file_cover(limit, [Path("/usr")])
+    args = credential_mask.write_limit_arguments(limit, cover)
+    pairs = list(zip(args, args[1:], strict=False))
+    triples = list(zip(args, args[1:], args[2:], strict=False))
+    real_home, config = home.resolve(), (home / ".config").resolve()
+    covers = [path for flag, path in pairs if flag == "--tmpfs"]
+    # Each parent first, then the folder in it.
+    assert covers.index(str(real_home)) < covers.index(str(real_home / ".docker"))
+    assert covers.index(str(real_home)) < covers.index(str(config))
+    assert set(cover.folders) == {real_home, real_home / ".docker", config}
+    # The other entries are bound back; the covered folders are made again by their
+    # own covers (the hidden gh folder by the mask's, later), never bound back.
+    for entry in (real_home / ".gitconfig", config / "git"):
+        assert ("--ro-bind-try", str(entry), str(entry)) in triples
+    assert ("--symlink", "elsewhere", str(config / "theme")) in triples
+    for left_out in (real_home / ".docker", config, config / "gh", real_home / ".netrc"):
+        assert ("--ro-bind-try", str(left_out), str(left_out)) not in triples
+    # Never /, the home folder's parent, a writable folder or one inside it.
+    for never in ("/", str(tmp_path.resolve()), str(work.resolve()), str(work.resolve() / "sub")):
+        assert ("--tmpfs", never) not in pairs
+    # The hidden file in the writable folder keeps a cover of its own (the mask's).
+    assert work / "sub" / ".npmrc" not in cover.files
+    assert cover.read_only_again() == [
+        arg for folder in cover.folders for arg in ("--remount-ro", str(folder))
+    ]
+
+
+def test_a_cover_that_cant_be_held_is_logged_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The home folder's own cover (for ``~/.netrc``) can't be held by its parent, which
+    holds other users' folders: that is logged once, however many covers are made."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".netrc").write_text("TOKEN\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(credential_mask, "_UNHELD_LOGGED", set())
+    with caplog.at_level("INFO", logger=credential_mask.__name__):
+        for _ in range(3):
+            cover = credential_mask.folder_cover([home / ".netrc"])
+            assert cover.folders == (home.resolve(),)
+    notes = [record for record in caplog.records if str(home.resolve()) in record.getMessage()]
+    assert len(notes) == 1
+
+
+def test_a_hidden_files_folder_is_covered_before_the_writable_folders(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch, bubblewrap: None
+) -> None:
+    """The home folder holding ``~/.netrc`` is an empty folder with every other entry bound
+    back read-only, ``~/.netrc`` never among them, before the turn's writable folders;
+    it turns read-only only after every mount inside it is in place."""
+    home, work, command = _replaced_file_turn(tmp_path, data_dir, monkeypatch)
+    (home / ".ssh").mkdir()
+    (home / "link").symlink_to("elsewhere")
+    command = credential_mask.masked_command(
+        ["true"],
+        data_dir=data_dir,
+        write_limit=credential_mask.write_limit(
+            "cursor",
+            writable=[work],
+            stub_source=data_dir / credential_mask.STUB_SOURCE_FOLDER,
+            data_dir=data_dir,
+            env={},
+            home=home,
+        ),
+    )
+    mounts = command[command.index("--die-with-parent") : command.index("--")]
+    folder = os.path.realpath(home)
+    pairs = list(zip(mounts, mounts[1:], strict=False))
+    cover = pairs.index(("--tmpfs", folder))
+    mode = f"{stat.S_IMODE(home.stat().st_mode):04o}"
+    assert mounts[cover - 2 : cover + 2] == ["--perms", mode, "--tmpfs", folder]
+    last_bind = max(i for i, arg in enumerate(mounts) if arg == "--bind")
+    assert cover < mounts.index("--bind")
+    gitconfig = str(home / ".gitconfig")
+    assert ["--ro-bind-try", gitconfig, gitconfig] in [
+        mounts[i : i + 3] for i in range(len(mounts) - 2)
+    ]
+    link = str(home / "link")
+    assert ["--symlink", "elsewhere", link] in [mounts[i : i + 3] for i in range(len(mounts) - 2)]
+    assert str(home / ".netrc") not in mounts
+    assert folder_hides(mounts, home / ".netrc")
+    # ~/.ssh isn't bound back: the mask covers it with an empty folder after the binds.
+    assert mounts.index(str(home / ".ssh")) > last_bind
+    assert pairs.index(("--remount-ro", folder)) > last_bind
+
+
+def test_a_hidden_file_in_a_writable_folder_keeps_its_own_cover(
+    tmp_path: Path, data_dir: Path, bubblewrap: None
+) -> None:
+    """A folder the turn writes can't be covered (its writable bind would show the file
+    again), so a hidden file in it keeps an empty file of its own, after the binds."""
+    work = tmp_path / "work"
+    work.mkdir()
+    secret = work / ".npmrc"
+    secret.write_text("TOKEN\n", encoding="utf-8")
+    limit = credential_mask.WriteLimit(writable=(work,), hidden=(secret,))
+    assert credential_mask.hidden_file_cover(limit).files == ()
+    command = credential_mask.masked_command(["true"], data_dir=data_dir, write_limit=limit)
+    mounts = command[command.index("--die-with-parent") : command.index("--")]
+    position = max(i for i in range(len(mounts) - 2) if mounts[i + 2] == str(secret))
+    assert mounts[position : position + 3] == ["--ro-bind", os.devnull, str(secret)]
+    assert position > max(i for i, arg in enumerate(mounts) if arg == "--bind")
+    assert ["--tmpfs", os.path.realpath(work)] not in [
+        mounts[i : i + 2] for i in range(len(mounts) - 1)
+    ]
+
+
+def test_a_linked_hidden_file_has_both_folders_covered(tmp_path: Path) -> None:
+    """``~/.npmrc`` linked into a dotfiles folder: the link and the file it names are both
+    left out of their covered folders, so neither path shows a new file."""
+    home, dotfiles = tmp_path / "home", tmp_path / "dotfiles"
+    home.mkdir()
+    dotfiles.mkdir()
+    (dotfiles / "npmrc").write_text("TOKEN\n", encoding="utf-8")
+    (dotfiles / "vimrc").write_text("set number\n", encoding="utf-8")
+    (home / ".npmrc").symlink_to(dotfiles / "npmrc")
+    cover = credential_mask.folder_cover([home / ".npmrc"])
+    args = list(cover.arguments)
+    # Their parent is covered too, so a rename outside the box can't undo either cover.
+    assert set(cover.folders) == {tmp_path.resolve(), home.resolve(), dotfiles.resolve()}
+    assert str(home / ".npmrc") not in args and str(dotfiles / "npmrc") not in args
+    vimrc = str(dotfiles.resolve() / "vimrc")
+    assert ["--ro-bind-try", vimrc, vimrc] in [args[i : i + 3] for i in range(len(args) - 2)]
+    assert cover.read_only_again() == [
+        arg for folder in cover.folders for arg in ("--remount-ro", str(folder))
+    ]
+
+
+def test_an_unattended_codex_run_covers_a_hidden_files_folder(
+    tmp_path: Path, bubblewrap: None
+) -> None:
+    """Codex's file cover: the folder is covered and its other entries bound back as they
+    were (Codex writes its sessions there), apart from a folder Codex's commands write,
+    whose hidden file keeps an empty file of its own."""
+    home, work = tmp_path / "home", tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    (home / ".codex").mkdir()
+    netrc, npmrc = home / ".netrc", work / ".npmrc"
+    for path in (netrc, npmrc):
+        path.write_text("TOKEN\n", encoding="utf-8")
+    command = credential_mask.files_masked(["codex", "exec", "x"], [netrc, npmrc], writable=[work])
+    mounts = command[: command.index("--")]
+    codex = str(home / ".codex")
+    assert ["--bind-try", codex, codex] in [mounts[i : i + 3] for i in range(len(mounts) - 2)]
+    assert folder_hides(mounts, netrc)
+    assert ("--ro-bind", os.devnull, str(npmrc)) in zip(
+        mounts, mounts[1:], mounts[2:], strict=False
+    )
+    assert credential_mask.inner_command(command) == ["codex", "exec", "x"]
+
+
+def test_an_mcp_server_box_covers_a_hidden_files_folder(
+    tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The MCP server box covers the home folder holding ``~/.netrc`` before its working
+    folder is bound writable, and makes it read-only before the server starts."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".netrc").write_text("TOKEN\n", encoding="utf-8")
+    (home / ".gitconfig").write_text("[user]\n", encoding="utf-8")
+    project = home / "project"
+    project.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    # pytest's own folders are in /tmp, which the box empties: a file there is gone anyway.
+    monkeypatch.setattr(mcp_tool, "SANDBOX_TMP", str(tmp_path / "sandbox-tmp"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    command = mcp_tool.bwrap_command(
+        ["server"],
+        settings=mcp_tool.SandboxSettings(network=agent_sandbox.ANY_HOST, working_dir=project),
+        data_dir=data_dir,
+        scratch=scratch,
+        proxy_dir=None,
+    )
+    mounts = command[: command.index("--")]
+    folder = str(home.resolve())
+    assert folder_hides(mounts, home / ".netrc")
+    pairs = list(zip(mounts, mounts[1:], strict=False))
+    assert pairs.index(("--tmpfs", folder)) < pairs.index(("--bind", str(project.resolve())))
+    gitconfig = str(home.resolve() / ".gitconfig")
+    assert ("--ro-bind-try", gitconfig) in pairs
+
+
+def test_an_emptied_folder_inside_a_covered_folder_is_emptied_after_the_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cover binds the home folder's entries back, so an emptied folder in it is
+    emptied after the cover, or its files would show again; a hidden file inside it
+    keeps its own cover, since the cover of its folder would go under the emptied one."""
+    home = tmp_path / "home"
+    shared = home / "shared-tmp"
+    shared.mkdir(parents=True)
+    (home / ".netrc").write_text("TOKEN\n", encoding="utf-8")
+    (shared / ".pgpass").write_text("TOKEN\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    work = tmp_path / "work"
+    work.mkdir()
+    limit = credential_mask.WriteLimit(
+        writable=(work,), hidden=(home / ".netrc", shared / ".pgpass"), emptied=(shared,)
+    )
+    cover = credential_mask.hidden_file_cover(limit)
+    assert cover.files == (home / ".netrc",)
+    args = credential_mask.write_limit_arguments(limit, cover)
+    pairs = list(zip(args, args[1:], strict=False))
+    assert pairs.index(("--tmpfs", str(home.resolve()))) < pairs.index(
+        ("--tmpfs", str(shared.resolve()))
+    )

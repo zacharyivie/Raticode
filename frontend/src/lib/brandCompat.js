@@ -1,6 +1,7 @@
 import legacy from "../../electron/brand-compat.json" with { type: "json" };
 
 const LEGACY_BRANDS = legacy.previousBrands.map((item) => item.brand);
+const LEGACY_HOME_URLS = LEGACY_BRANDS.map((brand) => `${brand}://home`);
 const BUNDLE_ACCEPT = [".raticode", ...LEGACY_BRANDS.map((brand) => `.${brand}`)].join(",");
 
 function isWorkflowBundle(file) {
@@ -21,7 +22,7 @@ function readBrandedStorage(storage, key) {
 }
 
 function canonicalHomeUrl(url) {
-  return LEGACY_BRANDS.some((brand) => url === `${brand}://home`) ? "raticode://home" : url;
+  return LEGACY_HOME_URLS.includes(url) ? "raticode://home" : url;
 }
 
-export default { BUNDLE_ACCEPT, isWorkflowBundle, readBrandedStorage, canonicalHomeUrl };
+export default { BUNDLE_ACCEPT, LEGACY_HOME_URLS, isWorkflowBundle, readBrandedStorage, canonicalHomeUrl };

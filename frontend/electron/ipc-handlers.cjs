@@ -2,6 +2,10 @@ const desktopIpcHandlers = [
   ["gofer:prepare-lifecycle-result", "completeLifecycle"],
   ["gofer:clipboard-read", "readClipboard"],
   ["gofer:edit-focused", "editFocused"],
+  ["gofer:computer-voice", "computerVoice"],
+  ["gofer:computer-phone-ready", "computerPhoneReady"],
+  ["gofer:computer-instruction-result", "computerInstructionResult"],
+  ["gofer:computer-turn-ended", "computerTurnEnded"],
   ["gofer:global-dictation-configure", "configureGlobalDictation"],
   ["gofer:global-dictation-report", "reportGlobalDictation"],
   ["gofer:global-dictation-suspend", "suspendGlobalDictation"],
@@ -80,6 +84,7 @@ const desktopIpcHandlers = [
   ["gofer:terminal-write", "writeTerminal"],
   ["gofer:terminal-resize", "resizeTerminal"],
   ["gofer:terminal-close", "closeTerminal"],
+  ["gofer:terminal-busy", "busyTerminals"],
   ["gofer:terminal-editor-complete", "completeTerminalEditor"],
   ["gofer:set-data-dir", "setDataDir"],
   ["gofer:select-path", "selectPath"],
@@ -95,15 +100,20 @@ const updateIpcHandlers = [
 
 const ipcHandlerDefinitions = [...desktopIpcHandlers, ...updateIpcHandlers];
 
+// Fails closed: every handler and the sender check are checked before the first
+// ipcMain.handle call, so a bad call registers no channel at all.
 function registerIpcHandlers(ipcMain, handlers, options = {}) {
-  const wrapHandler =
-    typeof options.secureHandler === "function" ? options.secureHandler : (handler) => handler;
-  for (const [channel, handlerName] of ipcHandlerDefinitions) {
-    const handler = handlers[handlerName];
-    if (typeof handler !== "function") {
+  for (const [, handlerName] of ipcHandlerDefinitions) {
+    if (typeof handlers?.[handlerName] !== "function") {
       throw new Error(`Missing IPC handler: ${handlerName}`);
     }
-    ipcMain.handle(channel, wrapHandler(handler, channel));
+  }
+  const wrapHandler = options?.secureHandler;
+  if (typeof wrapHandler !== "function") {
+    throw new Error("registerIpcHandlers needs options.secureHandler to check IPC senders");
+  }
+  for (const [channel, handlerName] of ipcHandlerDefinitions) {
+    ipcMain.handle(channel, wrapHandler(handlers[handlerName], channel));
   }
 }
 

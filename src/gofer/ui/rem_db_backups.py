@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from gofer.core.sqlite_busy import read_only_store
 from gofer.utils.atomic_output import replace_file
 
 if TYPE_CHECKING:
@@ -111,9 +112,11 @@ def quick_check(path: Path, *, live: bool = False) -> bool:
     """
     if not path.is_file():
         return False
-    target = str(path) if live else f"{path.resolve().as_uri()}?mode=ro"
     try:
-        with closing(sqlite3.connect(target, uri=not live, timeout=15)) as db:
+        opened = sqlite3.connect(path, timeout=15) if live else read_only_store(path, timeout=15)
+        if opened is None:
+            return False
+        with closing(opened) as db:
             rows = db.execute("PRAGMA quick_check").fetchall()
     except sqlite3.DatabaseError:
         return False

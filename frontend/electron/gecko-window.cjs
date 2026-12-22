@@ -15,7 +15,8 @@ const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const { EVENT, MASK, X11Client } = require("./x11-client.cjs");
-const { setWantsX11, waylandDesktop } = require("./gecko-display.cjs");
+const { setWantsX11 } = require("./gecko-display.cjs");
+const { linuxSession } = require("./linux-session.cjs");
 const { findFirefox } = require("./firefox-engine.cjs");
 const { watchGeckoMedia } = require("./gecko-media.cjs");
 const { IMPORT_ITEMS, findFirefoxProfiles, importProfile, inspectProfile, prefLine, readPrefs } = require("./firefox-profile.cjs");
@@ -110,14 +111,17 @@ function remControlPrefLines(directory, enabled) {
   return Object.entries(wanted).map(([name, value]) => prefLine(name, value === null ? FIREFOX_DEFAULTS[name] : value));
 }
 
-function supportProblem({ platform, env, x11Switch }) {
+// ozone is the --ozone-platform switch's value; "restart" means Raticode has to start again
+// on X11 (gecko-display.cjs) before Firefox's window can be placed inside it.
+function supportProblem({ platform, env, ozone = "" }) {
   if (platform !== "linux") {
     return platform === "darwin"
       ? "macOS doesn't let one program place another program's window inside its own, so Gecko can't run inside Raticode here."
       : "Gecko inside Raticode hasn't been built for Windows yet.";
   }
   if (!env.DISPLAY) return "Gecko needs an X11 display, and this desktop session has none. Turn on XWayland in your desktop's settings.";
-  return x11Switch || !waylandDesktop(env) ? "" : "restart";
+  const { wayland, x11 } = linuxSession({ env, ozone });
+  return x11 || !wayland ? "" : "restart";
 }
 
 function pageAddress(value) {
@@ -161,7 +165,8 @@ function createGeckoWindow({
   control = null,
   env = process.env,
   platform = process.platform,
-  x11Switch = false,
+  // The --ozone-platform switch's value.
+  ozone = "",
   windowTimeoutMs = WINDOW_TIMEOUT_MS,
   stopTimeoutMs = STOP_TIMEOUT_MS,
   dropGraceMs = DROP_GRACE_MS,
@@ -478,7 +483,7 @@ function createGeckoWindow({
 
   function status() {
     const executable = findExecutable({ platform, env });
-    const problem = supportProblem({ platform, env, x11Switch });
+    const problem = supportProblem({ platform, env, ozone });
     const state = profiles();
     return {
       available: Boolean(executable) && !problem,

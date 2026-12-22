@@ -87,6 +87,44 @@ def test_quick_questions_stay_with_rem_when_the_call_fails(setup) -> None:  # no
     assert routes["w"] == ([ids["ham"]], True)
 
 
+def test_a_fallback_pick_is_marked_as_a_guess(setup) -> None:  # noqa: ANN001
+    store, ids, projects = setup
+    work = {"id": "w", "body": "Add a dark mode toggle to auto-day-trading"}
+    question = {"id": "q", "body": "How's auto-day-trading doing?"}
+
+    def offline(system: str, prompt: str) -> dict[str, Any]:
+        raise RuntimeError("offline")
+
+    def no_answer(system: str, prompt: str) -> dict[str, Any]:
+        return {"routes": []}
+
+    def picks_pax(system: str, prompt: str) -> dict[str, Any]:
+        return {"routes": [{"message": "w", "to": ids["pax"]}]}
+
+    # The call failed or named nobody: work goes to the first Rem with the project, a guess.
+    for ask in (offline, no_answer, None):
+        guessed: set[str] = set()
+        routes = rem_routing.route(store, [work, question], projects, ask, guessed)
+        assert routes["w"] == ([ids["ham"]], True) and guessed == {"w"}
+        # A quick question stays with the default Rem, which is no guess.
+        assert routes["q"] == (["rem"], False)
+    guessed = set()
+    assert rem_routing.route(store, [work], projects, picks_pax, guessed) == {
+        "w": ([ids["pax"]], True)
+    }
+    assert guessed == set()
+    with store.connect() as db:
+        for identity in ("w", "x"):
+            store.message(db, identity, identity=identity, role="user")
+        rem_routing.mark_routed(db, {"w": ([ids["ham"]], True), "x": ([ids["pax"]], True)}, {"w"})
+        stored = {
+            row[0]: json.loads(row[1])
+            for row in db.execute("SELECT id, body FROM messages WHERE id IN ('w','x')")
+        }
+    assert stored["w"]["route_guess"] is True and stored["w"]["auto_routed"] is True
+    assert "route_guess" not in stored["x"]
+
+
 def test_given_messages_get_a_reply_beside_a_busy_lane(setup) -> None:  # noqa: ANN001
     from gofer.ui import rem_reply_slots as reply_slots
 

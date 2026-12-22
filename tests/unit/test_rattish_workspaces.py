@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from gofer.rattish.workspaces import (
     DEFAULT_RATICODE_IGNORE,
     RattishWorkspaceError,
+    RegisteredWorkflow,
     create_registered_workflow,
     discover_project_workflows,
     find_registered_workflow,
@@ -301,3 +304,199 @@ def test_registry_reads_reuse_one_parse_until_the_file_changes(
     monkeypatch.setattr(workspaces, "REGISTRY_CACHE_SECONDS", 0.0)
     list_registered_workflows(registry_dir=registry)
     assert len(loads) == reads + 1
+
+
+def _registered_ids(registry: Path) -> list[str]:
+    """IDs in the raw registry file, including ones a listing would hide."""
+    path = registry / "radish" / "workspace-registry.json"
+    if not path.exists():
+        return []
+    return [item["id"] for item in json.loads(path.read_text(encoding="utf-8"))["workflows"]]
+
+
+@pytest.mark.parametrize(
+    ("link_kind", "message"),
+    [
+        ("directory", "Imported workflow contains a directory link"),
+        ("file", "Imported workflow contains a non-regular file"),
+    ],
+)
+def test_install_registered_workflow_refuses_staged_links(
+    tmp_path: Path, link_kind: str, message: str
+) -> None:
+    from gofer.rattish.workspaces import install_registered_workflow
+
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "data"
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "workflow.rattish").write_text("Rattish: 1\n\nWorkflow:\n  name: Review\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("private data")
+    if link_kind == "directory":
+        (stage / "linked").symlink_to(outside, target_is_directory=True)
+    else:
+        (stage / "notes.txt").symlink_to(secret)
+
+    with pytest.raises(RattishWorkspaceError) as refused:
+        install_registered_workflow(project, stage, "Review", "review", registry_dir=registry)
+
+    assert str(refused.value) == message
+    workspace = project / ".raticode"
+    assert not workspace.exists() or list(workspace.iterdir()) == []
+    assert _registered_ids(registry) == []
+    assert secret.read_text() == "private data"
+
+
+def test_delete_registered_workflow_refuses_folder_replaced_by_link(tmp_path: Path) -> None:
+    from gofer.rattish.workspaces import delete_registered_workflow
+
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "data"
+    workflow = create_registered_workflow(project, "Review", registry_dir=registry)
+    moved = tmp_path / "moved"
+    workflow.workflow_root.rename(moved)
+    workflow.workflow_root.symlink_to(moved, target_is_directory=True)
+
+    with pytest.raises(RattishWorkspaceError) as refused:
+        delete_registered_workflow("review", registry_dir=registry)
+
+    assert str(refused.value) == (
+        f"Refusing to delete workflow outside its project: {workflow.entrypoint}"
+    )
+    assert (moved / "workflow.rattish").is_file()
+    assert (moved / "workflow.metadata.json").is_file()
+    assert workflow.workflow_root.is_symlink()
+    assert _registered_ids(registry) == ["review"]
+
+
+def test_delete_standalone_workflow_removes_its_file_and_metadata(tmp_path: Path) -> None:
+    from gofer.rattish.workspaces import delete_registered_workflow
+
+    project = tmp_path / "project"
+    folder = project / "automations" / "daily"
+    folder.mkdir(parents=True)
+    source = folder / "workflow.rattish"
+    source.write_text('Rattish: 1\n\nWorkflow:\n  name: "Daily"\n', encoding="utf-8")
+    metadata = folder / "workflow.metadata.json"
+    metadata.write_text("{}", encoding="utf-8")
+    neighbour = folder / "notes.txt"
+    neighbour.write_text("project file", encoding="utf-8")
+    registry = tmp_path / "data"
+    (workflow,) = discover_project_workflows(project, registry_dir=registry).workflows
+    assert not workflow.managed
+
+    deleted = delete_registered_workflow(workflow.workflow_id, registry_dir=registry)
+
+    assert deleted.entrypoint == source
+    assert not source.exists()
+    assert not metadata.exists()
+    assert neighbour.read_text(encoding="utf-8") == "project file"
+    assert _registered_ids(registry) == []
+
+
+def _rewrite_registry(registry: Path, change: Callable[[dict[str, Any]], None]) -> None:
+    """Edit the raw registry file, replacing it so the read cache sees a new file."""
+    path = registry / "radish" / "workspace-registry.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    change(document)
+    staged = path.with_suffix(".staged")
+    staged.write_text(json.dumps(document), encoding="utf-8")
+    staged.replace(path)
+
+
+def test_listing_resolves_each_project_once_but_rechecks_every_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path.resolve() / "project"
+    project.mkdir()
+    registry = tmp_path / "data"
+    for name in ("First", "Second", "Third"):
+        create_registered_workflow(project, name, registry_dir=registry)
+    resolve = Path.resolve
+    resolved: list[Path] = []
+
+    def counted(path: Path, strict: bool = False) -> Path:
+        resolved.append(path)
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+    for _ in range(2):
+        resolved.clear()
+        workflows = list_registered_workflows(registry_dir=registry)
+        assert len(workflows) == 3
+        assert resolved.count(project) == 1
+        for workflow in workflows:
+            assert workflow.workflow_root in resolved
+            assert workflow.entrypoint in resolved
+
+
+def test_find_registered_workflow_checks_only_entries_with_its_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.rattish import workspaces
+
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "data"
+    for name in ("One", "Two", "Three", "Four", "Five"):
+        create_registered_workflow(project, name, registry_dir=registry)
+    checked: list[str] = []
+    check = workspaces._registered_workflow_is_in_workspace
+
+    def counting(workflow: RegisteredWorkflow, **kwargs: Any) -> bool:
+        checked.append(workflow.workflow_id)
+        return check(workflow, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_registered_workflow_is_in_workspace", counting)
+
+    found = find_registered_workflow("THREE", registry_dir=registry)
+
+    assert found.workflow_id == "three"
+    assert checked == ["three"]
+    # The whole listing still checks every registration.
+    checked.clear()
+    assert len(list_registered_workflows(registry_dir=registry)) == 5
+    assert len(checked) == 5
+
+
+def test_find_registered_workflow_refuses_folder_replaced_by_link(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "data"
+    workflow = create_registered_workflow(project, "Review", registry_dir=registry)
+    assert find_registered_workflow("review", registry_dir=registry) == workflow
+    moved = tmp_path / "moved"
+    workflow.workflow_root.rename(moved)
+    workflow.workflow_root.symlink_to(moved, target_is_directory=True)
+
+    # The link checks run on every lookup, even while the registry read is cached.
+    with pytest.raises(RattishWorkspaceError) as refused:
+        find_registered_workflow("review", registry_dir=registry)
+
+    assert str(refused.value) == "Registered workflow not found: review"
+    assert _registered_ids(registry) == ["review"]
+
+
+def test_find_registered_workflow_refuses_a_duplicated_id(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = tmp_path / "data"
+    create_registered_workflow(project, "Build", registry_dir=registry)
+    create_registered_workflow(project, "Deploy", registry_dir=registry)
+
+    def duplicate(document: dict[str, Any]) -> None:
+        document["workflows"][1]["id"] = "build"
+
+    _rewrite_registry(registry, duplicate)
+
+    with pytest.raises(RattishWorkspaceError) as refused:
+        find_registered_workflow("BUILD", registry_dir=registry)
+
+    assert str(refused.value) == "Workflow ID is registered more than once: BUILD"
+    with pytest.raises(RattishWorkspaceError, match="Registered workflow not found: deploy"):
+        find_registered_workflow("deploy", registry_dir=registry)

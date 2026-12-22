@@ -376,13 +376,13 @@ def _rem_config(data_dir: Path) -> dict[str, Any]:
     import sqlite3
     from contextlib import closing
 
-    store = data_dir / "rem-home.sqlite3"
-    if not store.is_file():
-        return {}
+    from gofer.core.sqlite_busy import read_only_store
+
     try:
-        with closing(
-            sqlite3.connect(f"{store.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        ) as db:
+        opened = read_only_store(data_dir / "rem-home.sqlite3", timeout=2)
+        if opened is None:
+            return {}
+        with closing(opened) as db:
             row = db.execute("SELECT body FROM settings WHERE key='config'").fetchone()
         value = json.loads(row[0]) if row else {}
     except (sqlite3.Error, OSError, ValueError):

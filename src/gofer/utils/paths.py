@@ -7,6 +7,17 @@ from pathlib import Path
 DATA_DIR_ENV = "GOFER_DATA_DIR"
 
 
+def resolves_inside(path: Path, folder: Path) -> bool:
+    """Whether ``path`` is in ``folder``, a resolved path, once '..' parts and links resolve.
+
+    ``Path.is_relative_to`` alone compares text, so ``<folder>/../x`` would count.
+    """
+    try:
+        return path.resolve().is_relative_to(folder)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def get_data_dir() -> Path:
     """Return Raticode's data directory.
 

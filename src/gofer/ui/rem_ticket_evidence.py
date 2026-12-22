@@ -7,12 +7,14 @@ asked of a model, and the workers' instructions don't change.
 
 A Rem ticket's files come from the work threads of the runs that worked on it. They are
 gathered as each reply is saved (``RemHomeStore.append_threads``), while the files still
-exist. A run
-moving its ticket (``SelfWork._apply_change``) and reading a ticket that got replies since
-the last time gather them again, which also fills in tickets worked on before this
-existed. A file is kept once per ticket, by path, with the newest run, reply and time that
-linked it. The linked-file rules apply: no web addresses, folders, symlinks, missing files
-or protected files. A file deleted later stays listed, marked missing.
+exist. A run moving its ticket (``SelfWork.reconcile``) and reading a ticket that got
+replies since the last time gather them again, which also fills in tickets worked on before
+this existed. Those two read the runs and their threads on a read snapshot (``gather_rem``)
+and save what they found in a short write (``record_rem``), so Rem's database isn't held
+while run records and replies are read. A file is kept once per ticket, by path, with the
+newest run, reply and time that linked it. The linked-file rules apply: no web addresses,
+folders, symlinks, missing files or protected files. A file deleted later stays listed,
+marked missing.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import json
 import os
 import sqlite3
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,9 @@ CREATE TABLE IF NOT EXISTS kanban_evidence(
     ticket TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ticket, path));
 CREATE TABLE IF NOT EXISTS kanban_evidence_marks(ticket TEXT PRIMARY KEY, mark TEXT NOT NULL);
 """
+# The board ticket a self-work run was started for, as the run_self_work_ticket index keeps
+# it. SQLite uses the index only for this exact expression, so queries use this constant.
+RUN_TICKET_ID = "CASE WHEN json_valid(body) THEN json_extract(body, '$.self_work.ticket_id') END"
 # The most files one ticket keeps; the oldest go first.
 EVIDENCE_FILES = 100
 # Thread entries that aren't the worker's replies.
@@ -140,34 +146,56 @@ def _rem_mark(db: sqlite3.Connection, ticket: dict[str, Any]) -> str:
     return f"{ticket.get('run_id') or ''}:{thread}:{last}"
 
 
-def rem_stale(db: sqlite3.Connection, ticket: dict[str, Any]) -> bool:
-    """Whether a Rem ticket may have replies its evidence hasn't been gathered from."""
-    return _mark(db, rem_address(ticket["id"])) != _rem_mark(db, ticket)
+def _named_runs(db: sqlite3.Connection, ticket: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """The run and task IDs a ticket itself names: its run now, its claim, and the runs its
+    timeline's status entries point to."""
+    claim = ticket.get("claim") or {}
+    runs = {str(ticket.get("run_id") or ""), str(claim.get("run_id") or "")}
+    tasks = {str(ticket.get("task_id") or ""), str(claim.get("task_id") or "")}
+    for run_id, task_id in db.execute(
+        "SELECT json_extract(body,'$.run_id'), json_extract(body,'$.task_id') "
+        "FROM kanban_comments WHERE ticket=?",
+        (ticket["id"],),
+    ):
+        runs.add(str(run_id or ""))
+        tasks.add(str(task_id or ""))
+    return runs - {""}, tasks - {""}
 
 
 def _ticket_runs(db: sqlite3.Connection, ticket: dict[str, Any]) -> list[dict[str, Any]]:
-    """The runs that worked on a ticket: one per self-work attempt, and the run it names now."""
+    """The runs that worked on a ticket: one per self-work attempt, and the runs it names.
+
+    Every lookup is by key: the runs the ticket and its timeline name, the self-work runs
+    started for it (the ``run_self_work_ticket`` index), and the runs of its tasks, which
+    hold the follow-ups and review retries that say they worked on it. None reads every
+    run's record."""
     identity = ticket["id"]
-    runs = []
-    for (body,) in db.execute(
-        "SELECT body FROM runs WHERE id=? OR json_extract(body,'$.self_work.ticket_id')=? "
-        "OR instr(body, ?) > 0",
-        (ticket.get("run_id") or "", identity, identity),
+    named, tasks = _named_runs(db, ticket)
+    marks = ",".join("?" * len(named))
+    task_marks = ",".join("?" * len(tasks))
+    found: dict[str, dict[str, Any]] = {}
+    for query, args in (
+        (f"SELECT body FROM runs WHERE id IN ({marks})", named),
+        (f"SELECT body FROM runs WHERE {RUN_TICKET_ID}=?", {identity}),
+        (f"SELECT body FROM runs WHERE task IN ({task_marks})", tasks),
     ):
-        run = json.loads(body)
-        worked = any(
-            isinstance(ref, dict)
-            and ref.get("ticket_id") == identity
-            and ref.get("role") == "worked"
-            for ref in run.get("tickets") or []
-        )
-        if (
-            run.get("id") == ticket.get("run_id")
-            or (run.get("self_work") or {}).get("ticket_id") == identity
-            or worked
-        ):
-            runs.append(run)
-    return runs
+        if not args:
+            continue
+        for (body,) in db.execute(query, tuple(args)):
+            run = json.loads(body)
+            worked = any(
+                isinstance(ref, dict)
+                and ref.get("ticket_id") == identity
+                and ref.get("role") == "worked"
+                for ref in run.get("tickets") or []
+            )
+            if (
+                run.get("id") in named
+                or (run.get("self_work") or {}).get("ticket_id") == identity
+                or worked
+            ):
+                found[str(run.get("id") or "")] = run
+    return list(found.values())
 
 
 def _run_files(
@@ -272,17 +300,31 @@ def collect_replies(
             _record(db, rem_address(ticket_id), found, None)
 
 
-def collect_rem(db: sqlite3.Connection, ticket: dict[str, Any], data_dir: Path | None) -> None:
-    """Gather a Rem ticket's evidence from its runs' replies, if any were added since last time.
+@dataclass(frozen=True)
+class Gathered:
+    """A Rem ticket's evidence as read on a snapshot, waiting to be saved."""
+
+    address: str
+    # What the ticket's runs looked like when read, and what was saved for it then.
+    mark: str
+    known: str | None
+    files: list[dict[str, Any]]
+
+
+def gather_rem(
+    db: sqlite3.Connection, ticket: dict[str, Any], data_dir: Path | None
+) -> Gathered | None:
+    """Read a Rem ticket's evidence from its runs' replies, or None when nothing was added.
 
     The first time, every run that worked on it is read; after that, only its current run,
-    as an earlier run's thread no longer changes once the ticket moves on.
+    as an earlier run's thread no longer changes once the ticket moves on. This only reads,
+    so it runs on a read snapshot, and ``record_rem`` saves what it found in a short write.
     """
     address = rem_address(ticket["id"])
     mark = _rem_mark(db, ticket)
     known = _mark(db, address)
     if known == mark:
-        return
+        return None
     if known is None:
         runs = _ticket_runs(db, ticket)
     else:
@@ -290,4 +332,43 @@ def collect_rem(db: sqlite3.Connection, ticket: dict[str, Any], data_dir: Path |
             "SELECT body FROM runs WHERE id=?", (ticket.get("run_id") or "",)
         ).fetchone()
         runs = [json.loads(row[0])] if row else []
-    _record(db, address, [f for run in runs for f in _run_files(db, run, data_dir)], mark)
+    files = [f for run in runs for f in _run_files(db, run, data_dir)]
+    return Gathered(address, mark, known, files)
+
+
+def record_rem(db: sqlite3.Connection, gathered: Gathered) -> None:
+    """Save what ``gather_rem`` found, unless the ticket's evidence already has it.
+
+    Another reader may have saved the ticket since the snapshot: its files are kept with
+    these, and its mark stays, so the next read gathers whatever is newer again."""
+    stored = _mark(db, gathered.address)
+    if stored == gathered.mark:
+        return
+    mark = gathered.mark if stored == gathered.known else None
+    _record(db, gathered.address, gathered.files, mark)
+
+
+def collect_rem(db: sqlite3.Connection, ticket: dict[str, Any], data_dir: Path | None) -> None:
+    """Gather a Rem ticket's evidence and save it on one connection."""
+    gathered = gather_rem(db, ticket, data_dir)
+    if gathered is not None:
+        record_rem(db, gathered)
+
+
+def collect_rem_tickets(store: Any, ticket_ids: list[str], data_dir: Path | None) -> None:
+    """Gather Rem tickets' evidence on a read snapshot, then save what changed in one short
+    write, so no run's record or thread is read while the write lock is held."""
+    if not ticket_ids:
+        return
+    with store.read() as db:
+        found = []
+        for identity in ticket_ids:
+            row = db.execute("SELECT body FROM kanban_tickets WHERE id=?", (identity,)).fetchone()
+            if row is not None:
+                found.append(gather_rem(db, json.loads(row[0]), data_dir))
+    gathered = [item for item in found if item is not None]
+    if not gathered:
+        return
+    with store.connect() as db:
+        for item in gathered:
+            record_rem(db, item)

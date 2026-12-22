@@ -1,8 +1,11 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { FolderOpen, MoreHorizontal, Plus } from "lucide-react";
 import { apiUrl } from "../lib/api";
+import { useProviderAccountReads } from "../lib/useProviderAccountList.js";
 import { changeLinkLabel, inUseLabel, inUseLineValue } from "../lib/providerAccountUses.js";
 import { useConfirm } from "./ConfirmDialog.jsx";
+import { dateTime, longDate } from "../lib/timeText.js";
+import { andList } from "../lib/listText.js";
 
 // Provider accounts: each one is its own config folder of a provider's CLI (Claude
 // Code, Codex), signed in once with that CLI's own sign-in. Raticode never sees it.
@@ -16,17 +19,21 @@ export async function providerAccountsRequest(body) {
   return payload;
 }
 
+/**
+ * "Sign-in ends Sun, Dec 13, 2:05 PM", for a sign-in that still works but ends within three
+ * days (the backend's sign_in_ends_soon), shown next to its Sign in button.
+ */
+export function SignInEnds({ at }) {
+  const when = dateTime(at, { weekday: true });
+  if (!when) return null;
+  return <span className="whitespace-nowrap text-[11px] font-medium text-amber-700" title={longDate(at)} data-sign-in-ends>Sign-in ends {when}</span>;
+}
+
 function stateLabel(state, provider) {
   if (state === "signed_in") return "Signed in";
   if (state === "needs_sign_in") return "Needs sign-in";
   if (state === "unavailable") return `${provider?.label || "The CLI"} not found`;
   return "Unknown";
-}
-
-/** "a", "a and b", "a, b and c". */
-function listWords(items) {
-  if (items.length < 2) return items.join("");
-  return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
 }
 
 /** Every provider's accounts, read once for the whole Providers page. */
@@ -36,39 +43,32 @@ export function useProviderAccounts() {
   // The provider whose account change failed, so only its section shows the error.
   const [errorProvider, setErrorProvider] = useState("");
   const [busy, setBusy] = useState("");
-  const load = useCallback(async (refresh = false) => {
-    try {
-      setOverview(await fetch(apiUrl(`/provider/accounts${refresh ? "?refresh=1" : ""}`)).then(async response => {
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.error || "Could not read accounts");
-        return payload;
-      }));
-      setError("");
-      setErrorProvider("");
-    } catch (failure) { setError(failure.message || "Could not read accounts"); setErrorProvider(""); }
+  const onRead = useCallback(payload => {
+    setOverview(payload);
+    setError("");
+    setErrorProvider("");
   }, []);
-  useEffect(() => { void load(); }, [load]);
-  const waiting = (overview?.accounts ?? []).some(account => account.sign_in?.state === "waiting");
-  useEffect(() => {
-    if (!waiting) return undefined;
-    const timer = window.setInterval(() => { void load(); }, 2000);
-    return () => window.clearInterval(timer);
-  }, [waiting, load]);
-  const act = useCallback(async (body, label) => {
+  const onError = useCallback(failure => {
+    setError(failure.message || "Could not read accounts");
+    setErrorProvider("");
+  }, []);
+  const { load, run } = useProviderAccountReads({ accounts: overview?.accounts, onRead, onError });
+  const act = useCallback((body, label) => run(async signal => {
     setBusy(label);
     setError("");
     try {
       const payload = await providerAccountsRequest(body);
-      setOverview(payload);
+      if (!signal.aborted) onRead(payload);
       window.dispatchEvent(new CustomEvent("raticode:providers-changed"));
       return payload;
     } catch (failure) {
+      if (signal.aborted) return null;
       setError(failure.message || "Could not update accounts");
       setErrorProvider(body?.provider || "");
       return null;
     }
-    finally { setBusy(""); }
-  }, []);
+    finally { if (!signal.aborted) setBusy(""); }
+  }), [run, onRead]);
   return { overview, error, errorProvider, busy, load, act, providers: overview?.providers ?? [] };
 }
 
@@ -78,15 +78,12 @@ export function useProviderAccounts() {
  * each provider).
  */
 export default function ProviderAccountsSettings({ accountsState, providerIds, usesFor, onChangeUse }) {
-  const own = useProviderAccounts();
-  const state = accountsState ?? own;
-  const providers = state.providers.filter(provider => !providerIds || providerIds.includes(provider.id));
+  const providers = accountsState.providers.filter(provider => !providerIds || providerIds.includes(provider.id));
   return <>
     {providers.map(provider => <section key={provider.id} className="space-y-2 border-t border-line pt-3">
       <h4 className="text-xs font-semibold">{provider.label}</h4>
-      <ProviderAccounts provider={provider} accountsState={state} uses={usesFor?.(provider.id)} onChangeUse={onChangeUse} />
+      <ProviderAccounts provider={provider} accountsState={accountsState} uses={usesFor?.(provider.id)} onChangeUse={onChangeUse} />
     </section>)}
-    {!accountsState && state.error && !state.errorProvider ? <p role="alert" className="text-xs text-red-600">{state.error}</p> : null}
   </>;
 }
 
@@ -267,6 +264,8 @@ function AccountRow({ account, provider, busy, act, remove, uses, onChangeUse })
   const signIn = account.sign_in;
   const waiting = signIn?.state === "waiting";
   const needsSignIn = account.state === "needs_sign_in";
+  // A working sign-in that ends soon keeps its Sign in button on the row, with the date.
+  const endsSoon = !waiting && !needsSignIn && account.sign_in_ends_soon === true && Boolean(account.login_expires_at);
   const label = stateLabel(account.state, provider);
   const target = { provider: provider.id, name: account.name };
   const disabled = Boolean(busy);
@@ -292,7 +291,7 @@ function AccountRow({ account, provider, busy, act, remove, uses, onChangeUse })
   }
   // Only the one action the account needs right now stays on the row; the rest are in ⋯.
   const actions = [
-    !waiting && !needsSignIn ? { label: "Sign in again", disabled, onSelect: () => act({ action: "sign_in", ...target }, `sign_in:${account.name}`) } : null,
+    !waiting && !needsSignIn && !endsSoon ? { label: "Sign in again", disabled, onSelect: () => act({ action: "sign_in", ...target }, `sign_in:${account.name}`) } : null,
     { label: "Rename", disabled, onSelect: () => { setNewName(account.name); setMode("rename"); } },
     provider.can_copy_setup ? { label: "Import setup", disabled, onSelect: () => { setCopied(null); setMode("import"); } } : null,
     { label: "Remove", disabled, danger: true, onSelect: () => remove(account) },
@@ -308,8 +307,11 @@ function AccountRow({ account, provider, busy, act, remove, uses, onChangeUse })
       <span className="flex shrink-0 items-center gap-2">
         {waiting
           ? <button type="button" className="font-semibold text-brand" onClick={() => act({ action: "cancel_sign_in", ...target }, `cancel:${account.name}`)}>Cancel sign-in</button>
-          : needsSignIn ? <button type="button" className="font-semibold text-brand disabled:opacity-50" disabled={disabled}
-            onClick={() => act({ action: "sign_in", ...target }, `sign_in:${account.name}`)}>Sign in</button> : null}
+          : needsSignIn || endsSoon ? <>
+            {endsSoon ? <SignInEnds at={account.login_expires_at} /> : null}
+            <button type="button" className="font-semibold text-brand disabled:opacity-50" disabled={disabled}
+              onClick={() => act({ action: "sign_in", ...target }, `sign_in:${account.name}`)}>Sign in</button>
+          </> : null}
         <AccountActionsMenu label={`Actions for ${account.name}`} items={actions} />
       </span>
     </div>
@@ -343,7 +345,7 @@ function AccountRow({ account, provider, busy, act, remove, uses, onChangeUse })
       </div>
     </form> : null}
     {setupChanges.length && mode !== "import" ? <p className="mt-1 text-muted" data-setup-changes>
-      Differs from your setup in {listWords(setupChanges)}.{" "}
+      Differs from your setup in {andList(setupChanges)}.{" "}
       <button type="button" className="font-semibold text-brand disabled:opacity-50" disabled={disabled}
         aria-label={`Copy my setup again into ${account.name}`} onClick={() => void copySetupAgain()}>Copy my setup again</button>
     </p> : null}

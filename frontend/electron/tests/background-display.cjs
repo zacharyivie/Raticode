@@ -33,6 +33,18 @@ function findExecutable(name, env = process.env) {
   return "";
 }
 
+// Where xvfb-run -a starts looking for a free display. It checks for a lock file and
+// then starts Xvfb, so two launches searching from the same number at once (npm test
+// runs real-Electron files side by side) can pick the same display: one Xvfb dies and
+// both apps draw on the other's screen. Each process searches its own block of ten
+// numbers, from its pid, and each launch in it starts one further along.
+const DISPLAY_BLOCK = 10;
+let launches = 0;
+function firstDisplay() {
+  launches += 1;
+  return 1000 + (process.pid % 4900) * DISPLAY_BLOCK + (launches % DISPLAY_BLOCK);
+}
+
 // Wrap an Electron launch so it opens on a new virtual display and session bus.
 function backgroundLaunch(command, args, env = process.env, platform = process.platform, which = findExecutable) {
   if (!needsBackgroundDisplay(env, platform)) return { command, args, env };
@@ -51,7 +63,7 @@ function backgroundLaunch(command, args, env = process.env, platform = process.p
     delete childEnv.XDG_SESSION_TYPE;
     return { command, args, env: childEnv };
   }
-  const xvfb =["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", command, "--ozone-platform=x11", "--password-store=basic", ...args];
+  const xvfb = ["xvfb-run", "-a", "-n", String(firstDisplay()), "-s", "-screen 0 1920x1080x24", command, "--ozone-platform=x11", "--password-store=basic", ...args];
   // Without xvfb-run, launch it bare so the caller gets ENOENT and MISSING_XVFB.
   if (which("xvfb-run", env) && which("dbus-run-session", env)) {
     return { command: "dbus-run-session", args: [`--config-file=${BUS_CONFIG}`, "--", ...xvfb], env: childEnv };
@@ -76,19 +88,21 @@ function runInBackgroundDisplay() {
  * Starts Xvfb on `display` (such as ":93") for a test that draws real windows. `ready`
  * resolves once Xvfb listens on its socket in /tmp/.X11-unix, and otherwise rejects with
  * how Xvfb exited and the last line it printed, or the socket it never opened. Kill
- * `xvfb` in the test's cleanup either way.
+ * `xvfb` in the test's cleanup either way. `args` go to Xvfb after the defaults, such as
+ * ["-extension", "GLX"] for a test that needs no OpenGL.
  */
-function startXvfb(display, { screen = "1280x900x24", timeoutMs = 5000, command = "Xvfb" } = {}) {
+function startXvfb(display, { screen = "1280x900x24", timeoutMs = 5000, command = "Xvfb", args = [] } = {}) {
   const socket = `/tmp/.X11-unix/X${display.slice(1)}`;
-  const xvfb = spawn(command, [display, "-screen", "0", screen, "-nolisten", "tcp"], { stdio: ["ignore", "ignore", "pipe"] });
+  const xvfb = spawn(command, [display, "-screen", "0", screen, "-nolisten", "tcp", ...args], { stdio: ["ignore", "ignore", "pipe"] });
   let said = "";
   let ended = null;
   xvfb.stderr.on("data", (chunk) => { said = (said + chunk).slice(-4000); });
   // After its output, so the last line it printed is in `said`.
   xvfb.once("close", (code, signal) => { ended = `exit ${code ?? signal}`; });
   xvfb.once("error", (error) => { ended = error.code || error.message; });
+  // Xvfb ends a fatal error with a bare "(EE)" line; the cause is on a line before it.
   const lastLine = () => {
-    const line = said.trim().split("\n").pop()?.trim();
+    const line = said.split("\n").map((entry) => entry.replace(/^\(EE\)\s*/, "").trim()).filter(Boolean).pop();
     return line ? `: ${line}` : "";
   };
   const ready = (async () => {

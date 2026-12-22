@@ -16,21 +16,25 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+import unicodedata
+import uuid
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from gofer.core import trusted_code
 from gofer.core.agent_credentials import (
-    HOME_SECRET_PATHS,
+    PROVIDER_CONFIGS_FOLDER,
     data_credential_names,
+    secret_paths,
 )
 from gofer.core.agent_credentials import secrets_folders as _secrets_folders
 from gofer.utils.git_pointer import (
@@ -40,11 +44,9 @@ from gofer.utils.git_pointer import (
     read_pointer,
 )
 from gofer.utils.process import run_repository_git
+from gofer.utils.regular_files import open_regular
 
 log = logging.getLogger(__name__)
-
-# Credential stores a shell started by an unattended agent has no reason to read.
-SECRET_PATHS = HOME_SECRET_PATHS
 
 
 def secrets_folders() -> list[str]:
@@ -124,6 +126,25 @@ class WorktreeGitAccess:
 # Refs looked at in a branch's folder before none of them is made writable.
 _REF_ENTRY_LIMIT = 2_000
 _OBJECT_ID = frozenset("0123456789abcdef")
+
+
+def task_worktree_admin(common: Path, pointer: Path, branch: str) -> Path | None:
+    """The registered worktree that has the assigned task branch checked out.
+
+    Only called after git_common_dir checked Git's pointers in both directions.
+    A HEAD left pointing at another worktree's branch grants no access to it.
+    """
+    admin = gitfile_folder(pointer)
+    if admin is None or not _valid_branch(branch):
+        return None
+    admin = admin.resolve()
+    if (
+        admin.parent != common / "worktrees"
+        or _checked_out_branch(admin / "HEAD") != branch
+        or _checked_out_elsewhere(common, admin, branch)
+    ):
+        return None
+    return admin
 
 
 def worktree_git_access(
@@ -293,7 +314,11 @@ def nested_git_limits(root: Path) -> CheckoutGitLimits:
     """
     admin = _own_admin_folder(root)
     pointers = _NestedGitPointers(root.resolve(), admin)
-    for path in _nested_git_entries(root):
+    nested, unreadable = _nested_git_entries(root)
+    # An earlier turn can take the read bit off a folder so this look doesn't find the
+    # repository in it, then put the bit back and change that repository's config.
+    pointers.read_only += unreadable
+    for path in nested:
         if path.is_dir() and not path.is_symlink():
             pointers.git_folder(path, ())
         else:
@@ -316,7 +341,11 @@ def nested_git_limits(root: Path) -> CheckoutGitLimits:
                     admins = sorted(
                         Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)
                     )
+            except FileNotFoundError:
+                admins = []
             except OSError:
+                # Unreadable, so its admin folders can't be found: read-only as a whole.
+                pointers.read_only.append(worktrees)
                 admins = []
             for each in admins:
                 pointers.submodules(each, ())
@@ -380,8 +409,9 @@ class _NestedGitPointers:
         so every folder under ``modules`` is looked through. One with a ``HEAD`` and an
         ``objects`` folder or a ``commondir`` is a git folder; its folders other than
         objects, refs, logs and LFS files are still looked through, so a ``HEAD`` a turn
-        planted above a real one can't hide it. Past ``_NESTED_REPOSITORY_FOLDER_LIMIT``
-        folders this raises ``NestedRepositoryScanTooLarge``.
+        planted above a real one can't hide it. A folder it can't read is read-only as a
+        whole. Past ``_NESTED_REPOSITORY_FOLDER_LIMIT`` folders this raises
+        ``NestedRepositoryScanTooLarge``.
         """
         modules = git_dir / "modules"
         if modules.is_symlink() or not modules.is_dir():
@@ -402,7 +432,12 @@ class _NestedGitPointers:
             try:
                 with os.scandir(folder) as entries:
                     children = sorted(entries, key=lambda entry: entry.name)
+            except FileNotFoundError:
+                continue
             except OSError:
+                # An earlier turn can take the read bit off a folder to hide the git
+                # folders in it from this look, then put it back and change them.
+                self.read_only.append(folder)
                 continue
             names = {entry.name: entry for entry in children}
             head, objects = names.get("HEAD"), names.get("objects")
@@ -568,10 +603,12 @@ def _complete_nested_git(dot_git: Path) -> bool:
     return True
 
 
-def _nested_git_entries(root: Path) -> list[Path]:
-    """The ``.git`` folder or file of each nested repository under ``root``."""
+def _nested_git_entries(root: Path) -> tuple[list[Path], list[Path]]:
+    """The ``.git`` folder or file of each nested repository under ``root``, and the
+    folders under it this look couldn't read, which must be read-only as a whole."""
     top = root.resolve()
     found: list[Path] = []
+    unreadable: list[Path] = []
     pending = [top]
     looked = 0
     while pending:
@@ -588,7 +625,10 @@ def _nested_git_entries(root: Path) -> list[Path]:
         try:
             with os.scandir(folder) as entries:
                 children = sorted(entries, key=lambda entry: entry.name)
+        except FileNotFoundError:
+            continue
         except OSError:
+            unreadable.append(folder)
             continue
         dot_git = next((entry for entry in children if entry.name == ".git"), None)
         if folder != top and dot_git is not None:
@@ -602,7 +642,7 @@ def _nested_git_entries(root: Path) -> list[Path]:
             and entry.name not in _PACKAGE_FOLDERS
             and entry.is_dir(follow_symlinks=False)
         ]
-    return found
+    return found, unreadable
 
 
 # Linked worktrees of a plain checkout looked at one by one; past this, the whole
@@ -647,12 +687,17 @@ def checkout_git_limits(dot_git: Path, own_folders: Iterable[Path]) -> CheckoutG
         return CheckoutGitLimits((), (dot_git,))
     writable: list[Path] = [dot_git]
     worktrees = dot_git / "worktrees"
+    unreadable = False
     try:
         with os.scandir(worktrees) as entries:
             admins = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
-    except OSError:
+    except FileNotFoundError:
         admins = []
-    if worktrees.is_symlink() or len(admins) > _ADMIN_FOLDER_LIMIT:
+    except OSError:
+        # A turn can take the read bit off ``worktrees`` so the next turn's look finds no
+        # admin folder to protect, then put it back and repoint a ``commondir``.
+        admins, unreadable = [], True
+    if unreadable or worktrees.is_symlink() or len(admins) > _ADMIN_FOLDER_LIMIT:
         if len(admins) > _ADMIN_FOLDER_LIMIT:
             log.warning(
                 "%s holds more than %d worktrees, so a turn in its checkout can't add one.",
@@ -998,7 +1043,7 @@ def _rule_paths(path: str) -> list[str]:
 
 def permission_deny_rules(data_dir: Path, secret_folders: Iterable[str] = ()) -> list[str]:
     paths = [
-        *SECRET_PATHS,
+        *secret_paths(),
         *secret_folders,
         *(str(data_dir / name) for name in data_credential_names(data_dir)),
     ]
@@ -1022,6 +1067,13 @@ def hidden_deny_rules(folders: Iterable[str]) -> list[str]:
         for spec in _rule_paths(path)
         for tool in ("Read", "Edit", "Grep", "Glob")
     ]
+
+
+def file_read_deny_rules(files: Iterable[Path | str]) -> list[str]:
+    """One Read deny rule for each file. Claude Code 2.1.319 matches Grep and Glob
+    against Read rules, and a turn's Edit and Write tools can't reach outside its own
+    folders anyway."""
+    return [f"Read({_rule_paths(str(path))[0]})" for path in files]
 
 
 def code_deny_rules(folders: Iterable[Path]) -> list[str]:
@@ -1062,6 +1114,117 @@ def _unique(paths: Iterable[Path | None]) -> list[str]:
     return seen
 
 
+# Claude Code (2.1.319) keeps a project's sessions and auto-memory in
+# <config folder>/projects/<project name>. The name is the project's path with every
+# UTF-16 unit but an ASCII letter or digit made "-", cut at 200 with a hash after it.
+_PROJECT_NAME_LIMIT = 200
+# CLAUDE_CODE_PROJECT_DIR_NAME replaces that name when CLAUDE_CONFIG_DIR is set.
+_PROJECT_NAME_OVERRIDE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_RESERVED_NAME = re.compile(r"con|prn|aux|nul|com[0-9]|lpt[0-9]", re.IGNORECASE)
+_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def claude_config_dir(env: Mapping[str, str]) -> Path:
+    """The folder Claude Code keeps its settings and sessions in when run with ``env``."""
+    configured = env.get("CLAUDE_CONFIG_DIR")
+    return Path(configured) if configured else Path.home() / ".claude"
+
+
+def claude_project_name(folder: Path, env: Mapping[str, str]) -> str:
+    """The name Claude Code gives ``folder``'s project under ``<config>/projects``."""
+    override = env.get("CLAUDE_CODE_PROJECT_DIR_NAME") if env.get("CLAUDE_CONFIG_DIR") else None
+    if (
+        override
+        and _PROJECT_NAME_OVERRIDE.fullmatch(override)
+        and not _RESERVED_NAME.fullmatch(override)
+    ):
+        return override
+    encoded = unicodedata.normalize("NFC", str(folder)).encode("utf-16-le", "surrogatepass")
+    units = [int.from_bytes(encoded[i : i + 2], "little") for i in range(0, len(encoded), 2)]
+    name = "".join(chr(u) if chr(u).isascii() and chr(u).isalnum() else "-" for u in units)
+    if len(name) <= _PROJECT_NAME_LIMIT:
+        return name
+    # JavaScript's 32-bit string hash, written in base 36 without its sign.
+    value = 0
+    for unit in units:
+        value = (value * 31 + unit) & 0xFFFFFFFF
+    value = abs(value - (1 << 32) if value >= 1 << 31 else value)
+    digits = ""
+    while True:
+        value, digit = divmod(value, 36)
+        digits = _BASE36[digit] + digits
+        if not value:
+            break
+    return f"{name[:_PROJECT_NAME_LIMIT]}-{digits}"
+
+
+def _own_folder(base: Path, parts: Iterable[str]) -> Path | None:
+    """``base`` joined with ``parts``, each made with mode 0700 when missing.
+
+    None when one can't be made or isn't a real folder, such as a link.
+    """
+    folder = base
+    for part in parts:
+        folder = folder / part
+        try:
+            folder.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+        if folder.is_symlink() or not folder.is_dir():
+            return None
+    return folder
+
+
+def _memory_project(root: Path) -> Path:
+    """The folder Claude Code keys a project's auto-memory by: a worktree's main checkout."""
+    common = repository_git_dir(root)
+    return common.parent if common is not None and common.name == ".git" else root
+
+
+def claude_saved_output_folders(
+    root: Path, session_id: str | None, env: Mapping[str, str]
+) -> list[Path]:
+    """Folders in Claude Code's config folder a sandboxed turn's shell may read.
+
+    Claude Code saves a Bash, WebFetch or MCP result over about 30,000 characters in
+    ``<config>/projects/<project>/<session>/tool-results`` and shows the turn only a
+    preview and the file's path. That folder is made here (mode 0700) for the session
+    the turn runs as. The project's auto-memory folder, whose MEMORY.md Claude Code
+    already puts in the prompt, is added when it is there. Settings, sign-in, hooks and
+    other sessions stay hidden. ``scripts/probe-claude-saved-outputs.py`` checks this
+    with a real, signed-in Claude Code turn.
+    """
+    config = claude_config_dir(env)
+    if not config.is_absolute():
+        return []
+    try:
+        config.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        return []
+    config = config.resolve()
+    found: list[Path] = []
+    try:
+        named = session_id is not None and str(uuid.UUID(session_id)) == session_id
+    except ValueError:
+        named = False
+    if named and session_id is not None:
+        project = claude_project_name(root.resolve(), env)
+        saved = _own_folder(config, ("projects", project, session_id, "tool-results"))
+        if saved is not None and saved.resolve() == saved:
+            found.append(saved)
+    memory = config / "projects" / claude_project_name(_memory_project(root.resolve()), env)
+    memory = memory / "memory"
+    if memory.is_dir() and memory.resolve() == memory:
+        found.append(memory)
+    return found
+
+
+class SandboxCantHide(ValueError):
+    """A folder the sandbox must hide is one the turn must read or write, or holds one."""
+
+
 def sandbox_settings(
     *,
     root: Path,
@@ -1071,7 +1234,10 @@ def sandbox_settings(
     visible: Iterable[Path | None] = (),
     protected: Iterable[Path | None] = (),
     hidden: Iterable[Path] = (),
+    hidden_files: Iterable[Path] = (),
     other_data_dirs: Iterable[Path] = (),
+    claude_env: Mapping[str, str] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Claude Code settings that sandbox the shell and deny secrets to every tool.
 
@@ -1083,8 +1249,18 @@ def sandbox_settings(
     ``--add-dir`` writable to the shell otherwise). ``hidden`` are folders, inside
     the turn's projects or anywhere else, that neither the shell nor any file tool may
     read or change, such as a Second Brain that keeps cloud processing off.
+    ``hidden_files`` are files the shell and the Read tool can't read, such as the key
+    files in the user's other projects (``agent_credentials.other_project_key_files``);
+    one rule each keeps the settings short when there are hundreds.
     ``other_data_dirs`` are data folders hidden like ``data_dir``, such as the one a
     turn's account or Second Brain library is in when it isn't ``data_dir``.
+    ``claude_env`` is the environment Claude Code runs with and ``session_id`` the
+    session it runs as: the shell may then read that session's saved tool outputs and
+    the project's auto-memory (``claude_saved_output_folders``), though the config
+    folder around them stays denied, and the Read and Edit tools are denied all of it.
+
+    Raises ``SandboxCantHide`` when a ``hidden`` folder is, holds or sits inside one the
+    shell must read or write.
     """
     root = root.resolve()
     data_dir = data_dir.resolve()
@@ -1093,6 +1269,10 @@ def sandbox_settings(
         if folder.resolve() not in data_dirs:
             data_dirs.append(folder.resolve())
     private = [str(Path(path).resolve()) for path in hidden]
+    key_files = _unique([Path(path) for path in hidden_files])
+    # Every turn's MCP config files, with their tokens and keys; Claude Code reads its
+    # own --mcp-config file itself, outside this sandbox and these rules.
+    provider_configs = [str(folder / PROVIDER_CONFIGS_FOLDER) for folder in data_dirs]
     secret_folders = secrets_folders()
     writes = [Path(path).resolve() for path in writable if path is not None]
     # A denied folder also denies every folder inside it, so an extra folder
@@ -1122,11 +1302,20 @@ def sandbox_settings(
         *(path for path in seen if not any(w != path and w.is_relative_to(path) for w in writes)),
         *writes,
         *([root] if any(root.is_relative_to(folder) for folder in data_dirs) else []),
+        # Re-opened inside the hidden config folder, read-only, like the scratch folder
+        # inside the hidden data folder.
+        *(
+            claude_saved_output_folders(root, session_id, claude_env)
+            if claude_env is not None
+            else []
+        ),
     ]
     for folder in map(Path, private):
         # A folder re-opened for reading would show what is inside it again.
         if any(folder.is_relative_to(path) or path.is_relative_to(folder) for path in allow_read):
-            raise ValueError(f"The sandbox can't hide {folder}: the turn must read or write in it")
+            raise SandboxCantHide(
+                f"The sandbox can't hide {folder}: the turn must read or write in it"
+            )
     return {
         "sandbox": {
             "enabled": True,
@@ -1137,10 +1326,13 @@ def sandbox_settings(
             "autoAllowBashIfSandboxed": True,
             "filesystem": {
                 "denyRead": [
-                    *SECRET_PATHS,
+                    *secret_paths(),
                     *secret_folders,
                     *(str(folder) for folder in data_dirs),
+                    # Named too, in case a folder the turn reads is inside a data folder.
+                    *provider_configs,
                     *private,
+                    *key_files,
                 ],
                 "allowRead": _unique(allow_read),
                 "allowWrite": _unique(writes),
@@ -1152,7 +1344,8 @@ def sandbox_settings(
         },
         # The sandbox doesn't cover the Read and Edit tools.
         "permissions": {
-            "deny": [
+            # Without repeats: the provider-configs rules repeat their Read and Edit rules.
+            "deny": _unique_rules(
                 *permission_deny_rules(data_dir, secret_folders),
                 *(
                     rule
@@ -1161,12 +1354,18 @@ def sandbox_settings(
                     for spec in _rule_paths(str(folder / path))
                     for rule in (f"Read({spec})", f"Edit({spec})")
                 ),
+                *hidden_deny_rules(provider_configs),
                 *hidden_deny_rules(private),
+                *file_read_deny_rules(key_files),
                 *code_deny_rules(code),
                 *git_control_deny_rules(nested),
-            ]
+            )
         },
     }
+
+
+def _unique_rules(*rules: str) -> list[str]:
+    return list(dict.fromkeys(rules))
 
 
 def sandbox_environment(scratch: Path, *, read_only: bool) -> dict[str, str]:
@@ -1196,6 +1395,17 @@ def sandbox_environment(scratch: Path, *, read_only: bool) -> dict[str, str]:
     return env
 
 
+# Claude Code tells the turn a saved output's path; the Read tool is denied all of
+# ~/.claude, while the shell may read this one folder (claude_saved_output_folders).
+SAVED_OUTPUT_RULE = (
+    "Claude Code saves a long tool output in your tool-results folder, "
+    "projects/<project>/<session ID>/tool-results in ~/.claude or the account's own Claude "
+    "folder, and gives you the file's path. The shell can read that folder and the "
+    "project's auto-memory folder, but the Read tool can't, so read saved outputs with "
+    "the shell (sed -n, grep, head)."
+)
+
+
 def sandbox_instructions(*, read_only: bool, scratch: Path | None) -> str:
     """What the agent should know so sandbox refusals don't look like bugs."""
     project = (
@@ -1206,11 +1416,13 @@ def sandbox_instructions(*, read_only: bool, scratch: Path | None) -> str:
     caches = f"Test and tool caches go to a private scratch folder, {scratch}. " if scratch else ""
     return (
         "\nNobody is watching this run, so Claude Code runs your shell commands in an "
-        "operating-system sandbox. Shell commands have no network access, and credential "
-        "folders such as ~/.ssh and ~/.claude are hidden. "
+        "operating-system sandbox. Shell commands have no network access, including "
+        "Raticode's own backend, and the Bash tool's allowed_domains can't widen it. "
+        "Credential folders such as ~/.ssh and ~/.claude are hidden. "
         + project
         + caches
-        + "If a command fails only because of the sandbox, say so in your result instead of "
+        + SAVED_OUTPUT_RULE
+        + " If a command fails only because of the sandbox, say so in your result instead of "
         "working around it."
     )
 
@@ -1258,21 +1470,19 @@ _SKIPPED_FOLDERS = frozenset(
 
 
 def _read_instruction_file(path: Path, limit: int) -> str | None:
-    """The file's text, or None if it's missing, a link or not a regular file."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
+    """The file's text, or None if it's missing, a link or not a regular file.
+
+    A turn can write its project, so a FIFO left as CLAUDE.md is refused without waiting
+    for a writer. A file over ``limit`` is still read, cut at ``limit`` with a note.
+    """
+    fd = open_regular(path)
+    if fd is None:
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as handle:
+        with os.fdopen(fd, "rb") as handle:
             data = handle.read(max(limit, 0) + 1)
     except OSError:
         return None
-    finally:
-        os.close(fd)
     text = data[:limit].decode("utf-8", errors="replace")
     return (
         text + "\n[Cut here: Raticode passes at most 64 KB of instructions.]"

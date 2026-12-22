@@ -444,9 +444,9 @@ def test_saved_phone_attachment_reaches_desktop_and_later_turns(application, tmp
 def test_new_phone_sync_default_waits_for_ack_and_survives_restart(tmp_path, role):
     from gofer.devices.registry import DeviceRegistry
     from gofer.devices.storage import Identity
-    from tests.unit.test_device_application import TestSecrets
+    from tests.helpers.stand_ins import MemorySecrets
 
-    store = TestSecrets()
+    store = MemorySecrets()
     registry = DeviceRegistry(tmp_path, store, initialize=True)
     identity = Identity.create()
     peer, pin = identity.device_id, identity.pin
@@ -640,6 +640,140 @@ def test_ungranted_phone_cannot_organize_a_thread(application):
     assert result["payload"]["code"] == "unauthorized"
 
 
+# Each phone settings change a scoped (non-parity) grant refuses: the payload's changes
+# from the shared thread's own settings, and the detail the phone shows.
+SCOPED_REFUSALS: dict[str, tuple[dict[str, Any], str]] = {
+    "set_resources": (
+        {"set_resources": True},
+        "This conversation uses a scoped desktop grant.",
+    ),
+    "stale_resource_ids": (
+        {"resource_ids": ["00000000-0000-4000-8000-000000000201"]},
+        "Refresh this thread's resource selection on desktop.",
+    ),
+    "model_not_on_desktop": (
+        {"model": "model-gone"},
+        "This model is unavailable on desktop.",
+    ),
+    "provider_without_permission": (
+        {"provider": "gemini", "model": "gemini-model"},
+        "Allow this provider on desktop first.",
+    ),
+    "effort_not_offered": (
+        {"effort": "high"},
+        "This effort is unavailable for the selected model.",
+    ),
+    "permission_mode_change": (
+        {"permission_mode": "workspace-write"},
+        "This conversation uses a scoped desktop grant.",
+    ),
+    "project_change": (
+        {"project_id": "00000000-0000-4000-8000-000000000301"},
+        "This project is no longer open on desktop. Refresh and choose again.",
+    ),
+    "account_not_on_desktop": (
+        {"account": "work"},
+        "This account is no longer on desktop. Refresh and choose again.",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", SCOPED_REFUSALS)
+def test_phone_thread_settings_refusals_name_their_reason(application, tmp_path, case):
+    """A refused thread.context.update leaves the grant and the phone's copy as they were."""
+    app, peer = application
+    context, _, shared = share(app, peer, tmp_path)
+    app.workspace.providers = [
+        {"id": "codex", "models": ["model-a"], "efforts": {"model-a": ["low"]}},
+        {"id": "gemini", "models": ["gemini-model"]},
+    ]
+    # No accounts are saved in this data folder, so any named account is gone.
+    app.remote.data_dir = tmp_path
+    changes, detail = SCOPED_REFUSALS[case]
+    payload = {
+        "expected_revision": shared["revision"],
+        "project_id": context["project_id"],
+        "resource_ids": [],
+        "provider": "codex",
+        "model": "model-a",
+        **changes,
+    }
+    thread = shared["thread_id"]
+    before = app.registry.db.execute(
+        "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+    ).fetchone()[0]
+
+    result = app.handle(peer, event("thread.context.update", thread_id=thread, payload=payload))[0]
+
+    assert result["type"] == "error"
+    assert result["payload"]["code"] == "invalid_request"
+    assert result["payload"]["detail"] == detail
+    after = app.registry.db.execute(
+        "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+    ).fetchone()[0]
+    assert after == before
+    assert app.workspace.value(peer, thread)["revision"] == shared["revision"]
+
+
+def test_scoped_permission_change_on_desktop_revokes_the_phones_child_threads(
+    application, tmp_path
+):
+    """A scoped thread's new permission mode ends its phone-made threads' grants, not its own."""
+    app, peer = application
+    context, meta, shared = share(app, peer, tmp_path)
+    parent = shared["thread_id"]
+    created = app.handle(
+        peer,
+        event(
+            "thread.create",
+            thread_id=None,
+            payload={
+                "title": "Phone thread",
+                "template_thread_id": parent,
+                **{k: context[k] for k in ("project_id", "resource_ids", "provider", "model")},
+            },
+        ),
+    )[0]
+    child = created["thread_id"]
+
+    def grant(thread: str) -> dict[str, Any] | None:
+        row = app.registry.db.execute(
+            "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+        ).fetchone()
+        return None if row is None else app._decode(peer, row[0])
+
+    made = grant(child)
+    assert made is not None and made["parent_thread"] == parent
+    # Exchanging the same settings again keeps both grants.
+    unchanged = app.workspace.exchange(peer, meta, [], context, shared["revision"])
+    assert grant(child) is not None
+    changed = {**context, "permission_mode": "workspace-write"}
+    app.workspace.exchange(peer, meta, [], changed, unchanged["revision"])
+
+    assert grant(child) is None
+    assert not app.authorized(peer, child)
+    kept = grant(parent)
+    assert kept is not None and kept["permission_mode"] == "workspace-write"
+    assert app.authorized(peer, parent)
+
+
+def test_scope_context_needs_a_desktop_parity_grant_and_an_open_project(application):
+    app, _ = application
+    with pytest.raises(ValueError, match="^desktop_scope_required$"):
+        app.workspace.scope_context({"projects": [{"id": "p"}]}, None)
+    with pytest.raises(ValueError, match="^open_project_required$"):
+        app.workspace.scope_context({"desktop_parity": True, "projects": []}, None)
+
+
+def test_selecting_a_project_on_a_revoked_thread_is_refused(application, tmp_path):
+    app, peer = application
+    _, _, shared = share(app, peer, tmp_path)
+    thread = shared["thread_id"]
+    app.revoke_grant(peer, thread)
+    with pytest.raises(ValueError, match="^thread_revoked$"):
+        app.workspace.select_project(peer, thread, str(tmp_path))
+
+
 def test_new_phone_thread_uses_first_eight_words_once(application, tmp_path):
     app, peer = application
     context, _, shared = share(app, peer, tmp_path)
@@ -677,3 +811,114 @@ def test_new_phone_thread_uses_first_eight_words_once(application, tmp_path):
         ),
     )
     assert app.workspace.export(peer, thread)["metadata"]["title"] == remote["metadata"]["title"]
+
+
+class LockCheckedConnection:
+    """The shared device connection, noting each statement run without the device lock."""
+
+    def __init__(self, db: Any, lock: Any) -> None:
+        self.db, self.lock = db, lock
+        self.unlocked: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self.db, name)
+        if name not in {"execute", "executemany", "executescript"}:
+            return attribute
+
+        def checked(sql: str, *args: Any) -> Any:
+            # _is_owned: the calling thread holds the RLock, not merely some thread.
+            if not self.lock._is_owned():
+                self.unlocked.append(" ".join(sql.split())[:80])
+            return attribute(sql, *args)
+
+        return checked
+
+
+def test_every_workspace_method_holds_the_device_lock_on_the_connection(application, tmp_path):
+    """No workspace call reads or writes the shared connection while another thread could."""
+    import inspect
+
+    from gofer.devices.workspace import DeviceWorkspace
+
+    for name, member in vars(DeviceWorkspace).items():
+        function = getattr(member, "__func__", member)
+        if name != "__init__" and callable(function) and "self.db" in inspect.getsource(function):
+            assert getattr(function, "_holds_device_lock", False), name
+
+    app, peer = application
+    context, meta, shared = share(app, peer, tmp_path)
+    thread = shared["thread_id"]
+    workspace = app.workspace
+    checked = LockCheckedConnection(workspace.db, app.registry.lock)
+    workspace.db = checked
+    assert workspace.enabled() == [peer]
+    value = workspace.value(peer, thread)
+    assert value is not None
+    assert workspace.put(peer, thread, value) == []
+    assert workspace._make_room(peer, thread, value, 0, frozenset()) == []
+    workspace.sync_token(peer, thread)
+    workspace.local_turns(peer, thread)
+    workspace.desktop_messages(peer, thread)
+    workspace.messages(peer, thread, for_dispatch=True, through_request="missing")
+    assert workspace.export(peer, thread)["thread_id"] == thread
+    workspace.taken_out(peer)
+    workspace.name_from_message(peer, thread, "A title")
+    workspace.catalog(peer, fingerprints=True)
+    workspace.handle(peer, event("catalog.request", thread_id=None, payload={}))
+    assert workspace.search(peer, {"query": "Existing"})["results"]
+    stored = workspace.app._decode(
+        peer,
+        app.registry.db.execute(
+            "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+        ).fetchone()[0],
+    )
+    assert workspace.busy(peer, thread, stored) is False
+    workspace.snapshot(peer, thread, stored)
+    with pytest.raises(ValueError, match="project_not_open"):
+        workspace.select_project(peer, thread, str(tmp_path))
+    workspace.exchange(peer, meta, [], context, workspace.export(peer, thread)["revision"])
+    workspace.deny(peer, "other-thread")
+    workspace.remove(peer, thread)
+    workspace.enable(peer, False)
+    assert checked.unlocked == []
+
+
+def test_a_workspace_call_waits_out_another_threads_transaction(application, tmp_path):
+    """A phone request can't read or write inside a transaction another thread rolls back."""
+    import threading
+
+    app, peer = application
+    _, _, shared = share(app, peer, tmp_path)
+    thread = shared["thread_id"]
+    registry = app.registry
+    held, finished = threading.Event(), threading.Event()
+    seen: dict[str, Any] = {}
+
+    def rolls_back() -> None:
+        try:
+            with registry.transaction():
+                registry.db.execute("DELETE FROM device_workspace_peers")
+                held.set()
+                # Without the lock the other thread finishes in here, inside this transaction.
+                seen["finished_inside"] = finished.wait(0.5)
+                raise RuntimeError("roll back")
+        except RuntimeError:
+            pass
+
+    def reads_and_denies() -> None:
+        held.wait(5)
+        seen["enabled"] = app.workspace.enabled()
+        app.workspace.deny(peer, thread)
+        finished.set()
+
+    workers = [threading.Thread(target=rolls_back), threading.Thread(target=reads_and_denies)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+    assert held.is_set() and finished.is_set()
+    assert seen["finished_inside"] is False, "the call ran inside the other thread's transaction"
+    assert seen["enabled"] == [peer], "the call saw a row the other thread never committed"
+    assert registry.db.execute(
+        "SELECT 1 FROM device_workspace_denied WHERE peer=? AND thread=?", (peer, thread)
+    ).fetchone(), "the deny was rolled back with the other thread's transaction"

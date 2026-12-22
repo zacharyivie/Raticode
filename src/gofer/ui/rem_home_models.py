@@ -38,6 +38,11 @@ from gofer.utils.cron_times import next_cron_time
 
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 ACTIVE = {"queued", "executing", "verifying", "repairing", "cancelling"}
+# A task's current run: an active one, or a paused one that keeps its thread and worktree.
+CURRENT_RUN = ACTIVE | {"paused"}
+# A run that stops the task's next one from starting: its current run, or one whose outcome
+# nobody knows yet.
+BLOCKS_NEW_RUN = CURRENT_RUN | {"outcome_unknown"}
 NEEDS_ATTENTION = {"blocked", "failed", "outcome_unknown"}
 # A develop task's first acceptance check when none were given (the guardrail retro reads a
 # review that failed it as a catch-all cause).
@@ -80,7 +85,7 @@ class Schedule(BaseModel):
         if len(set(self.weekdays)) != len(self.weekdays):
             raise ValueError("Weekdays must not repeat")
         if self.at is not None:
-            parsed = datetime.fromisoformat(self.at.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(self.at)
             if parsed.tzinfo is None:
                 raise ValueError("A reminder time needs a timezone")
         if self.kind == "cron":
@@ -95,7 +100,7 @@ class Schedule(BaseModel):
         after = after.astimezone(UTC)
         if self.kind == "once":
             return (
-                datetime.fromisoformat(self.at.replace("Z", "+00:00")).astimezone(UTC).isoformat()
+                datetime.fromisoformat(self.at).astimezone(UTC).isoformat()
                 if initial and self.at
                 else after.isoformat()
                 if initial
@@ -316,6 +321,12 @@ def worker_config(config: dict[str, Any], recipe: dict[str, Any]) -> dict[str, A
     return with_app_defaults(selected)
 
 
+def run_provider(run: dict[str, Any]) -> str:
+    """The provider a run's next turn uses, as worker_config picks it."""
+    recipe = run.get("pending_recipe") or run.get("recipe") or {}
+    return str(recipe.get("provider") or (run.get("config") or {}).get("provider") or "codex")
+
+
 def chat_config(config: dict[str, Any]) -> dict[str, Any]:
     """The selection Rem uses for its own chat replies.
 
@@ -364,10 +375,11 @@ def worker_resources(config: dict[str, Any], *, readonly: bool, review: bool) ->
     a writer task gets the identical selection. Read-only work keeps shell and
     the enabled skills, which are instructions it only reads. MCP servers,
     subagents and the browser can change things elsewhere, so they stay off.
-    Research may search the web when the user allows it; reviews never do.
+    Research may search the web when the user allows it; reviews never do. RT Computer
+    Use is for a thread the user watches, so no task gets it.
     """
     selected = config.get("resources") or {}
-    resources = dict(selected)
+    resources = {**selected, "computer": False}
     resources["shell"] = bool(resources.get("shell", True))
     resources["web"] = bool(resources.get("web", False))
     if readonly:
@@ -937,6 +949,19 @@ class Decision(BaseModel):
     landing_changes: list[LandingChange] = Field(default_factory=list, max_length=3)
     # Plan with me: questions to grill the user with, only when they asked (rem_plans).
     plan: PlanRequest | None = None
+    # Instructions the user asked RT Computer Use to carry out on this computer. Rem hands
+    # them to RT Computer Use's own queue and model and never drives the screen itself
+    # (rem_computer_use).
+    computer_use: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=5
+    )
+    # Where those go in RT Computer Use's queue: at the end, first, in place of what it is
+    # doing, or "stop" to stop it and clear the queue (rem_computer_use.ORDERS).
+    computer_use_order: Literal["add", "first", "replace", "stop"] = "add"
+    # For messages said aloud in live voice: what the user said as Rem understood it, which
+    # the chat shows in place of what speech recognition heard. Checked and cleaned by
+    # rem_computer_use.tidied_words; invalid ones are dropped, not fatal.
+    tidied_words: list[Any] = Field(default_factory=list, max_length=MAX_READ_TOGETHER)
     # With several messages read together: separate replies to some of them; reply answers
     # the rest (rem_unread.reply_targets). Only IDs of the messages read count.
     answers: list[ChatAnswer] = Field(default_factory=list, max_length=MAX_ANSWERS)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -251,7 +252,21 @@ def test_npm_audit_logs_failure_evidence_and_allows_only_reviewed_advisories(
     (frontend / "package-lock.json").write_text(
         '{"packages":{"":{},"node_modules/tar":{"version":"7.5.24","dev":true}}}'
     )
-    shutil.copy2(REPO_ROOT / "frontend/npm-audit-exceptions.json", frontend)
+    # Its own exception, so the test still holds when the real list is empty.
+    (frontend / "npm-audit-exceptions.json").write_text(
+        json.dumps(
+            {
+                "exceptions": [
+                    {
+                        "advisory": "GHSA-mhqm-9wj8-w7r4",
+                        "package": "tar",
+                        "expires": "2999-01-01",
+                        "reason": "Reviewed build-tool advisory used by this test.",
+                    }
+                ]
+            }
+        )
+    )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     npm = bin_dir / "npm"
@@ -281,7 +296,7 @@ def test_release_security_gates_are_mandatory_and_publish_provenance() -> None:
         "Lint Python": "uv run --locked ruff check src tests",
         "Type-check Python": "uv run --locked mypy src tests",
         "Test Python": "uv run --locked pytest",
-        "Audit all locked Python platform dependencies": (
+        "Audit locked Python dependencies and browser engine releases": (
             "uv run --locked python scripts/audit-dependencies.py"
         ),
     }

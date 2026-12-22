@@ -211,6 +211,7 @@ Inside a Rem worker or another provider turn that Raticode started (where `RATIC
 - The CLI never picks up the owner token from the data folder.
 - It accepts only a limited [agent token](./headless.md#agent-tokens), from any source.
 - An owner token in `RATICODE_TOKEN`, `RATICODE_TOKEN_FILE` or `--token-file` is refused with exit 5 (error code `owner_token_in_agent_session`).
+- With no address given, a command that needs the backend fails with exit 6 (error code `unreachable`) and says the turn can't reach the backend: worker turns get no backend address or token, and a sandboxed shell has no network. The `rem`, `tickets`, `usage`, `api` and `selfwork` commands don't work there; `Raticode rattish docs` and `Raticode rattish check` still do.
 
 Which backend you're talking to:
 
@@ -257,7 +258,7 @@ Existing `rattish` commands keep their own codes, where 2 also means a source fi
 
 These endpoints deduplicate on `request_id`:
 
-- Rem: `POST /rem/messages`, `POST /rem/tasks`, `PATCH` and `DELETE /rem/tasks/ID`, `POST /rem/tasks/ID/run` and `/pause`, `POST /rem/runs/ID/cancel`, `/acknowledge` and `/retry_review`, `POST /rem/runs/acknowledge` (Dismiss all), and `POST /rem/threads/ID/messages`
+- Rem: `POST /rem/messages`, `POST /rem/tasks`, `PATCH` and `DELETE /rem/tasks/ID`, `POST /rem/tasks/ID/run` and `/pause`, `POST /rem/runs/ID/cancel`, `/acknowledge` and `/retry_review`, `POST /rem/runs/acknowledge` (Dismiss all), `POST /rem/tasks/archive` (Archive all), and `POST /rem/threads/ID/messages`
 - The board: `POST /rem/kanban/ticket` with `action` `create` or `comment`
 
 Retries:

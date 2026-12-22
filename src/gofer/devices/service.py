@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Any
 
@@ -38,6 +39,7 @@ from gofer.devices.framing import (
 )
 from gofer.devices.lan import packet, read_frame
 from gofer.devices.pairing import Invitations
+from gofer.devices.phone_live import is_live
 from gofer.devices.registry import DeviceRegistry, PairingError, device_id
 from gofer.devices.storage import StorageError
 from gofer.devices.tls import DeviceTLS, DeviceTLSError
@@ -83,7 +85,12 @@ class DeviceSession:
             raise PairingError("invalid_first_frame")
         self.registry = registry
         self.application = application
-        self.sent_sequence = 0
+        # Where this session's outbox stream stands. For a phone, None until its sync
+        # request says what it already holds: streaming from 0 replayed every retained
+        # event, including read answers an older phone could no longer tell from new
+        # ones. Every phone sends one on connecting. A paired desktop starts at 0 as
+        # before, since one older than 0.5.0 doesn't lead with a sync request.
+        self.sent_sequence: int | None = None
         # A freshly paired identity must never revive an older TLS session.
         with registry.lock:
             self.generations = {
@@ -110,6 +117,11 @@ class DeviceSession:
         self.closed = False
         # Set when a newer connection from the same phone replaces this one.
         self.replaced = False
+        # Live records waiting to go to the phone (phone_live), never stored. Any thread
+        # may push; the connection loop sends them on its next turn, woken at once.
+        self.live: deque[dict[str, Any]] = deque()
+        self._live_lock = threading.Lock()
+        self.wake: Callable[[], None] = lambda: None
 
     def _authority(self) -> None:
         if self.peer is not None and self.role is not None and self.stage != "pending":
@@ -182,9 +194,24 @@ class DeviceSession:
             self.registry.acknowledge(self.peer, pin, self.role, record)
             self.stage = "active"
             self.deadline = time.monotonic() + 60
+        elif (
+            self.stage == "active"
+            and self.peer is not None
+            and self.application is not None
+            and is_live(record)
+        ):
+            # Live records skip the inbox and outbox: never stored, acknowledged or replayed.
+            if self.role == "controller":
+                self.application.live.receive(self.peer, record, self.push)
+            self.deadline = time.monotonic() + 300
         elif self.stage == "active" and self.peer is not None and self.application is not None:
+            syncing = record.get("type") == "sync.request"
+            # Looked up before handle(), which records a new request.
+            earlier = self.application.earlier_sync_answer(self.peer, record) if syncing else None
             self.application.handle(self.peer, record)
-            if record.get("type") == "sync.request":
+            if earlier is not None:
+                self._answer_resent_sync(earlier)
+            elif syncing:
                 # The cursor is what the peer already holds. Resume there: rewind over
                 # events still in flight, and skip ahead of earlier sessions' events
                 # instead of replaying the whole retained outbox at one per tick.
@@ -192,6 +219,34 @@ class DeviceSession:
             self.deadline = time.monotonic() + 300
         else:
             raise PairingError("application_transport_not_enabled")
+
+    def push(self, record: dict[str, Any]) -> None:
+        """Queues a live record for the phone from any thread and wakes the connection."""
+        if self.closed:
+            return
+        with self._live_lock:
+            self.live.append(record)
+        self.wake()
+
+    def ended(self) -> None:
+        """The connection closed: stop what this session's live records started."""
+        self.closed = True
+        if self.peer is not None and self.application is not None and self.role == "controller":
+            self.application.live.ended(self.peer, self.push)
+
+    def _answer_resent_sync(self, answer: dict[str, Any]) -> None:
+        """Answer a sync request the peer sent before, without moving the stream.
+
+        A phone keeps a sync request queued until its answer arrives and resends it on
+        every connection, with the cursor it had when it queued it. Resuming from that
+        cursor replayed what the phone applied since, read answers among them. Phones up
+        to 0.41 refused such an answer once it was old and ended the connection, so they
+        reconnected every few seconds until reinstalled. So the earlier answer goes out
+        now instead. A phone applies a sync snapshot whatever its place in the sequence;
+        that clears the request, and the phone's next sync request, with its cursor as
+        it is now, starts the stream.
+        """
+        self.tls.send(encode_record(answer))
 
     def _ready(self) -> None:
         assert self.peer is not None and self.role is not None and self.tls.peer_pin is not None
@@ -219,10 +274,24 @@ class DeviceSession:
                 if peer["state"] == "confirmed":
                     self._ready()
             self._authority()
-            if self.stage == "active" and self.peer is not None and self.application is not None:
+            if self.sent_sequence is None and self.role == "desktop":
+                self.sent_sequence = 0
+            if (
+                self.stage == "active"
+                and self.peer is not None
+                and self.application is not None
+                and self.sent_sequence is not None
+            ):
                 for response in self.application.pending(self.peer, self.sent_sequence, 1):
                     self.tls.send(encode_record(response))
                     self.sent_sequence = response["sequence"]
+            if self.stage == "active":
+                while True:
+                    with self._live_lock:
+                        if not self.live:
+                            break
+                        record = self.live.popleft()
+                    self.tls.send(encode_record(record))
             result = []
             ciphertext = self.tls.drain()
             for offset in range(0, len(ciphertext), MAX_CHUNK):
@@ -372,6 +441,16 @@ class DeviceListener:
                 self.registry, self.invitations, Frame.decode(first), self.application
             )
             self.sessions[writer] = session
+            loop = asyncio.get_running_loop()
+            woken = asyncio.Event()
+
+            def wake() -> None:
+                try:
+                    loop.call_soon_threadsafe(woken.set)
+                except RuntimeError:  # The loop already closed.
+                    pass
+
+            session.wake = wake
             output = session.receive(first)
             superseded = False
             while True:
@@ -396,8 +475,14 @@ class DeviceListener:
                 await asyncio.wait_for(writer.drain(), timeout=5)
                 if pending_read is None or pending_read.done():
                     pending_read = asyncio.create_task(read_frame(reader))
-                done, _ = await asyncio.wait({pending_read}, timeout=0.2)
-                if done:
+                # A live record for the phone (session.push) wakes the loop at once.
+                waking = asyncio.ensure_future(woken.wait())
+                done, _ = await asyncio.wait(
+                    {pending_read, waking}, timeout=0.2, return_when=asyncio.FIRST_COMPLETED
+                )
+                waking.cancel()
+                woken.clear()
+                if pending_read in done:
                     output = session.receive(pending_read.result())
                 else:
                     output = session.poll()
@@ -421,7 +506,7 @@ class DeviceListener:
             raise
         finally:
             if session is not None:
-                session.closed = True
+                session.ended()
             if pending_read is not None:
                 pending_read.cancel()
                 await asyncio.gather(pending_read, return_exceptions=True)

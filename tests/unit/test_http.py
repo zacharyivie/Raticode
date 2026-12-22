@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+import datetime
 import http.client
+import http.server
 import io
 import socket
+import ssl
+import threading
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from gofer.core import http as http_module
+from gofer.core import network_policy
 from gofer.core.http import HttpRequest, UrllibHttpClient, append_query_params
 from gofer.core.network_policy import (
     NetworkPolicyViolation,
@@ -164,6 +175,42 @@ def test_urllib_http_client_sends_request_and_maps_success_response(
         "headers": {"X-Request": "gofer"},
         "closed": True,
     }
+
+
+def test_urllib_http_client_looks_up_the_host_once_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_recording_connection(monkeypatch, status=200, headers=[], body=b"ok")
+    lookups: list[tuple[str, int | None]] = []
+
+    def counting_resolver(host: str, port: int | None) -> list[str]:
+        lookups.append((host, port))
+        # A rebinding server would answer loopback the second time.
+        return ["93.184.216.34"] if len(lookups) == 1 else ["127.0.0.1"]
+
+    monkeypatch.setattr(network_policy, "resolve_host_addresses", counting_resolver)
+
+    response = UrllibHttpClient()._send_sync(HttpRequest(method="GET", url="http://api.example/"))
+
+    assert response.status == 200
+    assert lookups == [("api.example", 80)]
+    assert (calls["host"], calls["connect_host"], calls["connect_port"]) == (
+        "api.example",
+        "93.184.216.34",
+        80,
+    )
+
+
+@pytest.mark.parametrize("address", ["239.255.255.250", "ff02::1"])
+def test_urllib_http_client_refuses_a_host_that_resolves_to_multicast(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    calls = _install_recording_connection(monkeypatch, status=200, headers=[], body=b"")
+    monkeypatch.setattr(network_policy, "resolve_host_addresses", lambda _host, _port: [address])
+
+    with pytest.raises(NetworkPolicyViolation, match="blocked private or local address"):
+        UrllibHttpClient()._send_sync(HttpRequest(method="GET", url="http://ssdp.example/"))
+    assert calls == {}
 
 
 def test_urllib_http_client_maps_non_2xx_response_without_raising(
@@ -402,3 +449,217 @@ def test_network_policy_allows_explicitly_approved_shared_address() -> None:
 @pytest.mark.parametrize("host", ["100.63.255.254", "100.128.0.1"])
 def test_network_policy_preserves_public_neighbors_of_shared_range(host: str) -> None:
     assert resolve_http_request_target(f"http://{host}/").connect_host == host
+
+
+TLS_TEST_HOST = "tls-test.example"
+
+
+def _test_certificate(
+    subject: str,
+    key: ec.EllipticCurvePrivateKey,
+    issuer: str,
+    issuer_key: ec.EllipticCurvePrivateKey,
+    *,
+    ca: bool,
+) -> x509.Certificate:
+    now = datetime.datetime.now(datetime.UTC)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)]))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+    )
+    if ca:
+        builder = builder.add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        ).add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+    else:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(subject)]), critical=False
+        ).add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()),
+            critical=False,
+        )
+    return builder.sign(issuer_key, hashes.SHA256())
+
+
+class _TlsTestServer:
+    def __init__(self, server: http.server.HTTPServer, host_headers: list[str | None]) -> None:
+        self.server = server
+        self.host_headers = host_headers
+
+    @property
+    def port(self) -> int:
+        return int(self.server.server_address[1])
+
+
+@pytest.fixture
+def tls_server(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_TlsTestServer]:
+    """An HTTPS server on 127.0.0.1 whose certificate names request.param, signed by a
+    test CA that the default HTTPS context trusts for this test only."""
+    certificate_host: str = request.param
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_cert = _test_certificate("Raticode test CA", ca_key, "Raticode test CA", ca_key, ca=True)
+    server_key = ec.generate_private_key(ec.SECP256R1())
+    server_cert = _test_certificate(
+        certificate_host, server_key, "Raticode test CA", ca_key, ca=False
+    )
+    cert_file = tmp_path / "server.pem"
+    key_file = tmp_path / "server.key"
+    cert_file.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        server_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM).decode()
+    default_https_context = ssl._create_default_https_context
+
+    def trusting_test_ca() -> ssl.SSLContext:
+        context = default_https_context()
+        context.load_verify_locations(cadata=ca_pem)
+        return context
+
+    monkeypatch.setattr(ssl, "_create_default_https_context", trusting_test_ca)
+
+    host_headers: list[str | None] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            host_headers.append(self.headers.get("Host"))
+            body = b"secure ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert_file, key_file)
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    # A failed handshake raises from accept(), which the server drops quietly.
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _TlsTestServer(server, host_headers)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _resolve_tls_test_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, int | None]]:
+    lookups: list[tuple[str, int | None]] = []
+
+    def resolver(host: str, port: int | None) -> list[str]:
+        lookups.append((host, port))
+        return ["127.0.0.1"] if host == TLS_TEST_HOST else []
+
+    monkeypatch.setattr(network_policy, "resolve_host_addresses", resolver)
+    return lookups
+
+
+@pytest.mark.parametrize("tls_server", [TLS_TEST_HOST], indirect=True)
+def test_https_request_verifies_the_certificate_for_the_requested_host(
+    tls_server: _TlsTestServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups = _resolve_tls_test_host(monkeypatch)
+
+    response = UrllibHttpClient()._send_sync(
+        HttpRequest(
+            "GET",
+            f"https://{TLS_TEST_HOST}:{tls_server.port}/status",
+            timeout_seconds=10,
+            network_allowlist=[TLS_TEST_HOST],
+        )
+    )
+
+    assert response.status == 200
+    assert response.body == b"secure ok"
+    assert tls_server.host_headers == [f"{TLS_TEST_HOST}:{tls_server.port}"]
+    assert lookups == [(TLS_TEST_HOST, tls_server.port)]
+
+
+@pytest.mark.parametrize("tls_server", ["other-host.example"], indirect=True)
+def test_https_certificate_for_another_host_says_the_certificate_failed(
+    tls_server: _TlsTestServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups = _resolve_tls_test_host(monkeypatch)
+
+    with pytest.raises(ssl.SSLCertVerificationError) as caught:
+        UrllibHttpClient()._send_sync(
+            HttpRequest(
+                "GET",
+                f"https://{TLS_TEST_HOST}:{tls_server.port}/private-path?token=private-query",
+                headers={"Authorization": "Bearer private-token"},
+                timeout_seconds=10,
+                network_allowlist=[TLS_TEST_HOST],
+            )
+        )
+
+    message = str(caught.value)
+    assert message.startswith("The server's HTTPS certificate couldn't be verified")
+    assert "Invalid HTTP request method, headers or encoding" not in message
+    assert "private-" not in message
+    assert caught.value.__suppress_context__
+    assert tls_server.host_headers == []
+    assert lookups == [(TLS_TEST_HOST, tls_server.port)]
+
+
+def test_https_to_a_plain_http_server_says_the_connection_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _resolve_tls_test_host(monkeypatch)
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer_in_plain_text() -> None:
+        connection, _address = listener.accept()
+        with connection:
+            connection.recv(4096)
+            connection.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+
+    thread = threading.Thread(target=answer_in_plain_text, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(ssl.SSLError) as caught:
+            UrllibHttpClient()._send_sync(
+                HttpRequest(
+                    "GET",
+                    f"https://{TLS_TEST_HOST}:{listener.getsockname()[1]}/private-path",
+                    headers={"Authorization": "Bearer private-token"},
+                    timeout_seconds=10,
+                    network_allowlist=[TLS_TEST_HOST],
+                )
+            )
+    finally:
+        thread.join(timeout=5)
+        listener.close()
+
+    message = str(caught.value)
+    assert message.startswith("The HTTPS connection to the server failed")
+    assert not isinstance(caught.value, ssl.SSLCertVerificationError)
+    assert "private-" not in message

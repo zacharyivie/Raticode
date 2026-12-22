@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SILENT_INPUT_MS, audioInputConstraints, createSilenceWatch, silentInputMessage } from "./audioDevices.js";
+import { MICROPHONE_RETURN_CHECK_MS, SILENT_INPUT_MS, audioInputConstraints, createSilenceWatch, microphoneListed, microphoneMayReturn, silentInputMessage, watchForMicrophone } from "./audioDevices.js";
 
 test("a microphone sending only zeros is reported after two seconds, and again live once sound returns", () => {
   const watch = createSilenceWatch();
@@ -34,4 +34,80 @@ test("the no-sound message names the microphone, except Chromium's generic Defau
 test("the system default microphone is opened without pinning a device", () => {
   assert.equal(audioInputConstraints("default").audio.deviceId, undefined);
   assert.deepEqual(audioInputConstraints("usb-mic").audio.deviceId, { exact: "usb-mic" });
+});
+
+// A fake device list whose microphones come and go, with a timer the test fires by hand.
+function kvmDesk(listed = []) {
+  const handlers = new Set();
+  const desk = {
+    listed,
+    enumerations: 0,
+    timers: new Map(),
+    nextTimer: 0,
+    mediaDevices: {
+      async enumerateDevices() {
+        desk.enumerations++;
+        return desk.listed.map(deviceId => ({ deviceId, kind: "audioinput", label: deviceId }));
+      },
+      addEventListener(type, handler) { if (type === "devicechange") handlers.add(handler); },
+      removeEventListener(type, handler) { if (type === "devicechange") handlers.delete(handler); },
+    },
+    setTimer(callback, ms) { const id = ++desk.nextTimer; desk.timers.set(id, { callback, ms }); return id; },
+    clearTimer(id) { desk.timers.delete(id); },
+    async tick() { for (const { callback } of [...desk.timers.values()]) callback(); await new Promise(resolve => setImmediate(resolve)); },
+    async deviceChange() { for (const handler of [...handlers]) handler(); await new Promise(resolve => setImmediate(resolve)); },
+    get listening() { return handlers.size; },
+  };
+  return desk;
+}
+
+test("a chosen microphone switched away through a KVM is looked for on a timer until it is back, then reported once", async () => {
+  const desk = kvmDesk(["webcam-mic"]);
+  const back = [];
+  const stop = watchForMicrophone({ deviceId: "kvm-mic", onBack: () => back.push("kvm-mic"), ...desk });
+  assert.equal([...desk.timers.values()][0].ms, MICROPHONE_RETURN_CHECK_MS);
+  assert.equal(desk.enumerations, 0, "the first check waits a full interval, so a failed reopen never loops");
+  await desk.tick();
+  await desk.tick();
+  assert.equal(desk.enumerations, 2);
+  assert.deepEqual(back, [], "another microphone being there doesn't count");
+  // The KVM switches back. No devicechange comes: the timer finds it.
+  desk.listed = ["webcam-mic", "kvm-mic"];
+  await desk.tick();
+  assert.deepEqual(back, ["kvm-mic"]);
+  assert.equal(desk.timers.size, 0, "it stops looking once the microphone is back");
+  assert.equal(desk.listening, 0);
+  await desk.tick();
+  assert.deepEqual(back, ["kvm-mic"]);
+  stop();
+});
+
+test("a devicechange finds a returned microphone without waiting for the timer, and stop() ends the watch", async () => {
+  const desk = kvmDesk([]);
+  const back = [];
+  watchForMicrophone({ deviceId: "kvm-mic", onBack: () => back.push(1), ...desk });
+  desk.listed = ["kvm-mic"];
+  await desk.deviceChange();
+  assert.deepEqual(back, [1]);
+
+  const later = kvmDesk([]);
+  const stop = watchForMicrophone({ deviceId: "kvm-mic", onBack: () => back.push(2), ...later });
+  stop();
+  later.listed = ["kvm-mic"];
+  await later.tick();
+  await later.deviceChange();
+  assert.deepEqual(back, [1], "a stopped watch never reports");
+  assert.equal(later.enumerations, 0);
+});
+
+test("the system default is back when any microphone is, and errors that waiting can't fix aren't waited on", () => {
+  assert.equal(microphoneListed([], "default"), false);
+  assert.equal(microphoneListed([{ deviceId: "x", kind: "audiooutput" }], "default"), false);
+  assert.equal(microphoneListed([{ deviceId: "x", kind: "audioinput" }], "default"), true);
+  assert.equal(microphoneListed([{ deviceId: "x", kind: "audioinput" }], "kvm-mic"), false);
+  assert.equal(microphoneMayReturn(Object.assign(new Error("gone"), { name: "OverconstrainedError" })), true);
+  assert.equal(microphoneMayReturn(Object.assign(new Error("none"), { name: "NotFoundError" })), true);
+  assert.equal(microphoneMayReturn(Object.assign(new Error("busy"), { name: "NotReadableError" })), true);
+  assert.equal(microphoneMayReturn(Object.assign(new Error("no"), { name: "NotAllowedError" })), false);
+  assert.equal(microphoneMayReturn(new Error("Audio recording is not available in this desktop build.")), false);
 });

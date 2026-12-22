@@ -9,8 +9,13 @@ history and nothing new is written:
 - the runs still stored, for their ``repair_count``, ``project_check`` and
   ``project_check_flakes`` (check runs that failed, then passed on a rerun of the same commit;
   counted on their own, never as first-try check failures). Finished one-time runs are removed
-  30 days after they end; the timeline stays;
+  30 days after they end; the timeline stays. Those fields are read from ``run_review_facts``,
+  which triggers on ``runs`` keep, because run bodies run to megabytes and parsing them all
+  took seconds on every Usage load;
 - the usage ledger, for the tokens each ticket's runs used.
+
+What all periods share (the outcomes and their runs' tokens) is kept in memory and reused
+while Rem's store and the ledger are unchanged, so switching periods doesn't read them again.
 
 A ticket counts in a period when it reached Done (accepted) or Blocked there. It passed first
 time when it was accepted with no repair and the user didn't step in.
@@ -24,11 +29,13 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
+from gofer.core.sqlite_busy import read_only_store
 from gofer.core.usage_history import UsageRange, _floor, _next, bucket_for
 from gofer.ui import turn_failures
 from gofer.ui.rem_project_checks import FEEDBACK_START
@@ -48,7 +55,9 @@ BLOCK_CAUSES = {
     "no_activity": f"No activity for {turn_failures.TURN_IDLE_SECONDS // 60} minutes",
     "turn_limit": f"Reached the {turn_failures.TURN_LIMIT_SECONDS // 60}-minute turn limit",
     "usage_limit": "Usage limit waits used up",
+    "signed_out": "Sign-in ran out",
     "provider_error": "Provider error",
+    "provider_down": "Provider down or under maintenance",
     "not_started": "Couldn't start",
     "failed": "Other failure",
     "stopped": "Task stopped",
@@ -78,6 +87,48 @@ _NOT_STEP_IN = {"Accepted and landed", "Cancelled: proposal declined"}
 _REQUEST_CHANGES = "Requested changes"
 _LANDED = "Accepted and landed"
 
+# Each run's few fields verified work reads, kept by triggers in the writer's own
+# transaction, so any write path (also an older Raticode's) keeps them. One statement reads
+# all of a body's fields, and SQLite parses the body once for them. A body that isn't JSON
+# gets NULLs rather than failing the run's write.
+_RUN_FACTS = (
+    ("repair_count", "json_extract", "$.repair_count"),
+    ("project_check", "json_type", "$.project_check"),
+    ("check_skipped", "json_extract", "$.project_check.skipped"),
+    ("ticket", "json_extract", "$.self_work.ticket_id"),
+    ("created_at", "json_extract", "$.created_at"),
+    ("check_flakes", "json_extract", "$.project_check_flakes"),
+)
+
+
+def _facts_of(row: str) -> str:
+    return ", ".join(
+        f"CASE WHEN json_valid({row}body) THEN {read}({row}body, '{path}') END"
+        for _, read, path in _RUN_FACTS
+    )
+
+
+RUN_FACTS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS run_review_facts(id TEXT PRIMARY KEY, "
+    + ", ".join(name for name, _, _ in _RUN_FACTS)
+    + ") WITHOUT ROWID;\n"
+    + "".join(
+        f"CREATE TRIGGER IF NOT EXISTS runs_{operation.lower()}_review_facts "
+        f"AFTER {operation} ON runs BEGIN {forget}"
+        f"INSERT OR REPLACE INTO run_review_facts VALUES(NEW.id, {_facts_of('NEW.')}); END;\n"
+        for operation, forget in (
+            ("INSERT", ""),
+            ("UPDATE", "DELETE FROM run_review_facts WHERE id=OLD.id; "),
+        )
+    )
+    + "CREATE TRIGGER IF NOT EXISTS runs_delete_review_facts AFTER DELETE ON runs BEGIN "
+    "DELETE FROM run_review_facts WHERE id=OLD.id; END;\n"
+    # A store from before the table: fill it once. Later opens read only the id indexes.
+    "DELETE FROM run_review_facts WHERE id NOT IN (SELECT id FROM runs);\n"
+    f"INSERT INTO run_review_facts SELECT id, {_facts_of('')} FROM runs "
+    "WHERE id NOT IN (SELECT id FROM run_review_facts);\n"
+)
+
 
 @dataclass
 class _Entry:
@@ -98,6 +149,7 @@ class _Outcome:
     """A ticket reaching Done or Blocked, with what its stretch of work took until then."""
 
     ticket: str
+    run_id: str
     at: datetime
     accepted: bool
     repairs: int = 0
@@ -201,15 +253,15 @@ def _runs(
     """Stored runs' repair counts and check results, and each ticket's runs by start time."""
     runs: dict[str, dict[str, Any]] = {}
     by_ticket: dict[str, list[tuple[datetime, str]]] = {}
+    names = ", ".join(name for name, _, _ in _RUN_FACTS)
     try:
-        rows = db.execute(
-            "SELECT id, json_extract(body,'$.repair_count'), json_type(body,'$.project_check'), "
-            "json_extract(body,'$.project_check.skipped'), "
-            "json_extract(body,'$.self_work.ticket_id'), json_extract(body,'$.created_at'), "
-            "json_extract(body,'$.project_check_flakes') FROM runs"
-        ).fetchall()
+        rows = db.execute(f"SELECT id, {names} FROM run_review_facts").fetchall()
     except sqlite3.OperationalError:
-        return runs, by_ticket
+        # A store this Raticode hasn't opened for writing yet: parse the bodies.
+        try:
+            rows = db.execute(f"SELECT id, {_facts_of('')} FROM runs").fetchall()
+        except sqlite3.OperationalError:
+            return runs, by_ticket
     for identity, repairs, check, skipped, ticket, created, flakes in rows:
         runs[identity] = {
             "repairs": int(repairs or 0),
@@ -296,6 +348,7 @@ def _snapshot(
     spent = frozenset(episode.runs | attempts | ({entry.run_id} if entry.run_id else set()))
     return _Outcome(
         ticket=entry.ticket,
+        run_id=entry.run_id,
         at=entry.at,
         accepted=accepted,
         repairs=repairs,
@@ -437,30 +490,77 @@ def _trend(
 
 
 def _open(data_dir: Path) -> sqlite3.Connection | None:
-    path = data_dir / STORE_FILE
-    if not path.is_file():
+    db = read_only_store(data_dir / STORE_FILE, timeout=15)
+    if db is None:
         return None
-    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=15)
     db.execute("BEGIN")
     return db
 
 
-def verified_work(data_dir: Path | None, period: UsageRange) -> dict[str, Any]:
-    """Settings › Usage › Verified work for one period, with tokens from the usage ledger."""
-    from gofer.core.usage_ledger import run_usage
+def _store_mark(db: sqlite3.Connection) -> tuple[int, int, int] | None:
+    """What changes whenever read_history's answer can: run and task writes (the store's
+    ``tasks`` counter) and timeline entries, which are only ever added. None without them.
+    """
+    try:
+        counter = db.execute("SELECT counter FROM changes WHERE name='tasks'").fetchone()
+        newest, count = db.execute("SELECT MAX(seq), COUNT(*) FROM kanban_comments").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if counter is None:
+        return None
+    return int(counter[0]), int(newest or 0), int(count)
 
-    root = data_dir or get_data_dir()
+
+@dataclass
+class _Kept:
+    mark: tuple[Any, ...]
+    history: _History
+    usage: dict[str, dict[str, Any]]
+
+
+_kept: dict[str, _Kept] = {}
+_kept_lock = threading.Lock()
+
+
+def _history_and_usage(root: Path) -> tuple[_History, dict[str, dict[str, Any]]]:
+    """Every outcome and its accepted runs' ledger totals, reused while nothing changed.
+
+    Both marks are read in the same snapshot as the rows, before them for the ledger, so a
+    write in between only makes the next call read again.
+    """
+    from gofer.core.usage_ledger import ledger_mark, run_usage
+
     history = _History([], [], None)
+    mark: tuple[Any, ...] | None = None
     try:
         db = _open(root)
         if db is not None:
             try:
+                store = _store_mark(db)
+                ledger = ledger_mark(root)
+                if store is not None and ledger is not None:
+                    mark = (*store, *ledger)
+                with _kept_lock:
+                    kept = _kept.get(str(root))
+                if kept is not None and mark is not None and kept.mark == mark:
+                    return kept.history, kept.usage
                 history = read_history(db)
             finally:
                 db.close()
     except sqlite3.Error as exc:
         log.warning("Could not read Rem's ticket history (%s)", type(exc).__name__)
     usage = run_usage({r for o in history.outcomes if o.accepted for r in o.runs}, root)
+    with _kept_lock:
+        if mark is None:
+            _kept.pop(str(root), None)
+        else:
+            _kept[str(root)] = _Kept(mark, history, usage)
+    return history, usage
+
+
+def verified_work(data_dir: Path | None, period: UsageRange) -> dict[str, Any]:
+    """Settings › Usage › Verified work for one period, with tokens from the usage ledger."""
+    history, usage = _history_and_usage(data_dir or get_data_dir())
     return {
         "scope": "rem_tickets",
         "range": period.payload(history.since),
@@ -470,13 +570,19 @@ def verified_work(data_dir: Path | None, period: UsageRange) -> dict[str, Any]:
     }
 
 
-def report_numbers(db: sqlite3.Connection, start: datetime, end: datetime) -> dict[str, Any]:
+def report_numbers(
+    db: sqlite3.Connection, start: datetime, end: datetime, run_ids: set[str]
+) -> dict[str, Any]:
     """The self-work report card's line for its own period, read in its transaction.
 
     Only for the card the user sees; the report's chat text, which Rem reads back as its
     history, leaves it out.
     """
-    numbers = summarize(read_history(db), start, end + timedelta(microseconds=1))
+    history = read_history(db)
+    # The Done or Blocked entry names the run responsible. Earlier attempts on the
+    # same ticket (outcome.runs) can belong to another Rem or have been started by hand.
+    history.outcomes = [outcome for outcome in history.outcomes if outcome.run_id in run_ids]
+    numbers = summarize(history, start, end + timedelta(microseconds=1))
     return {
         key: numbers[key]
         for key in ("accepted", "first_pass", "repairs", "blocked", "finished", "line")

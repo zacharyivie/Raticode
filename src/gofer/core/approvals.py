@@ -104,6 +104,9 @@ class ApprovalRequest:
     # Options that count as a rejection: approved is false when one is picked.
     reject_options: list[str] = field(default_factory=list)
     reply_mode: ApprovalReplyMode = "none"
+    # What each answer runs next, worked out when the gate started waiting: one entry per
+    # answer (approve, reject, each option, the timeout) naming the route targets.
+    next_steps: list[dict[str, object]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -129,6 +132,7 @@ class ApprovalRequest:
             "options": self.options,
             "rejectOptions": self.reject_options,
             "reply": self.reply_mode,
+            "next": self.next_steps,
         }
 
     def matching_option(self, choice: str) -> str | None:
@@ -159,6 +163,7 @@ class ApprovalRequest:
             timeout_decision = "timeout"
         options = data.get("options")
         reject_options = data.get("rejectOptions")
+        next_steps = data.get("next")
         reply_mode = str(data.get("reply") or "none")
         if reply_mode not in {"none", "optional", "required"}:
             reply_mode = "none"
@@ -223,6 +228,11 @@ class ApprovalRequest:
                 [str(item) for item in reject_options] if isinstance(reject_options, list) else []
             ),
             reply_mode=reply_mode,  # type: ignore[arg-type]
+            next_steps=(
+                [dict(item) for item in next_steps if isinstance(item, dict)]
+                if isinstance(next_steps, list)
+                else []
+            ),
         )
 
 

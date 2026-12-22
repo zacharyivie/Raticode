@@ -41,7 +41,6 @@ import {
   Plug,
   Plus,
   Repeat2,
-  RotateCw,
   Route,
   Scissors,
   Search,
@@ -61,20 +60,29 @@ import {
 import { apiUrl } from "../lib/api.js";
 import { DEFAULT_APP_SETTINGS, matchesCommand } from "../lib/settings.js";
 import { Dialog } from "./Dialog.jsx";
-import { useOffReason } from "./OffReason.jsx";
+import RunHistoryActions from "./RunHistoryActions.jsx";
 import GraphOutline, { edgeLabel } from "./GraphOutline.jsx";
 import { useProviderAccountList } from "../lib/useProviderAccountList.js";
 import { resolveDisplayPath } from "../lib/displayPaths.js";
 import {
+  ApprovalNextLine,
   ApprovalOptionButtons,
   ApprovalReplyField,
   approvalIdentity,
+  approvalNextLine,
   approvalReplyMode,
   TextFileDialog,
 } from "./InspectorFields.jsx";
 import { formatRunLabel, RunPickerLabel, RunStatusDot, StopRequestedLabel } from "./RunTimelinePanel.jsx";
 import { dateTime } from "../lib/timeText.js";
-import { diagnosticsByTarget, rattishRouteValue, workflowValidationDiagnostics } from "../lib/rattishSource.js";
+import { clamp } from "../lib/numbers.js";
+import { useCopied } from "../lib/useCopied.js";
+import {
+  diagnosticsByTarget,
+  newRouteValue,
+  rattishRouteValue,
+  workflowValidationDiagnostics,
+} from "../lib/rattishSource.js";
 import { ProviderAccountsContext, RattishInspector } from "./RattishInspector.jsx";
 
 const nodeStyles = {
@@ -384,10 +392,6 @@ function fileExtension(pathValue = "") {
   return name.slice(index + 1).toUpperCase();
 }
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
-
 function resizerValueForKey(
   key,
   currentValue,
@@ -475,6 +479,8 @@ export default function DagCanvas({
   settings = DEFAULT_APP_SETTINGS,
   workflow,
   toolbarTarget = null,
+  triggerFocus = null,
+  onTriggerFocusDone,
   canvasOverlay = null,
   onExportWorkflow,
   onImportWorkflow,
@@ -489,6 +495,7 @@ export default function DagCanvas({
   onSettingChange,
   onResumeRunLog,
   onRerunRunLog,
+  onAddRunToTestsLog,
   onRunFromNode,
   onSelectRunLog,
   onStopRunLog,
@@ -520,7 +527,7 @@ export default function DagCanvas({
   const [inspectorCollapsed, setInspectorCollapsed] = useState(true);
   const [inspectorWidth, setInspectorWidth] = useState(settings.layout.graphInspectorWidth);
   const [expandedFolderNodes, setExpandedFolderNodes] = useState({});
-  const [providerProfiles, setProviderProfiles] = useState([]);
+  const [providerCatalog, setProviderCatalog] = useState({});
   const { accounts: accountRows, providers: accountProviders } = useProviderAccountList();
   const providerAccounts = useMemo(
     () => ({ accounts: accountRows, providers: accountProviders }),
@@ -533,9 +540,9 @@ export default function DagCanvas({
         const response = await fetch(apiUrl("/provider/profiles"));
         if (!response.ok) return;
         const payload = await response.json();
-        setProviderProfiles(payload.profiles ?? []);
+        setProviderCatalog(payload);
       } catch {
-        setProviderProfiles([]);
+        setProviderCatalog({});
       }
     }
     loadProviderProfiles();
@@ -558,6 +565,16 @@ export default function DagCanvas({
   useEffect(() => {
     if (!active) setGraphFullscreen(false);
   }, [active]);
+
+  // Open on a trigger in Workflow runs: show Workflow settings, where its Triggers are.
+  const triggerFocusSeq = triggerFocus?.seq;
+  useEffect(() => {
+    if (triggerFocusSeq === undefined) return;
+    setSelectedNodeId(undefined);
+    setSelectedNodeIds([]);
+    setSelectedEdgeId(null);
+    setInspectorCollapsed(false);
+  }, [triggerFocusSeq]);
   const [nodeContextMenu, setNodeContextMenu] = useState(null);
   const [canvasContextMenu, setCanvasContextMenu] = useState(null);
   // Open node picker: { afterNodeId } names the node a picked node is placed after.
@@ -1025,14 +1042,13 @@ export default function DagCanvas({
       !afterNode.rattish?.authoredFields?.finish;
     const mutations = [];
     if (canRouteOn) {
+      const outgoing = workflowEdges.filter((edge) => edge.from === afterNodeId);
       mutations.push({
         kind: "set_routes",
         node: afterNodeId,
         routes: [
-          ...workflowEdges
-            .filter((edge) => edge.from === afterNodeId)
-            .map((edge) => rattishRouteValue(edge, rattishDocument?.source)),
-          nodeId,
+          ...outgoing.map((edge) => rattishRouteValue(edge, rattishDocument?.source)),
+          newRouteValue(afterNode, outgoing, nodeId),
         ],
       });
     }
@@ -1645,11 +1661,10 @@ export default function DagCanvas({
     if (!fromNodeId || !toNodeId) return null;
 
     const nextEdgeId = uniqueEdgeId(workflowEdges, fromNodeId, toNodeId);
+    const outgoing = workflowEdges.filter((edge) => edge.from === fromNodeId);
     const routes = [
-      ...workflowEdges
-        .filter((edge) => edge.from === fromNodeId)
-        .map((edge) => rattishRouteValue(edge, rattishDocument?.source)),
-      toNodeId,
+      ...outgoing.map((edge) => rattishRouteValue(edge, rattishDocument?.source)),
+      newRouteValue(nodesById[fromNodeId], outgoing, toNodeId),
     ];
     void onRattishMutation?.([{ kind: "set_routes", node: fromNodeId, routes }]);
     setSelectedNodeId(undefined);
@@ -1929,6 +1944,11 @@ export default function DagCanvas({
                   onShowLatest={onLoadLatestLog}
                   onResumeRun={onResumeRunLog}
                   onRerunRun={onRerunRunLog}
+                  onAddRunToTests={onAddRunToTestsLog ? (runId) => {
+                    setRunMenuOpen(false);
+                    graphActionsRef.current?.removeAttribute("open");
+                    onAddRunToTestsLog(runId);
+                  } : undefined}
                   onStopRun={onStopRunLog}
                 />
               </div>
@@ -2355,7 +2375,8 @@ export default function DagCanvas({
         {!canvasOverlay && !invalidWorkflow && rattishMode ? (
           <RattishInspector
             collapsed={inspectorCollapsed}
-            providerProfiles={providerProfiles}
+            providerProfiles={providerCatalog.profiles ?? []}
+            speedModels={providerCatalog.speedModels}
             document={rattishDocument}
             edge={selectedEdge}
             node={selectedNode}
@@ -2365,6 +2386,8 @@ export default function DagCanvas({
             )}
             nodeRun={selectedRunNode}
             runEvents={runEvents}
+            triggerFocus={triggerFocus}
+            onTriggerFocusDone={onTriggerFocusDone}
             width={inspectorWidth}
             onMutate={onRattishMutation}
             onRenameNode={renameRattishNode}
@@ -2392,7 +2415,7 @@ function GraphToolbarPortal({ children, fullscreen, target }) {
 }
 
 function InvalidWorkflowCanvas({ workflow }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopied({ resetMs: 1600 });
   const sourcePath = workflow.sourcePath || "";
   const message =
     workflow.validationError ||
@@ -2410,13 +2433,7 @@ function InvalidWorkflowCanvas({ workflow }) {
   ].join("\n");
 
   async function copyMarkdown() {
-    try {
-      await navigator.clipboard?.writeText(markdown);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      setCopied(false);
-    }
+    await copy(markdown);
   }
 
   async function openSourcePath() {
@@ -2717,6 +2734,7 @@ function getNodeStatusFromLog(logText, nodeId) {
 
 function ToolbarRunSelector({
   menu = false,
+  onAddRunToTests,
   onOpenChange,
   onRerunRun,
   onResumeRun,
@@ -2792,6 +2810,7 @@ function ToolbarRunSelector({
           {selectedRun ? (
             <RunHistoryActions
               run={selectedRun}
+              onAddRunToTests={onAddRunToTests}
               onRerunRun={onRerunRun}
               onResumeRun={onResumeRun}
             />
@@ -2850,63 +2869,6 @@ function ToolbarRunSelector({
       ) : null}
     </div>
   );
-}
-
-function RunHistoryActions({ onRerunRun, onResumeRun, run }) {
-  const finished = run?.id && run.status !== "running";
-  // Omitting onResumeRun hides resume actions for runs the backend cannot resume.
-  // Runs say whether they can resume, and resume only where they stopped.
-  const resume = run?.resume;
-  const canResume = finished && Boolean(onResumeRun) && (!resume || resume.allowed);
-  // Runs say whether their saved inputs and trigger events can start a new run.
-  const rerun = onRerunRun ? run?.rerun : null;
-  const rerunOff = useOffReason(rerun && !rerun.allowed ? rerun.reason || "This run can't start again with the same inputs." : "");
-  const resumeOff = useOffReason(canResume ? "" : runResumeOffReason(run));
-  if (!onResumeRun && !rerun) return null;
-  return (
-    <div className="grid gap-1 border-b border-line bg-slate-50 px-2 py-2">
-      {rerun ? (
-        <div>
-          <button
-            {...rerunOff.props}
-            className={RUN_HISTORY_ACTION_CLASS}
-            title={rerunOff.off ? undefined : "Start a new run of the workflow as it is now, with this run's inputs and trigger events"}
-            type="button"
-            onClick={rerunOff.guard(() => onRerunRun(run.id))}
-          >
-            <RotateCw size={13} />
-            <span className="truncate">Run again with the same inputs</span>
-          </button>
-          {rerunOff.line ? <div className="pb-1 pl-[29px] pr-2">{rerunOff.line}</div> : null}
-        </div>
-      ) : null}
-      {onResumeRun ? (
-        <div>
-          <button
-            {...resumeOff.props}
-            className={RUN_HISTORY_ACTION_CLASS}
-            title={resumeOff.off ? undefined : "Resume this run"}
-            type="button"
-            onClick={resumeOff.guard(() => onResumeRun(run.id, {}))}
-          >
-            <Repeat2 size={13} />
-            <span className="truncate">Resume</span>
-          </button>
-          {resumeOff.line ? <div className="pb-1 pl-[29px] pr-2">{resumeOff.line}</div> : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-const RUN_HISTORY_ACTION_CLASS = "flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs font-medium text-ink transition hover:bg-white aria-disabled:cursor-not-allowed aria-disabled:opacity-40 aria-disabled:hover:bg-transparent";
-
-// Why a finished run's Resume is off: the backend's reason, or that the run is still going.
-function runResumeOffReason(run) {
-  if (!run?.id) return "Choose a run to resume.";
-  if (run.status === "running") return "This run is still going. Stop it before resuming.";
-  if (run.resume && !run.resume.allowed) return run.resume.reason || "This run can't resume.";
-  return "";
 }
 
 function SelectionRectangle({ box }) {
@@ -3517,28 +3479,35 @@ export function ApprovalDecisionOverlay({ approval, node, onDecideApproval, pend
             />
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
-              <button
-                className="flex h-14 items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 text-base font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={replyMissing}
-                title="Approve pending approval"
-                type="button"
-                onClick={() => answer("approved")}
-              >
-                <Check size={22} />
-                Approve
-              </button>
-              <button
-                className="flex h-14 items-center justify-center gap-2 rounded-md border border-red-300 bg-red-50 px-4 text-base font-semibold text-red-700 shadow-sm transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={replyMissing}
-                title="Reject pending approval"
-                type="button"
-                onClick={() => answer("rejected")}
-              >
-                <X size={22} />
-                Reject
-              </button>
+              <div className="min-w-0 space-y-1">
+                <button
+                  className="flex h-14 w-full items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 text-base font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={replyMissing}
+                  title="Approve pending approval"
+                  type="button"
+                  onClick={() => answer("approved")}
+                >
+                  <Check size={22} />
+                  Approve
+                </button>
+                <ApprovalNextLine text={approvalNextLine(approval, "approve")} />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <button
+                  className="flex h-14 w-full items-center justify-center gap-2 rounded-md border border-red-300 bg-red-50 px-4 text-base font-semibold text-red-700 shadow-sm transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={replyMissing}
+                  title="Reject pending approval"
+                  type="button"
+                  onClick={() => answer("rejected")}
+                >
+                  <X size={22} />
+                  Reject
+                </button>
+                <ApprovalNextLine text={approvalNextLine(approval, "reject")} />
+              </div>
             </div>
           )}
+          <ApprovalNextLine text={approvalNextLine(approval, "timeout")} />
           {replyMissing ? (
             <p className="text-xs text-slate-600">This workflow needs a reply before you answer.</p>
           ) : null}

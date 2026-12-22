@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from gofer.core.provider_groups import provider_label
 from gofer.ui import rem_self_work_daily as daily
 from gofer.ui import rem_self_work_pace as pacing
 from gofer.utils.instants import stored_instant
@@ -55,11 +56,12 @@ def run_account(run: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def run_allowance(run: dict[str, Any]) -> tuple[str, str]:
+def run_allowance(run: dict[str, Any], config_provider: str | None = None) -> tuple[str, str]:
     """The (provider, account name) whose allowance a run uses; name "" for the default sign-in.
 
     The account the run was given names its provider; a run given none uses the provider
-    its task chose, else the one in its Rem's settings when it was made.
+    its task chose, else ``config_provider``: the one in its Rem's settings when it was
+    made, the run's ``config.provider``, which a run read without its config can't carry.
     """
     used = run_account(run)
     if used is not None:
@@ -67,10 +69,10 @@ def run_allowance(run: dict[str, Any]) -> tuple[str, str]:
     kept = run.get("provider_account")
     provider = kept.get("provider") if isinstance(kept, dict) else None
     if not provider:
-        recipe, config = run.get("recipe"), run.get("config")
+        recipe = run.get("recipe")
         provider = (
             (recipe.get("provider") if isinstance(recipe, dict) else None)
-            or (config.get("provider") if isinstance(config, dict) else None)
+            or config_provider
             or "codex"
         )
     return str(provider), ""
@@ -89,7 +91,7 @@ def key_of(provider: str, name: str, data_dir: Path | None) -> str:
 
 def label(provider: str, name: str) -> str:
     """ "Codex", or "Codex · work" for one of its accounts, as Settings > Usage names it."""
-    shown = daily.provider_label(provider)
+    shown = provider_label(provider, default=daily.BLANK_PROVIDER_NAME)
     return f"{shown} · {name}" if name else shown
 
 
@@ -182,6 +184,7 @@ def account_limit(
             short = {
                 "pace_unknown": f"{name} has no current allowance reading",
                 "pace_starting": f"{name} is starting its window",
+                "pace_busy": f"{name}'s running tasks take the room under its pace line",
             }.get(
                 held[0],
                 f"{name}'s 5-hour limit is ahead of its pace line"

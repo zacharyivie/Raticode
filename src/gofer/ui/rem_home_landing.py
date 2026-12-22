@@ -18,6 +18,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from gofer.core import commit_attribution
 from gofer.ui import ticket_patch
 from gofer.utils.git_worktrees import branch_folders, main_checkout, parse_worktree_list
 from gofer.utils.process import run_repository_git
@@ -307,22 +308,32 @@ def git_writes(command: str) -> list[GitWrite]:
         if at is None:
             continue
         args = tokens[at + 1 :]
-        where, position = folder, 0
+        # The index of the next subcommand at or after each word, from one backwards
+        # pass, so a run of many -C options is read in linear time.
+        next_sub = [len(args)] * (len(args) + 1)
+        for index in range(len(args) - 1, -1, -1):
+            next_sub[index] = index if args[index] in _SUBCOMMANDS else next_sub[index + 1]
+        # -C folders join onto the last absolute one (or the cd folder) once at the end,
+        # as joining each onto a growing path would be quadratic.
+        base, position = folder, 0
+        joined: list[str] = []
         while position < len(args) and args[position].startswith("-"):
             option = args[position]
             if option == "-C" and position + 1 < len(args):
-                end = position + 2
-                while end < len(args) and args[end] not in _SUBCOMMANDS:
-                    end += 1
+                end = next_sub[position + 2]
                 if end == len(args):
                     end = position + 2
                 given = " ".join(args[position + 1 : end])
-                where = str(Path(where) / given) if where and not given.startswith("/") else given
+                if (joined or base) and not given.startswith("/"):
+                    joined.append(given)
+                else:
+                    base, joined = given, []
                 position = end
                 continue
             position += 2 if option in _GIT_VALUE_OPTIONS else 1
         if position >= len(args):
             continue
+        where = str(Path(base, *joined)) if joined and base is not None else base
         write = _write_of(args[position], args[position + 1 :], where)
         if write is not None:
             found.append(write)
@@ -334,15 +345,22 @@ def _same_folder(folder: str, path: str) -> bool:
     return folder == path or folder.startswith(path + "/")
 
 
-def _written_by(branch: str, path: str | None, commands: list[str]) -> bool:
+def _all_writes(commands: list[str]) -> list[GitWrite]:
+    """The git writes of all the given commands, each command read once per check.
+
+    No command is skipped for its length: an unreadable answer never hides work.
+    """
+    return [write for command in commands for write in git_writes(command)]
+
+
+def _written_by(branch: str, path: str | None, writes: list[GitWrite]) -> bool:
     """True when one of the run's git invocations writes the branch by name, or moves
     the branch checked out in its folder."""
-    for command in commands:
-        for write in git_writes(command):
-            if branch in write.named:
-                return True
-            if write.head and path and write.folder and _same_folder(write.folder, path):
-                return True
+    for write in writes:
+        if branch in write.named:
+            return True
+        if write.head and path and write.folder and _same_folder(write.folder, path):
+            return True
     return False
 
 
@@ -357,13 +375,15 @@ def write_evidence(
 ) -> dict[str, list[str]]:
     """For each branch, the run's commands that write it, by name or by its folder."""
     _, paths = _worktrees(project)
+    parsed = [
+        (command, git_writes(command))
+        for command in commands
+        if len(command) <= EVIDENCE_COMMAND_CHARS
+    ]
     kept: dict[str, list[str]] = {}
     for branch in branches:
         found = [
-            command
-            for command in commands
-            if len(command) <= EVIDENCE_COMMAND_CHARS
-            and _written_by(branch, paths.get(branch), [command])
+            command for command, writes in parsed if _written_by(branch, paths.get(branch), writes)
         ]
         if found:
             kept[branch] = found[:EVIDENCE_COMMANDS]
@@ -385,11 +405,17 @@ def recheck_known(
     overhaul's branch that way.
     """
     _, paths = _worktrees(project) if evidence else (None, {})
+    parsed: dict[str, list[GitWrite]] = {}
     kept = []
     for branch in known:
         proof = evidence.get(branch)
         if proof:
-            if _written_by(branch, paths.get(branch), list(proof)):
+            writes: list[GitWrite] = []
+            for command in proof:
+                if command not in parsed:
+                    parsed[command] = git_writes(command)
+                writes.extend(parsed[command])
+            if _written_by(branch, paths.get(branch), writes):
                 kept.append(branch)
         elif branch not in others:
             kept.append(branch)
@@ -409,6 +435,7 @@ def written_branches(
     if now is None:
         return []
     main, paths = _worktrees(project)
+    writes = _all_writes(commands)
     found = []
     for branch, tip in sorted(now.items()):
         if branch in SHARED_BRANCHES or branch == integration or before.get(branch) == tip:
@@ -416,7 +443,7 @@ def written_branches(
         path = paths.get(branch)
         if path and path == main:
             continue
-        if branch in known or _written_by(branch, path, commands):
+        if branch in known or _written_by(branch, path, writes):
             found.append(branch)
     return found
 
@@ -460,6 +487,7 @@ def unlanded_branches(
     if now is None:
         return []
     main, paths = _worktrees(project)
+    writes = _all_writes(commands)
     found: list[dict[str, Any]] = []
     for branch, tip in sorted(now.items()):
         if branch in SHARED_BRANCHES or branch == integration or before.get(branch) == tip:
@@ -468,7 +496,7 @@ def unlanded_branches(
         if path and path == main:
             # The project's own checkout is the user's, never a task's feature branch.
             continue
-        if branch not in known and not _written_by(branch, path, commands):
+        if branch not in known and not _written_by(branch, path, writes):
             continue
         ahead = _git(project, "rev-list", "--count", f"{integration}..{tip}")
         commits = int(ahead.strip()) if ahead and ahead.strip().isdigit() else 0
@@ -565,9 +593,51 @@ def landed_commits(worktree: dict[str, Any], tip: str, onto: str) -> int | None:
     (``ticket_patch.fork_point``); the worktree's ``base`` only when the reflog can't.
     Merge commits are left out; None when git can't say.
     """
+    since = landed_since(worktree, tip, onto)
+    if not since:
+        return None
+    out = _git(str(worktree["repository"]), "rev-list", "--count", "--no-merges", f"{since}..{tip}")
+    try:
+        return int((out or "").strip())
+    except ValueError:
+        return None
+
+
+# The most commits one branch's record lists (rem_commit_records).
+BRANCH_COMMITS = 500
+
+
+def commits_between(repository: str | Path, since: str, tip: str) -> list[tuple[str, str]] | None:
+    """Each commit in ``since..tip`` with its author time, newest first; merges left out.
+
+    At most BRANCH_COMMITS; None when git can't read the range.
+    """
+    if not since or not tip:
+        return None
+    out = _git(
+        repository,
+        "log",
+        "--no-merges",
+        f"--max-count={BRANCH_COMMITS}",
+        "--format=%H %aI",
+        f"{since}..{tip}",
+        "--",
+    )
+    if out is None:
+        return None
+    found = []
+    for line in out.splitlines():
+        commit, _, when = line.strip().partition(" ")
+        if re.fullmatch(r"[0-9a-f]{40,64}", commit) and when:
+            found.append((commit, when))
+    return found
+
+
+def landed_since(worktree: dict[str, Any], tip: str, onto: str) -> str:
+    """Where the commits landing ``tip`` on ``onto`` brought start (landed_commits), or ""."""
     repository = str(worktree["repository"])
     if not tip:
-        return None
+        return ""
     since = onto if tip != onto and _ancestor(repository, onto, tip) else ""
     if not since:
         try:
@@ -583,13 +653,7 @@ def landed_commits(worktree: dict[str, Any], tip: str, onto: str) -> int | None:
             )
         except ticket_patch.PatchError:
             since = ""
-    if not since:
-        return None
-    out = _git(repository, "rev-list", "--count", "--no-merges", f"{since}..{tip}")
-    try:
-        return int((out or "").strip())
-    except ValueError:
-        return None
+    return since
 
 
 def _tail(result: subprocess.CompletedProcess[str]) -> str:
@@ -615,6 +679,12 @@ def move_onto(worktree: dict[str, Any], integration: str) -> dict[str, Any]:
     conflicting ``files``, ``merges`` (a merge commit a rebase would drop), or
     ``error`` with git's ``detail``. ``tip`` and ``onto`` are the commits involved. A
     conflict or error leaves the branch where it was.
+
+    Before it moves, the branch's own commits lose their Co-authored-by lines while
+    Settings > Rem > Remove Co-authored-by lines is on (``commit_attribution.clean_branch``):
+    git's commit-msg hook never sees a commit made with ``commit-tree``, ``cherry-pick``
+    or ``--no-verify``. Then ``cleaned_from`` is the tip before, whose trees the new tip
+    keeps.
     """
     repository = str(worktree["repository"])
     checkout = str(worktree["checkout"])
@@ -623,9 +693,20 @@ def move_onto(worktree: dict[str, Any], integration: str) -> dict[str, Any]:
     tip = tip_of(repository, branch)
     if not onto or not tip:
         return {"outcome": "error", "detail": f"git couldn't read {branch} or {integration}"}
-    found = {"tip": tip, "onto": onto}
+    found: dict[str, Any] = {"tip": tip, "onto": onto}
     if _ancestor(repository, tip, onto):
         return {"outcome": "landed", **found}
+    try:
+        cleaned = commit_attribution.clean_branch(repository, branch, onto, tip)
+    except OSError as exc:
+        return {
+            "outcome": "error",
+            "detail": f"Raticode couldn't remove Co-authored-by lines from {branch}: {exc}",
+            **found,
+        }
+    if cleaned != tip:
+        found = {"tip": cleaned, "onto": onto, "cleaned_from": tip}
+        tip = cleaned
     if _ancestor(repository, onto, tip):
         return {"outcome": "current", **found}
     if (_git(repository, "rev-list", "--merges", f"{onto}..{tip}") or "").strip():

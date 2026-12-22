@@ -36,6 +36,12 @@ def local_profile(profile: Any) -> bool:
 
 
 def research_profiles(data_dir: Path) -> list[dict[str, Any]]:
+    from gofer.subscriptions.direct_api import AnthropicApiSubscription, OpenAiApiSubscription
+
+    defaults = {
+        api.subscription_name: api.default_model
+        for api in (OpenAiApiSubscription, AnthropicApiSubscription)
+    }
     return [
         {
             "name": name,
@@ -43,6 +49,12 @@ def research_profiles(data_dir: Path) -> list[dict[str, Any]]:
             "model": profile.model,
             "local": local_profile(profile),
             "effort": profile.effort,
+            **(
+                {"defaultModel": defaults[profile.subscription]}
+                if profile.subscription in defaults
+                else {}
+            ),
+            **({"speedModels": speeds} if (speeds := profile.speed_models()) else {}),
         }
         for name, profile in load_provider_profiles(data_dir).items()
     ]

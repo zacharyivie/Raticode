@@ -8,10 +8,12 @@ import {
   foldText, groupPosts, lineDiff, linkParts, loadSocial, markCopyDeleted, markPosted, optionLines, postTime, publishVariant, requestChanges, retryCopy, saveTemplate,
   setPaused, sourceLabel, undeletedCopies, variantActions, weekStrip,
 } from "../lib/socialApi.js";
+import { refreshPostsNeedYou } from "../lib/postsNeedYou.js";
 import { clockTime, dateTime, weekdayName } from "../lib/timeText.js";
 import SocialAccounts from "./SocialAccounts.jsx";
 import SocialPostEditor, { CharMeter } from "./SocialPostEditor.jsx";
 import { PlatformIcon } from "./SocialPostsParts.jsx";
+import { ViewSkeleton } from "./ViewSkeleton.jsx";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
 import "./TicketBoard.css";
 import "./SocialPostsWorkspace.css";
@@ -72,6 +74,7 @@ export default function SocialPostsWorkspace() {
       return { ok: false, error: failure.message || "That didn't work." };
     } finally {
       setBusy(false);
+      refreshPostsNeedYou(); // the rail's count, without waiting for its next read
     }
   }, [refresh]);
 
@@ -113,7 +116,7 @@ export default function SocialPostsWorkspace() {
       {notices.length && view === "board" ? <p className="sp-notice" role="status"><TriangleAlert size={13} aria-hidden="true" /><span>{notices.join(" · ")}</span>
         <button type="button" className="oh-btn small ghost" onClick={() => setView("accounts")}>Open Accounts</button></p> : null}
       {data?.paused ? <p className="sp-notice" role="status"><PauseCircle size={13} aria-hidden="true" />Publishing is paused. Times that pass while paused are skipped, never caught up.</p> : null}
-      {!data ? <p className="oh-loading" role="status">Loading posts…</p>
+      {!data ? <ViewSkeleton label="Loading posts" shape="list" />
         : view === "accounts" ? <SocialAccounts data={data} attempt={attempt} busy={busy} openLink={openLink} connectFor={connectFor} onConnectHandled={clearConnect} />
           : view === "templates" ? <Templates data={data} run={run} busy={busy} onUse={template => setEditor({ title: "New post", template })} />
           : <Board data={data} run={run} busy={busy} onEdit={post => setEditor({ title: "Edit post", post })}

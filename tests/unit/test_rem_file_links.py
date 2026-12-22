@@ -220,6 +220,181 @@ def test_files_rems_messages_link_to_show_as_attachments(tmp_path: Path):
     ]
 
 
+def test_chat_checks_linked_replies_with_one_fresh_set_of_protected_places(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from gofer.ui import file_mentions
+    from gofer.ui.rem_home import SensitivePlaces
+
+    builds = 0
+    build = SensitivePlaces.build
+
+    def counted(data_dir: Path | None = None) -> SensitivePlaces:
+        nonlocal builds
+        builds += 1
+        return build(data_dir)
+
+    monkeypatch.setattr(SensitivePlaces, "build", staticmethod(counted))
+    now = 0
+    monkeypatch.setattr(file_mentions, "time", SimpleNamespace(monotonic=lambda: now))
+    messages = [
+        {"role": "assistant", "body": f"[file](<{_file(tmp_path / name)}>)"}
+        for name in ("one.txt", "two.txt", "private.pem")
+    ]
+    for read in (with_file_mentions, file_mentions.with_thread_linked_files):
+        builds = 0
+        file_mentions._linked.cache_clear()
+        read([{"role": "assistant", "body": "No files here."}])
+        assert builds == 0
+        first = read(messages)
+        assert [bool(m.get("linked_files")) for m in first] == [True, True, False]
+        assert builds == 1
+        assert read(messages) == first
+        assert builds == 1
+        now += file_mentions._FRESH_SECONDS
+        assert read(messages) == first
+        assert builds == 2
+
+
+@pytest.fixture
+def periods(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A clock for file_mentions whose ``next()`` starts the next _FRESH_SECONDS period,
+    with the link and real-path caches empty."""
+    from types import SimpleNamespace
+
+    from gofer.ui import file_mentions
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(file_mentions, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    file_mentions._linked.cache_clear()
+    file_mentions._resolved.clear()
+
+    def advance() -> None:
+        clock.now += file_mentions._FRESH_SECONDS
+
+    clock.next = advance
+    yield clock
+    file_mentions._linked.cache_clear()
+    file_mentions._resolved.clear()
+
+
+def _count_resolves(monkeypatch: pytest.MonkeyPatch, under: Path) -> list[str]:
+    """Path.resolve calls on paths below ``under``, as a list that grows with each one."""
+    calls: list[str] = []
+    resolve = Path.resolve
+
+    def counted(self: Path, strict: bool = False) -> Path:
+        if self.is_relative_to(under):
+            calls.append(str(self))
+        return resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+    return calls
+
+
+def test_linked_files_keep_their_real_path_across_periods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, periods: Any
+) -> None:
+    # Conversation polls read the same links every 30 s; each link's real path is
+    # resolved once while the file it reaches stays the same.
+    for n in range(20):
+        _file(tmp_path / "real" / f"shot {n}.png", b"png")
+    (tmp_path / "via").symlink_to(tmp_path / "real")
+    text = " ".join(f"[{n}](<{tmp_path / 'via' / f'shot {n}.png'}>)" for n in range(20))
+    data = tmp_path / "data"
+    resolves = _count_resolves(monkeypatch, tmp_path / "via")
+    first = linked_files(text, data, limit=20)
+    assert len(first) == 20 and len(resolves) == 20
+    periods.next()
+    assert linked_files(text, data, limit=20) == first
+    assert len(resolves) == 20
+
+
+def test_a_link_pointed_into_a_protected_place_loses_its_attachment(
+    tmp_path: Path, periods: Any
+) -> None:
+    plain = _file(tmp_path / "plain" / "notes.txt", b"plain")
+    data = tmp_path / "data"
+    _file(data / "vault" / "notes.txt", b"held")
+    (tmp_path / "via").symlink_to(plain.parent)
+    text = f"[notes](<{tmp_path / 'via' / 'notes.txt'}>)"
+    assert [f["size"] for f in linked_files(text, data)] == [5]
+    # The symlinked parent now leads to a same-named file in Raticode's own data.
+    (tmp_path / "via").unlink()
+    (tmp_path / "via").symlink_to(data / "vault")
+    periods.next()
+    assert linked_files(text, data) == []
+
+
+def test_a_moved_parent_folder_is_resolved_again(tmp_path: Path, periods: Any) -> None:
+    # Moving a folder leaves its files' inode and ctime as they were, so the link
+    # reaches the same file; the kept real path no longer names it and is resolved again.
+    _file(tmp_path / "plain" / "box" / "notes.txt", b"plain")
+    data = tmp_path / "data"
+    data.mkdir()
+    (tmp_path / "via").symlink_to(tmp_path / "plain" / "box")
+    text = f"[notes](<{tmp_path / 'via' / 'notes.txt'}>)"
+    assert [f["name"] for f in linked_files(text, data)] == ["notes.txt"]
+    (tmp_path / "plain" / "box").rename(data / "box")
+    (tmp_path / "via").unlink()
+    (tmp_path / "via").symlink_to(data / "box")
+    periods.next()
+    assert linked_files(text, data) == []
+
+
+def test_a_replaced_linked_file_is_resolved_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, periods: Any
+) -> None:
+    shot = _file(tmp_path / "real" / "shot.png", b"png")
+    (tmp_path / "via").symlink_to(shot.parent)
+    text = f"[shot](<{tmp_path / 'via' / 'shot.png'}>)"
+    resolves = _count_resolves(monkeypatch, tmp_path / "via")
+    assert [f["size"] for f in linked_files(text)] == [3]
+    assert len(resolves) == 1
+    # A new file under the same name is another inode.
+    _file(tmp_path / "real" / "new.png", b"newer").replace(shot)
+    periods.next()
+    assert [f["size"] for f in linked_files(text)] == [5]
+    assert len(resolves) == 2
+
+
+def test_one_chat_poll_reads_protected_places_once(
+    api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.ui import file_mentions
+    from gofer.ui.rem_home import SensitivePlaces
+    from gofer.ui.rem_home_store import CHAT_WINDOW
+
+    request, service = api
+    plan = _file(tmp_path / "plan.md", b"plan")
+    shot = _file(tmp_path / "shot.png", b"png")
+    with service.store.connect() as db:
+        service.store.message(db, f"The [plan](<{plan}>).", identity="plan")
+        for n in range(CHAT_WINDOW):
+            service.store.message(db, f"Line {n}", identity=f"line-{n}")
+        service.store.message(db, f"[Done](<{shot}>).", identity="done", reply_root="plan")
+    builds = 0
+    build = SensitivePlaces.build
+
+    def counted(data_dir: Path | None = None) -> SensitivePlaces:
+        nonlocal builds
+        builds += 1
+        return build(data_dir)
+
+    monkeypatch.setattr(SensitivePlaces, "build", staticmethod(counted))
+    # The poll misses the link cache, as the first poll of each period does.
+    file_mentions._linked.cache_clear()
+    window = request("GET", "/api/rem/conversation").json()
+    messages = {m["id"]: m for m in window["messages"]}
+    extras = {m["id"]: m for m in window["reply_extras"]}
+    # The reply in the window and its root before it both link a file.
+    assert [f["path"] for f in messages["done"]["linked_files"]] == [str(shot)]
+    assert [f["path"] for f in extras["plan"]["linked_files"]] == [str(plan)]
+    assert builds == 1
+
+
 def test_a_linked_test_log_is_a_file_not_a_picture(tmp_path: Path):
     # On 2026-12-01 a reply linked two .tap test logs. Python's type table says
     # image/vnd.tencent.tap, so the chat drew them as pictures and asked the desktop for
@@ -276,7 +451,7 @@ def test_worker_thread_replies_list_the_files_they_link(api, tmp_path: Path, mon
     request, service = api
     messages, shot = _worker_thread(tmp_path, monkeypatch)
     thread = {"metadata": {"title": "Fix"}, "messages": messages, "running": False}
-    monkeypatch.setattr(service.store, "thread", lambda identity: thread)
+    monkeypatch.setattr(service.store, "read_thread", lambda db, identity: thread)
     shown = {m["id"]: m for m in request("GET", "/api/rem/threads/t").json()["messages"]}
     # The reply's existing file only: folders, missing files and SSH keys get no tile.
     assert [(f["name"], f["href"], f["size"]) for f in shown["a1"]["linked_files"]] == [

@@ -116,6 +116,8 @@ Approval belongs to the project, not to one folder: approving from any worktree 
 
 When the file changes later, worktrees keep running the version you approved, and the run says **Ran the earlier approved setup**. Rem works while you're away, so no setup file you haven't seen runs. Review and approve the new version to switch to it. **Stop running setup** removes the approval.
 
+When a version you approved changed, **Review setup** shows the changes since the approved version first, as a diff headed **Changes since you approved it**: added lines in green, removed lines in red. The new version and the one you approved stay folded below it in full. A long diff is cut at 2,000 lines, and the review says so. A first setup has no diff, and neither does one waiting again only because [bubblewrap went away](#when-bubblewrap-goes-away-after-you-approved), since its text didn't change. *New in Raticode 0.8.0.*
+
 ::: warning Approval covers the setup file, not the files its commands run
 A command such as `npm ci`, `uv sync`, `make` or `./scripts/setup.sh` runs whatever the worktree's own `package.json` scripts, `Makefile` or script say at that moment, and a change to those needs no new approval. Even in the sandbox they can read your files and reach the network. Approve only commands whose project files you'd trust to run as you.
 :::
@@ -145,4 +147,4 @@ When setup fails, the run continues; a workflow run with **Run in a worktree** o
 
 ## From the command line
 
-`Raticode projects setup PATH` shows a project's setup file, whether you approved it, and what it runs on this computer. Without a path, it lists projects whose setup is waiting for your approval. To approve, use the app, where the commands are shown in full, or tell Rem in chat.
+`Raticode projects setup PATH` shows a project's setup file, whether you approved it, what it runs on this computer, and the same diff as **Review setup** when the file changed since you approved it. Without a path, it lists projects whose setup is waiting for your approval. To approve, use the app, where the commands are shown in full, or tell Rem in chat.

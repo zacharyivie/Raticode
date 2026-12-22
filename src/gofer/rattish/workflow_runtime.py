@@ -129,9 +129,11 @@ class _WorkflowScheduler:
         replay_source: str | None = None,
         usage: RunUsageMeter | None = None,
         result_cache: ResultCache | None = None,
+        inherited_sensitive_values: tuple[str, ...] = (),
     ) -> None:
         self.ir = ir
         self.result_cache = result_cache
+        self.inherited_sensitive_values = inherited_sensitive_values
         self.nodes = {node["id"]: node for node in ir["nodes"]}
         self.workflow_inputs = workflow_inputs
         self.trigger_events = trigger_events
@@ -625,6 +627,7 @@ class _WorkflowScheduler:
             run_id=self.run_id,
             provider_choice=provider_choice,
             result_cache=self.result_cache,
+            inherited_sensitive_values=self.inherited_sensitive_values,
         )
 
     def _emit_node_event(
@@ -1048,6 +1051,7 @@ async def execute_workflow(
     replay_source: str | None = None,
     usage_meter: RunUsageMeter | None = None,
     result_cache: ResultCache | None = None,
+    inherited_sensitive_values: tuple[str, ...] = (),
 ) -> WorkflowExecutionResult:
     """Execute one validated Rattish IR workflow using routed activation semantics.
 
@@ -1055,7 +1059,8 @@ async def execute_workflow(
     for a resumed run; ``replay_source`` is that run's ID. ``usage_meter`` counts the
     run's provider calls and enforces its usage limits; one is made from the IR when
     it is omitted. ``result_cache`` lets nodes with ``cache: DURATION`` reuse saved
-    answers; without it (as in test sets) every node runs.
+    answers; without it (as in test sets) every node runs. ``inherited_sensitive_values``
+    holds the secret and password text a parent workflow passed into this child run.
     """
     _require_validated_ir(ir)
     validate_ir_invariants(ir)
@@ -1087,6 +1092,7 @@ async def execute_workflow(
         replay_source,
         usage_meter,
         result_cache,
+        inherited_sensitive_values,
     )
     if run_id is not None:
         scheduler.run_id = run_id

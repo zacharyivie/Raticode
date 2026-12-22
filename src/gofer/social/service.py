@@ -26,6 +26,7 @@ from uuid import uuid4
 
 from gofer.social.accounts import AccountStore, SecretStore
 from gofer.social.models import (
+    CLOSED_POST_STATES,
     DEFAULT_LATE_WINDOW_MINUTES,
     DEFAULT_LINK_ALLOWLIST,
     DONE_VARIANT_STATES,
@@ -68,6 +69,11 @@ MEDIA_TYPES = {
 # Video signatures; images are told apart by sniff_image_type.
 _VIDEO_MAGIC = ((b"\x1aE\xdf\xa3", "video/webm"),)
 USER = "user"
+# Every open post always shows; the newest closed posts fill the room left under these.
+SNAPSHOT_LIMIT = 500
+LIST_LIMIT = 100
+# Narrows a scan to posts holding platform copies to delete; the parsed body decides.
+_HAS_COPIES = '%"_cancel_native": [{%'
 
 
 class SocialError(ValueError):
@@ -92,7 +98,7 @@ def parse_time(value: Any) -> datetime | None:
     if not isinstance(value, str):
         raise SocialError("Times are ISO 8601 strings, such as 2026-11-18T17:00:00Z.")
     try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.strip())
     except ValueError:
         raise SocialError("Times are ISO 8601 strings, such as 2026-11-18T17:00:00Z.") from None
     if parsed.tzinfo is None:
@@ -334,8 +340,7 @@ class SocialService:
         from gofer.social.timing import SOURCE_NOTE, windows_view
 
         with self.connect() as db:
-            rows = db.execute("SELECT body FROM posts ORDER BY updated_at DESC LIMIT 500")
-            posts = [self._view(json.loads(row["body"])) for row in rows]
+            posts = [self._view(post) for post in _open_then_newest(db, SNAPSHOT_LIMIT)]
             settings = self._settings(db)
             templates = self._templates(db)
         _add_timing_hints(posts)
@@ -370,18 +375,12 @@ class SocialService:
             },
         }
 
-    def list_posts(self, *, state: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_posts(
+        self, *, state: str | None = None, limit: int = LIST_LIMIT
+    ) -> list[dict[str, Any]]:
+        """Every open post (in ``state`` when given), then the newest closed ones to ``limit``."""
         with self.connect() as db:
-            if state:
-                rows = db.execute(
-                    "SELECT body FROM posts WHERE state = ? ORDER BY updated_at DESC LIMIT ?",
-                    (state, limit),
-                )
-            else:
-                rows = db.execute(
-                    "SELECT body FROM posts ORDER BY updated_at DESC LIMIT ?", (limit,)
-                )
-            posts = [self._view(json.loads(row["body"])) for row in rows]
+            posts = [self._view(post) for post in _open_then_newest(db, limit, state)]
         _add_timing_hints(posts)
         return posts
 
@@ -1193,7 +1192,7 @@ class SocialService:
         with self.connect() as db:
             rows = db.execute(
                 f"SELECT body FROM posts WHERE state NOT IN ({marks}) AND body LIKE ?",
-                (*skip_states, '%"_cancel_native": [{%'),
+                (*skip_states, _HAS_COPIES),
             )
             posts = [json.loads(row["body"]) for row in rows]
         return [post for post in posts if post.get("_cancel_native")]
@@ -1290,6 +1289,44 @@ def _variant(post: Mapping[str, Any], variant_id: str) -> dict[str, Any]:
             found: dict[str, Any] = variant  # edited in place
             return found
     raise SocialError("No such platform on this post.", "not_found")
+
+
+def _open_then_newest(
+    db: sqlite3.Connection, limit: int, state: str | None = None
+) -> list[dict[str, Any]]:
+    """Every open post, then the newest closed posts while fewer than ``limit`` are listed.
+
+    A post is open while its state isn't closed or a platform copy still waits to be
+    deleted, so a proposal untouched for weeks still shows however many posts changed after
+    it. Newest change first.
+    """
+    marks = ",".join("?" for _ in CLOSED_POST_STATES)
+    only = " AND state = ?" if state else ""
+    picked: dict[str, tuple[str, dict[str, Any]]] = {}
+    for row in db.execute(
+        f"SELECT id, updated_at, state, body FROM posts "
+        f"WHERE (state NOT IN ({marks}) OR body LIKE ?){only}",
+        (*CLOSED_POST_STATES, _HAS_COPIES, *((state,) if state else ())),
+    ):
+        post = json.loads(row["body"])
+        if row["state"] not in CLOSED_POST_STATES or post.get("_cancel_native"):
+            picked[row["id"]] = (row["updated_at"], post)
+    room = limit - len(picked)
+    if room > 0:
+        # Closed posts already picked for their copies are skipped, so ask for that many more.
+        rows = db.execute(
+            f"SELECT id, updated_at, body FROM posts WHERE state IN ({marks}){only} "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (*CLOSED_POST_STATES, *((state,) if state else ()), room + len(picked)),
+        )
+        for row in rows:
+            if room <= 0:
+                break
+            if row["id"] not in picked:
+                picked[row["id"]] = (row["updated_at"], json.loads(row["body"]))
+                room -= 1
+    ordered = sorted(picked.values(), key=lambda item: item[0], reverse=True)
+    return [post for _, post in ordered]
 
 
 def _short(value: Any, limit: int) -> str:

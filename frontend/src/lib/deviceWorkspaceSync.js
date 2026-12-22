@@ -5,9 +5,9 @@ import { inspectThreadScopes, organizeThreads, threadIndexEntry } from "./thread
 import { conversationRepository } from "./conversationRepository.js";
 import { phoneLocks } from "./phoneLocks.js";
 import { forkedCopy } from "./forkThread.js";
+import { putIndexEntries, readThreadIndex, readThreadMeta, writeThreadMeta } from "./threadStorage.js";
+import { andList } from "./listText.js";
 
-const indexKey = "gofer-flow-chat-threads";
-const metaKey = id => `gofer-flow-chat-thread-meta:${id}`;
 const read = (storage, key, fallback) => { try { return JSON.parse(storage.getItem(key)) || fallback; } catch { return fallback; } };
 
 // Phone updates append stable message IDs. Desktop edits made during a poll win
@@ -101,7 +101,7 @@ export function tooLongNote(titles) {
   const named = titles.slice(0, 3).map(title => `“${title}”`);
   const more = titles.length - named.length;
   const list = more ? `${named.join(", ")} and ${more} more ${more === 1 ? "thread" : "threads"}`
-    : named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named.at(-1)}` : named[0];
+    : andList(named);
   const one = titles.length === 1;
   return `${list} ${one ? "is" : "are"} too long to share with the phone (8 MB or 10,000 messages per thread). ${one ? "It stays" : "They stay"} on this computer; other threads keep syncing.`;
 }
@@ -154,13 +154,13 @@ export function startDeviceWorkspaceSync({ storage = window.localStorage, reposi
     return result;
   }
   async function openProjects() {
-    const index = read(storage, indexKey, []);
+    const index = readThreadIndex(storage);
     const desktop = getContext();
     const settings = desktop.settings || {};
     const memory = settings.memory || {};
     const assistant = settings.assistant || {};
     const workspace = host.goferDesktop.workspace;
-    const roots = [...new Set([...(desktop.roots || []), ...index.map(entry => read(storage, metaKey(entry.id), entry)?.projectRoot)].filter(Boolean))];
+    const roots = [...new Set([...(desktop.roots || []), ...index.map(entry => (readThreadMeta(storage, entry.id) || entry).projectRoot)].filter(Boolean))];
     const labels = read(storage, "gofer.projectLabels", {});
     const projects = [];
     for (const root of roots.slice(0, 100)) {
@@ -171,10 +171,20 @@ export function startDeviceWorkspaceSync({ storage = window.localStorage, reposi
     if (memory.secondBrainEnabled) await workspace.trustProjectRoot?.(memory.secondBrainRoot);
     return { index, desktop, settings, memory, assistant, workspace, projects };
   }
-  async function importThread(remote) {
+  // Writes the imported threads' index entries in one go, from their meta entries as they
+  // are now: the chat pane may have marked one read meanwhile, and a deleted one stays out.
+  function indexImported(ids) {
+    putIndexEntries(storage, [...ids].flatMap(id => {
+      const metadata = readThreadMeta(storage, id);
+      return metadata ? [threadIndexEntry({ ...metadata, id })] : [];
+    }));
+  }
+  // `imported` collects the thread's id so a poll updates the index once after its
+  // loop; without it the index entry is written at once.
+  async function importThread(remote, imported = null) {
     if (!remote.metadata || remote.revoked) return;
     const id = remote.metadata.id;
-    const local = read(storage, metaKey(id), null);
+    const local = readThreadMeta(storage, id);
     let metadata = reconcileDesktopThread(local, remote);
     // Rem home runs task threads and reports their state. The phone mirror
     // never runs them, so its "not running" would flip them to unread.
@@ -203,11 +213,9 @@ export function startDeviceWorkspaceSync({ storage = window.localStorage, reposi
       metadata = { ...metadata, archived: false, updatedAt: new Date().toISOString() };
     }
     if (JSON.stringify(metadata) !== JSON.stringify(local) || additions.length || cut >= 0 || typeof running === "boolean") {
-      storage.setItem(metaKey(id), JSON.stringify(metadata));
-      const index = read(storage, indexKey, []);
-      const entry = threadIndexEntry(metadata);
-      const nextIndex = index.some(t => t.id === id) ? index.map(t => t.id === id ? entry : t) : [entry, ...index];
-      storage.setItem(indexKey, JSON.stringify(nextIndex.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))));
+      writeThreadMeta(storage, id, metadata);
+      if (imported) imported.add(id);
+      else putIndexEntries(storage, [threadIndexEntry(metadata)]);
       emit("gofer:device-thread-sync", { metadata, messages: additions, running, activeTurn: remote.active_turn, completed,
         ...(cut >= 0 ? { replaceFrom: String(remote.replace_from) } : {}) });
     }
@@ -258,34 +266,39 @@ export function startDeviceWorkspaceSync({ storage = window.localStorage, reposi
         const { revisions, known, threads } = peers.get(peer);
         const snapshot = await action({ action: "workspace_poll", device_id: peer, known });
         takenOut(peer, snapshot.removed_threads, peers.get(peer));
-        for (const remote of snapshot.threads || []) {
-          if (remote.metadata) {
-            revisions.set(remote.metadata.id, remote.revision);
-            threads.set(remote.metadata.id, remote.thread_id);
+        const imported = new Set();
+        try {
+          for (const remote of snapshot.threads || []) {
+            if (remote.metadata) {
+              revisions.set(remote.metadata.id, remote.revision);
+              threads.set(remote.metadata.id, remote.thread_id);
+            }
+            if (remote.delete_requested && remote.metadata) {
+              if (!deleteThread) throw new Error("Open the desktop thread view to finish deleting this thread.");
+              await importThread(remote, imported);
+              await deleteThread(remote.metadata.id, { purge: remote.purge_requested === true });
+              await remove(peer, remote.thread_id);
+              threads.delete(remote.metadata.id);
+              emit("gofer:device-thread-deleted", { id: remote.metadata.id });
+              continue;
+            }
+            const present = remote.metadata && readThreadMeta(storage, remote.metadata.id);
+            if (!present && remote.metadata && !remote.mobile_created) {
+              await remove(peer, remote.thread_id);
+            } else await importThread(remote, imported);
+            if (remote.sync_token) known[remote.thread_id] = remote.sync_token;
           }
-          if (remote.delete_requested && remote.metadata) {
-            if (!deleteThread) throw new Error("Open the desktop thread view to finish deleting this thread.");
-            await importThread(remote);
-            await deleteThread(remote.metadata.id, { purge: remote.purge_requested === true });
-            await remove(peer, remote.thread_id);
-            threads.delete(remote.metadata.id);
-            emit("gofer:device-thread-deleted", { id: remote.metadata.id });
-            continue;
-          }
-          const present = remote.metadata && read(storage, metaKey(remote.metadata.id), null);
-          if (!present && remote.metadata && !remote.mobile_created) {
-            await remove(peer, remote.thread_id);
-          } else await importThread(remote);
-          if (remote.sync_token) known[remote.thread_id] = remote.sync_token;
+        } finally {
+          indexImported(imported);
         }
         for (const [native, wire] of threads) {
-          if (!read(storage, metaKey(native), null)) {
+          if (!readThreadMeta(storage, native)) {
             await remove(peer, wire);
             threads.delete(native);
           }
         }
         const { index, settings, memory, assistant, workspace, projects } = await openProjects();
-        const stored = index.map(entry => read(storage, metaKey(entry.id), entry));
+        const stored = index.map(entry => readThreadMeta(storage, entry.id) || entry);
         const scopes = await inspectThreadScopes(stored, workspace);
         const running = new Set([...runningTaskThreads, ...[...runningByThread].filter(([, active]) => active).map(([id]) => id)]);
         const groups = organizeThreads(stored, { running, ...scopes });
@@ -295,7 +308,7 @@ export function startDeviceWorkspaceSync({ storage = window.localStorage, reposi
         for (const map of [refused, sentSize, offPhone]) for (const key of map.keys()) if (key.startsWith(`${peer}:`) && !listed.has(key)) map.delete(key);
         for (const entry of index) {
           if (stopped) return;
-          const metadata = read(storage, metaKey(entry.id), typeof entry.title === "string" ? entry : null);
+          const metadata = readThreadMeta(storage, entry.id) || (typeof entry.title === "string" ? entry : null);
           if (!metadata) continue;
           const workflow = {
             remThreads: { projects }, remResources: metadata.resources || assistant.resources || {},
@@ -360,7 +373,7 @@ export function startDeviceWorkspaceSync({ storage = window.localStorage, reposi
           sentSize.set(key, size);
           await importThread(result);
           revisions.set(entry.id, result.revision);
-          sent.set(key, JSON.stringify({ metadata: read(storage, metaKey(entry.id), metadata), workflow, mobileGroup, revision: result.revision }));
+          sent.set(key, JSON.stringify({ metadata: readThreadMeta(storage, entry.id) || metadata, workflow, mobileGroup, revision: result.revision }));
           sentState.set(key, { at: now(), running: running.has(entry.id), group: mobileGroup });
         }
       }

@@ -80,6 +80,7 @@ def test_folders_named_through_constants_are_managed() -> None:
     from gofer.core.provider_accounts import account_folder_names
     from gofer.core.rem_library import SKILLS_FOLDER
     from gofer.ui.browser_tools import GRANTS_DIR
+    from gofer.ui.computer_tools import GRANTS_FOLDER
     from gofer.ui.headless import HEADLESS_DIRNAME
     from gofer.ui.rem_home_worktree import plan_worktree
 
@@ -87,6 +88,7 @@ def test_folders_named_through_constants_are_managed() -> None:
         API_DIR_NAME,
         SKILLS_FOLDER,
         GRANTS_DIR,
+        GRANTS_FOLDER,
         HEADLESS_DIRNAME,
         *DATA_CREDENTIAL_FOLDERS,
         *account_folder_names(),

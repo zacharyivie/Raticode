@@ -13,7 +13,7 @@ import pytest
 from gofer.ui import rem_home_memory as memory_book
 from gofer.ui import rem_home_provider as provider_module
 from gofer.ui.rem_home import RemHome
-from gofer.ui.rem_home_models import Decision
+from gofer.ui.rem_home_models import Decision, RemConflict
 from tests.unit.test_rem_home import home as home
 from tests.unit.test_rem_home import recipe
 
@@ -66,6 +66,7 @@ def test_rem_corrects_and_forgets_memories_by_id_and_the_reply_can_undo_it(home:
     assert '"id": "tea"' in prompts[0] and "memory_changes" in prompts[0]
     after = saved(home)
     assert after["tea"]["text"] == "Drinks tea, not coffee." and after["tea"]["edited_at"]
+    assert after["tea"]["revision"] == 2
     assert "oauth" not in after
     added = [m for i, m in after.items() if i != "tea"]
     assert [m["text"] for m in added] == ["Prefers HTML reports"]
@@ -76,10 +77,14 @@ def test_rem_corrects_and_forgets_memories_by_id_and_the_reply_can_undo_it(home:
 
     home.undo_memory("reply-m1")
     undone = saved(home)
+    assert undone["tea"]["revision"] == 3 and undone["oauth"]["revision"] == 2
     assert undone["tea"]["text"] == "Drinks coffee."
     assert undone["oauth"]["text"] == "Uses Google OAuth."
     assert len(undone) == 2
-    assert reply(home)["memory"]["undone_at"]
+    note = reply(home)["memory"]
+    assert note["undone_at"] and note["undo_result"] == "complete"
+    phone = memory_book.phone_record(note)
+    assert phone and phone["undo_result"] == "complete"
     # Undoing twice changes nothing.
     home.undo_memory("reply-m1")
     assert saved(home) == undone
@@ -262,7 +267,8 @@ def test_undo_keeps_memories_the_user_edited_after_the_reply(home: RemHome):
     home.undo_memory("reply-m1")
     after = {i: m["text"] for i, m in saved(home).items()}
     assert after == {"a": "Drinks green tea.", jazz: "Likes blues."}
-    assert reply(home)["memory"]["undone_at"]
+    note = reply(home)["memory"]
+    assert note["undone_at"] and note["undo_result"] == "none"
 
 
 def test_undo_reverses_unedited_changes_next_to_edited_ones(home: RemHome):
@@ -279,6 +285,177 @@ def test_undo_reverses_unedited_changes_next_to_edited_ones(home: RemHome):
     assert {i: m["text"] for i, m in saved(home).items()} == {
         "a": "Drinks tea.",
         jazz: "Likes blues.",
+    }
+
+
+def test_undo_only_removes_the_untouched_memory_after_a_project_move(home: RemHome, tmp_path: Path):
+    site, docs = open_projects(home, tmp_path, "Site", "Docs")
+    home.generate = lambda p, c, e: {
+        "reply": "Noted.",
+        "memories": ["Site builds on Fridays", "Prefers short replies"],
+    }
+    ask(home, "Remember both")
+    moved, untouched = reply(home)["memory"]["saved"]
+    identity = moved["id"]
+    assert saved(home)[identity]["project"] == site
+    home.edit_memory(identity, {"project": docs})
+    edited = saved(home)[identity]
+    assert edited["project"] == docs
+
+    home.undo_memory("reply-m1")
+    assert saved(home) == {identity: edited}
+    note = reply(home)["memory"]
+    assert note["undone_at"]
+    assert note["saved"][0]["skipped"] == "edited"
+    assert note["saved"][1] == untouched
+    phone = memory_book.phone_record(note)
+    assert phone and phone["undone"] and phone["undo_result"] == "partial"
+    assert phone["saved"] == [
+        {"id": identity, "text": moved["text"], "removed": False, "skipped": "edited"},
+        {"id": untouched["id"], "text": untouched["text"], "removed": False},
+    ]
+    home.undo_memory("reply-m1")
+    assert saved(home) == {identity: edited}
+    assert reply(home)["memory"] == note
+
+    home.forget_memory(identity)
+    scrubbed = reply(home)["memory"]
+    assert moved["text"] not in json.dumps(scrubbed)
+    assert moved["text"] not in json.dumps(memory_book.phone_record(scrubbed))
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["set", "remove"])
+def test_undo_keeps_a_later_end_date_edit(home: RemHome, keep: bool):
+    fact = "Working in Oslo"
+    home.generate = lambda p, c, e: {
+        "reply": "Noted.",
+        "memories": [{"text": fact, "until": "2099-06-30"} if keep else fact],
+    }
+    ask(home, "Remember where I work")
+    (identity,) = saved(home)
+    home.edit_memory(identity, {"until": None if keep else "2099-07-01"})
+    edited = saved(home)
+    assert ("until" in edited[identity]) is not keep
+    home.undo_memory("reply-m1")
+    assert saved(home) == edited
+    assert reply(home)["memory"]["saved"][0]["skipped"] == "edited"
+
+
+def test_undo_keeps_a_correction_after_its_end_date_changes(home: RemHome):
+    remember(home, {"a": {"text": "Drinks tea.", "revision": 4}})
+    home.generate = lambda p, c, e: {
+        "reply": "Noted.",
+        "memory_changes": [{"id": "a", "action": "update", "text": "Drinks coffee."}],
+    }
+    ask(home, "I drink coffee now")
+    home.edit_memory("a", {"until": "2099-06-30"})
+    home.edit_memory("a", {"until": None})
+    edited = saved(home)
+    home.undo_memory("reply-m1")
+    assert saved(home) == edited
+    assert reply(home)["memory"]["updated"][0]["skipped"] == "edited"
+    home.forget_memory("a")
+    assert "Drinks" not in json.dumps(reply(home)["memory"])
+
+
+def test_undo_restores_the_original_value_after_two_corrections_in_one_reply(home: RemHome):
+    remember(home, {"drink": {"text": "Tea", "revision": 4}})
+    home.generate = lambda p, c, e: {
+        "reply": "Noted.",
+        "memory_changes": [
+            {"id": "drink", "action": "update", "text": "Coffee"},
+            {"id": "drink", "action": "update", "text": "Water"},
+        ],
+    }
+    ask(home, "Change my drink twice")
+    assert saved(home)["drink"]["text"] == "Water"
+    assert saved(home)["drink"]["revision"] == 6
+    home.undo_memory("reply-m1")
+    assert saved(home)["drink"]["text"] == "Tea"
+    assert saved(home)["drink"]["revision"] == 7
+    note = reply(home)["memory"]
+    assert note["undo_result"] == "complete"
+    (entry,) = note["updated"]
+    assert entry["previous"] == "Tea" and entry["written"] == "Water"
+    assert entry["revision"] == 6 and "skipped" not in entry
+    assert "Coffee" not in json.dumps(note)
+    home.undo_memory("reply-m1")
+    assert saved(home)["drink"]["revision"] == 7
+
+
+def test_undo_restores_the_original_memory_after_a_correction_then_forget(home: RemHome):
+    remember(home, {"drink": {"text": "Tea", "project": "/site", "revision": 4}})
+    home.generate = lambda p, c, e: {
+        "reply": "Noted.",
+        "memory_changes": [
+            {"id": "drink", "action": "update", "text": "Coffee"},
+            {"id": "drink", "action": "forget"},
+        ],
+    }
+    ask(home, "Forget my drink")
+    assert saved(home) == {}
+    home.undo_memory("reply-m1")
+    assert saved(home)["drink"]["text"] == "Tea"
+    assert saved(home)["drink"]["project"] == "/site"
+    assert "Coffee" not in json.dumps(reply(home)["memory"])
+
+
+def test_corrections_that_cancel_each_other_leave_no_change_to_undo(home: RemHome):
+    original = {"drink": {"text": "Tea", "revision": 2}}
+    remember(home, original)
+    home.generate = lambda p, c, e: {
+        "reply": "No change.",
+        "memory_changes": [
+            {"id": "drink", "action": "update", "text": "Coffee"},
+            {"id": "drink", "action": "update", "text": "Tea"},
+        ],
+    }
+    ask(home, "Keep my original drink")
+    assert saved(home) == original
+    assert "memory" not in reply(home)
+
+
+@pytest.mark.parametrize(
+    "fields", [{"until": "2099-06-30T12:00:00+00:00"}, {"project": "/docs"}, {}, {"revision": 2}]
+)
+def test_undo_cannot_verify_a_legacy_correction_without_its_revision(fields):
+    # A revision on the memory alone could come from the correction or a later edit.
+    memories = {"drink": {"text": "Coffee", **fields}, "other": {"text": "Water"}}
+    note: dict[str, Any] = {
+        "updated": [{"id": "drink", "text": "Coffee", "written": "Coffee", "previous": "Tea"}],
+        "saved": [{"id": "other", "text": "Water"}],
+    }
+    assert memory_book.undo(memories, note) == {"drink": memories["drink"]}
+    assert note["updated"][0]["skipped"] == "unverified"
+    assert note["undo_result"] == "partial"
+    shown = memory_book.phone_record({**note, "undone_at": "2026-12-14"})
+    assert shown and shown["undo_result"] == "partial"
+    assert shown["updated"][0]["skipped"] == "unverified"
+
+
+def test_historical_undo_does_not_claim_a_complete_reversal_on_the_phone():
+    note = {"saved": [{"id": "a", "text": "Coffee"}], "undone_at": "2026-12-01"}
+    shown = memory_book.phone_record(note)
+    assert shown and shown["undone"] and "undo_result" not in shown
+
+
+def test_undo_checks_the_project_and_end_date_on_saves_before_revisions():
+    until = "2099-06-30T12:00:00+00:00"
+    memories = {
+        "moved": {"text": "Build on Fridays", "project": "/docs"},
+        "kept": {"text": "Working in Oslo"},
+        "same": {"text": "Prefers tea", "until": until},
+    }
+    note = {
+        "saved": [
+            {"id": "moved", "text": "Build on Fridays", "project": "/site"},
+            {"id": "kept", "text": "Working in Oslo", "until": until},
+            {"id": "same", "text": "Prefers tea", "until": until},
+        ]
+    }
+    assert memory_book.undo(memories, note) == {
+        "moved": memories["moved"],
+        "kept": memories["kept"],
     }
 
 
@@ -493,6 +670,47 @@ def test_workers_get_their_projects_memories_only(home: RemHome, monkeypatch, tm
     assert home._worker_background(outside, {})["user_memories"] == ["Prefers HTML reports."]
 
 
+def test_same_instruction_reaches_each_projects_worker(home: RemHome, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(home, "_delegation_context", lambda run, config: {})
+    alpha, bravo = open_projects(home, tmp_path, "Alpha", "Bravo")
+    text = "Use short titles"
+    for root in (alpha, bravo):
+        home.add_memory({"project": root, "text": text})
+        home.add_memory({"project": root, "text": f"  {text.upper()}  "})
+    copies = saved(home)
+    assert sorted(item["project"] for item in copies.values()) == [alpha, bravo]
+
+    def worker(place: str) -> list[str]:
+        run = {"id": place, "epoch": 1, "recipe": recipe(Path(place))}
+        return list(home._worker_background(run, {}).get("user_memories", []))
+
+    assert worker(alpha) == worker(bravo) == [text]
+    assert worker(str(tmp_path)) == []
+    home.forget_memory(next(key for key, item in copies.items() if item["project"] == alpha))
+    assert worker(str(Path(alpha) / "src")) == []
+    assert worker(str(Path(bravo) / "src")) == [text]
+
+
+def test_chat_checks_the_inferred_project_before_suppressing_duplicates(
+    home: RemHome, tmp_path: Path
+):
+    alpha, bravo = open_projects(home, tmp_path, "Alpha", "Bravo")
+    text = "Use short titles in Alpha"
+    home.add_memory({"text": text, "project": bravo})
+    home.add_memory({"text": text})
+    home.generate = lambda p, c, e: {
+        "reply": "Okay.",
+        "memories": [text, {"text": text.swapcase(), "until": FUTURE}],
+    }
+    ask(home, "Remember this for Alpha")
+    (entry,) = reply(home)["memory"]["saved"]
+    assert entry["project"] == alpha and entry["text"] == text and "until" not in entry
+    assert {item.get("project") for item in saved(home).values()} == {None, alpha, bravo}
+    ask(home, "Remember it again", "m2")
+    assert "memory" not in reply(home, "m2")
+    assert len(saved(home)) == 3
+
+
 def test_user_moves_memories_between_projects(home: RemHome, tmp_path: Path):
     (root,) = open_projects(home, tmp_path, "Site")
     listed = home.add_memory({"text": "Deploys from main", "project": root})
@@ -505,6 +723,11 @@ def test_user_moves_memories_between_projects(home: RemHome, tmp_path: Path):
     moved = home.edit_memory(item["id"], {"project": None})["memories"][0]
     assert "project" not in moved and moved["text"] == "Deploys from main"
     assert "edited_at" not in moved
+    assert moved["revision"] != item["revision"]
+    with pytest.raises(ValueError, match="changed elsewhere"):
+        home.forget_memory(item["id"], {"expected_revision": item["revision"]})
+    unchanged = home.edit_memory(item["id"], {"project": None})["memories"][0]
+    assert unchanged["revision"] == moved["revision"]
     back = home.edit_memory(item["id"], {"project": root, "text": "Deploys from release"})
     assert back["memories"][0]["project"] == root
     assert back["memories"][0]["text"] == "Deploys from release"
@@ -537,6 +760,53 @@ def test_existing_memories_without_a_project_stay_global(home: RemHome, tmp_path
 
 PAST = "2026-01-01T00:00:00+00:00"
 FUTURE = "2099-12-31T23:59:59+00:00"
+
+
+def test_ended_match_requires_keep_in_the_matching_project(home: RemHome, tmp_path: Path):
+    alpha, bravo = open_projects(home, tmp_path, "Alpha", "Bravo")
+    text = "Use short titles in Alpha"
+    old = {"text": text, "project": alpha, "until": PAST, "revision": 3}
+    remember(home, {"old": old})
+    home.add_memory({"text": text, "project": bravo})
+    with pytest.raises(RemConflict, match="ended.*Keep"):
+        home.add_memory({"text": text.upper(), "project": alpha, "until": FUTURE})
+    home.generate = lambda p, c, e: {
+        "reply": "Okay.",
+        "memories": [text.lower(), text, "Prefers tea."],
+    }
+    ask(home, "Remember both")
+    message = reply(home)
+    assert "ended" in message["body"] and message["body"].count("Keep") == 1
+    assert "Alpha" in message["body"] and "Bravo" not in message["body"]
+    assert text.lower() not in message["body"].lower()
+    assert [e["text"] for e in message["memory"]["saved"]] == ["Prefers tea."]
+    home.undo_memory(message["id"])
+    assert saved(home)["old"] == old
+    assert memory_book.for_worker(saved(home), {}, "", alpha) == []
+    assert memory_book.for_worker(saved(home), {}, "", bravo) == [text]
+    home.edit_memory("old", {"until": None, "expected_revision": 3})
+    assert memory_book.for_worker(saved(home), {}, "", alpha) == [text]
+
+
+def test_chat_points_to_keep_without_offering_undo_for_an_ended_global_memory(home: RemHome):
+    items = {"old": {"text": "Use short titles", "until": PAST}}
+    remember(home, items)
+    home.generate = lambda p, c, e: {"reply": "Okay.", "memories": ["Use short titles"]}
+    ask(home, "Remember this")
+    message = reply(home)
+    assert "every project" in message["body"] and "Keep" in message["body"]
+    assert "memory" not in message and saved(home) == items
+
+
+def test_active_match_takes_precedence_over_an_ended_copy(home: RemHome):
+    text = "Use short titles"
+    items = {"old": {"text": text, "until": PAST}, "current": {"text": text, "until": FUTURE}}
+    remember(home, items)
+    home.add_memory({"text": text.lower()})
+    home.generate = lambda p, c, e: {"reply": "Okay.", "memories": [text.upper()]}
+    ask(home, "Remember this")
+    assert "memory" not in reply(home) and "Keep" not in reply(home)["body"]
+    assert saved(home) == items
 
 
 def test_rem_proposes_an_end_date_for_a_dated_fact_and_the_note_shows_it(home: RemHome):

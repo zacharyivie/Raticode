@@ -9,10 +9,7 @@ calling convention so each command reads as "make this request, render this text
 from __future__ import annotations
 
 import json
-import os
-import sys
 import time
-import urllib.parse
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -30,7 +27,9 @@ from gofer.cli.client import (
     Output,
     parse_duration,
 )
+from gofer.cli.commands._backend import read_json_file as read_backend_json
 from gofer.cli.commands._backend import refusals as backend_refusals
+from gofer.utils.private_files import write_private_text
 
 
 class Backend:
@@ -142,40 +141,16 @@ def finish(
 
 
 def read_json_file(current: Session, path: Path) -> Any:
-    """Read a config file given with -f; ``-`` reads standard input.
-
-    A saved JSON envelope (an export command's output without -f) is unwrapped to its
-    ``data``, so ``Raticode org config X > org.json`` round-trips like ``-f org.json``.
-    """
+    """:func:`_backend.read_json_file` with envelopes unwrapped; a bad file exits 2 now."""
     try:
-        raw = sys.stdin.read() if str(path) == "-" else path.read_text(encoding="utf-8")
-        document = json.loads(raw)
-        if isinstance(document, dict) and {"ok", "command", "data"} <= document.keys():
-            if document.get("ok") is not True:
-                invalid(current, f"{path} holds a failed command's output, not settings")
-            return document["data"]
-        return document
-    except OSError as exc:
-        invalid(current, f"Could not read {path}: {exc.strerror or exc}")
-    except json.JSONDecodeError as exc:
-        invalid(current, f"{path} is not valid JSON: {exc.msg} (line {exc.lineno})")
-
-
-def write_private_text(path: Path, text: str) -> None:
-    """Write an exported file readable only by this account (0600), never via a symlink.
-
-    Exports of settings can name MCP servers, folders and accounts, and a home folder
-    other accounts can list is common.
-    """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        if sys.platform != "win32":
-            os.fchmod(handle.fileno(), 0o600)
-        handle.write(text.encode("utf-8"))
+        return read_backend_json(path, unwrap_envelope=True)
+    except CliError as exc:
+        invalid(current, exc.message)
 
 
 def write_json_file(path: Path, document: Any) -> None:
+    # Exports of settings can name MCP servers, folders and accounts, and a home folder
+    # other accounts can list is common, so only this account may read the file.
     write_private_text(path, json.dumps(document, indent=2) + "\n")
 
 
@@ -217,11 +192,6 @@ def poll(
         if time.monotonic() >= deadline:
             raise failure(f"Still waiting after {timeout:g}s.", ExitCode.UNKNOWN, data=value)
         sleep(min(interval, max(0.0, deadline - time.monotonic())))
-
-
-def quote(value: str) -> str:
-    """Escape one path segment, such as a workflow or run ID."""
-    return urllib.parse.quote(value, safe="")
 
 
 def table(rows: list[list[str]], headers: list[str]) -> str:

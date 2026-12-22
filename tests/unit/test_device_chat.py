@@ -15,6 +15,7 @@ from gofer.devices.registry import DeviceRegistry
 from gofer.ui.chat_jobs import ChatJobs
 from gofer.ui.chat_steering import ChatSteering
 from gofer.ui.device_chat import DeviceChatBridge
+from tests.helpers.stand_ins import MemorySecrets
 
 
 class Work:
@@ -271,17 +272,6 @@ def test_additional_remote_providers_keep_existing_default_policy(tmp_path, prov
         validate_context({**context, "provider": provider, "permission_mode": "danger-full-access"})
 
 
-class Secrets:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
-
-
 def paired(registry: DeviceRegistry, role: str) -> str:
     """A trusted peer: ``desktop`` for another desktop, ``controller`` for a phone."""
     peer, pin = str(uuid4()), secrets.token_bytes(32)
@@ -357,7 +347,7 @@ class Busy:
 def full_desktop(tmp_path: Path):
     """This desktop with a worker limit of 2 and two Rem workers claimed."""
     write_settings(slots_root(tmp_path), validate_settings({"maxWorkers": 2}))
-    registry = DeviceRegistry(tmp_path / "devices", Secrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path / "devices", MemorySecrets(), initialize=True)
     app = DeviceApplication(registry)
     app.name = "Workstation"
     provider = Busy()
@@ -442,7 +432,7 @@ def test_phone_turn_still_starts_on_a_full_desktop_and_is_counted(full_desktop, 
 def idle_desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """This desktop with room for work, counting worker claims."""
     write_settings(slots_root(tmp_path), validate_settings({"maxWorkers": 4}))
-    registry = DeviceRegistry(tmp_path / "devices", Secrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path / "devices", MemorySecrets(), initialize=True)
     app = DeviceApplication(registry)
     provider = Busy()
     jobs, steering = ChatJobs(tmp_path), ChatSteering(tmp_path)
@@ -504,7 +494,7 @@ def test_work_a_paired_desktop_sends_runs_under_handed_over_limits(tmp_path):
         "project_path": str(project),
         "workflow": {"remSecondBrain": brain, "remResources": resources},
     }
-    registry = DeviceRegistry(tmp_path / "devices", Secrets(), initialize=True)
+    registry = DeviceRegistry(tmp_path / "devices", MemorySecrets(), initialize=True)
     app = DeviceApplication(registry)
     desktop, phone = paired(registry, "desktop"), paired(registry, "controller")
     jobs, steering = ChatJobs(tmp_path / "jobs"), ChatSteering(tmp_path / "jobs")

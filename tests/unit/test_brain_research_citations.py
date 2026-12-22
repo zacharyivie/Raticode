@@ -319,10 +319,10 @@ def test_a_capture_source_that_drips_its_headers_stops_at_the_capture_deadline(m
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
         return resolve(host, port, *args, **kwargs)
 
-    monkeypatch.setattr(brain_research.socket, "getaddrinfo", public)
+    monkeypatch.setattr(socket, "getaddrinfo", public)
     connect = socket.create_connection
     monkeypatch.setattr(
-        brain_research.socket,
+        socket,
         "create_connection",
         lambda _address, timeout=None: connect(("127.0.0.1", port), timeout=timeout),
     )

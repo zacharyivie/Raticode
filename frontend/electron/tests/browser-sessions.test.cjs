@@ -15,6 +15,7 @@ const { createBrowserSessions, remOwnerForThread, sameProfile, sanitizePromptRes
 const { createBrowserStore } = require("../browser-store.cjs");
 const { browserContentZoomFactor } = require("../browser-utils.cjs");
 const { PARTITIONS } = require("../browser-policy.cjs");
+const { createCapabilityRegistry } = require("../agent-browser.cjs");
 const { stopBeforeRemoving, tempFolder } = require("./temp-folder.cjs");
 
 let nextId = 100;
@@ -174,7 +175,7 @@ function fakeWindow(name) {
   };
 }
 
-function harness({ policy, dialog: dialogOverrides = {}, openWith = null, logs = null, firefox = null, chrome = null, chromium = {}, gecko = null, quarantine = "", beforeInstall = null, resolvePath = null, resolvePreviewPath = null, createSessions = createBrowserSessions } = {}) {
+function harness({ policy, dialog: dialogOverrides = {}, openWith = null, logs = null, firefox = null, chrome = null, chromium = {}, gecko = null, quarantine = "", beforeInstall = null, resolvePath = null, resolvePreviewPath = null, createSessions = createBrowserSessions, remGrants = null } = {}) {
   const profiles = Object.fromEntries(Object.values(PARTITIONS).map((name) => [name, new FakeProfile(name)]));
   const owner = Object.assign(new EventEmitter(), {
     id: 1,
@@ -250,8 +251,9 @@ function harness({ policy, dialog: dialogOverrides = {}, openWith = null, logs =
     preloadPath: "/app/browser-preload.cjs",
     getHostWindow: (host) => (host === "popout" && popoutOpen ? popout : null),
     ...(logs ? { log: (level, message) => logs.push([level, message]) } : {}),
+    ...(remGrants ? { remGrants } : {}),
   });
-  beforeInstall?.(store);
+  beforeInstall?.(store, profiles);
   browsers.install();
   if (policy) browsers.setPolicy(null, policy);
   const event = { sender: owner };
@@ -1276,6 +1278,8 @@ test("clearing Rem's browsing data keeps the user's history and puts shared sign
 
 test("clearing the user's browsing data clears history and site settings only when asked", async () => {
   const { browsers, event, profiles, store } = harness();
+  // After start-up has emptied Rem's profile.
+  await new Promise((resolve) => setTimeout(resolve, 10));
   store.recordVisit({ url: "https://news.example/story", title: "A story" });
   store.setPermission("https://news.example", "notifications", "allow");
   store.updateSite("https://maps.example", { zoom: 1.5 });
@@ -1287,6 +1291,118 @@ test("clearing the user's browsing data clears history and site settings only wh
   await browsers.browserLibrary(event, { action: "clear-data", profile: "user", history: true });
   assert.deepEqual(store.searchHistory(""), []);
   assert.deepEqual(profiles[PARTITIONS.rem].cookieList.map((cookie) => cookie.value), ["kept"], "Rem's profile is left alone");
+});
+
+// Rem's profile with a cookie a task left behind and a copy of a shared
+// sign-in, Rem's grants on a clock the test moves, and Firefox and Chrome.
+function remProfileHarness() {
+  const clock = { time: 1000, timers: [] };
+  const remGrants = createCapabilityRegistry({
+    now: () => clock.time,
+    setTimer: (callback, delay) => { clock.timers.push({ callback, at: clock.time + delay }); return {}; },
+  });
+  const firefox = fakeFirefox();
+  const chrome = fakeChrome();
+  let emptied = 0;
+  const leftBehind = { name: "visit", value: "rem-only", domain: "rem.example", path: "/", secure: true, httpOnly: false, hostOnly: true, session: true };
+  const shared = { name: "session", value: "gh", domain: ".github.com", path: "/", secure: true, httpOnly: true, hostOnly: false, session: true };
+  const setup = harness({
+    policy: { remSignInSites: ["github.com"] },
+    firefox,
+    chrome,
+    remGrants,
+    beforeInstall: (_store, profiles) => {
+      profiles[PARTITIONS.user].cookieList = [{ ...shared }];
+      const rem = profiles[PARTITIONS.rem];
+      rem.cookieList = [{ ...leftBehind }, { ...shared }];
+      const clearStorageData = rem.clearStorageData.bind(rem);
+      rem.clearStorageData = async () => { emptied += 1; await clearStorageData(); };
+    },
+  });
+  const rem = setup.profiles[PARTITIONS.rem];
+  const remCookies = () => rem.cookieList.map((cookie) => cookie.value);
+  // Each engine's Rem-container calls since the last look.
+  const seen = new Map();
+  const engineCalls = () => [firefox, chrome].map((engine) => {
+    const calls = engine.calls.filter(([name]) => name === "clear-cookies" || name === "mirror");
+    const fresh = calls.slice(seen.get(engine) || 0);
+    seen.set(engine, calls.length);
+    return fresh;
+  });
+  return {
+    ...setup,
+    remGrants,
+    clock,
+    remCookies,
+    engineCalls,
+    emptied: () => emptied,
+    visit: () => rem.cookieList.push({ ...leftBehind }),
+    expire: () => {
+      const due = clock.timers.filter((timer) => timer.at <= clock.time);
+      clock.timers = clock.timers.filter((timer) => timer.at > clock.time);
+      for (const timer of due) timer.callback();
+    },
+  };
+}
+
+const remCleared = [["clear-cookies", { kind: "rem", host: "" }], ["mirror", { sites: ["github.com"], removed: [] }]];
+
+test("Rem's profile is emptied at start-up and when the last grant ends, keeping shared sign-ins", async () => {
+  const { remGrants, clock, remCookies, engineCalls, emptied, visit, expire, profiles } = remProfileHarness();
+  const owner = "agent-0123456789";
+  await settle();
+  assert.deepEqual(remCookies(), ["gh"], "start-up empties what an earlier run left and puts the shared sign-in back");
+  assert.equal(emptied(), 1);
+  assert.equal(profiles[PARTITIONS.rem].cacheCleared, true, "the cache goes too");
+  // Setting the policy shared the sign-in first; emptying then puts it back.
+  for (const calls of engineCalls()) assert.deepEqual(calls.slice(-2), remCleared, "Firefox's and Chrome's Rem containers are emptied and get the shared sign-in back");
+
+  const ends = [
+    ["revoked at turn end", (grant) => remGrants.revoke(grant.capability)],
+    ["revoked for its owner", () => remGrants.revokeOwner(owner)],
+    ["revoked with the backend", () => remGrants.revokeAll()],
+    ["expired", () => { clock.time += 5001; expire(); }],
+  ];
+  for (const [index, [how, end]] of ends.entries()) {
+    const grant = remGrants.grant({ owner, ttlMs: 5000 });
+    visit();
+    await settle();
+    assert.deepEqual(remCookies(), ["gh", "rem-only"], `a task's own cookie stays while its grant is active (${how})`);
+    end(grant);
+    await settle();
+    assert.deepEqual(remCookies(), ["gh"], `the grant ${how}: only the shared sign-in remains`);
+    assert.equal(emptied(), index + 2, `the grant ${how}: Rem's profile was emptied`);
+    assert.deepEqual(engineCalls(), [remCleared, remCleared], `the grant ${how}: Firefox's and Chrome's Rem containers were emptied`);
+  }
+  assert.deepEqual(profiles[PARTITIONS.user].cookieList.map((cookie) => cookie.value), ["gh"], "the user stays signed in");
+});
+
+test("ending one grant while another grant or a Rem tab is still open leaves Rem's profile alone", async () => {
+  const { browsers, remGrants, remCookies, emptied, visit, openRem } = remProfileHarness();
+  await settle();
+  const first = remGrants.grant({ owner: "agent-first-0001" });
+  const second = remGrants.grant({ owner: "agent-second-0002" });
+  visit();
+  remGrants.revoke(first.capability);
+  await settle();
+  assert.deepEqual(remCookies(), ["gh", "rem-only"], "another owner's grant is still active");
+  assert.equal(emptied(), 1, "only start-up emptied it");
+  remGrants.revoke(second.capability);
+  await settle();
+  assert.deepEqual(remCookies(), ["gh"]);
+  assert.equal(emptied(), 2);
+
+  const third = remGrants.grant({ owner: "agent-third-0003" });
+  const tab = openRem("agent-third-0003");
+  visit();
+  remGrants.revoke(third.capability);
+  await settle();
+  assert.deepEqual(remCookies(), ["gh", "rem-only"], "a Rem tab is still open");
+  assert.equal(emptied(), 2);
+  browsers.closeAgentTab(tab.session);
+  await settle();
+  assert.deepEqual(remCookies(), ["gh"], "closing the last Rem tab with no grant left empties it");
+  assert.equal(emptied(), 3);
 });
 
 test("sharing a tab binds it to the thread's Rem owner until stopped", () => {
@@ -1539,6 +1655,20 @@ test("printing without printers offers a PDF instead of opening a failing dialog
   assert.equal(printed, 1);
 });
 
+// The save goes through the dialog, the print and a file write: wait for its result
+// instead of a fixed time, which a busy computer's disk can outlast.
+async function eventually(check, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    try {
+      return check();
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 test("Save as PDF writes the file and reports failures to the user", async () => {
   const directory = tempFolder("browser-pdf-");
   const target = path.join(directory, "page.pdf");
@@ -1546,12 +1676,10 @@ test("Save as PDF writes the file and reports failures to the user", async () =>
   const web = open({ url: "https://example.com/" });
   web.contents.printToPDF = async () => Buffer.from("%PDF-1.7");
   browsers.browserAction(event, { id: web.id, action: "save-pdf" });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(fs.readFileSync(target, "utf8"), "%PDF-1.7");
+  await eventually(() => assert.equal(fs.readFileSync(target, "utf8"), "%PDF-1.7"));
   web.contents.printToPDF = async () => { throw new Error("Printing failed"); };
   browsers.browserAction(event, { id: web.id, action: "save-pdf" });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(messages.at(-1).message, "Could not save this page as a PDF");
+  await eventually(() => assert.equal(messages.at(-1)?.message, "Could not save this page as a PDF"));
   assert.equal(messages.at(-1).detail, "Printing failed");
   void opened;
 });
@@ -1712,7 +1840,8 @@ test("with Chrome chosen, web tabs stream from Chrome, Firefox stays idle and pr
   assert.deepEqual(chrome.sent("Page.navigate").map((params) => params.url), ["https://example.com/"]);
   // Pages see the Chrome it is, not "HeadlessChrome".
   assert.equal(chrome.sent("Emulation.setUserAgentOverride").at(-1).userAgent, "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36");
-  assert.deepEqual(firefox.calls, []);
+  // Only start-up's emptying of Rem's container, which a stopped Firefox ignores.
+  assert.deepEqual(firefox.calls, [["clear-cookies", { kind: "rem", host: "" }]]);
   assert.equal(browsers.browserAction(event, { id: state.id, action: "adopt", webContentsId: -1 }).engine, "chrome");
 
   browsers.browserAction(event, { id: state.id, action: "firefox-view", width: 800, height: 600, scale: 2, visible: true });
@@ -1767,7 +1896,7 @@ test("with Chrome chosen, web tabs stream from Chrome, Firefox stays idle and pr
   await settle();
   browsers.browserAction(event, { id: second.id, action: "close" });
   assert.deepEqual(chrome.sent("Target.closeTarget").at(-1), { targetId: "target-2-user" });
-  assert.deepEqual(firefox.calls, []);
+  assert.deepEqual(firefox.calls, [["clear-cookies", { kind: "rem", host: "" }]]);
 });
 
 test("each tab runs in the browser it asks for, whatever the default, and links open in the same browser", async () => {

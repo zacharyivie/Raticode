@@ -18,13 +18,15 @@ object Kanban {
     const val STOP = "selfwork.stop"
     /** The user's change to the self-work objectives, global or one project's own; desktops whose view has `projects` take it. */
     const val OBJECTIVES = "selfwork.objectives"
+    /** End now on the timed self-work window running now, Cancel on one coming up; desktops whose schedule has `cancellable` take it. */
+    const val WINDOW = "selfwork.window"
     const val PARTICIPANT = "kanban.participant"
     /** One ticket and its history: status changes with their reasons, and comments. */
     const val TIMELINE = "kanban.timeline"
     /** The most Evidence tiles a ticket shows, as many as the desktop sends. */
     const val MAX_EVIDENCE = 60
     val READS = setOf(BOARD, SELF_WORK, TIMELINE)
-    val ACTIONS = setOf(TICKET, SETTINGS, SEEN, PARTICIPANT, STOP, OBJECTIVES)
+    val ACTIONS = setOf(TICKET, SETTINGS, SEEN, PARTICIPANT, STOP, OBJECTIVES, WINDOW)
     const val UPDATE_DESKTOP = "Update Raticode on your computer to use the global board and Rem's self-work here."
     const val UPDATE_PARTICIPANTS = "Update Raticode on your computer to see the board's people and their projects here."
     const val UPDATE_COMMENTS = "Update Raticode on your computer to see each ticket's history and comments here."
@@ -539,15 +541,20 @@ object Kanban {
 
     /** [autoApprove] true is sent only after the user confirmed what it allows, so it carries that confirmation. */
     fun settingsParams(settings: SelfWorkSettings, enabled: Boolean? = null, maxThreads: Int? = null, autoPull: Boolean? = null, autoApprove: Boolean? = null,
-                       dailyCap: Int? = null, allowanceMode: String? = null, paceAim: Int? = null, paceLead: Int? = null) =
+                       retryBlocked: Boolean? = null, dailyCap: Int? = null, allowanceMode: String? = null, paceAim: Int? = null, paceLead: Int? = null,
+                       sessionTokens: Long? = null, dailyTokens: Long? = null, rateLimit: Int? = null) =
         JSONObject().put("expected_revision", settings.revision).apply {
             enabled?.let { put("enabled", it) }
+            sessionTokens?.let { put("session_token_limit", it.coerceIn(0, TOKEN_LIMIT_MAX)) }
+            dailyTokens?.let { put("daily_token_limit", it.coerceIn(0, TOKEN_LIMIT_MAX)) }
+            rateLimit?.let { put("rate_limit_percent", it.coerceIn(0, 100)) }
             dailyCap?.let { put("daily_allowance_percent", it.coerceIn(0, 100)) }
             allowanceMode?.takeIf { it in ALLOWANCE_MODES.map { (value, _) -> value } }?.let { put("allowance_mode", it) }
             paceAim?.let { put("pace_aim_percent", it.coerceIn(1, 100)) }
             paceLead?.let { put("pace_lead_hours", it.coerceIn(0, 24)) }
             maxThreads?.let { put("max_threads", it) }
             autoPull?.let { put("auto_pull_backlog", it) }
+            retryBlocked?.let { put("retry_blocked", it) }
             autoApprove?.let { put("auto_approve_proposals", it); if (it) put("confirm_auto_approve", true) }
         }
 
@@ -557,6 +564,37 @@ object Kanban {
     else "Off. Set how much of a weekly allowance self-work may use each day."
 
     fun dailyCapLabel(cap: Int) = if (cap <= 0) "Off" else "$cap%"
+
+    // Limits --------------------------------------------------------------------------------------------------------------
+
+    /** The most tokens a token limit takes, as on the desktop. */
+    const val TOKEN_LIMIT_MAX = 1_000_000_000_000L
+
+    /** The token limits − and + step through, 0 for no limit; a number set on the computer steps to its neighbours here. */
+    val TOKEN_STEPS = listOf(0L, 100_000L, 250_000L, 500_000L, 1_000_000L, 2_000_000L, 5_000_000L, 10_000_000L, 20_000_000L, 50_000_000L,
+        100_000_000L, 200_000_000L, 500_000_000L, 1_000_000_000L)
+
+    /** The token limit one − ([up] false) or + ([up] true) from [value] within 0 and [max]; [value] itself when there is no step that way. */
+    fun tokenStep(value: Long, up: Boolean, max: Long = TOKEN_LIMIT_MAX): Long {
+        val steps = TOKEN_STEPS.filter { it <= max }
+        return if (up) steps.firstOrNull { it > value } ?: value else steps.lastOrNull { it < value } ?: value
+    }
+
+    /** The rate-limit stop one − or + from [value], in steps of 5 percent within 0 and [max]. */
+    fun rateStep(value: Int, up: Boolean, max: Int = 100): Int =
+        (if (up) (value / 5 + 1) * 5 else (value - 1).coerceAtLeast(0) / 5 * 5).coerceIn(0, max)
+
+    /** A token count as the desktop writes it: 500k, 2M, 1.5M. */
+    fun tokenLabel(count: Long): String = when {
+        count >= 1_000_000 -> "${trimmed(count / 1_000_000.0)}M"
+        count >= 1_000 -> "${trimmed(count / 1_000.0)}k"
+        else -> "$count"
+    }
+
+    private fun trimmed(value: Double): String = String.format(java.util.Locale.ROOT, "%.1f", value).removeSuffix(".0")
+
+    /** `selfwork.window` params: End now on the window running now, or Cancel on one coming up. */
+    fun cancelWindowParams(window: SelfWorkWindow) = JSONObject().put("action", "cancel").put("window_id", window.id)
 
     /**
      * The lowest daily cap the row steps to. With Daily cap chosen it is 1%, as on the desktop: Off is a choice of
@@ -617,6 +655,11 @@ object Kanban {
         if (!view.state.boardEnabled) "Needs the Kanban board. It's off on your computer, so Rem doesn't take tickets."
         else afterTodos(view.settings.autoPull)
 
+    /** What "Retry blocked tasks" does now, under its switch, as on the desktop. */
+    fun retryBlockedDetail(on: Boolean, name: String = "Rem") =
+        if (on) "$name picks its own tasks back up when they were blocked in the last 24 hours, at most twice each. Older ones stay blocked."
+        else "Off: $name leaves its blocked tasks as they are until you move them or reply in their thread."
+
     /** What auto-approval does now, under its switch. */
     fun autoApproveDetail(view: SelfWorkView): String {
         if (!view.state.boardEnabled) return "Needs the Kanban board. It's off on your computer, so Rem makes no tickets."
@@ -647,7 +690,10 @@ object Kanban {
         val toApprove = report.ticketsAdded.count { it.proposed }
         val autoApproved = report.ticketsAdded.count { it.autoApproved }
         val finished = report.workDone.count { it.state == "done" }
-        val blocked = report.workDone.count { it.state == "blocked" }
+        // The desktop sends oldest first. A retry may have a different thread for the same ticket.
+        val blocked = report.workDone.filter { it.ticketId.isNotEmpty() || it.threadId.isNotEmpty() }
+            .associateBy { if (it.ticketId.isNotEmpty()) "ticket:${it.ticketId}" else "thread:${it.threadId}" }
+            .values.count { it.state == "blocked" || it.state == "still_blocked" }
         val researched = report.workDone.count { it.state == "researched" }
         val parts = listOfNotNull(
             report.ticketsAdded.size.takeIf { it > 0 }?.let { "$it ${if (it == 1) "ticket" else "tickets"} added" },
@@ -670,7 +716,7 @@ object Kanban {
     private fun participants(json: JSONObject) = json.objects("participants").filter { it.optString("kind", "rem") == "rem" }.map { p -> KanbanParticipant(p.optString("participant_id"), p.optString("kind", "rem"),
         p.optString("name"), p.optString("title"), p.optBoolean("paused"),
         p.strings("projects"), p.strings("assignable"), p.optInt("hidden_projects"), p.optLong("revision"), p.strings("unavailable"),
-        p.optString("picture").ifBlank { "rem" }.take(20)) }.filter { it.id.isNotBlank() }.distinctBy { it.id }
+        p.optString("picture").ifBlank { "rem" }.take(20), RemPictureParts.parse(p)) }.filter { it.id.isNotBlank() }.distinctBy { it.id }
 
     private fun ticket(t: JSONObject) = KanbanTicket(t.optString("ticket_id"), t.optString("key"), t.optString("title"), t.optString("description"), t.optString("status"),
         t.optString("priority", "medium").let { if (it == "urgent") "critical" else it }, t.optString("assignee_id"), t.optString("assignee"), t.optBoolean("proposed"), t.optString("proposal_reason"),
@@ -709,10 +755,17 @@ object Kanban {
                 // An older desktop has only the daily cap, so the phone shows no Allowance use choice.
                 s?.optString("allowance_mode")?.takeIf { mode -> ALLOWANCE_MODES.any { it.first == mode } },
                 (s?.optInt("pace_aim_percent", 97) ?: 97).coerceIn(1, 100), (s?.optInt("pace_lead_hours", 3) ?: 3).coerceIn(0, 24),
-                s?.optInt("rate_limit_percent", 0)?.coerceIn(0, 100) ?: 0),
+                s?.optInt("rate_limit_percent", 0)?.coerceIn(0, 100) ?: 0,
+                // An older desktop has no token limits, so the phone shows no Limits group.
+                s?.takeIf { it.has("session_token_limit") }?.optLong("session_token_limit")?.coerceIn(0, TOKEN_LIMIT_MAX),
+                (s?.optLong("daily_token_limit", 0) ?: 0).coerceIn(0, TOKEN_LIMIT_MAX),
+                // An older desktop has no "Retry blocked tasks" switch, so the phone shows none.
+                s?.opt("retry_blocked") as? Boolean),
             SelfWorkLimits(low, high, (l?.optInt("daily_allowance_percent_max", 100) ?: 100).coerceIn(1, 100),
                 (l?.optInt("pace_aim_percent_min", 1) ?: 1).coerceIn(1, 100), (l?.optInt("pace_aim_percent_max", 100) ?: 100).coerceIn(1, 100),
-                (l?.optInt("pace_lead_hours_max", 24) ?: 24).coerceIn(0, 168)),
+                (l?.optInt("pace_lead_hours_max", 24) ?: 24).coerceIn(0, 168),
+                (l?.optLong("token_limit_max", TOKEN_LIMIT_MAX) ?: TOKEN_LIMIT_MAX).coerceIn(0, TOKEN_LIMIT_MAX),
+                (l?.optInt("rate_limit_percent_max", 100) ?: 100).coerceIn(1, 100)),
             SelfWorkState(st?.optString("mode", "off") ?: "off", st?.optInt("active_threads") ?: 0, st?.optInt("todo_remaining") ?: 0,
                 st?.optString("last_prompt_at").orEmpty(), st?.optString("starts_at").orEmpty(), st?.optString("detail").orEmpty(),
                 st?.optInt("thread_limit", 0)?.takeIf { it > 0 } ?: (s?.optInt("max_threads", low) ?: low), st?.optInt("proposals_waiting") ?: 0,
@@ -723,7 +776,8 @@ object Kanban {
                 st?.optJSONObject("daily_allowance")?.optString("message").orEmpty().take(400),
                 st?.optJSONObject("daily_allowance")?.let { it.optInt("cap_percent") > 0 && !it.optBoolean("available", true) } ?: false,
                 st?.optJSONObject("allowance_pace")?.optString("message").orEmpty().take(400),
-                st?.optJSONObject("allowance_pace")?.let { it.optString("mode") == "pace" && !it.isNull("starts") && it.optInt("starts", 1) == 0 } ?: false),
+                st?.optJSONObject("allowance_pace")?.let { it.optString("mode") == "pace" && !it.isNull("starts") && it.optInt("starts", 1) == 0 } ?: false,
+                st?.optString("limit_reason").orEmpty().take(400)),
             r?.let { report -> SelfWorkReport(report.optString("since"), report.optString("updated_at"), report.optBoolean("unseen"), report.optString("summary"),
                 report.objects("tickets_added").map { ReportTicket(it.optString("ticket_id"), it.optString("title"),
                     it.optBoolean("proposed"), it.optString("at"), it.optBoolean("auto_approved"),
@@ -934,14 +988,15 @@ object Kanban {
 
     /**
      * `selfwork.stop` params from the editor: [condition] (blank clears it) and [time] HH:MM with [day] today, tonight,
-     * tomorrow or "" for the next time it comes round (blank time clears it). [revision] is the stop the edit began from.
+     * tomorrow or "" for the next time it comes round. A blank time keeps the latest time from [stop] if it has one.
      */
-    fun stopParams(stop: SelfWorkStop?, condition: String, time: String, day: String) = JSONObject().apply {
-        stop?.let { put("expected_revision", it.revision) }
+    fun stopParams(stop: SelfWorkStop, condition: String, time: String, day: String) = JSONObject().apply {
+        put("expected_revision", stop.revision)
         put("condition", condition.trim().take(MAX_STOP_CONDITION))
         val clock = time.trim()
-        if (clock.isBlank()) put("no_later_than", JSONObject.NULL)
-        else put("no_later_than", JSONObject().put("time", clock).apply { if (day in setOf("today", "tonight", "tomorrow")) put("day", day) })
+        if (clock.isBlank()) {
+            if (!stop.active || stop.noLaterThan.isBlank()) put("no_later_than", JSONObject.NULL)
+        } else put("no_later_than", JSONObject().put("time", clock).apply { if (day in setOf("today", "tonight", "tomorrow")) put("day", day) })
     }
 
     /** `selfwork.stop` params that clear the condition and the latest time. */
@@ -968,7 +1023,9 @@ object Kanban {
     private fun schedule(s: JSONObject) = SelfWorkSchedule(s.optString("timezone").take(64), s.optJSONObject("active")?.let(::window)?.takeIf { it.id.isNotBlank() },
         s.objects("upcoming").take(5).map(::window).filter { it.id.isNotBlank() },
         s.optJSONObject("last_period")?.let { p -> SelfWorkPeriod(p.optString("id").take(128), p.optString("started_at").take(80), p.optString("ended_at").take(80),
-            p.optString("ended_by").take(20), p.optString("summary").take(600), p.optString("message_id").take(160)) }?.takeIf { it.id.isNotBlank() })
+            p.optString("ended_by").take(20), p.optString("summary").take(600), (p.opt("message_id") as? String).orEmpty().trim().take(160)) }?.takeIf { it.id.isNotBlank() },
+        // An older desktop doesn't take selfwork.window, so its windows show without End now and Cancel.
+        s.optBoolean("cancellable"))
 
     private fun window(w: JSONObject) = SelfWorkWindow(w.optString("id").take(128), w.optString("start_at").take(80),
         w.optString("end_at").takeUnless { w.isNull("end_at") }.orEmpty().take(80), w.optString("until").take(40), w.optString("timezone").take(64),
@@ -1138,10 +1195,10 @@ data class KanbanParticipant(val id: String, val kind: String, val name: String,
                              /** Assigned projects that can't be used now, such as one closed on the computer. */
                              val unavailable: List<String> = emptyList(),
                              /** Its picture's colour; each of the user's Rems is its own participant ([Rems]). */
-                             val picture: String = "rem") {
+                             val picture: String = "rem", val pictureParts: RemPictureParts? = null) {
     val isRem get() = id == Kanban.REM
     /** As a Rem for its picture and name. */
-    val person get() = RemPerson(id, name, picture, isDefault = isRem)
+    val person get() = RemPerson(id, name, picture, isDefault = isRem, pictureParts = pictureParts)
 }
 /**
  * [enabled] is the state in effect, on while a timed window runs; [savedEnabled] is the switch as saved, what self-work
@@ -1157,8 +1214,14 @@ data class SelfWorkSettings(val enabled: Boolean, val maxThreads: Int, val autoP
                             val allowanceMode: String? = null,
                             /** Pace to reset: the percent to have used by the reset, and how many hours before it to get there. */
                             val paceAim: Int = 97, val paceLead: Int = 3,
-                            /** The rate-limit stop's percent, 0 for none; set on the computer or with the CLI. */
-                            val rateLimitPercent: Int = 0)
+                            /** The rate-limit stop's percent, 0 for none. */
+                            val rateLimitPercent: Int = 0,
+                            /** Tokens self-work may use in one session, 0 for no limit; null from a desktop without token limits. */
+                            val sessionTokenLimit: Long? = null,
+                            /** Tokens self-work may use since midnight on the computer, 0 for no limit. */
+                            val dailyTokenLimit: Long = 0,
+                            /** Whether self-work picks the Rem's own blocked tasks back up (blocks from the last 24 hours); null from a desktop without the switch. */
+                            val retryBlocked: Boolean? = null)
 /**
  * A timed self-work window. [endAt] is empty when it ends on a condition: [until] `running_done` waits for the tasks that ran
  * when it was set. [afterEnd] is `restore`, `on` or `off`. The labels come formatted from the desktop and show as they are.
@@ -1167,11 +1230,13 @@ data class SelfWorkWindow(val id: String, val startAt: String, val endAt: String
                           val waitForIdle: Boolean, val label: String, val endLabel: String, val afterLabel: String)
 /** The last period of self-work: [endedBy] is `window`, `user` or `condition`; [messageId] is the Rem chat message with the full report. */
 data class SelfWorkPeriod(val id: String, val startedAt: String, val endedAt: String, val endedBy: String, val summary: String, val messageId: String)
-/** [active] runs now; [upcoming] haven't started, soonest first. */
-data class SelfWorkSchedule(val timezone: String, val active: SelfWorkWindow?, val upcoming: List<SelfWorkWindow>, val lastPeriod: SelfWorkPeriod?) {
+/** [active] runs now; [upcoming] haven't started, soonest first. [cancellable] says the desktop takes End now and Cancel from here. */
+data class SelfWorkSchedule(val timezone: String, val active: SelfWorkWindow?, val upcoming: List<SelfWorkWindow>, val lastPeriod: SelfWorkPeriod?,
+                            val cancellable: Boolean = false) {
     val isEmpty get() = active == null && upcoming.isEmpty() && lastPeriod == null
 }
-data class SelfWorkLimits(val min: Int, val max: Int, val dailyCapMax: Int = 100, val paceAimMin: Int = 1, val paceAimMax: Int = 100, val paceLeadMax: Int = 24)
+data class SelfWorkLimits(val min: Int, val max: Int, val dailyCapMax: Int = 100, val paceAimMin: Int = 1, val paceAimMax: Int = 100, val paceLeadMax: Int = 24,
+                          val tokenLimitMax: Long = Kanban.TOKEN_LIMIT_MAX, val rateLimitMax: Int = 100)
 /** [mode] is `off`, `waiting`, `working` or `paused`. */
 data class SelfWorkState(val mode: String, val activeThreads: Int, val todoRemaining: Int, val lastPromptAt: String, val startsAt: String, val detail: String,
                          /** How many threads Rem may use now, which available slots can hold below the maximum. */
@@ -1195,7 +1260,9 @@ data class SelfWorkState(val mode: String, val activeThreads: Int, val todoRemai
                          /** Pace to reset's line in the desktop's words: the percent used against the pace line and how many tasks may start. */
                          val allowancePace: String = "",
                          /** Pace to reset is holding new starts now. */
-                         val paceHolding: Boolean = false)
+                         val paceHolding: Boolean = false,
+                         /** Why a limit stops self-work starting new work now, in the desktop's words; empty when none does. */
+                         val limitReason: String = "")
 data class ReportTicket(val id: String, val title: String, val proposed: Boolean, val at: String,
                         val autoApproved: Boolean = false,
                         /** The paired desktop whose self-work pass proposed it, or empty. */

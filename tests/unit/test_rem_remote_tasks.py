@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -17,8 +18,9 @@ from uuid import uuid4
 import pytest
 
 from gofer.devices.control import DeviceControl
+from gofer.devices.phone_guard import DESKTOP_LOCKED_DETAIL
 from gofer.devices.registry import PairingError
-from gofer.ui.rem_remote_tasks import offline_reason
+from gofer.ui.rem_remote_tasks import locked_refusal, locked_wait, offline_reason
 from tests.unit.test_device_fleet import Researcher, close_rem, rem_on, run_body
 from tests.unit.test_rem_home import force_run
 
@@ -238,6 +240,42 @@ def test_a_queued_run_tells_the_sender_why_it_waits(rem):
     ]
 
 
+def test_a_locked_senders_tasks_wait_here_until_the_user_unlocks_it(rem):
+    """A desktop the guard locked (phone_guard) gets no new task started here, and its
+    task already queued for a worker waits too; the sender is told why."""
+    home, fleet, project, created = rem
+    application = fleet.application
+    queued = item(project, locked=True)
+    home.remote.receive_one(application, queued)
+    assert created == [] and application.started == [] and application.finished == []
+    assert application.waiting == [(queued["peer"], queued["request"], locked_wait("Desk A"))]
+
+    # Accepted before the lock: its run here waits for a worker, and now for the Unlock.
+    run = own_run(home, project)
+    origin = {"computer_id": queued["peer"], "computer_name": "Desk C", "request_id": "r"}
+    force_run(home, run["id"], state="queued", remote_origin=origin)
+    held = item(project, peer=queued["peer"], run_id=run["id"], state="running", locked=True)
+    application.items = [held]
+    application.waiting.clear()
+    home.tick()
+    after = run_body(home, run["id"])
+    assert after["state"] == "queued"
+    assert after["waiting_reason"] == (
+        "Waiting until you unlock Desk C in Settings > Devices > Paired devices: it sent a "
+        "request this computer flagged as suspicious"
+    )
+    # The sender is told why (the real application sends each reason once).
+    assert set(application.waiting) == {(held["peer"], held["request"], locked_wait("Desk A"))}
+
+    # The user's Unlock lets it start.
+    application.items = [{**held, "locked": False}]
+    end = time.monotonic() + 15
+    while run_body(home, run["id"])["state"] == "queued" and time.monotonic() < end:
+        home.tick()
+        time.sleep(0.05)
+    assert run_body(home, run["id"])["state"] != "queued"
+
+
 def test_an_undeliverable_result_is_logged_and_the_next_task_still_goes(rem, caplog):
     home, fleet, project, _ = rem
     forgotten = item(project, authorized=False)
@@ -423,6 +461,28 @@ def test_a_stand_in_settles_with_what_its_desktop_reported(rem, reported, state,
     assert after["remote"]["result"]["state"] == reported["state"]
     # This computer keeps one usage row for it, with the provider that ran it there.
     assert run_summary(run["id"], home.data_dir)["provider"] == "claude_code"
+
+
+@pytest.mark.parametrize(
+    ("detail", "summary"),
+    [
+        (DESKTOP_LOCKED_DETAIL, locked_refusal(DESK)),
+        ("No room", f"{DESK} couldn't finish this task: No room"),
+    ],
+    ids=["locked", "other"],
+)
+def test_a_stand_in_refused_before_it_queued_there_says_why(rem, detail, summary):
+    home, fleet, project, _ = rem
+    run = stand_in(home, project)
+    refused = {"code": "unauthorized", "retryable": False, "detail": detail}
+    fleet.status = {
+        "request_id": run["remote"]["request_id"],
+        "state": "failed",
+        "events": [{"type": "error", "payload": refused}],
+    }
+    home.remote.follow()
+    after = run_body(home, run["id"])
+    assert (after["state"], after["summary_short"]) == ("failed", summary)
 
 
 def test_a_failed_pass_is_logged_once_and_its_recovery_once(rem, caplog):

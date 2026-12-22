@@ -38,11 +38,17 @@ import dev.raticode.mobile.live.*
 /**
  * Browse the files of the projects open on the computer and open them on the phone, like the desktop's file
  * explorer: projects, then folders one level at a time with a breadcrumb trail, then a full-screen viewer for the
- * file. It only reads: creating, renaming, moving and deleting files stay on the computer.
+ * file. It only reads: creating, renaming, moving and deleting files stay on the computer. The same page opens folders
+ * on this phone ([PhoneFilesPage]), which works before the phone is paired; [onPair] leads there from the computer's side.
  */
 @RequiresApi(29)
 @Composable
-internal fun FileExplorerPage(client: LiveClient, onBack: (() -> Unit)?, onAskRem: ((String) -> Unit)? = null) {
+internal fun FileExplorerPage(client: LiveClient, onBack: (() -> Unit)?, onAskRem: ((String) -> Unit)? = null, onPair: () -> Unit = {},
+                              phoneFiles: PhoneFileSource? = null) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val phone = phoneFiles ?: remember { AndroidPhoneFiles(context) }
+    var place by rememberSaveable { mutableStateOf(if (client.paired) FilesPlace.COMPUTER else FilesPlace.PHONE) }
+    if (place == FilesPlace.PHONE) { PhoneFilesPage(phone, onBack, place) { place = it }; return }
     var project by rememberSaveable { mutableStateOf<String?>(null) }
     var projectName by rememberSaveable { mutableStateOf("") }
     var path by rememberSaveable { mutableStateOf("") }
@@ -77,19 +83,25 @@ internal fun FileExplorerPage(client: LiveClient, onBack: (() -> Unit)?, onAskRe
     Column(Modifier.fillMaxSize().testTag("fileExplorer")) {
         val title = when { id == null -> "Files"; path.isEmpty() -> projectName.ifBlank { folder?.project ?: "Project" }; else -> FileExplorer.name(path) }
         val subtitle = when {
-            id == null -> if (client.connected) "Projects open on your computer" else "Offline"
+            id == null -> if (!client.paired) "Not paired" else if (client.connected) "Projects open on your computer" else "Offline"
             folder != null -> listOf(projectName.ifBlank { folder.project }, items(folder.entries.size + folder.more)).filter { it.isNotBlank() }.joinToString(" · ")
             else -> projectName
         }
         Header(title, subtitle, if (id != null) ({ up() }) else onBack) {
             // While filtering, the field's own close button ends it.
             if (id != null && filter == null) IconButton(onClick = { filter = "" }) { Icon(ThreadIcons.Search, "Filter this folder") }
-            IconButton(onClick = client::refreshDesktop, enabled = client.connected && client.fileExplorer == true) { Icon(Icons.Filled.Refresh, "Refresh") }
+            // Before pairing there's nothing on a computer to refresh; the page offers pairing instead.
+            if (client.paired) IconButton(onClick = client::refreshDesktop, enabled = client.connected && client.fileExplorer == true) { Icon(Icons.Filled.Refresh, "Refresh") }
         }
         if (id != null) Breadcrumbs(FileExplorer.crumbs(path, projectName.ifBlank { folder?.project ?: "Project" }), ::goTo)
+        else FilesPlaceSwitch(place) { place = it }
         filter?.let { query -> FilterField(query, { filter = it }, onClose = { filter = null }) }
         Box(Modifier.weight(1f)) {
-            ExplorerGate(client, key, if (id == null) "Reading your projects…" else "Reading this folder…") {
+            if (!client.paired) Column(Modifier.padding(20.dp).testTag("explorerPair"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Note("Your computer's open projects show here once this phone is paired. Folders on this phone work without it.")
+                Button(onClick = onPair) { Text("Pair with your computer") }
+            }
+            else ExplorerGate(client, key, if (id == null) "Reading your projects…" else "Reading this folder…") {
                 Column(Modifier.fillMaxSize()) {
                     ExplorerBanners(client, key)
                     if (id == null) (client.desktopViews[key] as? ExplorerProjects)?.let { list ->
@@ -125,7 +137,7 @@ private fun ExplorerGate(client: LiveClient, key: String, loading: String, conte
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth()); Note("Checking what your desktop supports…")
             }
-        else -> DesktopGate(client, key, loading, content)
+        else -> DesktopGate(client, key, loading, content = content)
     }
 }
 

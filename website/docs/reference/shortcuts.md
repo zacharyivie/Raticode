@@ -1,6 +1,6 @@
 ---
 title: Keyboard shortcuts
-description: Navigate the studio, find any command or file from the keyboard, edit files, control the graph, compose Rem messages, and run a workflow from any app.
+description: Find commands and files, edit workflows, navigate board tickets, and start dictation or live voice in Rem with keyboard shortcuts.
 pageClass: docs-layout
 ---
 
@@ -20,7 +20,7 @@ These are the default bindings. **Settings > Keybindings** shows your current as
 | Open file | Mod+O |
 | Open project folder | Mod+K, Mod+O |
 | Open a new tab in the Browser plugin, in the default browser | Ctrl+J |
-| Reopen closed browser tab | Mod+Shift+T |
+| Reopen closed browser tab, while the code editor isn't showing. With the code editor showing, the same key reopens closed editor tabs, as the [Code editor](#code-editor) table says | Mod+Shift+T |
 | Show graph editor | Mod+1 |
 | Show code editor | Mod+2 |
 | Toggle project pane | Ctrl+B |
@@ -33,6 +33,7 @@ These are the default bindings. **Settings > Keybindings** shows your current as
 | Open the **Search** plugin and its search box, while Search is on in **Settings > Plugins**. Not listed in **Settings > Keybindings** | Mod+Shift+F |
 | [Find in terminal](../studio/terminal.md#find-in-a-terminal), with a terminal focused (from 0.6.2) | Ctrl+Shift+F; Command+F on macOS |
 | Open a link or file path in terminal output (from 0.6.2) | Mod+click ([details](../studio/terminal.md#open-links-in-output)) |
+| [Start RT Computer Use](../rem/computer-use.md#start-live-voice) in a background thread, with Rem and Computer enabled (Feature Preview, new in Raticode 0.8.0) | Ctrl+Alt+U in Raticode on Linux |
 | Dictate a message | Mod+Alt+V (press again to finish) |
 | Dictate to Rem from any app, once turned on in **Settings > Devices** (from 0.5.5) | Ctrl+Alt+Space, in every app ([details](../rem/attachments.md#dictate-from-any-app)) |
 | Ask Rem about your screen, once **Show Rem your screen** and **Dictate to Rem from any app** are on in **Settings > Devices** (from 0.5.5) | Ctrl+Alt+Shift+Space, in every app ([details](../rem/attachments.md#show-rem-your-screen)) |
@@ -47,6 +48,7 @@ Run starts executable work. Check which workflow is active before using its shor
 Press **Mod+Shift+P** for the command palette. It lists every command in **Settings > Keybindings** with the key it has now, plus commands that have no key:
 
 - **New workflow**, **All workflow runs** and **Pause all triggers** (it reads **Resume all triggers** while they're paused).
+- **Clear search history**, which forgets the earlier searches the [Search](#search) box recalls. It's dimmed while there are none.
 - A **Go to** entry for every plugin in the activity rail: **Go to Rem**, **Go to Workflows**, **Go to File explorer**, **Go to Browser tabs**, **Go to Search**, **Go to Source control**, **Go to Kanban**, **Go to Posts** and **Go to Second Brain**. Each opens the plugin as its rail button does, and Go to Rem opens Rem's home. Common words find them too, such as `git` for Source control, `tickets` for Kanban and `find` for Search. Posts and Second Brain appear only once they're on in **Settings > Developer > Feature Preview**. A plugin you hid from the rail stays in the list, greyed out, until you show it again in **Settings > Plugins**.
 - **Settings:** followed by a section name, such as **Settings: Devices**, opens Settings at that section.
 
@@ -161,11 +163,12 @@ Only the KDE route of the dictation shortcut has been tried on a real desktop. T
 | New file | Mod+N |
 | Save active file | Mod+S |
 | Close active file | Mod+W |
+| [Reopen closed tab](../studio/editors.md#work-with-project-files): the file or workflow tab you closed last, with its cursor and scroll position. Press again to go further back, up to 25 tabs. Works wherever focus is while the code editor is showing, except in a terminal. *New in Raticode 0.8.0.* | Mod+Shift+T |
 | Find in file | Mod+F |
 | Toggle word wrap | Alt+Z |
 | [Quick Fix a misspelled name](../studio/editors.md#fix-a-misspelled-name-in-one-click) in a workflow (from 0.6.2) | Mod+. |
 
-Editor-only commands require a relevant editor to be focused. The in-app **File**, **Edit**, **Selection**, **View**, **Terminal** and **Help** menus list further editor shortcuts, such as Ctrl+H to replace, Ctrl+/ to toggle a comment and Shift+Alt+F to format.
+Editor-only commands require a relevant editor to be focused. **Reopen closed tab** and **Reopen closed browser tab** share Mod+Shift+T without a conflict warning in **Settings > Keybindings**: the code editor's command works while the code editor is showing, and the browser's command everywhere else. The in-app **File**, **Edit**, **Selection**, **View**, **Terminal** and **Help** menus list further editor shortcuts, such as Ctrl+H to replace, Ctrl+/ to toggle a comment and Shift+Alt+F to format.
 
 ## Graph editor
 
@@ -184,6 +187,10 @@ Editor-only commands require a relevant editor to be focused. The in-app **File*
 | Fit workflow | F |
 
 ## Browser
+
+*Fixed in Raticode 0.8.0.* Graph and code editor shortcuts no longer intercept keys while a web page has focus. The page handles Tab, Delete, copy, cut, paste and select all. If you change **Fit workflow** from `f` to `q` in **Settings > Keybindings**, you can type both letters in tabs you already have open.
+
+**Mod+F** opens **Find in page**, **Mod+L** focuses the address bar and **Mod+R** reloads just that page. **Mod+Shift+P** still opens the command palette.
 
 In the Browser plugin, `Ctrl+Tab` and `Ctrl+Shift+Tab` move between tabs of every browser, and the file close shortcut closes the selected web tab. `Ctrl+T` inside a tab opens a new tab in the same browser.
 
@@ -211,6 +218,44 @@ These work only while the browser has focus, so they don't clash with app shortc
 | New private tab | Mod+Shift+N |
 | Zoom in / out / reset | Mod+= / Mod+- / Mod+0 |
 
+## Search
+
+In the **Search** plugin:
+
+| Action | Default |
+| --- | --- |
+| Next search result: opens the next match as a preview at its line and column, and after the last goes back to the first. Listed in **Settings > Keybindings** as **Next search result** | F4 |
+| Previous search result, going from the first to the last | Shift+F4 |
+| Show an earlier search, in the **Search project** box | Up arrow |
+| Show a newer search, and after the newest, what you had typed | Down arrow |
+
+F4 and Shift+F4 work wherever you are while Search has results, even with another plugin showing, except in a focused terminal, which sends them to the shell, and in an open dialog. The result they open is highlighted in the list and scrolls into view. The command palette lists both, dimmed while Search has no results.
+
+The search box keeps your last 20 different searches on this computer. Each one brings back its text and its **Match case**, **Match whole word**, **Use regular expression**, **Files to include**, **Files to exclude** and exclusion regular expression settings. A search is kept when you press Enter, clear the box, open one of its results or move focus out of the Search panel. Moving from the box to **Match case** or a file filter doesn't keep a half-set-up search, so one search takes one place. Running the same search again moves it to the top. **Clear search history** in the command palette forgets them all.
+
+The results list is a single Tab stop. Tab lands on the highlighted result, or the first one. Up and Down move the highlight, Home and End jump to the first and last, and Enter opens the result. Tab from a result goes on to its **Replace this match** and **Dismiss** buttons. A file's **Dismiss file** and **Replace in file** buttons are not in the Tab order; point at the file's row to use them.
+
+*New in Raticode 0.8.0.*
+
+## Board
+
+On the **Kanban** plugin's [board](../rem/board.md), the tickets are a single Tab stop. Tab lands on the ticket you focused last, or the board's first ticket, and the next Tab leaves the board.
+
+| Action | Default, with a ticket focused |
+| --- | --- |
+| Next or previous ticket in the column | Down / Up |
+| The ticket at the nearest height in the next column to the right or left that has tickets. Empty columns are skipped | Right / Left |
+| First or last ticket in the column | Home / End |
+| First or last ticket on the board | Ctrl+Home / Ctrl+End |
+| Open the ticket. Closing it puts focus back on that ticket | Enter or Space |
+| Select or unselect the ticket, to [change several at once](../rem/board.md#the-board) | X |
+| Select every ticket shown | Mod+A |
+| Clear the selection | Escape |
+
+At the end of a column or the last column, the key leaves focus where it is.
+
+*New in Raticode 0.8.0.*
+
 ## Source control
 
 Ctrl+Enter (Cmd+Enter on macOS) in the commit message box commits the staged changes.
@@ -229,3 +274,7 @@ The composer owns these keys even if a global command has a similar binding. See
 ## Customize
 
 Search Keybindings for an action, capture the new combination, and check for conflicts. Clearing a binding removes that shortcut without removing the underlying command. Restore defaults when you want the documented mappings back.
+
+*New in Raticode 0.8.0.* Two-key shortcuts can share their first key in the studio and in Browser tabs. For example, assign **Mod+K, Mod+S** to **Open settings**. After **Mod+K**, press **Mod+S** for Settings or **Mod+O** for the project folder picker within 1.5 seconds.
+
+Keybindings warns if you assign the same sequence twice or assign **Mod+K** on its own.

@@ -214,6 +214,8 @@ Under the accounts, **Publishing rules** apply to every post and save as you cha
 | **Published** | Posts that went out, with links to them |
 | **Problems** | Posts that failed, were missed, need a reconnect, hit a cap or have an unknown result, and posts with a [Facebook or YouTube copy Raticode couldn't delete](#a-copy-that-couldn-t-be-deleted) |
 
+While **Posts** is in the sidebar, its button shows how many posts need you, the same way Rem's button does: proposals waiting for your approval, plus every post in **Due now** and **Problems**. Drafts and posts you asked to change aren't counted, since they wait on whoever proposed them. Raticode reads every open post (waiting for review, scheduled, due, with a problem, or with a copy left to delete), however old, plus the newest published, declined, expired and cancelled posts up to 100 in all, every 30 seconds while the window is visible, and again right after you act on a post in Posts. Above 9 the button shows **9+**; its tooltip and what a screen reader says give the exact number, such as "3 need you". The count stays on the Posts button and never goes on the app icon, which counts only what Rem needs from you. With Posts turned off, Raticode doesn't read your posts for the count. *New in Raticode 0.8.0.*
+
 Each card shows a preview per account with a character count and a **see more** marker where the feed cuts the text, every link's full address, media, who proposed it and why, the pages it drew on, and warnings (see [Safety](#safety)). Notes about its time say when another post goes to the same account within 3 hours, or when it's set for midnight to 6 AM in its time zone. Rem's revisions show what changed since you last saw the post.
 
 **Columns** shows the lanes side by side (stacked on a narrow window); **List** shows one list with a filter for each lane and **Closed** (declined, cancelled and expired posts). Raticode remembers your choice. **Search posts** filters by title, text and account.
@@ -267,7 +269,7 @@ Cards in Posts and on the [phone](../mobile/workspace.md#social-posts) also note
 
 ## How Rem, tasks and workflows propose
 
-**Rem** (in chat and in its tasks) has a `social` tool set with `social_rules`, `propose_post`, `revise_post`, `list_posts` and `read_post`. It can read your enabled accounts, their limits and rules, propose a post, and revise its own proposals until you approve them. It can't approve, publish, delete, change accounts, save templates or see any login.
+**Rem** (in chat and in its tasks) has a `social` tool set with `social_rules`, `propose_post`, `revise_post`, `list_posts` and `read_post`. It can read your enabled accounts, their limits and rules, propose a post, and revise its own proposals until you approve them. `list_posts` answers with at most 50 posts and adds a note when more match, so Rem can ask for one state, such as `proposed`. It can't approve, publish, delete, change accounts, save templates or see any login.
 
 `social_rules` also gives Rem your [templates](#templates) and the next [good times](#best-times) for your accounts in this computer's time zone. Unless you ask for a time, Rem picks one of those. Ask "announce 0.6 with my release template" and Rem proposes from the template, filling in each blank; the proposal waits for you like any other.
 
@@ -330,6 +332,8 @@ LinkedIn's API can't schedule posts, and its [API Terms](https://www.linkedin.co
 2. At its time it moves to **Due now**.
 3. You click **Publish**, and Raticode sends exactly the approved text.
 
+When a LinkedIn post moves to **Due now**, Raticode tells you once: a desktop notification while Raticode is in the background, and an alert on a paired phone. It says **LinkedIn post due: Publish** with the account's name, never the post's text. Click it to open **Posts** and click **Publish**, or tap it on the phone to open **More › Posts** and use **Publish now**. See [Notifications](#notifications). *New in Raticode 0.8.0 and Raticode Mobile 0.42.0.*
+
 If you don't publish it within the late window, it becomes **missed**. Each LinkedIn account has a **Send without a tap** setting, off by default. Only turn it on if you're satisfied it fits LinkedIn's terms.
 
 A post's accounts are independent: a LinkedIn variant waiting for you doesn't hold back the X and Discord variants of the same post.
@@ -346,6 +350,13 @@ A post's accounts are independent: a LinkedIn variant waiting for you doesn't ho
 | A deleted Discord webhook | The account is turned off. Add a new webhook to post again. |
 | Raticode hits an error of its own with one post | The post's copies still waiting to be sent say "Raticode hit an error with this post (the error's name) and will try again." You get one notification, and Raticode tries the post again on each pass while your other posts keep going. A copy it was sending right then is left alone, so it can still show **Result unknown**, and copies already in **Problems** keep their own message. If cancelling a copy Facebook or YouTube holds hits an error like this, Raticode keeps that copy on its list and tries to cancel it again. |
 | A Facebook or YouTube copy couldn't be deleted after you edited or cancelled the post | The post moves to **Problems** with the platform's message and a link to the copy. Network, server and rate limit errors are tried again after 1, 5, 15 and 60 minutes, then hourly. A refusal, a login problem or a removed account stops until you choose **Try again** or **I deleted it**. An edited post doesn't go to that account until the old copy is gone, so two copies can't go out. See [below](#a-copy-that-couldn-t-be-deleted). |
+
+### Notifications
+
+*New in Raticode 0.8.0 and Raticode Mobile 0.42.0.* A post that moves to **Problems** notifies you once for each account and problem: **Post missed**, **Post failed**, **Post result unknown**, **Post held at a cap**, **Post held: account off** or **Post needs a reconnect**, with Raticode's message for that account, such as "Post missed: Nobody tapped Publish before the late window ended." Raticode's own error with a post is **Post hit an error**, and a Facebook or YouTube copy Raticode stopped trying to delete is **Post copy not deleted**. The same problem repeating on every pass doesn't notify again, and a post skipped while you [paused publishing](#when-posts-go-out) doesn't notify at all. Notifications never carry the post's text or any login: when a platform's message quotes part of the post, the notification leaves that message out.
+
+- **On the computer**, they show while Raticode is in the background, like the app's [other notifications](../rem/chat.md#notifications-while-raticode-is-in-the-background). Clicking one opens **Posts**.
+- **On a paired phone**, they're alerts under **Workflow messages** in [Alerts and notifications](../mobile/rem.md#alerts-and-notifications), grouped under "Posts". Tapping one opens **More › Posts**. Without **Show Rem's words** the alert only says "A post needs you". The phone hears of them at its next sync, and needs an up-to-date phone app and computer.
 
 ### A copy that couldn't be deleted
 
@@ -373,7 +384,7 @@ While an edited post's old copy is still waiting, the new version isn't handed t
 
 These aren't built yet:
 
-- A phone notification when a LinkedIn post is due, and composing or editing posts on the phone.
+- Composing or editing posts on the phone.
 - Best times from your own posts' engagement. Today's hints are general guidance.
 - Images on X, LinkedIn and Facebook.
 - A `social-proposal` workflow node.

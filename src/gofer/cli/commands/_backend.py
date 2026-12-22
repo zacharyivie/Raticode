@@ -112,11 +112,26 @@ def read_body(text: str | None, file: Path | None, what: str) -> str:
     return text or ""
 
 
-def read_json_file(path: Path) -> Any:
+def read_json_file(path: Path, *, unwrap_envelope: bool = False) -> Any:
+    """A JSON file's contents; ``-`` reads standard input.
+
+    With ``unwrap_envelope``, a saved command envelope (an export command's output
+    without -f) gives its ``data``, so ``Raticode rattish triggers export X > t.json``
+    round-trips like ``-f t.json``.
+    """
     try:
         raw = sys.stdin.read() if str(path) == "-" else path.read_text(encoding="utf-8")
-        return json.loads(raw)
+        document = json.loads(raw)
     except OSError as exc:
-        raise invalid(f"Couldn't read {path}: {exc.strerror}") from None
+        raise invalid(f"Couldn't read {path}: {exc.strerror or exc}") from None
     except ValueError as exc:
         raise invalid(f"{path} isn't valid JSON: {exc}") from None
+    if (
+        unwrap_envelope
+        and isinstance(document, dict)
+        and {"ok", "command", "data"} <= document.keys()
+    ):
+        if document.get("ok") is not True:
+            raise invalid(f"{path} holds a failed command's output, not its data.")
+        return document["data"]
+    return document

@@ -7,10 +7,19 @@ import dev.raticode.mobile.protocol.*
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
+import javax.net.ssl.KeyManager
+
+/** What [DeviceConnection] needs from [DeviceStore]: the phone's TLS identity, and saving the pairing it reaches. */
+interface ConnectionStore {
+    fun identity(state: JSONObject): Array<KeyManager>
+    fun save(state: JSONObject)
+}
 
 interface DeviceCarrier : AutoCloseable {
     fun send(bytes: ByteArray)
     fun receive(): ByteArray?
+    /** Ends a [receive] in progress early, so the sync thread can send what was just queued. */
+    fun wake() {}
 }
 
 /**
@@ -19,13 +28,15 @@ interface DeviceCarrier : AutoCloseable {
  */
 @RequiresApi(29)
 class DeviceConnection(
-    private val store: DeviceStore,
+    private val store: ConnectionStore,
     private val state: JSONObject,
     private val invitation: DeviceInvitation?,
     private val bindSocket: (java.net.Socket) -> Unit,
     private val status: (String) -> Unit,
     carrierFactory: (() -> DeviceCarrier)? = null,
     target: DeviceEndpoint? = null,
+    /** Monotonic milliseconds for deadlines and the carrier's reorder window. */
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) : AutoCloseable {
     var bindingSent = false; private set
     internal var beforeReadyPersist: (() -> Unit)? = null
@@ -63,10 +74,10 @@ class DeviceConnection(
     val route = path.label
     private val watch = ReplyWatch()
     /** True when the desktop has not answered anything for a while after the phone sent. */
-    fun stalled(now: Long = SystemClock.elapsedRealtime()) = watch.stalled(now)
+    fun stalled(now: Long = clock()) = watch.stalled(now)
     private fun pump(wire: ByteArray = byteArrayOf(), plain: ByteArray = byteArrayOf()) {
         val progress = engine.step(wire, plain)
-        if (progress.encrypted.isNotEmpty()) watch.sent(SystemClock.elapsedRealtime())
+        if (progress.encrypted.isNotEmpty()) watch.sent(clock())
         for (offset in progress.encrypted.indices step 2048) {
             val chunk = progress.encrypted.copyOfRange(offset, minOf(offset + 2048, progress.encrypted.size))
             carrier.send(OpaqueTlsFrame(session, mode, "initiator_to_responder", index++, chunk).encode())
@@ -75,10 +86,10 @@ class DeviceConnection(
     }
     private fun receiveUntil(deadline: Long): JSONObject {
         while (incoming.isEmpty()) {
-            if (SystemClock.elapsedRealtime() >= deadline) throw java.net.SocketTimeoutException()
+            if (clock() >= deadline) throw java.net.SocketTimeoutException()
             val wire = carrier.receive()?.also { watch.heard() }
-            reorder.expire(SystemClock.elapsedRealtime())
-            if (wire != null) for (chunk in reorder.accept(wire, SystemClock.elapsedRealtime())) pump(chunk)
+            reorder.expire(clock())
+            if (wire != null) for (chunk in reorder.accept(wire, clock())) pump(chunk)
         }
         return incoming.removeFirst()
     }
@@ -88,25 +99,28 @@ class DeviceConnection(
     }
     fun poll(): JSONObject? {
         if (incoming.isNotEmpty()) return incoming.removeFirst()
-        carrier.receive()?.let { frame -> watch.heard(); reorder.accept(frame, SystemClock.elapsedRealtime()).forEach { pump(it) } }
-        reorder.expire(SystemClock.elapsedRealtime())
+        carrier.receive()?.let { frame -> watch.heard(); reorder.accept(frame, clock()).forEach { pump(it) } }
+        reorder.expire(clock())
         return if (incoming.isEmpty()) null else incoming.removeFirst()
     }
-    fun receive(timeoutMillis: Long = 30000) = receiveUntil(SystemClock.elapsedRealtime() + timeoutMillis)
+    /** Lets the sync thread stop waiting for the desktop and send a tap or live record at once. */
+    fun wake() = carrier.wake()
+    fun receive(timeoutMillis: Long = 30000) = receiveUntil(clock() + timeoutMillis)
     fun establish() {
         status("Authenticating desktop via $route")
         try { establishSession() }
         catch (failure: LiveStorageLimit) { throw failure }
         catch (failure: Exception) { throw ConnectionFailure(connectionGuidance(stage, failure, path)) }
     }
-    private fun establishSession() {
+    /** [establish] without its user-facing guidance, so tests can see which check refused the desktop. */
+    internal fun establishSession() {
         check(!closed)
-        val deadline = SystemClock.elapsedRealtime() + 30000
+        val deadline = clock() + 30000
         pump()
         while (!engine.authenticated) {
-            if (SystemClock.elapsedRealtime() >= deadline) throw java.net.SocketTimeoutException()
-            carrier.receive()?.let { frame -> reorder.accept(frame, SystemClock.elapsedRealtime()).forEach { pump(it) } }
-            reorder.expire(SystemClock.elapsedRealtime())
+            if (clock() >= deadline) throw java.net.SocketTimeoutException()
+            carrier.receive()?.let { frame -> reorder.accept(frame, clock()).forEach { pump(it) } }
+            reorder.expire(clock())
         }
         stage = ConnectionStage.BINDING
         val binding = JSONObject().put("type", "session.bind").put("version", 2).put("profile", "raticode-tls13-v2")

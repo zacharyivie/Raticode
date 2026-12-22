@@ -3,6 +3,11 @@ import { SwitchControl } from "./SettingControls.jsx";
 import { screenBridge, setScreenStatus, useScreenStatus } from "../lib/screenContext.js";
 import { voiceShortcutLabel } from "../lib/voiceShortcut.js";
 
+export const SCREEN_CONTEXT_TEXT = {
+  title: "Show Rem your screen",
+  description: "Adds a Screen button to Rem's message box. When you use it, Raticode takes one screenshot of the screen or window you pick and shows it in the box, so you can remove it before sending. Rem uses it for that one reply; it isn't saved, and only its name stays in the chat. Nothing is captured in the background, and Rem can't take a screenshot on its own.",
+};
+
 // Settings > Devices: Show Rem your screen. Off by default. Says plainly how this desktop
 // takes a screenshot and what Rem keeps.
 export default function ScreenContextSettings({ enabled, anywhere, binding, onChange }) {
@@ -25,13 +30,13 @@ export default function ScreenContextSettings({ enabled, anywhere, binding, onCh
     <div className="py-3" data-screen-context={enabled ? support || "pending" : "off"}>
       <div className="flex items-center gap-5">
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold text-ink">Show Rem your screen</p>
+          <p className="text-xs font-semibold text-ink">{SCREEN_CONTEXT_TEXT.title}</p>
           <p className="mt-1 max-w-[54ch] text-[10px] leading-4 text-muted">
-            Adds a Screen button to Rem&apos;s message box. When you use it, Raticode takes one screenshot of the screen or window you pick and shows it in the box, so you can remove it before sending. Rem uses it for that one reply; it isn&apos;t saved, and only its name stays in the chat. Nothing is captured in the background, and Rem can&apos;t take a screenshot on its own.
+            {SCREEN_CONTEXT_TEXT.description}
           </p>
         </div>
         <div className="w-52 shrink-0">
-          <SwitchControl label="Show Rem your screen" checked={enabled} onChange={(value) => onChange("devices.screenContext", value)} />
+          <SwitchControl label={SCREEN_CONTEXT_TEXT.title} checked={enabled} onChange={(value) => onChange("devices.screenContext", value)} />
         </div>
       </div>
       {enabled ? (

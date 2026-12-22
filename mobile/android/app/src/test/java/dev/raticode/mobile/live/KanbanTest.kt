@@ -514,6 +514,21 @@ class KanbanTest {
         assertTrue(Kanban.settingsParams(selfWork.settings, autoPull = true).getBoolean("auto_pull_backlog"))
     }
 
+    @Test fun retryBlockedTasksShowsFromDesktopsThatHaveItAndSendsOnlyItself() {
+        // This test's desktop answer predates the switch: the phone shows none.
+        assertNull(selfWork.settings.retryBlocked)
+        fun parsed(value: Boolean) = (DesktopViews.parse(Kanban.SELF_WORK,
+            JSONObject("""{"settings":{"enabled":true,"max_threads":2,"retry_blocked":$value,"revision":4},"limits":{},"state":{}}""")) as SelfWorkView).settings
+        assertEquals(true, parsed(true).retryBlocked)
+        assertEquals(false, parsed(false).retryBlocked)
+        val off = Kanban.settingsParams(parsed(true), retryBlocked = false)
+        assertFalse(off.getBoolean("retry_blocked")); assertEquals(4L, off.getLong("expected_revision"))
+        assertFalse(off.has("auto_pull_backlog")); assertFalse(off.has("enabled"))
+        assertFalse(Kanban.settingsParams(parsed(true), maxThreads = 3).has("retry_blocked"))
+        assertTrue(Kanban.retryBlockedDetail(true).contains("blocked in the last 24 hours, at most twice each"))
+        assertTrue(Kanban.retryBlockedDetail(false).startsWith("Off: Rem leaves its blocked tasks as they are"))
+    }
+
     @Test fun autoApprovalIsHiddenFromOlderDesktopsAndAsksBeforeTurningOn() {
         // This test's desktop answer predates the setting: no switch, and the ticket isn't marked.
         assertNull(selfWork.settings.autoApprove)
@@ -675,6 +690,17 @@ class KanbanTest {
         assertEquals("Self-work is off", Kanban.status(selfWork.copy(state = selfWork.state.copy(mode = "off"))))
     }
 
+    @Test fun reportHeadlineFollowsTheLatestOutcomeEvenWhenTheThreadChanges() {
+        val report = SelfWorkReport("", "", true, "", emptyList(), emptyList())
+        val states = listOf("blocked", "still_blocked", "unblocked", "done")
+        val work = states.mapIndexed { i, state -> ReportWork("a", "Sign in", state, "", "thread-$i", "") }
+        assertEquals(listOf("1 needs you", "1 needs you", "", "1 done"),
+            work.indices.map { Kanban.reportHeadline(report.copy(workDone = work.take(it + 1))) })
+        val thread = ReportWork("", "Research", "still_blocked", "", "a", "")
+        assertEquals("1 needs you", Kanban.reportHeadline(report.copy(workDone = listOf(thread))))
+        assertEquals("1 researched", Kanban.reportHeadline(report.copy(workDone = listOf(thread, thread.copy(state = "researched")))))
+    }
+
     @Test fun reportHeadlineOnlyWhenThereIsSomethingNew() {
         assertEquals("2 tickets added · 1 to approve · 1 done · 1 merged", Kanban.reportHeadline(selfWork.report))
         assertEquals("", Kanban.reportHeadline(selfWork.report!!.copy(unseen = false)))
@@ -834,6 +860,47 @@ class KanbanTest {
         assertNull(Kanban.windowNote(view.copy(settings = view.settings.copy(enabled = false))))
     }
 
+    @Test fun windowsTakeEndNowAndCancelOnlyFromADesktopThatSaysSo() {
+        val window = """{"id":"w1","start_at":"2026-11-12T03:00:00Z","end_at":"2026-11-12T11:00:00Z","label":"Until 7 PM"}"""
+        val older = DesktopViews.parse(Kanban.SELF_WORK, JSONObject(selfJson.toString()).put("schedule", JSONObject("""{"active":$window}"""))) as SelfWorkView
+        assertFalse(older.schedule!!.cancellable)
+        val newer = DesktopViews.parse(Kanban.SELF_WORK, JSONObject(selfJson.toString())
+            .put("schedule", JSONObject("""{"active":$window,"cancellable":true}"""))) as SelfWorkView
+        assertTrue(newer.schedule!!.cancellable)
+        val params = Kanban.cancelWindowParams(newer.schedule!!.active!!)
+        assertEquals("""{"action":"cancel","window_id":"w1"}""", params.toString())
+        assertTrue(Kanban.WINDOW in Kanban.ACTIONS)
+        // Its answer is the self-work view, kept under the same key as a read.
+        assertEquals(Kanban.SELF_WORK, DesktopViews.key(Kanban.WINDOW, params))
+    }
+
+    @Test fun readsTheLimitsAndStepsThem() {
+        // An older desktop has no token limits: no Limits group.
+        assertNull(selfWork.settings.sessionTokenLimit)
+        val json = JSONObject(selfJson.toString()).apply {
+            getJSONObject("settings").put("session_token_limit", 1_500_000).put("daily_token_limit", 5_000_000_000L).put("rate_limit_percent", 83)
+            getJSONObject("limits").put("token_limit_max", 1_000_000_000_000L).put("rate_limit_percent_max", 100)
+            getJSONObject("state").put("limit_reason", "Self-work used 1.5M tokens this session.")
+        }
+        val view = DesktopViews.parse(Kanban.SELF_WORK, json) as SelfWorkView
+        assertEquals(1_500_000L, view.settings.sessionTokenLimit)
+        assertEquals(5_000_000_000L, view.settings.dailyTokenLimit)
+        assertEquals(83, view.settings.rateLimitPercent)
+        assertEquals(1_000_000_000_000L, view.limits.tokenLimitMax)
+        assertEquals("Self-work used 1.5M tokens this session.", view.state.limitReason)
+        assertEquals("1.5M", Kanban.tokenLabel(1_500_000)); assertEquals("250k", Kanban.tokenLabel(250_000)); assertEquals("0", Kanban.tokenLabel(0))
+        // A number set on the computer steps to its neighbours; past the last step + does nothing, and − stops at 0.
+        assertEquals(2_000_000L, Kanban.tokenStep(1_500_000, up = true)); assertEquals(1_000_000L, Kanban.tokenStep(1_500_000, up = false))
+        assertEquals(5_000_000_000L, Kanban.tokenStep(5_000_000_000L, up = true)); assertEquals(1_000_000_000L, Kanban.tokenStep(5_000_000_000L, up = false))
+        assertEquals(0L, Kanban.tokenStep(0, up = false)); assertEquals(100_000L, Kanban.tokenStep(0, up = true))
+        assertEquals(250_000L, Kanban.tokenStep(100_000, up = true, max = 300_000)); assertEquals(250_000L, Kanban.tokenStep(250_000, up = true, max = 300_000))
+        assertEquals(85, Kanban.rateStep(83, up = true)); assertEquals(80, Kanban.rateStep(83, up = false)); assertEquals(75, Kanban.rateStep(80, up = false))
+        assertEquals(100, Kanban.rateStep(100, up = true)); assertEquals(0, Kanban.rateStep(0, up = false))
+        val params = Kanban.settingsParams(view.settings, sessionTokens = 2_000_000, dailyTokens = 0, rateLimit = 85)
+        assertEquals(2_000_000L, params.getLong("session_token_limit")); assertEquals(0L, params.getLong("daily_token_limit"))
+        assertEquals(85, params.getInt("rate_limit_percent")); assertEquals(9L, params.getLong("expected_revision"))
+    }
+
     @Test fun readsWhenSelfWorkStopsAndBuildsTheEditorsParams() {
         // An older desktop sends no stop: the page offers no stop condition.
         assertNull(selfWork.stop)
@@ -860,9 +927,11 @@ class KanbanTest {
         assertEquals(4, saved.getLong("expected_revision"))
         assertEquals("REM-1 is done", saved.getString("condition"))
         assertEquals("""{"time":"23:30","day":"tomorrow"}""", saved.getJSONObject("no_later_than").toString())
-        assertEquals("""{"time":"00:00"}""", Kanban.stopParams(null, "x", "00:00", "").getJSONObject("no_later_than").toString())
-        assertTrue(Kanban.stopParams(null, "x", "", "").isNull("no_later_than"))
-        assertFalse(Kanban.stopParams(null, "x", "", "").has("expected_revision"))
+        assertFalse(Kanban.stopParams(stop, "x", "", "").has("no_later_than"))
+        val initial = stop.copy(revision = 0, active = false, condition = "", noLaterThan = "")
+        assertEquals("""{"time":"00:00"}""", Kanban.stopParams(initial, "x", "00:00", "").getJSONObject("no_later_than").toString())
+        assertTrue(Kanban.stopParams(initial, "x", "", "").isNull("no_later_than"))
+        assertEquals(0L, Kanban.stopParams(initial, "x", "", "").getLong("expected_revision"))
         assertEquals("both", Kanban.clearStopParams(stop).getString("clear"))
         assertTrue(Kanban.validClock("7:05")); assertTrue(Kanban.validClock("23:59"))
         assertFalse(Kanban.validClock("24:00")); assertFalse(Kanban.validClock("7pm"))

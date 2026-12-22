@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from gofer.utils.atomic_output import (
     atomic_binary_output,
@@ -14,18 +15,31 @@ from gofer.utils.atomic_output import (
     unlink_without_links,
 )
 
+if TYPE_CHECKING:
+    from gofer.rattish.workspaces import RegistrySnapshot
 
-def registered_workflow_root(workflow_id: str, registry_dir: Path) -> Path | None:
+
+def registered_workflow_root(
+    workflow_id: str,
+    registry_dir: Path,
+    *,
+    registry: RegistrySnapshot | None = None,
+) -> Path | None:
     """Return the canonical workspace for a registered workflow ID.
 
     Only workflows in a project's .raticode folder own one. A workflow found elsewhere in
     a project returns None, so its builds, run records and agent memory go to the app's
-    data folder instead of the project's source tree.
+    data folder instead of the project's source tree. registry is a listing already taken
+    for this request; without one the registry is read here.
     """
     from gofer.rattish.workspaces import RattishWorkspaceError, find_registered_workflow
 
     try:
-        workflow = find_registered_workflow(workflow_id, registry_dir=registry_dir)
+        workflow = (
+            registry.find(workflow_id)
+            if registry is not None
+            else find_registered_workflow(workflow_id, registry_dir=registry_dir)
+        )
     except RattishWorkspaceError:
         return None
     if not workflow.managed:
@@ -34,30 +48,41 @@ def registered_workflow_root(workflow_id: str, registry_dir: Path) -> Path | Non
     return workflow.workflow_root.expanduser().resolve()
 
 
-def registered_source_root(source_path: Path, registry_dir: Path) -> Path | None:
-    """Return the canonical workspace when source_path is a registered entrypoint."""
-    from gofer.rattish.workspaces import RattishWorkspaceError, list_registered_workflows
+def registered_source_root(
+    source_path: Path,
+    registry_dir: Path,
+    *,
+    registry: RegistrySnapshot | None = None,
+) -> Path | None:
+    """Return the canonical workspace when source_path is a registered entrypoint.
+
+    registry is a listing already taken for this request; without one the registry
+    is read here.
+    """
+    from gofer.rattish.workspaces import RattishWorkspaceError, RegistrySnapshot
 
     resolved_source = source_path.expanduser().resolve()
-    try:
-        workflows = list_registered_workflows(registry_dir=registry_dir)
-    except RattishWorkspaceError:
+    if registry is None:
+        try:
+            registry = RegistrySnapshot.read(registry_dir)
+        except RattishWorkspaceError:
+            return None
+    workflow = registry.by_entrypoint.get(resolved_source)
+    if workflow is None or not workflow.managed:
+        # Found elsewhere in the project: its run files stay in the app's data folder.
         return None
-    for workflow in workflows:
-        if workflow.entrypoint.expanduser().resolve() == resolved_source:
-            if not workflow.managed:
-                return None
-            return workflow.workflow_root.expanduser().resolve()
-    return None
+    return workflow.workflow_root.expanduser().resolve()
 
 
 def workflow_owned_directory(
     workflow_id: str,
     registry_dir: Path,
     directory: str,
+    *,
+    registry: RegistrySnapshot | None = None,
 ) -> Path | None:
     """Return a directory below the registered workflow workspace."""
-    root = registered_workflow_root(workflow_id, registry_dir)
+    root = registered_workflow_root(workflow_id, registry_dir, registry=registry)
     return root / directory if root is not None else None
 
 

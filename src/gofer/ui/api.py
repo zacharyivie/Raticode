@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -18,17 +19,19 @@ from pydantic import BaseModel
 from gofer.core.approvals import ApprovalRequest, ApprovalStore
 from gofer.core.health import run_health_checks
 from gofer.core.provider_profiles import (
+    DEFAULT_DIRECT_API_BASE_URLS,
     load_provider_profiles,
     provider_profile_from_ui_payload,
     provider_profile_ui_payload,
     save_provider_profiles,
     validate_provider_profile_name,
 )
+from gofer.core.provider_speed import api_speed_models
 from gofer.core.resources import (
     DEFAULT_RESOURCE_LIMITS,
     ResourceLimits,
 )
-from gofer.rattish.artifacts import RattishArtifactError, compile_rattish_file
+from gofer.rattish.artifacts import CompilationAssets, RattishArtifactError, compile_rattish_file
 from gofer.rattish.bundles import (
     RattishBundleError,
     duplicate_rattish_workspace,
@@ -75,14 +78,16 @@ from gofer.rattish.run_service import (
     run_stop_requested,
     stop_rattish_runs,
 )
-from gofer.rattish.run_values import withheld_input_names
+from gofer.rattish.run_values import password_input_names, withheld_input_names
 from gofer.rattish.storage import migrate_legacy_directory, workflow_owned_directory
 from gofer.rattish.trigger_service import TriggerRun, run_in_process
 from gofer.rattish.triggers import TriggerStore
 from gofer.rattish.workflow_id import validate_workflow_id
 from gofer.rattish.workspaces import (
+    REGISTRY_FILE,
     RattishWorkspaceError,
     RegisteredWorkflow,
+    RegistrySnapshot,
     create_registered_workflow,
     delete_registered_workflow,
     discover_project_workflows,
@@ -218,17 +223,66 @@ def list_workflow_payloads(
     except OSError:
         pass
 
+    # One registry listing serves every compile below. Without it each compile reread the
+    # registry and rechecked every registration, once per workflow.
     try:
-        registered = list_registered_workflows(registry_dir=base)
+        registry: RegistrySnapshot | None = RegistrySnapshot.read(base)
     except RattishWorkspaceError as exc:
         errors.append({"path": "workspace-registry.json", "message": str(exc)})
-        registered = ()
-    for registered_workflow in registered:
+        registry = None
+    assets = CompilationAssets()
+    for registered_workflow in registry.workflows if registry is not None else ():
         check_cancelled()
-        workflows.append(_registered_rattish_payload(registered_workflow, base))
+        workflows.append(
+            _registered_rattish_payload(registered_workflow, base, registry=registry, assets=assets)
+        )
 
     errors.sort(key=lambda error: (error["path"], error["message"]))
     payload["legacyTomlFiles"] = _legacy_toml_files_payload(base)
+    return payload
+
+
+# Rem's chat lists the open projects' workflows on every reply. Compiling each registered
+# workflow again took seconds on a busy backend, so Rem reuses the last listing while the
+# registry and every listed source file are unchanged, and for at most this long.
+REUSED_LISTING_SECONDS = 60.0
+_reused_listings: dict[Path, tuple[float, tuple[Any, ...], dict[str, Any]]] = {}
+_reused_listings_lock = threading.Lock()
+
+
+def _listing_stamp(base: Path, payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What a workflow listing was made from: the registry file and each listed source."""
+    paths = [base / "radish" / REGISTRY_FILE]
+    paths += [Path(str(item.get("sourcePath") or "")) for item in payload.get("workflows", [])]
+    stamp: list[Any] = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            stamp.append((str(path), None))
+        else:
+            stamp.append((str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    return tuple(stamp)
+
+
+def reused_workflow_payloads(data_dir: Path | None = None) -> dict[str, Any]:
+    """``list_workflow_payloads`` for Rem's chat, reused while nothing it read changed.
+
+    A new or removed registration rewrites the registry file and an edit changes its
+    source's stamp, so either makes a fresh listing. Callers must not change the result.
+    """
+    base = _data_dir(data_dir)
+    with _reused_listings_lock:
+        reused = _reused_listings.get(base)
+    if (
+        reused is not None
+        and time.monotonic() - reused[0] < REUSED_LISTING_SECONDS
+        and _listing_stamp(base, reused[2]) == reused[1]
+    ):
+        return reused[2]
+    payload = list_workflow_payloads(base)
+    with _reused_listings_lock:
+        _reused_listings[base] = (time.monotonic(), _listing_stamp(base, payload), payload)
     return payload
 
 
@@ -362,10 +416,18 @@ def open_project_payload(
         raise WorkflowCreateError(
             f"Unable to discover project workflows: {reason}. Retry on refresh."
         ) from exc
+    # One registry listing serves every compile below and the workflows they reference.
+    try:
+        registry = RegistrySnapshot.read(base)
+    except RattishWorkspaceError as exc:
+        raise WorkflowCreateError(str(exc)) from exc
     workflows = []
+    assets = CompilationAssets()
     for workflow in discovery.workflows:
         check_cancelled()
-        workflows.append(_registered_rattish_payload(workflow, base))
+        workflows.append(
+            _registered_rattish_payload(workflow, base, registry=registry, assets=assets)
+        )
         # Compilation is synchronous; discard its result and stop before the next file.
         check_cancelled()
     return {
@@ -445,6 +507,9 @@ def save_rattish_metadata_payload(
 def _registered_rattish_payload(
     workflow: RegisteredWorkflow,
     registry_dir: Path,
+    *,
+    registry: RegistrySnapshot | None = None,
+    assets: CompilationAssets | None = None,
 ) -> dict[str, Any]:
     status = "Ready"
     validation_error = None
@@ -454,10 +519,12 @@ def _registered_rattish_payload(
             workflow.entrypoint,
             data_dir=registry_dir,
             workflow_id=workflow.workflow_id,
+            registry=registry,
+            assets=assets,
         )
         node_count = len(artifact.ir["nodes"])
         route_count = sum(len(node["routes"]) for node in artifact.ir["nodes"])
-        inputs = _rattish_workflow_inputs(artifact.ir["workflow"]["inputs"])
+        inputs = rattish_workflow_inputs(artifact.ir["workflow"]["inputs"])
         # The registry name is only refreshed when Studio saves the source, so
         # files changed elsewhere must report the name they declare.
         declared_name = artifact.ir["workflow"].get("name")
@@ -505,14 +572,50 @@ def _registered_rattish_payload(
     }
 
 
+# A broken workflow's declared name, by entrypoint, while its file is unchanged. Listings
+# poll every few seconds and would parse the broken source again on each one.
+DECLARED_NAME_LIMIT = 256
+_declared_names: OrderedDict[Path, tuple[tuple[int, int, int], str | None]] = OrderedDict()
+_declared_names_lock = threading.Lock()
+
+
 def _declared_rattish_name(entrypoint: Path) -> str | None:
-    """Read the declared name from source that parses but does not compile."""
+    """Read the declared name from source that parses but does not compile.
+
+    The answer is reused while the file's inode, size and modification time stay the same.
+    A file that can't be read is not remembered, so the next listing tries again.
+    """
     try:
-        if entrypoint.stat().st_size > MAX_EDITOR_SOURCE_BYTES:
+        stat = entrypoint.stat()
+    except OSError:
+        return None
+    stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    with _declared_names_lock:
+        remembered = _declared_names.get(entrypoint)
+        if remembered is not None and remembered[0] == stamp:
+            _declared_names.move_to_end(entrypoint)
+            return remembered[1]
+    if stat.st_size > MAX_EDITOR_SOURCE_BYTES:
+        name = None
+    else:
+        try:
+            name = _read_declared_rattish_name(entrypoint)
+        except OSError:
             return None
+    with _declared_names_lock:
+        _declared_names[entrypoint] = (stamp, name)
+        _declared_names.move_to_end(entrypoint)
+        while len(_declared_names) > DECLARED_NAME_LIMIT:
+            _declared_names.popitem(last=False)
+    return name
+
+
+def _read_declared_rattish_name(entrypoint: Path) -> str | None:
+    """The name the source declares, or None. Raises OSError when it can't be read."""
+    try:
         source = entrypoint.read_text(encoding="utf-8")
         ast = parse_rattish_recovering(source, source_id=entrypoint.name).ast
-    except (OSError, UnicodeError, RattishError):
+    except (UnicodeError, RattishError):
         return None
     if ast is None:
         return None
@@ -546,7 +649,10 @@ def health_payload(data_dir: Path | None = None) -> dict[str, Any]:
 
 def provider_profiles_payload(data_dir: Path | None = None) -> dict[str, Any]:
     profiles = load_provider_profiles(_data_dir(data_dir))
-    return {"profiles": [provider_profile_ui_payload(profile) for profile in profiles.values()]}
+    return {
+        "profiles": [provider_profile_ui_payload(profile) for profile in profiles.values()],
+        "speedModels": {key: api_speed_models(key) for key in DEFAULT_DIRECT_API_BASE_URLS},
+    }
 
 
 def upsert_provider_profile_payload(
@@ -558,6 +664,10 @@ def upsert_provider_profile_payload(
     existing = profiles.get(existing_name) if isinstance(existing_name, str) else None
     try:
         profile = provider_profile_from_ui_payload(payload, existing)
+        if profile.api_key_source == "keychain" and profile.api_key_secret:
+            from gofer.rattish.workflow_secrets import saved_workflow_secret_value
+
+            saved_workflow_secret_value(profile.api_key_secret, _data_dir(data_dir))
     except ValueError as exc:
         raise ProviderProfileError(str(exc)) from exc
     if profile.account_id != (existing.account_id if existing else None):
@@ -634,14 +744,21 @@ def export_rattish_bundle_payload(
 
 def preview_rattish_bundle_payload(
     bundle_path: Path,
+    data_dir: Path | None = None,
     *,
     resource_limits: ResourceLimits | None = None,
 ) -> dict[str, Any]:
-    """Inspect a .raticode archive without writing project files."""
+    """Inspect a .raticode archive without writing project files.
+
+    ``review`` lists the commands, agent steps, web addresses, Rem steps, MCP servers,
+    child workflows and approval gates the workflow has, read from compiling it in a
+    temporary folder.
+    """
     try:
         return preview_rattish_bundle(
             bundle_path,
             limits=resource_limits or DEFAULT_RESOURCE_LIMITS,
+            data_dir=_data_dir(data_dir),
         ).to_dict()
     except RattishBundleError as exc:
         raise WorkflowBundleError(str(exc)) from exc
@@ -1027,9 +1144,11 @@ def rattish_run_workflow_id(run_id: str, data_dir: Path | None = None) -> str:
     base = _data_dir(data_dir)
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) is None:
         raise WorkflowRunError(f"Invalid run ID {run_id!r}.")
-    for workflow in list_registered_workflows(registry_dir=base):
+    # One registry listing for the whole search, not one per workflow's folder.
+    registry = RegistrySnapshot.read(base)
+    for workflow in registry.workflows:
         try:
-            directory = _rattish_run_directory(base, workflow.workflow_id)
+            directory = _rattish_run_directory(base, workflow.workflow_id, registry=registry)
         except WorkflowLogError:
             continue
         if (directory / f"{run_id}.json").is_file():
@@ -1451,6 +1570,8 @@ def _approval_request_payload(request: ApprovalRequest) -> dict[str, Any]:
         "options": request.options,
         "rejectOptions": request.reject_options,
         "reply": request.reply_mode,
+        # What each answer runs next; empty for a gate that started waiting before this existed.
+        "next": request.next_steps,
         "decision": decision.to_dict() if decision is not None else None,
         "logPath": request.log_path,
     }
@@ -1569,10 +1690,12 @@ def workflow_run_events_payload(
     }
 
 
-def _rattish_run_directory(base: Path, workflow_id: str) -> Path:
+def _rattish_run_directory(
+    base: Path, workflow_id: str, *, registry: RegistrySnapshot | None = None
+) -> Path:
     safe_id = _validate_storage_workflow_id(workflow_id, WorkflowLogError)
     legacy_directory = base / "radish" / "runs" / safe_id
-    directory = workflow_owned_directory(safe_id, base, "logs")
+    directory = workflow_owned_directory(safe_id, base, "logs", registry=registry)
     if directory is None:
         return legacy_directory
     migrate_legacy_directory(legacy_directory, directory)
@@ -1671,6 +1794,15 @@ def _rattish_resume_states(
             "needsInputs": withheld_input_names(document) if reason is None else [],
         }
     return states
+
+
+def read_rattish_run_record(
+    data_dir: Path, workflow_id: str, run_id: str
+) -> tuple[Path, dict[str, Any]]:
+    """One run's record path and document, with a run that stopped counting as running
+    read as interrupted. Raises ``WorkflowLogError`` for a bad or unknown run ID."""
+    path = _rattish_run_artifact_path(_data_dir(data_dir), workflow_id, run_id)
+    return path, _read_rattish_run_artifact(path)
 
 
 def _rattish_run_artifact_path(base: Path, workflow_id: str, run_id: str) -> Path:
@@ -2154,10 +2286,12 @@ def _merged_run_inputs(
     return {**(parameters or {}), **(inputs or {})}
 
 
-def _rattish_workflow_inputs(items: list[dict[str, Any]]) -> dict[str, Any]:
+def rattish_workflow_inputs(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Declared inputs by name, as the Run dialog and the Tests case form draw them."""
     from gofer.rattish.file_inputs import file_input_specs
 
     files = file_input_specs({"workflow": {"inputs": items}})
+    passwords = password_input_names({"workflow": {"inputs": items}})
     result: dict[str, Any] = {}
     for item in items:
         schema = item["schema"]
@@ -2180,6 +2314,7 @@ def _rattish_workflow_inputs(items: list[dict[str, Any]]) -> dict[str, Any]:
                 if spec is not None
                 else {}
             ),
+            **({"password": True} if item["name"] in passwords else {}),
             "schema": schema,
         }
     return result
@@ -2289,7 +2424,7 @@ def _rattish_plan_payload(
             for index, generation in enumerate(_rattish_plan_generations(nodes))
         ],
         "diagnostics": diagnostics,
-        "inputs": _rattish_workflow_inputs(compiled.ir["workflow"]["inputs"]),
+        "inputs": rattish_workflow_inputs(compiled.ir["workflow"]["inputs"]),
         "compilationFingerprint": compiled.ir["source"]["compilation_fingerprint"],
     }
 

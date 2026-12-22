@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +33,8 @@ from gofer.ui.brain_queries import QuerySyntaxError
 from gofer.ui.rem_attachment_text import ATTACHMENT_THREAD, read_attachment, read_part, stored_name
 from gofer.ui.rem_home_store import retention
 from gofer.ui.rem_self_work import self_started
+from gofer.ui.rem_ticket_activity import clip
+from gofer.utils.instants import stored_instant
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +85,7 @@ LABELS = {
     "ticket": "Reading the ticket",
     "workflow_runs": "Checking workflow runs",
     "attachment": "Reading the attached file",
+    "commits": "Counting each Rem's commits",
 }
 
 RULES = (
@@ -104,8 +107,12 @@ RULES = (
     "title and project folder, optionally in one project, and returns the newest 20 in "
     "brief with their thread_id (and task_id for a task thread); "
     "{kind:ticket,ticket} gives a board ticket by key or ID with its description and "
-    "timeline; {kind:workflow_runs,query?} lists recent workflow runs with status and "
-    "errors, optionally for workflows whose name contains query; "
+    "timeline; {kind:commits,since?,until?,project?,branch?} gives each Rem's commits on "
+    "its tasks' branches, how many landed (on branch, such as dev, when given) and its "
+    "landing rate, from since to until (YYYY-MM-DD local days, both included; default "
+    "the last 7 days), optionally in one project; {kind:workflow_runs,query?} lists "
+    "recent workflow runs with status and errors, optionally for workflows whose name "
+    "contains query; "
     "{kind:attachment,path,offset?,query?} reads up to 24,000 characters of a file "
     "attached in this chat, now or in an earlier message (path from its attachment), "
     "from offset, or from where query's words first appear; HTML comes back as text, and "
@@ -122,12 +129,7 @@ RULES = (
 
 def finished_at(task: dict[str, Any]) -> datetime | None:
     """When a task's newest run finished, as an aware instant, or None."""
-    value = str((task.get("last_run") or {}).get("finished_at") or "")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return stored_instant(str((task.get("last_run") or {}).get("finished_at") or ""))
 
 
 def finished_once(task: dict[str, Any]) -> bool:
@@ -145,7 +147,7 @@ def brief_task(task: dict[str, Any]) -> dict[str, Any]:
     last = task.get("last_run") or {}
     return {
         "id": task["id"],
-        "title": _clip(task["title"], 200),
+        "title": clip(task["title"], 200, strip=False),
         "type": task["type"],
         "revision": task["revision"],
         "project_dir": task.get("project_dir"),
@@ -155,7 +157,7 @@ def brief_task(task: dict[str, Any]) -> dict[str, Any]:
         "last_run": {
             "id": last.get("id"),
             "thread_id": last.get("thread_id"),
-            "summary_short": _clip(last.get("summary_short"), 300),
+            "summary_short": clip(last.get("summary_short"), 300, strip=False),
         },
     }
 
@@ -165,7 +167,7 @@ def titled_task(task: dict[str, Any]) -> dict[str, Any]:
     last = task.get("last_run") or {}
     return {
         "id": task["id"],
-        "title": _clip(task["title"], 200),
+        "title": clip(task["title"], 200, strip=False),
         "state": last.get("state"),
         "finished_at": last.get("finished_at"),
         "brief": True,
@@ -197,7 +199,7 @@ def open_task(task: dict[str, Any]) -> dict[str, Any]:
         "title": task["title"],
         "type": task["type"],
         "revision": task["revision"],
-        "prompt": _clip(prompt, limit),
+        "prompt": clip(prompt, limit, strip=False),
         **({"prompt_cut": True} if short or len(prompt) > limit else {}),
         "project_dir": task.get("project_dir"),
         "provider": task.get("provider"),
@@ -235,6 +237,7 @@ def open_task(task: dict[str, Any]) -> dict[str, Any]:
                 "verification_thread_id",
                 "summary_short",
                 "blocked_phase",
+                "repairs_used_up",
                 "error_detail",
                 "waiting_reason",
             )
@@ -275,7 +278,16 @@ class Lookup(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     kind: Literal[
-        "notes", "note", "git", "task", "tasks", "threads", "ticket", "workflow_runs", "attachment"
+        "notes",
+        "note",
+        "git",
+        "task",
+        "tasks",
+        "threads",
+        "ticket",
+        "workflow_runs",
+        "attachment",
+        "commits",
     ]
     query: str | None = Field(default=None, max_length=500)
     path: str | None = Field(default=None, max_length=1000)
@@ -283,6 +295,9 @@ class Lookup(BaseModel):
     task_id: str | None = Field(default=None, max_length=128)
     ticket: str | None = Field(default=None, max_length=128)
     offset: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    since: str | None = Field(default=None, max_length=10)
+    until: str | None = Field(default=None, max_length=10)
+    branch: str | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
     def has_subject(self) -> Lookup:
@@ -293,11 +308,6 @@ class Lookup(BaseModel):
         if field and not str(getattr(self, field) or "").strip():
             raise ValueError(f"A {self.kind} lookup needs {field}")
         return self
-
-
-def _clip(text: Any, limit: int) -> str:
-    value = str(text or "")
-    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
 
 
 _STYLE = re.compile(r"<(style|script|svg|head)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
@@ -324,8 +334,10 @@ class RemLookups:
         brain_library: Any = None,
         data_dir: Path | None = None,
         linked_threads: Callable[[], list[dict[str, Any]]] | None = None,
+        commit_landing: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.config = config
+        self.commit_landing = commit_landing
         self.read_tasks = tasks
         self.read_linked_threads = linked_threads or (lambda: [])
         self.kanban = kanban
@@ -383,17 +395,17 @@ class RemLookups:
                 block = next((b for b in doc.get("blocks", []) if b["id"] == hit["blockId"]), None)
                 origin = str(doc.get("origin") or ORIGIN_AUTHORED)
                 imported = origin == ORIGIN_IMPORTED
-                passage = _clip((block or {}).get("text"), PASSAGE_CHARS)
+                passage = clip((block or {}).get("text"), PASSAGE_CHARS, strip=False)
                 heading = (block or {}).get("heading")
                 if heading == "Document":
                     heading = None  # The text before any heading, not a heading in the text.
                 if imported and heading:
                     # Outside text: the section's heading goes inside the wrapper.
-                    passage = headed_passage(_clip(heading, 200), passage)
+                    passage = headed_passage(clip(heading, 200, strip=False), passage)
                 item = {
                     "path": doc["path"],
                     # An imported document is named by its path; its title is outside text.
-                    **({} if imported else {"title": _clip(doc.get("title"), 200)}),
+                    **({} if imported else {"title": clip(doc.get("title"), 200, strip=False)}),
                     "origin": origin,
                     "passage": wrap_if_imported(
                         passage,
@@ -404,7 +416,7 @@ class RemLookups:
                 }
                 if heading and not imported:
                     # The section the passage sits in, as the Second Brain reader shows it.
-                    item["heading"] = _clip(heading, 200)
+                    item["heading"] = clip(heading, 200, strip=False)
                 if hit.get("status") and hit["status"] != "current":
                     item["status"] = hit["status"]
                 hits.append(item)
@@ -420,7 +432,11 @@ class RemLookups:
                         "path": path,
                         "origin": hit["origin"],
                         "passage": wrap_if_imported(
-                            _clip(plain_text(str(hit.get("excerpt") or "")), PASSAGE_CHARS),
+                            clip(
+                                plain_text(str(hit.get("excerpt") or "")),
+                                PASSAGE_CHARS,
+                                strip=False,
+                            ),
                             hit["origin"],
                             name=Path(path).name,
                             path=path,
@@ -448,11 +464,11 @@ class RemLookups:
                         **(
                             {}
                             if origin == ORIGIN_IMPORTED
-                            else {"title": _clip(doc.get("title"), 200)}
+                            else {"title": clip(doc.get("title"), 200, strip=False)}
                         ),
                         "origin": origin,
                         "text": wrap_if_imported(
-                            _clip(text, NOTE_CHARS),
+                            clip(text, NOTE_CHARS, strip=False),
                             origin,
                             name=str(doc.get("title") or ""),
                             path=doc["path"],
@@ -478,7 +494,10 @@ class RemLookups:
             "path": note.get("path") or relative,
             "origin": note["origin"],
             "text": wrap_if_imported(
-                _clip(text, NOTE_CHARS), note["origin"], name=Path(relative).name, path=relative
+                clip(text, NOTE_CHARS, strip=False),
+                note["origin"],
+                name=Path(relative).name,
+                path=relative,
             ),
             "truncated": len(text) > NOTE_CHARS,
         }
@@ -577,6 +596,18 @@ class RemLookups:
             "commits": _commits(root, COMMITS),
         }
 
+    def commits(self, lookup: Lookup) -> dict[str, Any]:
+        """Each Rem's commits, landed commits and landing rate (rem_commit_records)."""
+        if self.commit_landing is None:
+            raise LookupRefused("Commit records aren't available here.")
+        project = self._project(str(lookup.project)) if lookup.project else None
+        try:
+            return self.commit_landing(
+                since=lookup.since, until=lookup.until, project=project, branch=lookup.branch
+            )
+        except ValueError as exc:
+            raise LookupRefused(str(exc)) from exc
+
     # Tasks and tickets --------------------------------------------------------------
 
     def task(self, lookup: Lookup) -> dict[str, Any]:
@@ -596,6 +627,7 @@ class RemLookups:
                     "thread_id",
                     "summary_short",
                     "blocked_phase",
+                    "repairs_used_up",
                     "error_detail",
                     "waiting_reason",
                     "phase_label",
@@ -605,10 +637,13 @@ class RemLookups:
             }
             result = str(run.get("worker_result") or "")
             if result:
-                entry["worker_result"] = _clip(result, RUN_RESULT_CHARS)
+                entry["worker_result"] = clip(result, RUN_RESULT_CHARS, strip=False)
             if run.get("criteria"):
                 entry["checks"] = [
-                    {k: _clip(v, 300) if isinstance(v, str) else v for k, v in c.items()}
+                    {
+                        k: clip(v, 300, strip=False) if isinstance(v, str) else v
+                        for k, v in c.items()
+                    }
                     for c in run["criteria"]
                     if isinstance(c, dict)
                 ][:20]
@@ -722,13 +757,15 @@ class RemLookups:
             raise LookupRefused("No ticket with that key or ID on the board.")
         timeline = self.kanban.timeline({"ticket_id": found["ticket_id"]})
         ticket = dict(timeline["ticket"])
-        ticket["description"] = _clip(ticket.get("description"), TICKET_DESCRIPTION_CHARS)
+        ticket["description"] = clip(
+            ticket.get("description"), TICKET_DESCRIPTION_CHARS, strip=False
+        )
         entries = timeline.get("comments") or []
         return {
             "ticket": {k: v for k, v in ticket.items() if v not in (None, "", [], {})},
             "timeline": [
                 {
-                    k: (_clip(v, 800) if k in {"body", "details"} else v)
+                    k: (clip(v, 800, strip=False) if k in {"body", "details"} else v)
                     for k, v in entry.items()
                     if k in {"at", "author_name", "kind", "title", "body", "from", "to", "checks"}
                     and v not in (None, "", [])

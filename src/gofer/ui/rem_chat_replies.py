@@ -8,9 +8,12 @@ A message joins a thread, the group of replies under its first message (its root
 - every message about a task (its Started card, a Scheduled card, a restart's notice, an
   update, a follow-up with new instructions) joins the thread the task already has, its
   first message's, so a task started again from a later message still lands there; a new
-  task joins the request it came from (``task_origin``). Only a task with neither, such
-  as one self-work starts, starts a thread of its own, listed with no replies until it
-  has some (``STARTS_ALONE``).
+  task joins the request it came from (``task_origin``). A new task self-work starts has
+  neither: it joins the thread of the objective it serves, or its Rem's one thread for
+  self-work toward no objective (``self_work_root``), so a busy session lists a few
+  threads rather than one per task. The first such card starts that thread, listed with
+  no replies until it has some (``STARTS_ALONE``). Any other task with neither, such as
+  one started from the board, starts a thread of its own the same way.
 
 A reply to a reply joins the same thread, so each has one root. Each message stores its
 root as ``reply_root`` when it is written (``RemHomeStore.message``); older messages get
@@ -25,10 +28,14 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 from gofer.ui import rems
+from gofer.ui.rem_home_models import ACTIVE, RemConflict
 
 # What a stored message's group needs of an earlier one: its role and its own root.
 Known = Callable[[str], "tuple[str, str] | None"]
@@ -185,7 +192,96 @@ def root_for_new(
                 "SELECT occurrence FROM runs WHERE id=?", (identity[len("queued-") :],)
             ).fetchone()
             asked = run_request(row[0]) if row else None
-    return resolve(db, item, base, asked, stored_root(db))
+    root = resolve(db, item, base, asked, stored_root(db))
+    if root is None and asked is None:
+        root = voice_root(db, item) or self_work_root(db, item)
+    return root
+
+
+# The live voice session a phrase was said in (RT Computer Use's live voice, talking to Rem).
+# Every phrase of one session joins the thread its first phrase started, so talking to Rem
+# reads as one conversation, not one per phrase; a new session starts a new one.
+VOICE_SESSION = "voice_session"
+
+
+def voice_root(db: sqlite3.Connection, item: dict[str, Any]) -> str | None:
+    """The root of the thread the user's phrase [item] joins: its live voice session's first.
+
+    None for the session's first phrase, which starts the thread, and for any message
+    not said in live voice. Found through the ``message_voice_session`` index.
+    """
+    session = item.get(VOICE_SESSION)
+    if item.get("role") != "user" or not isinstance(session, str) or not session:
+        return None
+    found = db.execute(
+        "SELECT id, json_extract(body, '$.reply_root') FROM messages "
+        f"WHERE json_extract(body, '$.{VOICE_SESSION}')=? AND id!=? ORDER BY seq LIMIT 1",
+        (session, str(item["id"])),
+    ).fetchone()
+    if found is None:
+        return None
+    root = str(found[1] or found[0])
+    return None if root == str(item["id"]) else root
+
+
+# Self-work's conversation threads. The first card of each carries the thread's key, the
+# objective's ID or its Rem's for work toward none (``self_work_thread``), and its name
+# (``THREAD_TITLE``); each later self-work task's first card finds it by that key, through
+# the ``message_self_work_thread`` index. Only new cards are grouped this way: threads
+# self-work started before stay as they were.
+SELF_WORK_THREAD = "self_work_thread"
+THREAD_TITLE = "thread_title"
+# The name of each Rem's thread for self-work toward no objective, such as a ranking pass.
+OTHER_SELF_WORK = "Other self-work"
+
+
+def self_work_thread(db: sqlite3.Connection, item: dict[str, Any]) -> tuple[str, str] | None:
+    """``(key, title)`` of the self-work thread task message [item] goes in, or None.
+
+    None unless its run is one Rem started on its own: a ticket the user moved to In
+    progress runs as self-work but is the user's (``origin: "user"``) and keeps its own
+    thread. The key is ``objective:<id>`` for the open objective the run serves, titled by
+    that objective, else ``other:<rem id>``.
+    """
+    work = item.get("work")
+    if item.get("role") == "user" or not isinstance(work, dict):
+        return None
+    if not work.get("self_work") or not work.get("run_id"):
+        return None
+    row = db.execute("SELECT body FROM runs WHERE id=?", (str(work["run_id"]),)).fetchone()
+    run = json.loads(row[0]) if row else {}
+    started = run.get("self_work")
+    if not isinstance(started, dict) or started.get("origin", "self_work") != "self_work":
+        return None
+    objective = run.get("objective")
+    if isinstance(objective, dict) and objective.get("id"):
+        text = " ".join(str(objective.get("text") or "").split())
+        return f"objective:{objective['id']}", text or "Objective"
+    return f"other:{rems.of(run)}", OTHER_SELF_WORK
+
+
+def self_work_root(db: sqlite3.Connection, item: dict[str, Any]) -> str | None:
+    """The root of the self-work thread a new self-work task's first message joins.
+
+    Called only for a message that joins no group otherwise. When its thread has no
+    message yet, [item] starts it: it is given the thread's key and name, and None is
+    returned, so it stays top level as the thread's root.
+    """
+    thread = self_work_thread(db, item)
+    if thread is None:
+        return None
+    key, title = thread
+    found = db.execute(
+        "SELECT id, json_extract(body, '$.reply_root') FROM messages "
+        f"WHERE json_extract(body, '$.{SELF_WORK_THREAD}')=? ORDER BY seq LIMIT 1",
+        (key,),
+    ).fetchone()
+    if found is None:
+        item[SELF_WORK_THREAD] = key
+        item[THREAD_TITLE] = title
+        return None
+    root = str(found[1] or found[0])
+    return None if root == str(item["id"]) else root
 
 
 # Named anew whenever the rules change, so stored messages are grouped by the newest.
@@ -239,33 +335,34 @@ def extras(
     """The roots and replies of the groups [messages] touch that aren't among them.
 
     The chat sends its newest messages and pages back through the rest, so a group can
-    start long before what was sent, or have replies in a page not read yet. These come
-    with it, oldest first, so every group the chat shows is whole. [hidden] names the
-    stored messages the chat leaves out.
+    start long before what was sent, or have replies in a page not read yet. Send the
+    missing roots and the newest MAX_EXTRA_REPLIES replies per group, oldest first.
+    Shown and hidden replies count toward the limit.
     """
     shown = {str(m["id"]) for m in messages}
     roots = {str(m["reply_root"]) for m in messages if m.get("reply_root")} | shown
     if not roots:
         return []
-    marks = ",".join("?" * len(roots))
+    # Probe message_reply_root backwards for each possible root in one query.
+    # Limit the sequence numbers before reading bodies or skipping displayed replies.
+    marks = ",".join("(?)" for _ in roots)
     rows = db.execute(
-        "SELECT seq, body FROM messages WHERE json_extract(body, '$.reply_root') IN "
-        f"({marks}) ORDER BY seq",
-        sorted(roots),
-    ).fetchall()
-    members: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-    for seq, body in rows:
-        message = json.loads(body)
-        members.setdefault(str(message["reply_root"]), []).append((int(seq), message))
+        f"WITH roots(root) AS (VALUES {marks}) "
+        "SELECT roots.root, seq, id, body FROM roots JOIN messages ON seq IN ("
+        "SELECT seq FROM messages WHERE json_extract(body, '$.reply_root')=roots.root "
+        "ORDER BY seq DESC LIMIT ?)",
+        [*sorted(roots), MAX_EXTRA_REPLIES],
+    )
+    roots_with_replies: set[str] = set()
     wanted: dict[str, tuple[int, dict[str, Any]]] = {}
-    for root, items in members.items():
-        for seq, message in items[-MAX_EXTRA_REPLIES:]:
-            if message["id"] not in shown:
-                wanted[message["id"]] = (seq, message)
-        if root not in shown and root not in wanted:
-            row = db.execute("SELECT seq, body FROM messages WHERE id=?", (root,)).fetchone()
-            if row:
-                wanted[root] = (int(row[0]), json.loads(row[1]))
+    for root, seq, identity, body in rows:
+        roots_with_replies.add(root)
+        if identity not in shown:
+            wanted[identity] = (int(seq), json.loads(body))
+    for root in roots_with_replies - shown - wanted.keys():
+        row = db.execute("SELECT seq, body FROM messages WHERE id=?", (root,)).fetchone()
+        if row:
+            wanted[root] = (int(row[0]), json.loads(row[1]))
     found = [message for _, message in sorted(wanted.values(), key=lambda item: item[0])]
     for message in found:
         message.pop("diagnostic", None)
@@ -295,8 +392,10 @@ def summarize(messages: list[dict[str, Any]], more: list[dict[str, Any]]) -> Non
     """Give each root among [messages] and [more] its ``replies``, in place.
 
     ``replies`` is ``{count, ids, tasks, files}``: its replies' IDs oldest first, the newest
-    card of every task the group carries (the root's own first), and the files the root and
-    its replies show, once each, in the order they first appear.
+    card of every task the group carries, the one with the newest card last, and the files
+    the root and its replies show, once each, in the order they first appear. Each file's
+    ``task_ids`` names the tasks whose messages show it, so the chat can list the files of
+    the newest tasks only; a file only Rem's own answers show has none.
     """
     everything = [*more, *messages]
     by_id = {str(m["id"]): m for m in everything}
@@ -311,14 +410,17 @@ def summarize(messages: list[dict[str, Any]], more: list[dict[str, Any]]) -> Non
         files: dict[str, dict[str, Any]] = {}
         for message in [root, *replies]:
             work = message.get("work")
-            if isinstance(work, dict) and work.get("task_id"):
-                key = str(work["task_id"])
-                # Kept where the task first shows, with its newest card; message_id is the
-                # card that started it, where a click on the task leads.
-                start = tasks.get(key, {}).get("message_id", message["id"])
-                tasks[key] = {**work, "message_id": start}
+            task = str(work["task_id"]) if isinstance(work, dict) and work.get("task_id") else ""
+            if task and isinstance(work, dict):
+                # Moved to the end with its newest card, so the last tasks are the ones
+                # most recently heard from; message_id is the card that started it, where
+                # a click on the task leads.
+                start = tasks.pop(task, {}).get("message_id", message["id"])
+                tasks[task] = {**work, "message_id": start}
             for item in _evidence(message):
-                files.setdefault(_file_key(item), item)
+                entry = files.setdefault(_file_key(item), {**item, "task_ids": []})
+                if task and task not in entry["task_ids"]:
+                    entry["task_ids"].append(task)
         root["replies"] = {
             "count": len(replies),
             "ids": [str(m["id"]) for m in replies],
@@ -334,8 +436,6 @@ THREADS_SETTING = "conversation_threads"
 # The most groups listed, beside every pinned one.
 MAX_THREADS = 60
 TITLE_MAX = 80
-# A task in one of these states shows the group's spinner.
-RUNNING_STATES = ("queued", "executing", "verifying", "repairing", "cancelling")
 # A Rem message showing a task that joined no group, such as the card of a task self-work
 # starts: it starts a conversation thread of its own before anyone replies, listed with no
 # replies. Read through the reply_root index, which holds only the chat's top-level messages.
@@ -368,8 +468,11 @@ def start_threads(db: sqlite3.Connection) -> dict[str, Any]:
 
 
 def default_title(message: dict[str, Any]) -> str:
-    """A group's name until the user renames it: its root's first line, shortened."""
-    text = str(message.get("body") or "")
+    """A group's name until the user renames it: its root's first line, shortened.
+
+    A self-work thread's root carries its own name, such as the objective it serves.
+    """
+    text = str(message.get(THREAD_TITLE) or message.get("body") or "")
     line = next((part.strip() for part in text.splitlines() if part.strip()), "")
     line = " ".join(line.lstrip("#>*- ").split())
     if not line:
@@ -380,20 +483,23 @@ def default_title(message: dict[str, Any]) -> str:
     return line or "Conversation"
 
 
-def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[dict[str, Any]]:
-    """The groups of replies, newest activity first, as the side pane lists them.
+def _groups_by_id(db: sqlite3.Connection, ids: list[str]) -> dict[str, tuple[int, int]]:
+    """Reply count and newest sequence for each requested thread that still exists."""
+    if not ids:
+        return {}
+    places = ",".join("?" * len(ids))
+    rows = db.execute(
+        "SELECT json_extract(body, '$.reply_root') AS root, count(*), max(seq) FROM messages "
+        f"WHERE root IN ({places}) GROUP BY root",
+        ids,
+    )
+    groups = {str(root): (int(count), int(seq)) for root, count, seq in rows}
+    for identity, seq in _alone(db, [key for key in ids if key not in groups]).items():
+        groups[identity] = (0, seq)
+    return groups
 
-    Each is ``{id, title, renamed, pinned, unread, involved, for_you, running, replies,
-    updated_at, seq, started_by, rems}``: ``id`` is its root message, ``seq`` and
-    ``updated_at`` its newest message's, ``involved`` whether the user wrote its root or any
-    reply, ``for_you`` whether it is unread and involved (the pane's For you group),
-    ``started_by`` ``"user"`` or the ID of the Rem that wrote the root, and ``rems`` the ID
-    of every Rem that wrote in it, in the order each first did.
-    [saved] is the ``THREADS_SETTING`` value.
-    """
-    found = saved.get("threads")
-    marks: dict[str, Any] = found if isinstance(found, dict) else {}
-    baseline = int(saved.get("baseline") or 0)
+
+def _newest_groups(db: sqlite3.Connection) -> dict[str, tuple[int, int]]:
     rows = db.execute(
         "SELECT json_extract(body, '$.reply_root') AS root, count(*), max(seq) FROM messages "
         "WHERE root IS NOT NULL GROUP BY root ORDER BY max(seq) DESC LIMIT ?",
@@ -404,26 +510,32 @@ def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[
     # as the card. Every thread newer than the oldest listed starts among these newest.
     for identity, seq in _alone(db, newest=MAX_THREADS).items():
         groups.setdefault(identity, (0, seq))
-    pinned = {
-        str(key) for key, mark in marks.items() if isinstance(mark, dict) and mark.get("pinned")
-    }
     ranked = sorted(groups, key=lambda key: groups[key][1], reverse=True)
-    groups = {key: groups[key] for key in ranked[:MAX_THREADS] if key not in pinned} | {
-        key: groups[key] for key in ranked if key in pinned
-    }
-    missing = sorted(key for key in pinned if key not in groups)
-    if missing:
-        marks_sql = ",".join("?" * len(missing))
-        for root, count, seq in db.execute(
-            "SELECT json_extract(body, '$.reply_root') AS root, count(*), max(seq) FROM messages "
-            f"WHERE root IN ({marks_sql}) GROUP BY root",
-            missing,
-        ):
-            groups[str(root)] = (int(count), int(seq))
-        for identity, seq in _alone(db, [key for key in missing if key not in groups]).items():
-            groups[identity] = (0, seq)
+    return {key: groups[key] for key in ranked[:MAX_THREADS]}
+
+
+@dataclass
+class _Summary:
+    """Message facts only. Keep no bodies or individual replies between polls."""
+
+    replies: int
+    seq: int
+    latest_id: str
+    latest_by_user: bool
+    updated_at: str
+    title: str
+    rem_id: str
+    started_by: str
+    involved: bool = False
+    speakers: dict[str, None] = field(default_factory=dict)
+    tasks: set[str] = field(default_factory=set)
+
+
+def _summaries(
+    db: sqlite3.Connection, groups: dict[str, tuple[int, int]], hidden: set[str] | None = None
+) -> dict[str, _Summary]:
     if not groups:
-        return []
+        return {}
     keys = sorted(groups)
     places = ",".join("?" * len(keys))
     roots = {
@@ -433,25 +545,31 @@ def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[
         )
     }
     newest = {
-        int(seq): (str(role or "rem"), str(created or ""))
-        for seq, role, created in db.execute(
-            "SELECT seq, json_extract(body, '$.role'), json_extract(body, '$.created_at') "
+        int(seq): (str(identity), str(role or "rem"), str(created or ""))
+        for seq, identity, role, created in db.execute(
+            "SELECT seq, id, json_extract(body, '$.role'), json_extract(body, '$.created_at') "
             f"FROM messages WHERE seq IN ({','.join('?' * len(groups))})",
             [seq for _, seq in groups.values()],
         )
     }
-    busy = {
-        str(task)
-        for (task,) in db.execute(
-            f"SELECT task FROM runs WHERE state IN ({','.join('?' * len(RUNNING_STATES))})",
-            RUNNING_STATES,
+    summaries = {}
+    for key, (count, seq) in groups.items():
+        root = roots.get(key)
+        if root is None:
+            continue
+        latest_id, role, created = newest[seq]
+        rem_id = str(root.get("rem_id") or "")
+        summaries[key] = _Summary(
+            replies=count,
+            seq=seq,
+            latest_id=latest_id,
+            latest_by_user=role == "user",
+            updated_at=created or str(root.get("created_at") or ""),
+            title=default_title(root),
+            rem_id=rem_id,
+            started_by="user" if root.get("role") == "user" else rem_id or rems.DEFAULT_ID,
         )
-    }
-    running: set[str] = set()
-    # The groups the user started or wrote in: unread, they go in For you.
-    involved: set[str] = set()
-    # Every Rem that wrote in each group, in the order each first wrote there.
-    speakers: dict[str, dict[str, None]] = {}
+    # Read in sequence order so each Rem keeps the position of its first message.
     for root, identity, role, rem_id, task in db.execute(
         "SELECT json_extract(body, '$.reply_root'), id, json_extract(body, '$.role'), "
         "json_extract(body, '$.rem_id'), json_extract(body, '$.work.task_id') "
@@ -459,49 +577,329 @@ def conversation_threads(db: sqlite3.Connection, saved: dict[str, Any]) -> list[
         f"OR id IN ({places}) ORDER BY seq",
         [*keys, *keys],
     ):
-        key = str(root or identity)
-        if task is not None and str(task) in busy:
-            running.add(key)
-        if role == "user":
-            involved.add(key)
-        else:
-            speakers.setdefault(key, {})[str(rem_id or rems.DEFAULT_ID)] = None
-    listed: list[dict[str, Any]] = []
-    for key, (count, seq) in groups.items():
-        root = roots.get(key)
-        if root is None:
+        if hidden and identity in hidden:
             continue
+        summary = summaries.get(str(root or identity))
+        if summary is None:
+            continue
+        if task is not None:
+            summary.tasks.add(str(task))
+        if role == "user":
+            summary.involved = True
+        else:
+            summary.speakers[str(rem_id or rems.DEFAULT_ID)] = None
+    return summaries
+
+
+def _message_counter(db: sqlite3.Connection) -> int:
+    return int(db.execute("SELECT counter FROM changes WHERE name='messages'").fetchone()[0])
+
+
+class ConversationSummaries:
+    """One message snapshot per store, shared by desktop and phone readers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counter = -1
+        self._newest: dict[str, _Summary] = {}
+        self._older: dict[str, _Summary] = {}
+
+    def read(self, db: sqlite3.Connection, pinned: set[str]) -> dict[str, _Summary]:
+        counter = _message_counter(db)
+        with self._lock:
+            if counter == self._counter:
+                newest = self._newest
+                older = {key: item for key, item in self._older.items() if key in pinned}
+            else:
+                newest = _summaries(db, _newest_groups(db))
+                older = {}
+            # Pinning an older thread only needs that thread's messages. Always return
+            # every pin, but keep at most one more page of them between reads.
+            missing = sorted(pinned - newest.keys() - older.keys())
+            if missing:
+                older.update(_summaries(db, _groups_by_id(db, missing)))
+            # A writer could roll back and a different write reuse its counter. An
+            # older read snapshot must not evict a newer one either.
+            if not db.total_changes and counter >= self._counter:
+                self._counter = counter
+                self._newest = newest
+                self._older = dict(islice(older.items(), MAX_THREADS))
+            return newest | older
+
+
+def conversation_threads(
+    db: sqlite3.Connection, saved: dict[str, Any], summaries: ConversationSummaries
+) -> list[dict[str, Any]]:
+    """The groups of replies, newest activity first, as the side pane lists them.
+
+    Each is ``{id, title, renamed, pinned, unread, involved, for_you, running, replies,
+    updated_at, seq, latest_id, started_by, rems}``. ``id`` identifies the root message.
+    ``latest_id``, ``seq`` and ``updated_at`` describe the same newest message.
+    ``involved`` says whether the user wrote the root or any
+    reply, ``for_you`` whether it is unread and involved (the pane's For you group),
+    ``started_by`` ``"user"`` or the ID of the Rem that wrote the root, and ``rems`` the ID
+    of every Rem that wrote in it, in the order each first did.
+    [saved] is the ``THREADS_SETTING`` value.
+    """
+    found = saved.get("threads")
+    marks: dict[str, Any] = found if isinstance(found, dict) else {}
+    pinned = {
+        str(key) for key, mark in marks.items() if isinstance(mark, dict) and mark.get("pinned")
+    }
+    return _listed_threads(db, saved, summaries.read(db, pinned))
+
+
+def _listed_threads(
+    db: sqlite3.Connection, saved: dict[str, Any], groups: dict[str, _Summary]
+) -> list[dict[str, Any]]:
+    found = saved.get("threads")
+    marks = found if isinstance(found, dict) else {}
+    baseline = int(saved.get("baseline") or 0)
+    if not groups:
+        return []
+    # A task with an active run shows the group's spinner.
+    busy = {
+        str(task)
+        for (task,) in db.execute(
+            f"SELECT task FROM runs WHERE state IN ({','.join('?' * len(ACTIVE))})",
+            sorted(ACTIVE),
+        )
+    }
+    listed: list[dict[str, Any]] = []
+    for key, summary in groups.items():
         kept = marks.get(key)
         mark: dict[str, Any] = kept if isinstance(kept, dict) else {}
-        role, created = newest.get(seq, ("rem", ""))
         read = max(baseline, int(mark.get("read_seq") or 0))
         title = str(mark.get("title") or "")
-        unread = bool(mark.get("unread")) or (seq > read and role != "user")
+        unread = bool(mark.get("unread")) or (summary.seq > read and not summary.latest_by_user)
         listed.append(
             {
                 "id": key,
-                "title": title or default_title(root),
+                "title": title or summary.title,
                 "renamed": bool(title),
                 "pinned": bool(mark.get("pinned")),
                 "unread": unread,
-                # The user started it or replied in it. Unread, it is listed in For you, above
-                # Unread; read, in Read like any other; new activity brings it back to For you.
-                "involved": key in involved,
-                "for_you": unread and key in involved,
-                "running": key in running,
-                "replies": count,
-                "updated_at": created or str(root.get("created_at") or ""),
-                "seq": seq,
-                "rem_id": str(root.get("rem_id") or ""),
-                # Who wrote its first message: "user", or the Rem that did.
-                "started_by": "user"
-                if root.get("role") == "user"
-                else str(root.get("rem_id") or rems.DEFAULT_ID),
-                "rems": list(speakers.get(key, {})),
+                "involved": summary.involved,
+                "for_you": unread and summary.involved,
+                "running": not summary.tasks.isdisjoint(busy),
+                "replies": summary.replies,
+                "updated_at": summary.updated_at,
+                "seq": summary.seq,
+                "latest_id": summary.latest_id,
+                "rem_id": summary.rem_id,
+                "started_by": summary.started_by,
+                "rems": list(summary.speakers),
             }
         )
     listed.sort(key=lambda item: int(item["seq"]), reverse=True)
     return listed
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchEntry:
+    root: str
+    replies: int
+    seq: int
+    name: str
+
+
+def _search_index(db: sqlite3.Connection) -> tuple[list[_SearchEntry], set[str]]:
+    """Visible activity and case-folded default names, independent of each user's marks."""
+    from gofer.ui.rem_home_store import hidden_in_run
+
+    # Opening a thread leaves out edited requests, their cancelled replies and
+    # redundant start notices. None can supply a name, activity or a participant.
+    hidden = {
+        key
+        for (key,) in db.execute(
+            """SELECT id FROM messages WHERE instr(body, '"replaced_by"')
+               AND json_type(body, '$.replaced_by') = 'text'"""
+        )
+    }
+    hidden.update(
+        key
+        for key, body in db.execute(
+            "SELECT id, body FROM messages WHERE id GLOB 'queued-*' "
+            "AND json_extract(body, '$.body') GLOB 'Started *.'"
+        )
+        if hidden_in_run(db, json.loads(body))
+    )
+    # A task card can be both a standalone thread and the root of later replies.
+    # Group before applying the cursor so it can't reappear on a later page.
+    rows = db.execute(
+        f"""
+        WITH activity AS (
+            SELECT json_extract(body, '$.reply_root') AS root, seq, 1 AS reply, id
+            FROM messages WHERE json_extract(body, '$.reply_root') IS NOT NULL
+            UNION ALL SELECT id, seq, 0, id FROM messages WHERE {STARTS_ALONE}
+        )
+        SELECT root, sum(reply), max(seq) AS newest FROM activity
+        WHERE id NOT IN (SELECT value FROM json_each(?)) GROUP BY root
+        ORDER BY newest DESC
+        """,
+        (json.dumps(sorted(hidden)),),
+    )
+    # Only the compact entries survive a batch. Keep message bodies out of the sort.
+    entries = []
+    while batch := rows.fetchmany(MAX_THREADS):
+        keys = [key for key, _, _ in batch if key not in hidden]
+        if not keys:
+            continue
+        names = {}
+        for key, objective, body, task in db.execute(
+            "SELECT id, json_extract(body, '$.thread_title'), json_extract(body, '$.body'), "
+            "json_extract(body, '$.work.title') FROM messages "
+            f"WHERE id IN ({','.join('?' * len(keys))})",
+            keys,
+        ):
+            # An objective is searchable beyond the shortened title shown in the list.
+            name = objective or default_title({"body": body, "work": {"title": task}})
+            names[key] = str(name).casefold()
+        for key, count, seq in batch:
+            if key in names:
+                entries.append(_SearchEntry(key, count, seq, names[key]))
+    return entries, hidden
+
+
+class ConversationSearch:
+    """One index per store, built on the first search after a message change."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counter = -1
+        self._index: tuple[list[_SearchEntry], set[str]] = ([], set())
+
+    def read(self, db: sqlite3.Connection) -> tuple[list[_SearchEntry], set[str]]:
+        counter = _message_counter(db)
+        with self._lock:
+            if counter == self._counter:
+                return self._index
+            index = _search_index(db)
+            # Other readers may still be searching the previous snapshot. Replace
+            # it as a whole, and never publish an older or uncommitted snapshot.
+            if not db.total_changes and counter > self._counter:
+                self._counter = counter
+                self._index = index
+            return index
+
+
+def search_conversations(
+    db: sqlite3.Connection,
+    saved: dict[str, Any],
+    query: str,
+    *,
+    index: ConversationSearch,
+    mine: bool,
+    rem_id: str,
+    before: int | None,
+    limit: int,
+) -> dict[str, Any]:
+    """Search names across the saved chat, without changing the recent list or its cache."""
+    from gofer.ui.rem_chat_search import query_terms
+
+    terms = [term.casefold() for term in query_terms(query)]
+    if not terms:
+        return {"conversation_threads": [], "next": None}
+    limit = max(1, min(limit, 30))
+    marks = saved.get("threads") or {}
+    entries, hidden = index.read(db)
+
+    def matches() -> Iterator[tuple[str, tuple[int, int]]]:
+        for entry in entries:
+            if before is not None and entry.seq >= before:
+                continue
+            # Renames and resets update settings without changing any message.
+            mark = marks.get(entry.root)
+            title = mark.get("title") if isinstance(mark, dict) else None
+            name = str(title).casefold() if title else entry.name
+            if all(term in name for term in terms):
+                yield entry.root, (entry.replies, entry.seq)
+
+    # Resolve participants only for name matches, in bounded batches. One extra
+    # filtered match tells us whether to offer another page.
+    candidates = matches()
+    found: dict[str, _Summary] = {}
+    while batch := dict(islice(candidates, limit + 1)):
+        for key, summary in _summaries(db, batch, hidden).items():
+            if (mine and not summary.involved) or (rem_id and rem_id not in summary.speakers):
+                continue
+            if len(found) == limit:
+                page = _listed_threads(db, saved, found)
+                return {"conversation_threads": page, "next": page[-1]["seq"]}
+            found[key] = summary
+    return {"conversation_threads": _listed_threads(db, saved, found), "next": None}
+
+
+def _read_seq(value: Any) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("read_seq must be a positive integer")
+    return value
+
+
+def _mark_read(mark: dict[str, Any], through: int, newest: int) -> None:
+    # Requests may arrive out of order. Never acknowledge a future reply or
+    # clear a manual unread on a newer snapshot.
+    mark["read_seq"] = max(int(mark.get("read_seq") or 0), min(through, newest))
+    if through >= newest:
+        mark.pop("unread", None)
+
+
+def read_threads(db: sqlite3.Connection, saved: dict[str, Any], reads: Any) -> dict[str, Any]:
+    """Mark only the listed threads through their displayed sequences.
+
+    A thread pinned or removed since the list was shown is left alone.
+    """
+    if not isinstance(reads, list) or not 1 <= len(reads) <= MAX_THREADS:
+        raise ValueError(f"Choose between 1 and {MAX_THREADS} conversation threads")
+    shown: dict[str, int] = {}
+    for item in reads:
+        if not isinstance(item, dict) or item.keys() != {"root_id", "read_seq"}:
+            raise ValueError("Each conversation read needs a root_id and read_seq")
+        root = item["root_id"]
+        if not isinstance(root, str) or not 0 < len(root) <= 128 or root in shown:
+            raise ValueError("Name each conversation thread once by its first message's ID")
+        shown[root] = _read_seq(item["read_seq"])
+
+    marks = dict(saved.get("threads") or {})
+    for root, (_, newest) in _groups_by_id(db, list(shown)).items():
+        mark = dict(marks.get(root) or {})
+        if not mark.get("pinned"):
+            _mark_read(mark, shown[root], newest)
+            marks[root] = mark
+    return {**saved, "threads": marks}
+
+
+def _rename_thread(
+    db: sqlite3.Connection, root: str, mark: dict[str, Any], change: dict[str, Any]
+) -> None:
+    """Compare the displayed name inside the transaction that writes the marks.
+
+    A reply sequence cannot detect a rename and changes on every new reply.
+    """
+    title = change.get("title")
+    if not isinstance(title, str) or len(title) > 200:
+        raise ValueError("A conversation thread's name is text of at most 200 characters")
+    title = " ".join(title.split())
+    if "expected_title" not in change:  # Older clients
+        mark["title"] = title
+        return
+    expected = change["expected_title"]
+    if not isinstance(expected, str) or not 0 < len(expected) <= 200:
+        raise ValueError("Supply the conversation name shown before editing")
+    # An unchanged draft or a retry after a lost receipt, including a reset.
+    current = mark.get("title", "")
+    if title == expected or title == current:
+        return
+    if not current:
+        row = db.execute("SELECT body FROM messages WHERE id=?", (root,)).fetchone()
+        if row is None:
+            raise KeyError(root)
+        current = default_title(json.loads(row[0]))
+        if title == current:
+            return
+    if expected != current:
+        raise RemConflict(f"The name changed to “{current}”.")
+    mark["title"] = title
 
 
 def change_thread(
@@ -510,8 +908,9 @@ def change_thread(
     """[saved] with one group's pin, name or read mark changed, as [change] asks.
 
     [change] may hold ``pinned`` (bool), ``title`` (text; empty goes back to the default
-    name) and ``read`` (bool: read marks everything in it so far, unread marks it until it
-    is read again). Raises ``KeyError`` when [root] starts no group, ``ValueError`` for a
+    name) and ``read`` (bool). A rename can include the original displayed ``expected_title``.
+    A read covers the displayed ``read_seq`` or, for older clients,
+    the whole thread. Raises ``KeyError`` when [root] starts no group, ``ValueError`` for a
     change it can't make.
     """
     newest = db.execute(
@@ -528,17 +927,13 @@ def change_thread(
         if not isinstance(change["pinned"], bool):
             raise ValueError("pinned is true or false")
         mark["pinned"] = change["pinned"]
-    if "title" in change:
-        title = change["title"]
-        if not isinstance(title, str) or len(title) > 200:
-            raise ValueError("A conversation thread's name is text of at most 200 characters")
-        mark["title"] = " ".join(title.split())
+    if "title" in change or "expected_title" in change:
+        _rename_thread(db, root, mark, change)
     if "read" in change:
         if not isinstance(change["read"], bool):
             raise ValueError("read is true or false")
         if change["read"]:
-            mark["read_seq"] = int(newest)
-            mark.pop("unread", None)
+            _mark_read(mark, _read_seq(change.get("read_seq", newest)), newest)
         else:
             mark["unread"] = True
     mark = {key: value for key, value in mark.items() if value not in ("", False, None)}

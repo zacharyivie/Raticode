@@ -1,18 +1,21 @@
 package dev.raticode.mobile.live
 
 import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * One conversation thread: a message in Rem's chat with the replies under it, as the desktop lists it
  * (rem_chat_replies.conversation_threads). [id] is its first message. [startedBy] is "user" or the ID of the Rem that wrote
  * it, and [rems] every Rem that wrote in it, in the order each first did; an older desktop sends neither. [forYou] is the
  * desktop's word that it is unread and you started it or replied in it, so it lists in For you; an older desktop never says so.
+ * [seq] and [latestId] identify the same message. Older desktops may omit either field.
  * [involved] is the desktop's word that you started it or replied in it, read or not; null from an older desktop that sends none.
  */
 data class RemConversationThread(val id: String, val title: String, val renamed: Boolean = false, val pinned: Boolean = false,
                                  val unread: Boolean = false, val running: Boolean = false, val replies: Int = 0,
                                  val updatedAt: String = "", val startedBy: String = "", val rems: List<String> = emptyList(),
-                                 val forYou: Boolean = false, val involved: Boolean? = null)
+                                 val forYou: Boolean = false, val involved: Boolean? = null, val seq: Long? = null,
+                                 val latestId: String = "")
 
 /**
  * The Conversations screen, as the desktop's Conversations pane: conversation threads in Pinned, For you, Unread and Read,
@@ -22,10 +25,21 @@ data class RemConversationThread(val id: String, val title: String, val renamed:
  */
 object RemConversations {
     const val CHANGE = "rem.conversation_thread"
+    const val READ_ALL = "rem.conversation_threads.read"
     const val MAX = 80
 
     /** How many Rems' pictures a listed thread stacks before "+N" stands for the rest, as on the desktop. */
     const val PICTURES = 3
+
+    data class Page(val threads: List<RemConversationThread>, val next: Long?)
+
+    fun searchParams(query: String, mine: Boolean, remId: String?, before: Long?) =
+        JSONObject().put("scope", "conversations").put("query", query.trim().take(RemSearch.MAX_QUERY))
+            .put("mine", mine).put("rem_id", remId).put("before", before)
+
+    fun page(json: JSONObject): Page? = parse(json.optJSONArray("conversation_threads"))?.let {
+        Page(it, json.optLong("next").takeIf { seq -> seq > 0 })
+    }
 
     /**
      * Who a listed thread shows, as the desktop's threadPeople: [starter] wrote its first message ("You" with no Rem, or that
@@ -51,6 +65,21 @@ object RemConversations {
     /** The sections, by the names the desktop keeps them under, in the order they show. */
     val SECTIONS = listOf("pinned", "for-you", "unread", "read")
 
+    /** What the line above a self-work thread's first message starts with. */
+    const val SELF_WORK = "Self-work"
+
+    /**
+     * The line above a self-work thread's first message, such as "Self-work · Improve UX quality", or null for any other
+     * message, as the desktop's selfWorkLine. Self-work puts each objective's tasks in one thread and marks its first message
+     * ([RemMessage.selfWorkThread]). The name is the thread's in [threads], so the user's rename shows, else the one the
+     * message carries.
+     */
+    fun selfWorkLine(message: RemMessage, threads: List<RemConversationThread>?): String? {
+        if (message.selfWorkThread.isBlank() || (message.replyRoot.isNotBlank() && message.replyRoot != message.id)) return null
+        val name = (threads.orEmpty().firstOrNull { it.id == message.id }?.title ?: message.threadTitle).trim()
+        return if (name.isEmpty()) SELF_WORK else "$SELF_WORK · $name"
+    }
+
     /** Null when the desktop sent no list (an older desktop), so the phone offers no Conversations screen. */
     fun parse(array: JSONArray?): List<RemConversationThread>? {
         array ?: return null
@@ -62,7 +91,8 @@ object RemConversations {
                 t.optString("updated_at").take(64), t.optString("started_by").take(64),
                 t.optJSONArray("rems")?.let { ids -> (0 until ids.length()).mapNotNull { ids.optString(it).take(64).takeIf(String::isNotBlank) } }
                     .orEmpty().take(20), forYou = t.optBoolean("for_you"),
-                involved = if (t.opt("involved") is Boolean) t.getBoolean("involved") else null)
+                involved = if (t.opt("involved") is Boolean) t.getBoolean("involved") else null,
+                seq = t.optLong("seq").takeIf { it > 0 }, latestId = t.optString("latest_id").take(128))
         }.distinctBy { it.id }.take(MAX)
     }
 
@@ -96,18 +126,48 @@ object RemConversations {
         if (name in collapsed) collapsed - name else if (name in SECTIONS) collapsed + name else collapsed
 
     /**
-     * A thread's messages: its first message, then its replies in the order the desktop lists them on it, then any it
-     * doesn't list yet. Empty while the first message isn't among [messages] (the chat, its loaded earlier pages and the
-     * groups' messages from outside them).
+     * Direct history contains the root and a contiguous tail of replies. The chat cache can extend
+     * both ends of that tail. Keep the desktop's sequence even when the cached root lists fewer
+     * replies, and take updated copies of messages from the live chat without moving them.
      */
-    fun messages(id: String, messages: List<RemMessage>): List<RemMessage> {
+    fun messages(id: String, messages: List<RemMessage>, direct: List<RemMessage> = emptyList()): List<RemMessage> {
         val byId = LinkedHashMap<String, RemMessage>()
-        messages.forEach { byId[it.id] = it }
-        val root = byId[id] ?: return emptyList()
-        val order = root.replies?.ids.orEmpty().withIndex().associate { it.value to it.index }
-        val replies = byId.values.filter { it.replyRoot == id && it.id != id }
-            .withIndex().sortedWith(compareBy({ order[it.value.id] ?: order.size }, { it.index })).map { it.value }
-        return listOf(root) + replies
+        for (source in listOf(direct, messages)) {
+            for (message in source) if (message.id == id || message.replyRoot == id) byId[message.id] = message
+        }
+        val root = byId.remove(id) ?: return emptyList()
+        val order = LinkedHashSet<String>()
+        if (direct.isEmpty()) {
+            order.addAll(root.replies?.ids.orEmpty())
+            order.addAll(byId.keys)
+        } else {
+            // The first page's root names the oldest replies, including ones omitted from the page.
+            order.addAll(direct.first().replies?.ids.orEmpty())
+            val tail = direct.drop(1).mapTo(LinkedHashSet()) { it.id }
+            // The desktop caps that list of IDs. Beyond the cap, order cache-only replies
+            // by time. A shared reply anchors the two windows when timestamps tie.
+            val overlap = messages.indexOfFirst { it.id in tail }
+            val start = direct.getOrNull(1)?.let { RemRich.instant(it.createdAt) }
+            val (before, after) = messages.withIndex()
+                .filter { (_, m) -> m.replyRoot == id && m.id !in tail && m.id !in order }
+                .map { it to RemRich.instant(it.value.createdAt) }
+                .sortedBy { it.second }
+                .partition { (entry, time) ->
+                    if (time != null && start != null && time != start) time < start else entry.index < overlap
+                }
+            before.mapTo(order) { it.first.value.id }
+            order.addAll(tail)
+            after.mapTo(order) { it.first.value.id }
+        }
+        return listOf(root) + order.mapNotNull(byId::get)
+    }
+
+    /** The row that must be visible before acknowledging the selected sequence. On older desktops
+     * without a message ID, wait for the listed replies, excluding messages still in the outbox. */
+    fun readTarget(thread: RemConversationThread, messages: List<RemMessage>): String? {
+        if (messages.firstOrNull()?.id != thread.id) return null
+        if (thread.latestId.isNotBlank()) return thread.latestId.takeIf { id -> messages.any { it.id == id } }
+        return messages.getOrNull(thread.replies)?.id
     }
 
     /**
@@ -123,26 +183,45 @@ object RemConversations {
     /**
      * The unread threads that reading their replies in Rem's chat marks read, as on the desktop (threadsReadInChat): those
      * in [shown] (replies open and on screen) while [looking] (the app in the foreground). [seen] holds the newest message
-     * this chat already counted for each thread (its reply count and newest message's time) and is updated here: a thread
+     * this chat already counted for each thread (its sequence, or count and time on older desktops) and is updated here: a thread
      * seen read counts as seen, so one change goes per new message and Mark as unread sticks until the next one.
      */
-    fun readInChat(threads: List<RemConversationThread>, shown: Set<String>, seen: MutableMap<String, String>, looking: Boolean): List<String> {
-        val marks = mutableListOf<String>()
+    fun readInChat(threads: List<RemConversationThread>, shown: Set<String>, seen: MutableMap<String, String>, looking: Boolean): List<RemConversationThread> {
+        val marks = mutableListOf<RemConversationThread>()
         for (thread in threads) {
-            val newest = "${thread.replies}/${thread.updatedAt}"
+            val newest = thread.seq?.toString() ?: "${thread.replies}/${thread.updatedAt}"
             if (!thread.unread) { seen[thread.id] = newest; continue }
             if (!looking || thread.id !in shown || seen[thread.id] == newest) continue
             seen[thread.id] = newest
-            marks.add(thread.id)
+            marks.add(thread)
         }
         return marks
     }
 
+    /** Use exactly the For you and Unread rows shown at the tap, even if the chat updates while the overview loads. */
+    fun markAllRead(unread: List<RemConversationThread>, features: DesktopFeatures, send: (String, JSONObject) -> Unit) {
+        if (unread.isEmpty()) return
+        if (!features.remConversationReads || unread.any { it.seq == null }) {
+            unread.forEach { send(CHANGE, change(it, read = true)) }
+            return
+        }
+        val reads = JSONArray()
+        unread.forEach { reads.put(JSONObject().put("root_id", it.id).put("read_seq", it.seq)) }
+        send(READ_ALL, JSONObject().put("reads", reads))
+    }
+
+    /** An older desktop rejects unknown fields, even on an action it takes. */
+    fun rename(thread: RemConversationThread, name: String, features: DesktopFeatures) =
+        change(thread, title = name).apply {
+            if (features.remConversationRenames) put("expected_title", thread.title)
+        }
+
     /** The change to send: [pinned], a new [title] (empty goes back to the first message's words) or [read]. */
-    fun change(id: String, pinned: Boolean? = null, title: String? = null, read: Boolean? = null) =
-        org.json.JSONObject().put("root_id", id).apply {
+    fun change(thread: RemConversationThread, pinned: Boolean? = null, title: String? = null, read: Boolean? = null) =
+        JSONObject().put("root_id", thread.id).apply {
             pinned?.let { put("pinned", it) }
             title?.let { put("title", it.trim().take(200)) }
             read?.let { put("read", it) }
+            if (read == true) thread.seq?.let { put("read_seq", it) }
         }
 }

@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { AlertTriangle, Plus, X } from "lucide-react";
 import { assignmentLine, avatarColor, initials } from "../lib/remKanban.js";
+import { remPictureFields } from "../lib/rems.js";
 import RemPicture from "./RemPicture.jsx";
 
 // A Rem shows its own picture; anyone else gets initials on a colour.
 export function PersonAvatar({ person, small = false }) {
-  if (person.kind === "rem") return <RemPicture rem={{ id: person.participant_id, picture: person.picture || "rem" }} size={small ? 20 : 30} />;
+  if (person.kind === "rem") return <RemPicture rem={{ id: person.participant_id, ...remPictureFields(person) }} size={small ? 20 : 30} />;
   return <span className={`oh-av ${small ? "" : "big"}`} style={{ background: avatarColor(person.participant_id) }} aria-hidden="true">{initials(person.name)}</span>;
 }
 

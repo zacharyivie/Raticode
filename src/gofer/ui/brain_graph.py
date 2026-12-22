@@ -27,6 +27,7 @@ from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import Any
 
+from gofer.core.sqlite_busy import read_only_store
 from gofer.utils.git_pointer import gitfile_folder
 
 WINDOW_MIN_WORDS = 180
@@ -376,11 +377,8 @@ RECEIPT_FIELDS = (
 
 
 def _read_only(data_dir: Path) -> sqlite3.Connection | None:
-    database = data_dir / "rem-home.sqlite3"
-    if not database.is_file():
-        return None
     try:
-        return sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
+        return read_only_store(data_dir / "rem-home.sqlite3", timeout=5)
     except sqlite3.Error:
         return None
 
@@ -395,18 +393,28 @@ def receipts(data_dir: Path, runs: Collection[str] | None = None) -> list[dict[s
     db = _read_only(data_dir)
     if db is None:
         return []
-    columns = ", ".join(f"json_extract(body, '$.{field}')" for field in RECEIPT_FIELDS)
-    # CASE keeps json_extract off a malformed body, which would fail the whole query.
-    query = (
-        f"SELECT {columns} FROM runs WHERE"
-        " CASE WHEN json_valid(body) THEN json_array_length(body, '$.artifacts') END > 0"
-    )
-    params: tuple[str, ...] = ()
-    if runs is not None:
-        query += " AND id IN (SELECT value FROM json_each(?))"
-        params = (json.dumps(sorted(runs)),)
+    from gofer.ui.rem_home_store import run_field_sql
+
     found: list[dict[str, Any]] = []
     try:
+        # A run's config is kept in run_internals once Rem's store moved it there; a store
+        # older than that keeps it in each body, as a plain read finds it.
+        moved = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_internals'"
+        ).fetchone()
+        columns = ", ".join(
+            run_field_sql(f"$.{field}") if moved else f"json_extract(body, '$.{field}')"
+            for field in RECEIPT_FIELDS
+        )
+        # CASE keeps json_extract off a malformed body, which would fail the whole query.
+        query = (
+            f"SELECT {columns} FROM runs WHERE"
+            " CASE WHEN json_valid(body) THEN json_array_length(body, '$.artifacts') END > 0"
+        )
+        params: tuple[str, ...] = ()
+        if runs is not None:
+            query += " AND id IN (SELECT value FROM json_each(?))"
+            params = (json.dumps(sorted(runs)),)
         rows = db.execute(query, params).fetchall()
         untitled = sorted({str(row[1]) for row in rows if row[1] and not row[3]})
         titles: dict[str, str] = {}

@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000620",
+  "id": "10000000-0000-4000-8000-000000000620",
+  "sequence": 620,
+  "type": "desktop.read",
+  "payload": {
+    "op": "rem.search",
+    "params": {
+      "scope": "conversations",
+      "query": "Lighthouse",
+      "mine": true,
+      "rem_id": "astra",
+      "before": 45
+    }
+  }
+}

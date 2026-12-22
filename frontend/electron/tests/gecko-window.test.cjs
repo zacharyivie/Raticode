@@ -395,12 +395,12 @@ test("import only reads profiles Firefox lists, asks first, and leaves the sourc
 });
 
 test("the choice of display system: what each platform can do", () => {
-  assert.equal(supportProblem({ platform: "linux", env: { DISPLAY: ":0" }, x11Switch: false }), "");
-  assert.equal(supportProblem({ platform: "linux", env: { DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-1" }, x11Switch: false }), "restart");
-  assert.equal(supportProblem({ platform: "linux", env: { DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-1" }, x11Switch: true }), "");
-  assert.match(supportProblem({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-1" }, x11Switch: false }), /XWayland/);
-  assert.match(supportProblem({ platform: "darwin", env: {}, x11Switch: false }), /macOS/);
-  assert.match(supportProblem({ platform: "win32", env: {}, x11Switch: false }), /Windows/);
+  assert.equal(supportProblem({ platform: "linux", env: { DISPLAY: ":0" } }), "");
+  assert.equal(supportProblem({ platform: "linux", env: { DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-1" } }), "restart");
+  assert.equal(supportProblem({ platform: "linux", env: { DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-1" }, ozone: "x11" }), "");
+  assert.match(supportProblem({ platform: "linux", env: { WAYLAND_DISPLAY: "wayland-1" } }), /XWayland/);
+  assert.match(supportProblem({ platform: "darwin", env: {} }), /macOS/);
+  assert.match(supportProblem({ platform: "win32", env: {} }), /Windows/);
 });
 
 test("Raticode restarts on X11 only when Gecko is chosen on a Wayland desktop", (t) => {

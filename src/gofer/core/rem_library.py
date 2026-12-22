@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from gofer.core.mcp_secrets import mcp_key_exposure
 from gofer.core.prompt_envelope import McpReference
 from gofer.utils.atomic_output import replace_file
 
@@ -33,6 +34,7 @@ RESERVED_MCP_NAMES = frozenset(
     {
         "fleet",
         "rem_artifacts",
+        "rem_device_test",
         "rem_threads",
         "rem_wait",
         "reports",
@@ -124,11 +126,12 @@ def load_library(data_dir: Path) -> RemLibrary:
 
 def _save_library(data_dir: Path, library: RemLibrary) -> None:
     data = library.model_dump(mode="json")
-    # An empty env list stays out of the file, so a Raticode version without the field
-    # can still read the library.
+    # Empty env and secret lists stay out of the file, so a Raticode version without
+    # those fields can still read the library.
     for server in data["mcpServers"]:
-        if not server.get("env"):
-            server.pop("env", None)
+        for key in ("env", "secretHeaders", "secretEnv"):
+            if not server.get(key):
+                server.pop(key, None)
     replace_file(library_path(data_dir), (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
@@ -235,8 +238,26 @@ def snapshot(data_dir: Path) -> dict[str, Any]:
     return {
         "skillsDir": str(skills_dir(data_dir)),
         "skills": discover_skills(data_dir),
-        "mcpServers": [server.model_dump() for server in library.mcpServers],
+        "mcpServers": [_server_entry(server, data_dir) for server in library.mcpServers],
     }
+
+
+def _server_entry(server: LibraryMcpServer, data_dir: Path) -> dict[str, Any]:
+    """A server as the app and CLI list it, with keyWarning when its URL or arguments
+    hold a key (gofer.core.mcp_secrets.mcp_key_exposure).
+
+    A server with keys from workflow secrets also gets secretStatus: each secret's name
+    and where a turn would read it ("saved", "secrets folder", "environment" or
+    "missing"). Only names and states, never a value, and never from the keychain.
+    """
+    from gofer.rattish.workflow_secrets import secret_status
+
+    entry = server.model_dump()
+    if reason := mcp_key_exposure(server):
+        entry["keyWarning"] = reason
+    if names := sorted({secret for _key, secret in server.secret_names}):
+        entry["secretStatus"] = {name: secret_status(name, data_dir) for name in names}
+    return entry
 
 
 def add_skill(data_dir: Path, path: str, *, added_by: Source = "app") -> dict[str, Any]:
@@ -390,7 +411,15 @@ def with_library_resources(
         resolved.append(
             {
                 **definition.model_dump(
-                    include={"name", "type", "url", "command", "args"},
+                    include={
+                        "name",
+                        "type",
+                        "url",
+                        "command",
+                        "args",
+                        "secretHeaders",
+                        "secretEnv",
+                    },
                 ),
                 "enabled": item.get("enabled", True) is not False,
                 "library": True,

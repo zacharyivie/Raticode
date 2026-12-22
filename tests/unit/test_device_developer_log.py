@@ -105,6 +105,23 @@ def test_bare_tokens_with_known_prefixes_are_redacted():
         assert app_log.redact(plain) == plain
 
 
+REDACTION_CASES = json.loads(
+    (Path(__file__).parents[1] / "fixtures/log-redaction-cases.json").read_text(encoding="utf-8")
+)["cases"]
+
+
+def test_redaction_matches_the_cases_shared_with_the_electron_log():
+    # frontend/electron/tests/log-redaction-cases.test.cjs runs the same cases through
+    # app-log.cjs, so the two copies of the redactor can't drift apart.
+    assert sum(case["group"] == "round 16 probe" for case in REDACTION_CASES) >= 14
+    for case in REDACTION_CASES:
+        assert app_log.redact(case["input"]) == case["expected"], case["name"]
+        if case["group"] == "kept":
+            assert case["expected"] == case["input"], case["name"]
+        else:
+            assert case["expected"] != case["input"], case["name"]
+
+
 def test_large_answers_stay_inside_the_result_limit(tmp_path):
     log = tmp_path / "app.jsonl"
     write(log, *(line("info", "é" * 7000) for _ in range(300)))
@@ -137,3 +154,16 @@ def test_configured_path_comes_from_the_window(monkeypatch, tmp_path):
     assert app_log.configured_path() == os.fspath(tmp_path / "app.jsonl")
     monkeypatch.delenv("GOFER_APP_LOG")
     assert app_log.configured_path() is None
+
+
+def test_repeated_token_starts_are_redacted_in_linear_time():
+    """A line of repeated "eyJ-" or "PRIVATE KEY " used to take quadratic time (1.5 s at
+    100 KB); both now finish quickly, and a real token or key is still hidden."""
+    import time
+
+    for text in ("eyJ-" * 100_000, "-----BEGIN " + "PRIVATE KEY " * 33_000):
+        started = time.perf_counter()
+        app_log.redact(text)
+        assert time.perf_counter() - started < 1.0
+    token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
+    assert token not in app_log.redact(f"Bearer-less {token} here")

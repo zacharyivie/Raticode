@@ -15,6 +15,12 @@ const SETTINGS_LABELS = {
   linux: "Open system default apps",
 };
 
+export const DEFAULT_BROWSER_TEXT = {
+  ...SETTINGS_LABELS,
+  makeDefault: "Make Raticode the default browser…",
+  check: "Check again",
+};
+
 const HOW_TO = {
   win32: "In Windows Settings, choose Raticode under Default apps, then Set default.",
   darwin: "In System Settings, set Default web browser to Raticode. macOS may ask you to confirm.",
@@ -74,9 +80,9 @@ export default function DefaultBrowserSettings() {
           <button type="button" className={BUTTON} disabled={busy} onClick={() => void openSettings()}>{SETTINGS_LABELS[status.platform] || "Open system default apps"}</button>
         ) : null}
         {status?.canMakeDefault && status.isDefault !== true ? (
-          <button type="button" className={BUTTON} disabled={busy} onClick={() => void makeDefault()}>Make Raticode the default browser…</button>
+          <button type="button" className={BUTTON} disabled={busy} onClick={() => void makeDefault()}>{DEFAULT_BROWSER_TEXT.makeDefault}</button>
         ) : null}
-        <button type="button" className={BUTTON} disabled={busy} onClick={() => void run(refresh)}>Check again</button>
+        <button type="button" className={BUTTON} disabled={busy} onClick={() => void run(refresh)}>{DEFAULT_BROWSER_TEXT.check}</button>
       </div>
       {note ? <p className="text-[11px] text-muted">{note}</p> : null}
       {error ? <p role="alert" className="text-[11px] text-red-700">{error}</p> : null}

@@ -81,7 +81,7 @@ def gather(op: str, params: dict[str, Any], registered: Any, base: Path) -> dict
 
 
 def usd(value: Any, complete: bool = True) -> str:
-    from gofer.rattish.test_sets import format_usd
+    from gofer.rattish.run_usage import format_usd
 
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return "Unknown"

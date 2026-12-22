@@ -34,24 +34,12 @@ from gofer.devices.registry import DeviceRegistry, PairingError
 from gofer.devices.service import DeviceListener, DeviceSession
 from gofer.devices.storage import Identity, StorageError
 from gofer.devices.tls import DeviceTLS, DeviceTLSError
-
-
-class TestSecrets:
-    __test__ = False
-
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
+from tests.helpers.stand_ins import MemorySecrets
 
 
 @pytest.fixture
 def registry(tmp_path):
-    value = DeviceRegistry(tmp_path / "registry", TestSecrets(), initialize=True)
+    value = DeviceRegistry(tmp_path / "registry", MemorySecrets(), initialize=True)
     yield value
     value.close()
 
@@ -85,7 +73,7 @@ def binding(
 
 
 def test_identity_survives_restart_and_missing_key_never_replaced(tmp_path):
-    store = TestSecrets()
+    store = MemorySecrets()
     first = DeviceRegistry(tmp_path, store, initialize=True)
     identity = first.identity
     first.close()
@@ -99,18 +87,18 @@ def test_identity_survives_restart_and_missing_key_never_replaced(tmp_path):
 
 
 def test_failed_first_credential_write_can_be_retried(tmp_path):
-    class Locked(TestSecrets):
+    class Locked(MemorySecrets):
         def put(self, account: str, value: str) -> None:
             raise StorageError("locked")
 
     with pytest.raises(StorageError):
         DeviceRegistry(tmp_path, Locked(), initialize=True)
-    recovered = DeviceRegistry(tmp_path, TestSecrets(), initialize=True)
+    recovered = DeviceRegistry(tmp_path, MemorySecrets(), initialize=True)
     recovered.close()
 
 
 def test_changed_or_corrupt_identity_fails_closed(tmp_path):
-    store = TestSecrets()
+    store = MemorySecrets()
     first = DeviceRegistry(tmp_path, store, initialize=True)
     first.close()
     key = next(iter(store.values))
@@ -197,7 +185,7 @@ def test_claims_without_the_qr_hash_cannot_exhaust_the_invitation(registry):
 
 
 def test_confirmation_ack_restart_routes_protected_and_revocation(tmp_path):
-    store = TestSecrets()
+    store = MemorySecrets()
     registry = DeviceRegistry(tmp_path, store, initialize=True)
     peer, pin = str(uuid4()), secrets.token_bytes(32)
     registry.propose(peer, pin, "controller", registry.clock() + 300)
@@ -377,8 +365,8 @@ def test_resume_claim_cannot_use_another_peers_id(registry):
 
 @pytest.mark.asyncio
 async def test_two_desktops_pair_over_actual_bounded_loopback_stream(tmp_path):
-    a = DeviceRegistry(tmp_path / "a", TestSecrets(), initialize=True)
-    b = DeviceRegistry(tmp_path / "b", TestSecrets(), initialize=True)
+    a = DeviceRegistry(tmp_path / "a", MemorySecrets(), initialize=True)
+    b = DeviceRegistry(tmp_path / "b", MemorySecrets(), initialize=True)
     invites = Invitations(a)
     listener = DeviceListener(a, invites)
     port = await listener.start()
@@ -458,6 +446,9 @@ async def test_phone_that_drops_mid_reply_ends_session_without_a_warning_per_fra
         def poll(self) -> list[bytes]:
             raise AssertionError("the session must end on the failed reply")
 
+        def ended(self) -> None:
+            self.closed = True
+
     monkeypatch.setattr("gofer.devices.service.DeviceSession", DroppedSession)
     listener = DeviceListener(registry, Invitations(registry))
     port = await listener.start()
@@ -505,7 +496,7 @@ async def test_desktop_flush_to_dropped_peer_raises_without_a_warning_per_frame(
 
 
 def test_local_control_gate_and_no_secrets_in_status(tmp_path):
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         with pytest.raises(PairingError, match="experimental_network_opt_in_required"):
@@ -542,7 +533,7 @@ def test_phone_invitation_requires_a_local_network_address(tmp_path, monkeypatch
     monkeypatch.setenv("RATICODE_DEVICE_EXPERIMENTAL_NETWORK", "1")
     monkeypatch.setenv("RATICODE_DEVICE_HOST", host)
     monkeypatch.setattr(DeviceListener, "start", local_listener)
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         status = control.status()
@@ -625,7 +616,7 @@ def test_transaction_rollback_does_not_leave_partial_confirmation(registry):
 async def test_two_desktop_reconnect_survives_registry_restart(tmp_path):
     from gofer.devices.client import reconnect_desktop
 
-    sa, sb = TestSecrets(), TestSecrets()
+    sa, sb = MemorySecrets(), MemorySecrets()
     a = DeviceRegistry(tmp_path / "a", sa, initialize=True)
     b = DeviceRegistry(tmp_path / "b", sb, initialize=True)
     invites = Invitations(a)
@@ -687,7 +678,7 @@ def test_real_process_death_preserves_confirmed_enrollment(tmp_path):
     import subprocess
     import sys
 
-    store = TestSecrets()
+    store = MemorySecrets()
     registry = DeviceRegistry(tmp_path, store, initialize=True)
     peer, pin = str(uuid4()), secrets.token_bytes(32)
     registry.propose(peer, pin, "controller", registry.clock() + 300)
@@ -726,7 +717,7 @@ os._exit(17)
 def test_experimental_network_requires_explicit_opt_in(tmp_path, monkeypatch):
     monkeypatch.setenv("RATICODE_DEVICE_HOST", "192.168.1.10")
     monkeypatch.delenv("RATICODE_DEVICE_EXPERIMENTAL_NETWORK", raising=False)
-    disabled = DeviceControl(tmp_path, store=TestSecrets())
+    disabled = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         assert disabled.status()["error"]
         with pytest.raises(PairingError, match="configuration_invalid"):
@@ -736,7 +727,7 @@ def test_experimental_network_requires_explicit_opt_in(tmp_path, monkeypatch):
         disabled.close()
     monkeypatch.setenv("RATICODE_DEVICE_EXPERIMENTAL_NETWORK", "1")
     # Constructing does not bind or create real credentials; explicit setup required.
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         assert control.experimental_network
         assert control.status()["network_release"] is False
@@ -745,7 +736,7 @@ def test_experimental_network_requires_explicit_opt_in(tmp_path, monkeypatch):
 
 
 def test_listener_port_and_identity_survive_service_restart(tmp_path):
-    store = TestSecrets()
+    store = MemorySecrets()
     first = DeviceControl(tmp_path, store=store)
     first.action({"action": "enable"})
     port, pin = first.port, first.status()["fingerprint"]
@@ -849,7 +840,7 @@ async def test_shared_lan_wire_fixtures():
 
 
 def test_corrupt_registry_disables_service_without_replacing_keys(tmp_path):
-    store = TestSecrets()
+    store = MemorySecrets()
     control = DeviceControl(tmp_path, store=store)
     control.action({"action": "enable"})
     control.close()
@@ -866,7 +857,7 @@ def test_corrupt_registry_disables_service_without_replacing_keys(tmp_path):
 
 @pytest.mark.parametrize("role", ["controller", "desktop"])
 def test_enrollment_persists_empty_capabilities_on_resume(tmp_path, role):
-    store = TestSecrets()
+    store = MemorySecrets()
     registry = DeviceRegistry(tmp_path, store, initialize=True)
     peer, pin = str(uuid4()), secrets.token_bytes(32)
     registry.propose(peer, pin, role, registry.clock() + 300)
@@ -1040,7 +1031,7 @@ def test_old_tls_session_cannot_survive_unpair_and_same_identity_reenrollment(re
 
 @pytest.mark.parametrize("action", ["unpair", "remove_revoked"])
 def test_control_removes_device_without_restoring_trust(tmp_path, action):
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         registry = control.registry
@@ -1058,7 +1049,7 @@ def test_control_removes_device_without_restoring_trust(tmp_path, action):
 
 
 def test_legacy_registry_gains_stable_generation_without_changing_trust(tmp_path):
-    store = TestSecrets()
+    store = MemorySecrets()
     registry = DeviceRegistry(tmp_path, store, initialize=True)
     peer, pin = str(uuid4()), secrets.token_bytes(32)
     registry.propose(peer, pin, "controller", registry.clock() + 300)
@@ -1113,6 +1104,33 @@ def test_device_refusals_name_their_cause_and_log_once(tmp_path, monkeypatch, ca
         (logging.DEBUG, "Device action enable refused: workspace_history_quota"),
         (logging.INFO, "Device action enable refused: peer_unknown"),
     ]
+
+
+def test_lasting_device_refusal_logs_at_info_once_an_hour(tmp_path, monkeypatch, caplog):
+    """The desktop retries a refusal every 10 minutes; each retry used to log at INFO."""
+    import logging
+
+    from gofer.ui import server as server_module
+    from tests.unit import test_ui_server as harness
+
+    server = harness._fake_server(tmp_path / "data")
+
+    class Devices:
+        def action(self, body):
+            raise PairingError("workspace_history_quota")
+
+    server.devices = Devices()
+    monkeypatch.setattr(harness, "_fake_server", lambda *_args, **_kwargs: server)
+    minutes = 0.0
+    notices = server_module._device_refusals
+    monkeypatch.setattr(notices, "clock", lambda: 1_000_000 + minutes * 60)
+    monkeypatch.setattr(notices, "seen", {})
+    with caplog.at_level(logging.DEBUG, logger="gofer.ui.server"):
+        for minutes in (0, 11, 61):
+            answer = harness._request(tmp_path, "POST", "/api/devices", body={"action": "enable"})
+            assert answer.status == 400
+    refusals = [r for r in caplog.records if "refused" in r.getMessage()]
+    assert [r.levelno for r in refusals] == [logging.INFO, logging.DEBUG, logging.INFO]
 
 
 def test_oversized_device_body_and_sharing_off_get_readable_refusals(tmp_path, monkeypatch):
@@ -1173,7 +1191,7 @@ def test_the_invitation_fixes_the_role_a_claim_may_have(registry, invited, claim
 
 
 def test_the_paired_devices_invite_names_the_device(tmp_path):
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         with pytest.raises(PairingError, match="invalid_role"):

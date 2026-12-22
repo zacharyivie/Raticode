@@ -12,19 +12,7 @@ from typing import Any
 import pytest
 
 from gofer.devices.control import DeviceControl
-
-
-class TestSecrets:
-    __test__ = False
-
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-
-    def get(self, account: str) -> str | None:
-        return self.values.get(account)
-
-    def put(self, account: str, value: str) -> None:
-        self.values[account] = value
+from tests.helpers.stand_ins import MemorySecrets
 
 
 def wait(condition: Callable[[], Any], timeout: float = 15) -> Any:
@@ -74,7 +62,7 @@ def desktops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callab
     created: list[DeviceControl] = []
 
     def make() -> DeviceControl:
-        control = DeviceControl(tmp_path / str(len(created)), store=TestSecrets())
+        control = DeviceControl(tmp_path / str(len(created)), store=MemorySecrets())
         control.action({"action": "enable"})
         created.append(control)
         return control

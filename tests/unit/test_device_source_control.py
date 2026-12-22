@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -420,6 +421,48 @@ def test_history_reads_never_change_the_repository(desk):
     )
     after = {p: p.stat().st_mtime_ns for p in (root / ".git").rglob("*") if p.is_file()}
     assert after == before
+
+
+def make_promisor(root: Path, blob: str) -> Path:
+    """Make ``root`` look like a partial clone whose ssh command leaves a marker.
+
+    The folder's own config names a "promisor" remote and a ``core.sshCommand``, and
+    ``blob`` is deleted. A read that fetched the missing object would run that command.
+    """
+    marker = root.parent / "ssh-command-ran"
+    script = root.parent / "ssh-command.sh"
+    script.write_text(f'#!/bin/sh\necho "$@" >> {shlex.quote(str(marker))}\nexit 1\n')
+    script.chmod(0o755)
+    (root / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    run(root, "config", "core.repositoryformatversion", "1")
+    run(root, "config", "extensions.partialClone", "origin")
+    run(root, "config", "remote.origin.url", "ssh://promisor.invalid/repo")
+    run(root, "config", "remote.origin.promisor", "true")
+    # Git runs it through sh, and the test's folder name has a space.
+    run(root, "config", "core.sshCommand", shlex.quote(str(script)))
+    return marker
+
+
+def test_reads_never_fetch_a_missing_object_through_the_folders_ssh_command(desk):
+    _, _, send, roots, ids = desk
+    root = roots["Notes"]
+    repository(root)
+    head = run(root, "rev-parse", "HEAD").strip()
+    marker = make_promisor(root, run(root, "rev-parse", "HEAD:app.py").strip())
+    project = ids["Notes"]
+
+    shown = send(
+        "desktop.read",
+        "source_control.diff",
+        {"project_id": project, "source": "commit", "hash": head, "path": "app.py"},
+    )
+    send("desktop.read", "source_control.commit", {"project_id": project, "hash": head})
+    send("desktop.read", "source_control.history", {"project_id": project})
+    send("desktop.read", "source_control.read", {"project_id": project})
+
+    assert not marker.exists(), marker.read_text()
+    # The never-downloaded file shows as unreadable, as on the desktop.
+    assert shown["code"] == "unavailable"
 
 
 ROOT = Path(__file__).parents[2]

@@ -39,7 +39,7 @@ const tasks = [
       summary_short: `The review still has unresolved checks. Run this task again with project_dir set to ${longPath} so the worker can write there. Follow worktree-dev-flow: make a worktree off dev and build these four pieces.`,
       criteria: failedCriteria, tickets: [{ key: "REM-123", ticket_id: "t-123", title: `A ticket about ${longPath}`, role: "worked" }] } },
   { id: "task-repair", revision: 1, state: "enabled", type: "develop", title: "Fixing what the review found",
-    prompt: "Fix it.", project_dir: longPath, schedule: { kind: "once" }, acceptance_criteria: [],
+    prompt: "Fix it.", project_dir: longPath, schedule: { kind: "interval", every_minutes: 90 }, acceptance_criteria: [],
     active_run: { id: "run-repair-1", state: "repairing", started_at: ago(5), thread_id: "thread-repair", verification_thread_id: "thread-repair-check", criteria: failedCriteria } },
   { id: "task-waiting", revision: 1, state: "enabled", type: "develop", title: "Waits for the others", prompt: "Then this.", project_dir: longPath,
     schedule: { kind: "once" }, after: ["task-review"], acceptance_criteria: [], active_run: null, last_run: null,
@@ -90,6 +90,8 @@ async function main() {
             return new Response(JSON.stringify(payload), { headers: { "Content-Type": "application/json" } });
           };
           window.__rem = store;
+          // The headless display can report a hidden page, which pauses regular polling.
+          void store.refreshRemHome();
           const h = React.createElement;
           const side = Number(params.get("side"));
           createRoot(document.getElementById("root")).render(h("main", { style: { height: "100vh", display: "flex" } },
@@ -124,6 +126,10 @@ async function main() {
         const where = `${task.id} in a ${side} px sidebar (${theme})`;
         await evaluate(`window.__rem.openTaskSheet(${JSON.stringify(task.id)})`);
         await wait(`Boolean(document.querySelector('#sidebar-panel-rem .rem-status'))`);
+        if (task.schedule.kind === "interval") {
+          await wait(`document.getElementById("rem-task-repeat")?.value === "90"`);
+          assert.equal(await evaluate(`document.getElementById("rem-task-repeat-unit").value`), "minutes", where);
+        }
         // As it opens, with long reasons folded, then with every reason, passed check and update unfolded.
         for (const [state, top] of [["folded", 0], ["open", 0], ["open", 1e9]]) {
           if (state === "open") await evaluate(`document.querySelectorAll('.rem-check-more[aria-expanded=false]').forEach(b => b.click()); document.querySelectorAll('#sidebar-panel-rem details').forEach(d => { d.open = true; })`);

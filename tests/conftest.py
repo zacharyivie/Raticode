@@ -263,6 +263,14 @@ def isolated_gofer_data_dir(
     for name in list(os.environ):
         if name.startswith(("RATICODE_", "GOFER_", "GIT_CONFIG_")) or name == "GIT_CONFIG":
             monkeypatch.delenv(name)
+    # A sandboxed turn makes its saved-output folder in Claude Code's config folder.
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PROJECT_DIR_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    # The user's config folder, where Raticode's own Electron profile lives, follows the
+    # fake home rather than the real one.
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    # Browser profiles are looked for in the cache folder too; it follows the fake home.
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.setenv("NVM_DIR", str(home / ".nvm"))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
@@ -300,9 +308,19 @@ def isolated_gofer_data_dir(
     from gofer.core import provider_capabilities
 
     monkeypatch.setattr(provider_capabilities, "APP_VERSION_READS", False)
+    # Codex runs never ask a real Codex on PATH which -c settings it knows, so a command a
+    # test checks can't depend on the installed Codex. The check's own tests and the
+    # fake-CLI wire tests turn this back on.
+    from gofer.core import codex_config_check
+
+    monkeypatch.setattr(codex_config_check, "PROBES_ENABLED", False)
+    codex_config_check.forget()
     monkeypatch.setattr(provider_capabilities, "_app_versions", {})
-    # An account's sign-in check never finds or starts the provider's real CLI. With
-    # none, the state is unavailable, unless a test supplies its own CLI or run function.
+    # No sign-in noted as ending soon carries into another test's Rem notices.
+    monkeypatch.setattr(provider_accounts, "_sign_in_ends", {}, raising=False)
+    # A sign-in check (an account's, or the default sign-in's that Claude Code discovery
+    # reads its end date from) never finds or starts the provider's real CLI. With none,
+    # the state is unavailable, unless a test supplies its own CLI or run function.
     monkeypatch.setattr(provider_accounts, "status_executable", _supplied_status_cli)
     # Second Brain's related-meaning search never downloads its embedding model.
     # Tests that need vectors set library.model or replace _local_model or _embedding.
@@ -318,6 +336,14 @@ def isolated_gofer_data_dir(
     secrets_folder.configure_secrets_dir(None)
     if not already_there and shared_trusted_bin.is_dir():
         shutil.rmtree(shared_trusted_bin, ignore_errors=True)
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path) -> Path:
+    """A new, empty data folder for the test. A file that defines its own data_dir uses that."""
+    path = tmp_path / "data"
+    path.mkdir()
+    return path
 
 
 class FakeSubscription(Subscription):

@@ -12,9 +12,29 @@ each chunk of 16 kHz 16-bit mono PCM returns the phrases finished since the last
 and the words of the current phrase so far (the partial). The desktop window shows
 finished phrases plus the partial, so the append-only voice tidy keeps working.
 
-Two details keep the model from dropping words, measured on 80 clips before this was
-written: half a second of silence is fed before the first audio (and after each
-reset), and a phrase is only finished after 2.4 s of silence, never at short pauses.
+Three details keep the model from dropping words. Measured on 80 clips before this was
+written: half a second of silence is fed before the first audio (and after each finished
+phrase), and a phrase is only finished after 2.4 s of silence, never at short pauses. And
+the next phrase's stream hears the last second again (``CARRY_OVER_SAMPLES``), so
+speaking again just as a phrase ends keeps its first words.
+
+RT Computer Use's live voice also listens to how loud the sound is. The model's own
+endpoint counts silence as time without a new word, so a TV or people talking nearby
+kept a spoken command open for most of a minute, or for good. Live voice ends a phrase
+2.4 s after the speaker's own voice stops, drops the background words the model timed
+after it, and never holds a phrase longer than ``LIVE_MAX_PHRASE_SECONDS``.
+
+Live voice also listens for its spoken controls. Said alone, a short word such as "No" or
+"Stop" often came out of the model as nothing at all: on 60 recordings each of people
+saying one word (Google Speech Commands), plain decoding returned no words for 54 of 60
+"no", 29 of 60 "yes" and 29 of 60 "stop". Live voice streams pass those words to the
+model as hotwords (``LIVE_COMMANDS``), which needs beam search, and got 51, 59 and 59 of
+60 right, with no word heard in noise; long dictation scored the same (4.16% WER on 60
+LibriSpeech utterances, against 4.25% before) and gained no command word. While Rem
+waits for an answer, a phrase also ends after a shorter pause (``ANSWER_SILENCE_SECONDS``),
+so "yes" answers sooner. The wake word had the same problem: said alone, "computer" came
+out as nothing for 49 of 143 people. Wake word checks and live voice name the words they
+listen for (``listen_for``), and their streams have them as hotwords too.
 
 Nothing here logs audio or recognized words.
 """
@@ -23,9 +43,12 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import math
+import re
 import sys
 import threading
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +69,88 @@ ENDPOINT_SILENCE_SECONDS = 2.4
 # A phrase is also finished after this long, so a long dictation's committed text grows
 # in pieces. Resets happen at the next silence-free chunk boundary.
 ENDPOINT_MAX_PHRASE_SECONDS = 60.0
+# Sound heard again by the stream that starts after a finished phrase. The model ends a
+# phrase once it has decoded 2.4 s of silence, but up to about half a second more is still
+# waiting in its look-ahead: the start of the next phrase when someone speaks again right
+# away. Resetting the stream lost it ("God, as a direct" became "As a direct" in 10 of 28
+# pause lengths measured on two LibriSpeech clips); a new stream that hears the last second
+# again lost none and repeated no word of the phrase before. The second is all silence the
+# model already decoded, plus that look-ahead.
+CARRY_OVER_SAMPLES = SAMPLE_RATE
+# Live voice measures loudness in 100 ms frames. The speaker's level is the loud end
+# (95th percentile) of the last 10 s, so a click or a cough doesn't set it but a spoken
+# command of half a second does. A frame more than about 15 dB below it, or below the
+# floor, is quiet: background talk from across the room, hiss or a pause.
+LIVE_FRAME_SAMPLES = SAMPLE_RATE // 10
+LIVE_LEVEL_FRAMES = 100
+LIVE_LEVEL_PERCENTILE = 0.95
+LIVE_QUIET_RATIO = 0.18
+LIVE_SPEECH_FLOOR = 0.003
+# When the speaker's quiet ends a phrase, words the model timed this long after their
+# last loud frame are background and are left out. The margin covers a soft last
+# syllable and the model's timing.
+LIVE_TRIM_MARGIN_SECONDS = 0.6
+# Live voice never holds a phrase longer than this, even when sound never stops, such
+# as a loud TV. The instruction queue joins a command that runs on into the next phrase.
+LIVE_MAX_PHRASE_SECONDS = 15.0
+# After a takeover or prompt, live voice waits for a pause before it listens again.
+# Background sound can't make that wait longer than this.
+LIVE_MAX_DISCARD_SECONDS = 8.0
+# While Rem waits on the user (a question, an approval or a takeover), a phrase of up to
+# ANSWER_MAX_WORDS words ends this long after the speaker's voice stops, not 2.4 s: an
+# answer is short, and the user is waiting to see it taken.
+ANSWER_SILENCE_SECONDS = 1.2
+ANSWER_MAX_WORDS = 8
+# A phrase whose last word is "mute" or "unmute" (RT Computer Use's spoken mute) ends this
+# long after the speaker's voice stops, not 2.4 s, so live voice mutes about a second after
+# "mute" is said. Only a pause this long after the word splits "mute ... the video" in two.
+MUTE_SILENCE_SECONDS = 0.6
+_ENDS_WITH_MUTE = re.compile(
+    r"(?:^|[^\w'’])(?:un[\s-]?)?mute(?:[\s,]+please)?[\s.,!?]*$", re.IGNORECASE
+)
+# Live voice's spoken controls, spelled in the model's tokens (tokens.txt), with how much
+# each is boosted. "Stop" has two spellings: the model writes it "▁ S to p" more often
+# than "▁St op". Its boost is lower, because at 3 five of 60 people saying "go" became
+# "Stop", which ends live voice; at 2 none did. "No" needs more boost than the others to be
+# heard (51 of 60 at 4, 37 at 3), and at 4 no "go", "up", "down", "on", "off" or "left"
+# became "No". Only spellings the loaded model's tokens.txt has are used.
+LIVE_COMMANDS: tuple[tuple[str, float], ...] = (
+    ("▁Y es", 3.0),
+    ("▁y es", 3.0),
+    ("▁No", 4.0),
+    ("▁no", 4.0),
+    ("▁St op", 2.0),
+    ("▁st op", 2.0),
+    ("▁ S to p", 2.0),
+    ("▁ s to p", 2.0),
+    ("▁Con tin u e", 3.0),
+    ("▁con tin u e", 3.0),
+    ("▁Re s um e", 3.0),
+    ("▁res um e", 3.0),
+    ("▁mu te", 2.0),
+    ("▁M u te", 2.0),
+    ("▁M ut e", 2.0),
+    ("▁un mu te", 2.0),
+    ("▁Un mu te", 2.0),
+)
+# RT Computer Use's wake word, and other words a stream listens for (``listen_for``), are
+# boosted this much. A word the user typed has no fixed spelling in the model's tokens, so
+# ``word_hotwords`` spells it in the fewest tokens tokens.txt allows, as typed and
+# capitalized; for "computer" that is the model's own "▁Com pu ter". On 143 people saying
+# "computer" (Mozilla Common Voice), wake word checks heard it 88 times without the boost,
+# 123 at 2, 126 at 3. At 2 no start of 300 LibriSpeech sentences woke it, and only words
+# that sound almost the same did ("computed", "computation", one "composer"); at 3 a
+# "company", "come" and "compete" did too.
+LISTEN_FOR_BOOST = 2.0
+# At most this many words, each of at most this many characters, and this many spellings
+# of each.
+LISTEN_FOR_MAX_WORDS = 4
+LISTEN_FOR_MAX_CHARS = 40
+LISTEN_FOR_MAX_SPELLINGS = 4
+# The longest token in tokens.txt has fewer characters than this.
+_MAX_TOKEN_CHARS = 24
+# Beam search, which hotwords need, follows this many paths.
+BEAM_PATHS = 4
 NUM_THREADS = 2
 # The loaded model takes about 1 GB, so it is dropped after this long without a dictation.
 IDLE_UNLOAD_SECONDS = 10 * 60
@@ -165,8 +270,80 @@ def new_engine(model_dir: Path, sherpa_onnx: Any) -> Any:
         rule1_min_trailing_silence=ENDPOINT_SILENCE_SECONDS,
         rule2_min_trailing_silence=ENDPOINT_SILENCE_SECONDS,
         rule3_min_utterance_length=ENDPOINT_MAX_PHRASE_SECONDS,
-        decoding_method="greedy_search",
+        decoding_method="modified_beam_search",
+        max_active_paths=BEAM_PATHS,
     )
+
+
+def command_hotwords(model_dir: Path) -> str:
+    """``LIVE_COMMANDS`` as sherpa-onnx hotwords for a live voice stream, or "".
+
+    A spelling with a token the model's tokens.txt lacks is left out: sherpa-onnx drops
+    every hotword when it can't spell one.
+    """
+    vocabulary = _vocabulary(model_dir)
+    kept = [
+        f"{tokens} :{boost:g}"
+        for tokens, boost in LIVE_COMMANDS
+        if all(token in vocabulary for token in tokens.split())
+    ]
+    return "/".join(kept)
+
+
+def word_hotwords(model_dir: Path, words: Sequence[str]) -> str:
+    """Words a stream listens for, such as the wake word, as sherpa-onnx hotwords, or "".
+
+    Each word or phrase is spelled as typed in lower case and with a capital first letter,
+    in the fewest tokens the model's tokens.txt allows (up to ``LISTEN_FOR_MAX_SPELLINGS``
+    of them). Text it can't spell is left out.
+    """
+    vocabulary = _vocabulary(model_dir)
+    if not vocabulary:
+        return ""
+    spellings: list[str] = []
+    for word in list(words)[:LISTEN_FOR_MAX_WORDS]:
+        text = " ".join(str(word).split())[:LISTEN_FOR_MAX_CHARS].lower()
+        if not text:
+            continue
+        for variant in dict.fromkeys((text, text[:1].upper() + text[1:])):
+            for tokens in _spellings("▁" + variant.replace(" ", "▁"), vocabulary):
+                spelled = f"{' '.join(tokens)} :{LISTEN_FOR_BOOST:g}"
+                if spelled not in spellings:
+                    spellings.append(spelled)
+    return "/".join(spellings)
+
+
+def _vocabulary(model_dir: Path) -> set[str]:
+    """The model's tokens (tokens.txt), or none when it can't be read."""
+    try:
+        lines = (model_dir / MODEL_FILES_TOKENS).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    return {line.rsplit(" ", 1)[0] for line in lines if " " in line}
+
+
+def _spellings(text: str, vocabulary: set[str]) -> list[list[str]]:
+    """The ways to write ``text`` in the fewest tokens, at most LISTEN_FOR_MAX_SPELLINGS."""
+    # best[i]: the fewest tokens that write text[:i], and those spellings.
+    best: list[tuple[int, list[list[str]]] | None] = [None] * (len(text) + 1)
+    best[0] = (0, [[]])
+    for end in range(1, len(text) + 1):
+        found: tuple[int, list[list[str]]] | None = None
+        for start in range(max(0, end - _MAX_TOKEN_CHARS), end):
+            before = best[start]
+            token = text[start:end]
+            if before is None or token not in vocabulary:
+                continue
+            count = before[0] + 1
+            ways = [[*way, token] for way in before[1]]
+            if found is None or count < found[0]:
+                found = (count, ways)
+            elif count == found[0]:
+                found[1].extend(ways)
+        if found is not None:
+            best[end] = (found[0], found[1][:LISTEN_FOR_MAX_SPELLINGS])
+    last = best[-1]
+    return last[1] if last is not None and last[0] else []
 
 
 _ENGINE_LOCKS: dict[int, tuple[Any, threading.Lock]] = {}
@@ -201,32 +378,199 @@ class OfflineRecognizer:
     """
 
     engine: Any
+    # command_hotwords() for the engine's model: live voice streams listen for them.
+    commands: str = ""
+    # word_hotwords() for words every stream of this dictation listens for, such as the
+    # wake word in RT Computer Use's wake word checks and live voice.
+    listen_for: str = ""
     lock: threading.Lock = field(init=False)
     stream: Any = None
+    # Set by the first live voice chunk: from then on every stream gets the commands.
+    live: bool = False
     finished: bool = False
+    phrase_samples: int = 0
+    # The last CARRY_OVER_SAMPLES of sound fed, for the stream after a finished phrase.
+    recent: Any = None
+    # Live voice only. Positions count samples fed to the current stream: its lead-in
+    # silence, the second carried over from the phrase before, then new sound.
+    stream_samples: int = 0
+    phrase_start: int = 0
+    # The end of the current phrase's last loud frame, or None before one.
+    last_loud: int | None = None
+    # Where the current interruption's discarding began, or None outside one.
+    discard_start: int | None = None
+    levels: deque[float] = field(default_factory=lambda: deque(maxlen=LIVE_LEVEL_FRAMES))
+    frame_carry: list[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.lock = engine_lock(self.engine)
-        self.stream = self.engine.create_stream()
+        self.stream = self._new_stream()
         self._silence(LEAD_IN_SAMPLES)
+        self.recent = _zeros(0)
 
-    def accept(self, pcm: bytes) -> tuple[list[str], str]:
-        """Feeds 16-bit PCM; returns phrases finished by this chunk and the current partial."""
+    def accept(
+        self,
+        pcm: bytes,
+        *,
+        discard_on_endpoint: bool = False,
+        live_voice: bool = False,
+        answering: bool = False,
+    ) -> tuple[list[str], str]:
+        """Feeds 16-bit PCM; returns phrases finished by this chunk and the current partial.
+
+        ``answering``: live voice waits on the user's answer, so a short phrase ends after
+        ``ANSWER_SILENCE_SECONDS`` of the speaker's quiet.
+        """
         if self.finished:
             return [], ""
         samples = _float_samples(pcm)
         finals: list[str] = []
         with self.lock:
+            if live_voice and not self.live:
+                self.live = True
+                if self.commands and not len(self.recent):
+                    # Nothing but the lead-in silence was fed: start over with the commands.
+                    self.stream = self._new_stream()
+                    self.stream_samples = 0
+                    self._silence(LEAD_IN_SAMPLES)
             self.stream.accept_waveform(SAMPLE_RATE, samples)
+            self.recent = _last(self.recent, samples, CARRY_OVER_SAMPLES)
+            self.phrase_samples += len(samples)
+            self.stream_samples += len(samples)
+            if live_voice:
+                self._listen(samples, discard_on_endpoint)
             self._decode()
             text = _text(self.engine.get_result(self.stream))
-            if self.engine.is_endpoint(self.stream):
-                if text:
+            model_endpoint = self.engine.is_endpoint(self.stream)
+            # An answer is short: it ends after a shorter pause than an instruction.
+            pause = (
+                ANSWER_SILENCE_SECONDS
+                if answering and len(text.split()) <= ANSWER_MAX_WORDS
+                else ENDPOINT_SILENCE_SECONDS
+            )
+            # "Mute" or "unmute" said last: live voice acts on it after a short pause.
+            if live_voice and _ENDS_WITH_MUTE.search(text):
+                pause = MUTE_SILENCE_SECONDS
+            ended = model_endpoint or (
+                live_voice and self._phrase_over(text, discard_on_endpoint, pause)
+            )
+            if ended:
+                if not model_endpoint and self._speaker_quiet(pause) and not discard_on_endpoint:
+                    text = self._words_before_quiet(text)
+                self.phrase_samples = 0
+                if text or discard_on_endpoint:
                     finals.append(text)
                 text = ""
-                self.engine.reset(self.stream)
-                self._silence(LEAD_IN_SAMPLES)
+                if discard_on_endpoint:
+                    # Keep recognizing Stop through an interruption. At the next
+                    # endpoint, even a silent one, drop all look-ahead audio too.
+                    self.stream = self._new_stream()
+                    self.stream_samples = 0
+                    self._silence(LEAD_IN_SAMPLES)
+                    self._phrase_begins()
+                else:
+                    # The next phrase may already have started (CARRY_OVER_SAMPLES).
+                    self.stream = self._new_stream()
+                    self.stream_samples = 0
+                    self._silence(LEAD_IN_SAMPLES)
+                    self.stream.accept_waveform(SAMPLE_RATE, self.recent)
+                    self._phrase_begins()
+                    self.stream_samples += len(self.recent)
+                    self.phrase_samples = len(self.recent)
+                    if live_voice:
+                        self._listen_again(self.recent)
         return finals, text
+
+    def _phrase_begins(self) -> None:
+        """A new phrase starts at the stream's current position."""
+        self.phrase_start = self.stream_samples
+        self.last_loud = None
+        self.discard_start = None
+        self.frame_carry = []
+
+    def _listen_again(self, carried: Any) -> None:
+        """Marks the loud frames of the second carried into a new phrase's stream.
+
+        That sound is already in the speaker's level, so it only places the new phrase's
+        last loud frame: a next instruction that began in it counts as speech.
+        """
+        if not self.levels:
+            return
+        values = _as_floats(carried)
+        threshold = max(LIVE_SPEECH_FLOOR, _percentile(self.levels) * LIVE_QUIET_RATIO)
+        for offset in range(0, len(values), LIVE_FRAME_SAMPLES):
+            frame = values[offset : offset + LIVE_FRAME_SAMPLES]
+            if _rms(frame) >= threshold:
+                self.last_loud = self.phrase_start + offset + len(frame)
+
+    def _listen(self, samples: Any, discarding: bool) -> None:
+        """Marks the loud frames of a live voice chunk against the speaker's level."""
+        start = self.stream_samples - len(samples) - len(self.frame_carry)
+        if discarding and self.discard_start is None:
+            self.discard_start = self.stream_samples - len(samples)
+        values = [*self.frame_carry, *_as_floats(samples)]
+        whole = len(values) - len(values) % LIVE_FRAME_SAMPLES
+        for offset in range(0, whole, LIVE_FRAME_SAMPLES):
+            level = _rms(values[offset : offset + LIVE_FRAME_SAMPLES])
+            self.levels.append(level)
+            threshold = max(LIVE_SPEECH_FLOOR, _percentile(self.levels) * LIVE_QUIET_RATIO)
+            if level >= threshold:
+                self.last_loud = start + offset + LIVE_FRAME_SAMPLES
+        self.frame_carry = values[whole:]
+
+    def _quiet_samples(self) -> int:
+        return self.stream_samples - max(self.last_loud or 0, self.phrase_start)
+
+    def _new_stream(self) -> Any:
+        """A fresh stream; a live voice one listens for the spoken controls."""
+        hotwords = "/".join(
+            words for words in (self.commands if self.live else "", self.listen_for) if words
+        )
+        if hotwords:
+            return self.engine.create_stream(hotwords)
+        return self.engine.create_stream()
+
+    def _speaker_quiet(self, pause: float = ENDPOINT_SILENCE_SECONDS) -> bool:
+        return self._quiet_samples() >= pause * SAMPLE_RATE
+
+    def _phrase_over(
+        self, text: str, discarding: bool, pause: float = ENDPOINT_SILENCE_SECONDS
+    ) -> bool:
+        """Whether live voice ends the phrase though the model hears it going on.
+
+        ``pause`` is how long the speaker must be quiet first.
+        """
+        if discarding:
+            waited = self.stream_samples - (self.discard_start or self.stream_samples)
+            return self._speaker_quiet(pause) or waited >= LIVE_MAX_DISCARD_SECONDS * SAMPLE_RATE
+        if not text:
+            return False
+        if self.phrase_samples >= LIVE_MAX_PHRASE_SECONDS * SAMPLE_RATE:
+            return True
+        # Words with no loud frame at all wait for the model's endpoint or the limit:
+        # they may be the speaker talking softly.
+        return self.last_loud is not None and self._speaker_quiet(pause)
+
+    def _words_before_quiet(self, text: str) -> str:
+        """The phrase's words up to shortly after the speaker's last loud frame."""
+        result_all = getattr(self.engine, "get_result_all", None)
+        if result_all is None or self.last_loud is None:
+            return text
+        result = result_all(self.stream)
+        tokens = list(getattr(result, "tokens", None) or [])
+        times = list(getattr(result, "timestamps", None) or [])
+        if not tokens or len(tokens) != len(times):
+            return text
+        # Token times count from the start of the stream's current segment.
+        offset = float(getattr(result, "start_time", 0.0) or 0.0)
+        cutoff = self.last_loud / SAMPLE_RATE + LIVE_TRIM_MARGIN_SECONDS
+        kept = [token for token, time in zip(tokens, times, strict=True) if offset + time <= cutoff]
+        count = len("".join(kept).split())
+        words = text.split()
+        # Never return nothing for a phrase that had words: they may be the speaker's.
+        if not count or count >= len(words):
+            return text
+        return " ".join(words[:count])
 
     def finish(self) -> str:
         """Ends the dictation and returns the words of the last phrase."""
@@ -245,6 +589,21 @@ class OfflineRecognizer:
 
     def _silence(self, samples: int) -> None:
         self.stream.accept_waveform(SAMPLE_RATE, _zeros(samples))
+        self.stream_samples += samples
+
+
+def _as_floats(samples: Any) -> list[float]:
+    tolist = getattr(samples, "tolist", None)
+    return list(tolist() if callable(tolist) else samples)
+
+
+def _rms(frame: Sequence[float]) -> float:
+    return math.sqrt(sum(value * value for value in frame) / len(frame)) if frame else 0.0
+
+
+def _percentile(levels: deque[float]) -> float:
+    ordered = sorted(levels)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * LIVE_LEVEL_PERCENTILE))]
 
 
 def _float_samples(pcm: bytes) -> Any:
@@ -256,6 +615,15 @@ def _float_samples(pcm: bytes) -> Any:
         values = memoryview(pcm[: count * 2]).cast("h")
         return [value / 32768.0 for value in values]
     return np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _last(kept: Any, samples: Any, limit: int) -> Any:
+    """The newest [limit] samples of [kept] followed by [samples]."""
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - numpy ships with Raticode
+        return (list(kept) + list(samples))[-limit:]
+    return np.concatenate([np.asarray(kept, dtype=np.float32), samples])[-limit:]
 
 
 def _zeros(samples: int) -> Any:

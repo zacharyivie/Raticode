@@ -44,7 +44,7 @@ Raticode rattish run WORKFLOW_PATH --input 'message="Hello from an input"' --for
 - The value after `=` is JSON, so a string needs JSON quotes inside the shell argument.
 - Repeat `--input` for more values.
 - Invalid inputs fail before anything runs.
-- Each run saves its input values in its run folder so you can [resume it or run it again](../studio/runs.md#saved-inputs-and-trigger-events) (from 0.5.5). An input whose schema says `"format": "password"` is never saved; you enter it again when you resume or run again. A step that reads one is treated like a step that reads a [secret](#what-raticode-keeps-out-of-records): its value shows as `[REDACTED]` in the step's output and errors, the step's answer isn't cached, and an agent or common LLM task step doesn't add the exchange to its `memory`.
+- Each run saves its input values in its run folder so you can [resume it or run it again](../studio/runs.md#saved-inputs-and-trigger-events) (from 0.5.5). An input whose schema says `"format": "password"` is never saved; you enter it again when you resume or run again. The Run dialog masks its field. A step that reads one is treated like a step that reads a [secret](#what-raticode-keeps-out-of-records): its value shows as `[REDACTED]` in the step's output and errors, the step's answer isn't cached, and an agent or common LLM task step doesn't add the exchange to its `memory`.
 
 ## File inputs
 
@@ -74,7 +74,7 @@ Node summarize:
 - `max-size` is a number of bytes or a size such as `500 KB` or `5 MB`, up to `1 GB`. It defaults to 20 MB, the same limit as a file you [attach to Rem's chat](../rem/attachments.md).
 - A file input can't have a `default`, and `format: "file"` works only on the input's own schema, not inside a list or object. Make the input optional (`required: false`) when the workflow can run without one.
 
-When a run starts, Raticode checks that the file exists and fits, then copies it into the run's folder, beside the run's record, as `RUN_ID.files/INPUT/FILE_NAME`. Only your user account can read the copy and its folders. The input's value is the copy's absolute path, so a step reads it as `$DOCUMENT` in a command, or `{{document}}` in a prompt. Later changes to the original file can't change the run, and agent steps in the [sandbox](../nodes/agent.md) can read the copy.
+When a run starts, Raticode checks that the file exists and fits, then copies it into the run's folder, beside the run's record, as `RUN_ID.files/INPUT/FILE_NAME`. Only your user account can read the copy and its folders. The input's value is the copy's absolute path, so a step reads it as `$DOCUMENT` in a command, or <span v-pre>`{{document}}`</span> in a prompt. Later changes to the original file can't change the run, and agent steps in the [sandbox](../nodes/agent.md) can read the copy.
 
 - **Resume**, **Run again** and **Run from here** use the earlier run's copy, not the original. Each run gets its own copy, so deleting one run never removes another's file. If the copy is gone, they say so; start a new run and choose the file again.
 - The copy is deleted with its run: by the automatic clean-up of old runs, by **Prune**, and when you delete the workflow.
@@ -114,7 +114,7 @@ with:
   report: node.collect.output.stdout
 ```
 
-- Use the name in a prompt as `{{report}}`.
+- Use the name in a prompt as <span v-pre>`{{report}}`</span>.
 - <span v-pre>The value goes into the text as it is, even when it contains `{{` or `}}`, such as an HTML page or another template. Raticode never fills placeholders inside a value, so a value of `{{other}}` stays that text. To write literal braces in your own prompt, type `{{{{` and `}}}}`.</span>
 - If the name matches one of the node's input ports, the value also goes to that port.
 - Command and script nodes get other bindings as uppercase environment variables: `build-mode` becomes `BUILD_MODE`. Structured values arrive as compact JSON.
@@ -151,12 +151,20 @@ A saved value wins over the folder file, and both win over an environment variab
 
 ### Save a secret
 
-- **In the Studio:** open the workflow, choose **Workflow settings** from the graph's **More** menu, and scroll to **Secrets**. **This workflow uses** lists each name the workflow references as **Saved**, **Secrets folder**, **From environment** or **Missing**; **Save value** next to one stores it. **Add secret** saves any other name, and each saved name has **Replace** and **Remove**. On a headless backend, **From the secrets folder** lists the folder's workflow secrets; they're read-only there.
-- **From the CLI:** `Raticode rattish secrets set SERVICE_TOKEN` asks for the value without showing it. `--stdin` reads it from standard input instead, which also keeps line breaks, such as in a private key. `Raticode rattish secrets list` shows saved names and `Raticode rattish secrets remove SERVICE_TOKEN` deletes one.
+- Open **Settings > Secrets** to manage saved secrets without opening a workflow. *New in Raticode 0.8.0.*
+- In a workflow, choose **Workflow settings** from the graph's **More** menu and scroll to **Secrets**. **This workflow uses** lists each name as **Saved**, **Secrets folder**, **From environment** or **Missing**. Choose **Save value** to save a keychain value for a name the workflow uses.
 
-Saved secrets belong to this computer and its Raticode data folder, and every workflow you run there can read them. Names start with a letter or underscore and use letters, digits, `_`, `.` and `-`. A value can be up to 16 KiB.
+In either place, choose **Add secret** for a new name. If the name is already saved, Raticode identifies it and leaves the saved value unchanged. *Fixed in Raticode 0.8.0.*
 
-Raticode never shows a saved value again: not in the Studio, the CLI or the phone. To change one, save it again. Saving and removing only work from your own terminal or the app; inside a Rem or worker turn the CLI refuses.
+To change a value, choose **Replace** next to its name under **Saved on this computer**, enter the new value and choose **Replace secret**. **Remove** deletes the saved value. On a headless backend, entries under **From the secrets folder** are read-only.
+
+If Raticode can't verify the saved names, it leaves the keychain unchanged. Check the permissions on `workflow-secrets.json` in the Raticode data folder. If the file is damaged or a name in the keychain is missing from the list, restore the file from a backup before using **Replace**.
+
+From the CLI, `Raticode rattish secrets set SERVICE_TOKEN` asks for the value without showing it and replaces any saved value for that name. `--stdin` reads from standard input and keeps line breaks, such as in a private key. `Raticode rattish secrets list` shows saved names and `Raticode rattish secrets remove SERVICE_TOKEN` deletes one.
+
+Saved secrets belong to this computer and its Raticode data folder, and every workflow you run there can read them. MCP servers in Rem's list can send one as a header or get one in an environment variable too: see [Keys from workflow secrets](../rem/resources.md#keys-from-workflow-secrets). Names start with a letter or underscore and use letters, digits, `_`, `.` and `-`. A value can be up to 16 KiB.
+
+Raticode never shows a saved value again in the Studio, the CLI or the phone. You can save and remove secrets in the app or your own terminal. The CLI refuses both actions inside a Rem or worker turn.
 
 ### On a server without a keychain
 
@@ -209,7 +217,12 @@ Preflight stops the run with `RATTISH_PREFLIGHT_SECRET_UNAVAILABLE`. The message
 - Compilation records the reference, never the credential.
 - Secrets can't be route predicates or public workflow outputs.
 - A node's output and errors show `[REDACTED]` wherever a secret's value appears, and run records keep only the redacted copy.
+- Redaction also catches a secret written URL-encoded, as in a query string (`+` as `%2B` or `%2b`, a space as `%20` or `+`), JSON-escaped (`"` as `\"`), or HTML-escaped (`&` as `&amp;`, `<` as `&lt;`). So an `http-request` node's `url` output shows `[REDACTED]` where `params` put a secret.
+- A number in a node's output whose digits are a secret, such as a PIN that comes back as `{"pin": 482913}`, shows as the text `[REDACTED]`.
+- When two secrets overlap in the same text, the whole stretch they cover becomes one `[REDACTED]`, so no piece of either is left.
+- A change a node makes to a secret itself is not redacted. Base64 or a hash printed by a shell command, or a secret split across lines, stays in the output as printed, so don't print one.
 - A node that reads a secret never saves its answer to the result cache or, for an agent or common LLM task step, to its `memory`.
+- A secret or password input passed into a [child workflow](../nodes/workflow.md#secrets-and-passwords-in-a-child) stays a secret there. Each child step that reads text containing it redacts it the same way, including in a phone notice, and doesn't cache it or add it to `memory`. A child that passes it on to its own child keeps it secret too.
 - The keychain holds the values. A small `workflow-secrets.json` in the data folder lists only the saved names and when they were saved. Raticode never writes a value to the secrets folder. See [Permissions and local data](../advanced/security.md#credentials).
 
 ## Reuse a child workflow

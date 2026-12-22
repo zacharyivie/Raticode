@@ -7,6 +7,7 @@ from typing import Any
 from gofer.core.provider_capabilities import resolve_provider_executable
 from gofer.core.provider_permissions import provider_permission_args
 from gofer.core.provider_profiles import ResolvedProviderSettings
+from gofer.core.provider_speed import claude_model_args
 from gofer.core.usage_context import note_cost_cap, run_cost_budget
 from gofer.subscriptions.base import Subscription
 
@@ -62,12 +63,16 @@ class ClaudeCodeSubscription(Subscription):
             "--verbose",
         ]
         if provider_settings:
-            if provider_settings.model:
-                cmd += ["--model", provider_settings.model]
+            args = []
             if provider_settings.effort:
-                cmd += ["--effort", provider_settings.effort]
-            cmd += provider_permission_args("claude_code", provider_settings.approval_mode)
-            cmd += provider_settings.extra_args
+                args += ["--effort", provider_settings.effort]
+            args += provider_permission_args("claude_code", provider_settings.approval_mode)
+            args += provider_settings.extra_args
+            cmd += (
+                claude_model_args(provider_settings.model, args)
+                if provider_settings.model
+                else args
+            )
         for path in extra_paths or []:
             cmd += ["--add-dir", str(path)]
         if not self.prompt_via_stdin:

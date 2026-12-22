@@ -25,9 +25,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
+from gofer.core.sqlite_busy import read_only_store
+from gofer.utils.instants import stored_instant
 from gofer.utils.logging import get_logger
 from gofer.utils.size_text import size_text
 
@@ -205,9 +206,11 @@ def evidence_folder(data_dir: Path, run_id: str) -> Path:
 
 
 def clear_turn_scratch(folder: Path) -> None:
-    """Remove a worker turn's scratch folder when the turn ends, keeping its evidence.
+    """Remove a turn's scratch or background folder when the turn ends, keeping its evidence.
 
     The folder goes as a whole when its evidence folder is empty or isn't a real folder.
+    A worker's evidence stays for the review and the chat's attachments, a reviewer's
+    until the review's step is settled (rem_ui_review.clear_folders).
     """
     evidence = folder / EVIDENCE_FOLDER
     try:
@@ -281,7 +284,10 @@ def _rem_activity(data_dir: Path) -> _RemActivity | None:
         return _RemActivity(frozenset(), frozenset(), {})
     try:
         # Read only: this may run beside a backend that owns the database.
-        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=15)
+        db = read_only_store(path, timeout=15)
+        if db is None:
+            # Something other than a file is there: as unreadable as a damaged store.
+            raise sqlite3.OperationalError(f"{path} is not a file")
         try:
             marks = ",".join("?" * len(ACTIVE))
             rows = db.execute(
@@ -312,13 +318,8 @@ def _rem_activity(data_dir: Path) -> _RemActivity | None:
 
 
 def _instant(value: object) -> float | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).timestamp()
+    moment = stored_instant(value) if isinstance(value, str) else None
+    return moment.timestamp() if moment else None
 
 
 def _workflow_run_activity(data_dir: Path) -> Callable[[str], bool | None]:

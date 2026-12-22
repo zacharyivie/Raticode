@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { contrastRatio } from "./colorContrast.js";
+import { declaration, hex, rules, variables } from "./cssRules.testSupport.mjs";
 
 // Self-work's Working and Paused show in two regions: Settings › Rem (the Rem settings
 // pane, on the page's surface) and the Kanban side pane (in the project sidebar, which is
@@ -19,43 +21,14 @@ const INDEX_CSS = read("styles/index.css");
 const AA_TEXT = 4.5;
 const SIDEBAR = ":root:not(.dark) .studio-sidebar";
 
-// Every innermost rule as { selector, body }, comments removed.
-function rules(css) {
-  const text = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  return [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(match => ({ selector: match[1].trim().replace(/\s+/g, " "), body: match[2] }));
-}
-
 // Rules listing [selector] on its own or in a selector list.
 function rulesFor(css, selector) {
   return rules(css).filter(rule => rule.selector.split(/\s*,\s*/).includes(selector));
 }
 
-function declaration(body, property) {
-  const match = new RegExp(`(?:^|[;\\s])${property}:\\s*([^;]+);`).exec(body);
-  return match ? match[1].trim() : "";
-}
-
 // What [property] is for [selector] in [css]: the last rule that declares it wins.
 function declared(css, selector, property) {
   return rulesFor(css, selector).map(rule => declaration(rule.body, property)).filter(Boolean).at(-1) || "";
-}
-
-function hex(value) {
-  const match = /^#([0-9a-f]{6})$/i.exec(value.trim());
-  assert.ok(match, `${value} is a six-digit hex color`);
-  return [0, 2, 4].map(start => parseInt(match[1].slice(start, start + 2), 16));
-}
-
-// Custom properties as RGB triplets, whether written "r g b" or "#rrggbb".
-function variables(body) {
-  const vars = {};
-  for (const match of body.matchAll(/--([\w-]+):\s*([^;]+);/g)) {
-    const value = match[2].trim();
-    const triplet = /^(\d+)\s+(\d+)\s+(\d+)$/.exec(value);
-    if (triplet) vars[match[1]] = triplet.slice(1).map(Number);
-    else if (/^#[0-9a-f]{6}$/i.test(value)) vars[match[1]] = hex(value);
-  }
-  return vars;
 }
 
 // A color as { rgb, alpha }: a hex literal, or rgb(var(--token)) with an optional alpha.
@@ -72,19 +45,6 @@ function resolve(value, palette) {
 
 function blend(top, alpha, bottom) {
   return top.map((channel, index) => channel * alpha + bottom[index] * (1 - alpha));
-}
-
-function luminance(rgb) {
-  const [r, g, b] = rgb.map(channel => {
-    const c = channel / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function contrast(a, b) {
-  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
-  return (light + 0.05) / (dark + 0.05);
 }
 
 // Every token the rules for [selector] set, later rules over earlier ones, as the cascade does.
@@ -163,12 +123,12 @@ function measure(region, theme, selector, color = declared(KANBAN_CSS, selector,
   const opacity = Number(declared(KANBAN_CSS, selector, "opacity") || base || 1);
   assert.ok(color, `${selector} sets a color`);
   const text = resolve(color, palette);
-  return contrast(blend(text.rgb, text.alpha * opacity, background.rgb), background.rgb);
+  return contrastRatio(blend(text.rgb, text.alpha * opacity, background.rgb), background.rgb);
 }
 
 test("the contrast math matches the WCAG reference values", () => {
-  assert.equal(contrast([255, 255, 255], [0, 0, 0]).toFixed(2), "21.00");
-  assert.equal(contrast([118, 118, 118], [255, 255, 255]).toFixed(2), "4.54");
+  assert.equal(contrastRatio([255, 255, 255], [0, 0, 0]).toFixed(2), "21.00");
+  assert.equal(contrastRatio([118, 118, 118], [255, 255, 255]).toFixed(2), "4.54");
 });
 
 for (const region of REGIONS) {

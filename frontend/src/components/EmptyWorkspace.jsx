@@ -5,6 +5,7 @@ import brandCompat from "../lib/brandCompat.js";
 import { projectNameFromPath } from "../lib/projects.js";
 
 export function EmptyWorkspace({
+  checking = false,
   error,
   loading,
   notice,
@@ -76,6 +77,12 @@ export function EmptyWorkspace({
         <p className="mt-3 max-w-[56ch] text-sm leading-6 text-slate-600">
           Connect commands, scripts, and agents on the graph. Your workflow stays in the project and runs on your machine.
         </p>
+        {checking ? (
+          <p className="mt-3 flex items-center gap-2 text-xs text-muted" role="status">
+            <Loader2 aria-hidden="true" className="shrink-0 animate-spin motion-reduce:animate-none" size={13} />
+            Checking for new workflows…
+          </p>
+        ) : null}
         {error ? (
           <div className="mt-5 flex max-w-lg items-start gap-2 rounded-[10px] bg-red-50 px-3 py-2.5 text-sm text-red-800" role="alert">
             <AlertCircle aria-hidden="true" className="mt-0.5 shrink-0" size={16} />

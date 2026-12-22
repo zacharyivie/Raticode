@@ -173,6 +173,32 @@ setInterval(() => {}, 1000);`;
   assert.deepEqual(runsIn(base), []);
 });
 
+// A file run with --require test-tmp.cjs, as check-dev.py runs them, sets up the count
+// before the test makes its Vite cache, but the cache is removed at exit all the same.
+test("A Vite cache a test makes is removed before the count, so it isn't counted", linuxOnly, (t) => {
+  const base = fixture(t);
+  const cache = `const { testViteCacheDir } = require(${JSON.stringify(path.join(__dirname, "test-vite-cache.cjs"))});
+const dir = testViteCacheDir("task-sheet");
+require("node:fs").writeFileSync(require("node:path").join(dir, "_metadata.json"), "{}");
+console.log(dir);
+`;
+  // A count taken at exit after every handler that was already there, as run-tests.cjs's totals are.
+  const report = `process.prependOnceListener("exit", () => require(${JSON.stringify(HELPER)}).reportLeftBehind());\n`;
+  const runCache = (body) => spawnSync(process.execPath, ["--require", HELPER, "-e", body], { env: childEnv(base), encoding: "utf8" });
+
+  const counted = runCache(report + cache);
+  assert.equal(counted.status, 0, counted.stderr);
+  assert.match(counted.stdout.trim(), /raticode-test-task-sheet-/);
+  assert.match(counted.stderr, /^ℹ temp_left_behind 0$/m);
+  assert.equal(fs.existsSync(counted.stdout.trim()), false);
+
+  const plain = runCache(cache);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.doesNotMatch(plain.stderr, /temp_left_behind/);
+  assert.equal(fs.existsSync(plain.stdout.trim()), false);
+  assert.deepEqual(runsIn(base), []);
+});
+
 test("A child sharing its parent's folder doesn't print a count; its parent does", linuxOnly, (t) => {
   const base = fixture(t);
   const child = `const { reportLeftBehind } = require(${JSON.stringify(HELPER)});

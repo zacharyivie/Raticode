@@ -113,6 +113,55 @@ async def test_generation_uses_temporary_directory_and_validates_result(
 
 
 @pytest.mark.asyncio
+async def test_codex_drafts_leave_out_a_setting_codex_refuses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Codex 0.177 stops on a -c setting it doesn't know; the draft runs without it."""
+    from gofer.core import codex_config_check
+
+    monkeypatch.setattr(codex_config_check, "PROBES_ENABLED", True)
+    codex_config_check.forget()
+    asks = tmp_path / "asks.log"
+    codex = tmp_path / "codex"
+    codex.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{asks}"\n'
+        'while [ "$1" = "-c" ]; do\n'
+        '  case "$2" in features.view_image=*)\n'
+        "    echo 'Error: unknown configuration field `features.view_image` for -c/--config. "
+        "Use a dedicated flag or set the key in config.toml.' >&2; exit 1 ;;\n"
+        "  esac\n"
+        "  shift 2\n"
+        "done\n",
+        encoding="utf-8",
+    )
+    codex.chmod(0o755)
+    monkeypatch.setattr(commit_message, "resolve_provider_executable", lambda _: str(codex))
+    run = AsyncMock(
+        return_value=(
+            0,
+            '{"type":"item.completed","item":'
+            '{"type":"agent_message","text":"fix: show resolved files'
+            '\\n\\n - Show resolved files"}}',
+            "",
+        )
+    )
+    monkeypatch.setattr(commit_message, "run_subprocess", run)
+    result = await commit_message.generate_commit_message(
+        provider="codex", model="cli-default", diff="+resolved"
+    )
+    assert result == {"message": "fix: show resolved files\n\n - Show resolved files"}
+    command = run.call_args.args[0]
+    assert "features.view_image=true" in commit_message.commit_message_command(
+        "codex", "cli-default", None, "draft", str(codex), tmp_path
+    )
+    assert "features.view_image=true" not in command
+    assert "features.shell_tool=false" in command
+    assert command[-1] == "-"
+    assert asks.read_text(encoding="utf-8").splitlines()[0].endswith("features list")
+
+
+@pytest.mark.asyncio
 async def test_generation_rejects_empty_diff() -> None:
     with pytest.raises(ValueError, match="staged changes"):
         await commit_message.generate_commit_message(provider="codex", model="cli-default", diff="")

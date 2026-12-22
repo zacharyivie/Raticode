@@ -1,6 +1,17 @@
 const path = require("node:path");
 const { Worker } = require("node:worker_threads");
 
+// A full queue refuses new threads with this code. The window retries them later.
+const ARCHIVE_BUSY = "ARCHIVE_BUSY";
+// The window's requests get a busy refusal as an answer, not as a thrown handler
+// error, which Electron logs with a stack trace every time.
+function answerBusy(promise) {
+  return promise.catch((error) => {
+    if (error?.code === ARCHIVE_BUSY) return { busy: true, warnings: [] };
+    throw error;
+  });
+}
+
 // One worker serializes journal/index changes. Pending snapshots of a thread can
 // replace each other, but a deletion is a barrier and its promise waits for disk.
 function createArchiveQueue({ createWorker = () => new Worker(path.join(__dirname, "archive-worker.cjs")), maxPending = 128 } = {}) {
@@ -67,7 +78,7 @@ function createArchiveQueue({ createWorker = () => new Worker(path.join(__dirnam
         lastForThread.options = options;
         lastForThread.waiters.push({ resolve, reject });
       } else {
-        if (pending.length >= maxPending) return reject(new Error("The archive is busy. Retry after pending conversations finish saving."));
+        if (pending.length >= maxPending) return reject(Object.assign(new Error("The archive is busy. Retry after pending conversations finish saving."), { code: ARCHIVE_BUSY }));
         pending.push({ id: ++nextId, root, thread, messages, options, waiters: [{ resolve, reject }] });
       }
       start();
@@ -93,4 +104,4 @@ function createArchiveQueue({ createWorker = () => new Worker(path.join(__dirnam
   const purgeExpired = (root, days) => archive(root, { id: "rem-archive-retention" }, [], { deleted: true, purgeExpired: true, days });
   return { archive, forget, purge, purgeExpired, close };
 }
-module.exports = { createArchiveQueue };
+module.exports = { ARCHIVE_BUSY, answerBusy, createArchiveQueue };

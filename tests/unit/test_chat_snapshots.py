@@ -111,6 +111,121 @@ def test_directory_becoming_nested_repository_is_not_reported_as_deleted(tmp_pat
     assert chat._finalize_chat_changes(tmp_path, baseline, tmp_path / "data") is None
 
 
+def _ignoring_repository(project: Path, ignore: str) -> None:
+    project.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+
+    git("init", "-q")
+    (project / ".gitignore").write_text(ignore)
+    (project / "tracked.txt").write_text("tracked\n")
+    git("add", ".gitignore", "tracked.txt")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "test: prepare ignored folder fixture\n\n - Add an ignore file and a tracked file",
+    )
+
+
+def test_capture_leaves_out_git_ignored_folders_and_stays_within_budget(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _ignoring_repository(project, "generated/\napp/cache/\n")
+    (project / "generated" / "deep").mkdir(parents=True)
+    (project / "generated" / "deep" / "bundle.js").write_bytes(b"x" * 4096)
+    (project / "app" / "cache").mkdir(parents=True)
+    (project / "app" / "cache" / "entry").write_text("cached\n")
+    (project / "app" / "main.py").write_text("print()\n")
+    # Reading the ignored folder's file would overrun this budget and leave the capture
+    # incomplete, which drops the turn's change summary.
+    monkeypatch.setattr(chat, "CHAT_CHANGE_MAX_SCAN_BYTES", 1024)
+
+    assert chat._chat_ignored_folders(project) == frozenset({"generated/", "app/cache/"})
+    assert chat._chat_ignored_folders(project / "app") == frozenset({"cache/"})
+    baseline = chat._capture_chat_project(project)
+    assert baseline.complete is True
+    assert set(baseline) == {".gitignore", "tracked.txt", "app/main.py"}
+
+    tracker = chat._ChatProjectTracker(project)
+    tracker.start()
+    try:
+        assert tracker.before.complete is True
+        tracker.recover = False
+        tracker.invalidate(project / "generated" / "deep" / "bundle.js")
+        tracker.invalidate(project / "app" / "cache", directory=True)
+        assert tracker.pending == set()
+        tracker.invalidate(project / "app" / "main.py")
+        assert tracker.pending == {"app/main.py"}
+    finally:
+        tracker.close()
+
+    edits = chat._ChatTurnEdits(project, baseline)
+    edit = {"id": "edit", "kind": "tool", "title": "Write", "phase": "result"}
+    (project / "generated" / "new.js").write_text("ignored output\n")
+    edits.observe({**edit, "input": json.dumps({"file_path": "generated/new.js"})})
+    assert edits.snapshots() == ({}, {})
+    shell = {"id": "shell", "kind": "tool", "title": "bash", "category": "shell"}
+    edits.observe({**shell, "phase": "start"})
+    (project / "tracked.txt").write_text("changed\n")
+    (project / "generated" / "deep" / "bundle.js").write_bytes(b"y" * 4096)
+    edits.observe({**shell, "phase": "result"})
+    assert edits.complete is True
+    before, after = edits.snapshots()
+    assert set(before) == set(after) == {"tracked.txt"}
+
+
+def test_ignored_files_outside_ignored_folders_are_still_captured(tmp_path):
+    project = tmp_path / "project"
+    _ignoring_repository(project, ".env\n*.log\n")
+    (project / ".env").write_text("TOKEN=old\n")
+    # Every file here is ignored, but no rule names the folder itself, so a new file an
+    # agent adds to it would not be ignored: the folder is still captured.
+    (project / "notes").mkdir()
+    (project / "notes" / "run.log").write_text("log\n")
+
+    assert chat._chat_ignored_folders(project) == frozenset()
+    baseline = chat._capture_chat_project(project)
+    assert set(baseline) == {".gitignore", "tracked.txt", ".env", "notes/run.log"}
+    (project / ".env").write_text("TOKEN=new\n")
+    (project / "notes" / "todo.md").write_text("new\n")
+    preview = chat._preview_chat_changes(project, baseline)
+    assert preview is not None
+    assert [item["path"] for item in preview["files"]] == [".env", "notes/todo.md"]
+
+
+def test_project_outside_git_or_failing_git_captures_every_folder(tmp_path, monkeypatch):
+    project = tmp_path / "plain"
+    project.mkdir()
+    (project / ".gitignore").write_text("generated/\n")
+    (project / "generated").mkdir()
+    (project / "generated" / "bundle.js").write_text("bundle\n")
+    (project / "main.py").write_text("print()\n")
+    expected = {".gitignore", "generated/bundle.js", "main.py"}
+
+    assert chat._chat_ignored_folders(project) == frozenset()
+    assert set(chat._capture_chat_project(project)) == expected
+
+    repository = tmp_path / "repository"
+    _ignoring_repository(repository, "generated/\n")
+    (repository / "generated").mkdir()
+    (repository / "generated" / "bundle.js").write_text("bundle\n")
+
+    def timed_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", chat.CHAT_CHANGE_IGNORED_LIST_SECONDS)
+
+    monkeypatch.setattr(chat, "run_repository_git", timed_out)
+    assert chat._chat_ignored_folders(repository) == frozenset()
+    assert set(chat._capture_chat_project(repository)) == {
+        ".gitignore",
+        "tracked.txt",
+        "generated/bundle.js",
+    }
+
+
 @pytest.mark.parametrize("location", [".worktrees/feature", "checkouts/feature"])
 @pytest.mark.parametrize("redo", [False, True])
 def test_saved_parent_change_sets_cannot_modify_nested_checkouts(
@@ -312,7 +427,8 @@ def test_large_files_are_not_read_for_snapshots(tmp_path, monkeypatch):
     (project / "large").write_bytes(b"1234")
     monkeypatch.setattr(chat, "CHAT_CHANGE_MAX_FILE_BYTES", 2)
     monkeypatch.setattr(Path, "open", lambda *a, **kw: pytest.fail("oversized file was read"))
-    before = chat._capture_chat_project(project)
+    # Asking git for ignored folders reads Raticode's own settings through Path.open.
+    before = chat._capture_chat_project(project, ignored=frozenset())
     assert before["large"].data is None
     assert before["large"].blob is None
 

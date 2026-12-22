@@ -3,26 +3,35 @@ import * as fitAddonPackage from "@xterm/addon-fit";
 import * as searchAddonPackage from "@xterm/addon-search";
 import * as xtermPackage from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { CaseSensitive, ChevronDown, ChevronUp, FolderPlus, FolderOpen, Pencil, Plus, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
+import { AlertTriangle, CaseSensitive, ChevronDown, ChevronUp, FolderPlus, FolderOpen, Pencil, Plus, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
 
 
 import { askRemAboutTerminalSelection } from "../lib/askRemAboutFailure.js";
+import { ipcErrorMessage } from "../lib/ipcError.js";
 import { formatKeybinding, settingBinding } from "../lib/settings.js";
 import { createFileExistenceCheck, createTerminalHyperlinkHandler, createTerminalLinkProvider, TERMINAL_OPEN_FILE_EVENT } from "../lib/terminalLinks.js";
 import { useReducedMotion } from "../lib/useReducedMotion.js";
+import { useConfirm } from "./ConfirmDialog.jsx";
 import { menuTrigger, PopupMenu } from "./PopupMenu.jsx";
 
 const { FitAddon } = fitAddonPackage;
 const { SearchAddon } = searchAddonPackage;
 const { Terminal: XTerm } = xtermPackage;
 
-import { projectFolderName, terminalDirectoryFromOsc, terminalProjectGroupId, terminalGroupName, terminalTabGroupId, moveTerminalTabToGroup, terminalTabsAfterDeletingGroup, upsertTerminalGroupDefinition, groupTerminalTabsByProject, shouldCreateInitialTerminal, copyTerminalSelection, handleTerminalClipboardShortcut, terminalWordEraseInput, createDisposableTerminalSession, terminalWorkspaceShortcutAction, terminalFindCountText, terminalFindInitialTerm, TERMINAL_FIND_HIGHLIGHT_LIMIT } from "../lib/terminalWorkspace.js";
-export default function TerminalWorkspace({ active, projectRoot, settings, theme, newTerminalRequest = 0 }) {
+import { projectFolderName, terminalDirectoryFromOsc, terminalProjectGroupId, terminalGroupName, terminalTabGroupId, moveTerminalTabToGroup, terminalTabsAfterDeletingGroup, upsertTerminalGroupDefinition, groupTerminalTabsByProject, shouldCreateInitialTerminal, copyTerminalSelection, handleTerminalClipboardShortcut, terminalWordEraseInput, createDisposableTerminalSession, terminalWorkspaceShortcutAction, terminalFindCountText, terminalFindInitialTerm, TERMINAL_FIND_HIGHLIGHT_LIMIT, terminalExitLine, terminalRestartFolder, terminalRestartSeparator, terminalStartErrorIsAboutShell, terminalTabStatus, busyTerminals, busyTerminalQuestion, rememberTerminalSession, loadTerminalLayout, restoreTerminalWorkspace, savedTerminalLayout, saveTerminalLayout } from "../lib/terminalWorkspace.js";
+// inEditor: this is the Terminal editor tab's workspace rather than the bottom panel's.
+// newTerminalRequests: one { folder, project } per New terminal asked for from outside, in
+// order; each one this workspace hasn't seen starts a terminal.
+export default function TerminalWorkspace({ active, inEditor = false, projectRoot, settings, theme, newTerminalRequests = [] }) {
   const reduceMotion = useReducedMotion();
-  const nextTabRef = useRef(1);
-  const nextGroupRef = useRef(1);
+  const [confirm, confirmDialog] = useConfirm();
+  // The tabs saved before a restart, a reload or a Terminal location switch come back,
+  // each with a new shell, instead of one new terminal.
+  const [restored] = useState(() => restoreTerminalWorkspace(loadTerminalLayout()));
+  const nextTabRef = useRef(restored.nextTab);
+  const nextGroupRef = useRef(restored.nextGroup);
   const handledNewTerminalRequestRef = useRef(0);
-  const initialTerminalCreatedRef = useRef(false);
+  const initialTerminalCreatedRef = useRef(restored.tabs.length > 0);
   const layoutElementsRef = useRef(new Map());
   const layoutRectsRef = useRef(new Map());
   const menuRef = useRef(null);
@@ -31,12 +40,15 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
   const groupRenameInputRef = useRef(null);
   const renameCanceledRef = useRef(false);
   const renameInputRef = useRef(null);
-  const [tabs, setTabs] = useState([]);
-  const [activeKey, setActiveKey] = useState(null);
+  const [tabs, setTabs] = useState(restored.tabs);
+  // The tabs as last drawn, for a close that goes ahead after a question.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const [activeKey, setActiveKey] = useState(restored.activeKey);
   const [collapsedGroups, setCollapsedGroups] = useState({});
   const [draggedKey, setDraggedKey] = useState(null);
   const [dragOverGroupId, setDragOverGroupId] = useState(null);
-  const [groupDefinitions, setGroupDefinitions] = useState([]);
+  const [groupDefinitions, setGroupDefinitions] = useState(restored.groups);
   const [groupMenu, setGroupMenu] = useState(null);
   const [groupRenameDraft, setGroupRenameDraft] = useState("");
   const [renamingGroupId, setRenamingGroupId] = useState(null);
@@ -45,6 +57,8 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
   const [renameDraft, setRenameDraft] = useState("");
   // Each press of Find counts up, so pressing it again refocuses an open find bar.
   const [findRequest, setFindRequest] = useState({ key: null, count: 0 });
+  // Restart terminal counts up the same way, for an ended or failed shell's tab.
+  const [restartRequest, setRestartRequest] = useState({ key: null, count: 0 });
 
   const applyShellLabel = useCallback((key, label) => {
     setTabs((current) => current.map((item) => (
@@ -66,7 +80,39 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
     )));
   }, []);
 
-  const addTerminal = useCallback((targetProjectPath = projectRoot, targetGroupId = null) => {
+  // Whether the tab's shell is starting, running (with its session ID), exited (with its
+  // code) or failed to start.
+  const applySessionStatus = useCallback((key, { exitCode = null, sessionId = null, status }) => {
+    setTabs((current) => current.map((item) => (
+      item.key === key ? { ...item, exitCode, sessionId, status } : item
+    )));
+  }, []);
+
+  // Saved on every change that would show after a restart. A shell's status isn't part of
+  // it, so a status change writes nothing.
+  const savedLayoutRef = useRef("");
+  useEffect(() => {
+    savedLayoutRef.current = saveTerminalLayout(savedTerminalLayout(tabs, groupDefinitions, activeKey), savedLayoutRef.current);
+  }, [activeKey, groupDefinitions, tabs]);
+
+  // Quit and closing the Terminal editor tab name running terminals from this list.
+  useEffect(() => {
+    const running = tabs.filter((tab) => tab.sessionId);
+    for (const tab of running) rememberTerminalSession(tab.sessionId, { inEditor, name: tab.label });
+    return () => { for (const tab of running) rememberTerminalSession(tab.sessionId, null); };
+  }, [inEditor, tabs]);
+
+  // Closing terminals that run something other than their shell asks first, with Cancel
+  // as the default button. Idle terminals close without a question.
+  async function confirmStopping(affected, wording) {
+    const sessionIds = affected.map((tab) => tab.sessionId).filter(Boolean);
+    if (!sessionIds.length) return true;
+    const question = busyTerminalQuestion(await busyTerminals({ sessionIds }), wording);
+    return !question || confirm(question);
+  }
+
+  // startFolder: where the shell starts, when that isn't the project folder.
+  const addTerminal = useCallback((targetProjectPath = projectRoot, targetGroupId = null, startFolder = "") => {
     const number = nextTabRef.current;
     nextTabRef.current += 1;
     const key = `terminal-${number}-${Date.now()}`;
@@ -76,12 +122,13 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
       {
         customName: false,
         cwd: targetProjectPath,
-        folderName: projectFolderName(targetProjectPath),
+        folderName: projectFolderName(startFolder || targetProjectPath),
         key,
         label: `Terminal ${number}`,
         number,
         groupId,
         projectPath: targetProjectPath,
+        ...(startFolder ? { startFolder } : {}),
       },
     ]);
     setGroupDefinitions((current) => current.map((group) => (
@@ -121,12 +168,12 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
   }, [collapsedGroups, groupDefinitions, tabs, reduceMotion]);
 
   useEffect(() => {
-    const pending = newTerminalRequest - handledNewTerminalRequestRef.current;
-    handledNewTerminalRequestRef.current = newTerminalRequest;
-    if (pending <= 0) return;
+    const pending = newTerminalRequests.slice(handledNewTerminalRequestRef.current);
+    handledNewTerminalRequestRef.current = newTerminalRequests.length;
+    if (!pending.length) return;
     initialTerminalCreatedRef.current = true;
-    for (let index = 0; index < pending; index += 1) addTerminal();
-  }, [newTerminalRequest, addTerminal]);
+    for (const request of pending) addTerminal(request.project || projectRoot, null, request.folder);
+  }, [newTerminalRequests, addTerminal, projectRoot]);
 
   useEffect(() => {
     if (!shouldCreateInitialTerminal(active, tabs.length, initialTerminalCreatedRef.current)) return;
@@ -166,15 +213,20 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
     groupRenameInputRef.current?.select();
   }, [renamingGroupId]);
 
-  function closeTab(key) {
-    const index = tabs.findIndex((tab) => tab.key === key);
-    const remaining = tabs.filter((tab) => tab.key !== key);
-    setTabs(remaining);
-    if (activeKey === key) {
-      setActiveKey(remaining[Math.min(index, remaining.length - 1)]?.key ?? null);
-    }
+  async function closeTab(key) {
     setGroupMenu(null);
     setTabMenu(null);
+    const tab = tabs.find((item) => item.key === key);
+    if (!tab) return;
+    if (!await confirmStopping([tab], { close: "Close it", confirmLabel: "Stop and close", label: "Close terminal" })) return;
+    const latest = tabsRef.current;
+    const index = latest.findIndex((item) => item.key === key);
+    if (index < 0) return;
+    const remaining = latest.filter((item) => item.key !== key);
+    setTabs(remaining);
+    setActiveKey((current) => (
+      current === key ? remaining[Math.min(index, remaining.length - 1)]?.key ?? null : current
+    ));
     setRenamingKey((current) => (current === key ? null : current));
   }
 
@@ -228,19 +280,21 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
     setRenamingGroupId(null);
   }
 
-  function removeGroup(groupId) {
-    const remaining = terminalTabsAfterDeletingGroup(tabs, groupId);
+  async function removeGroup(groupId, groupName) {
+    setGroupMenu(null);
+    const kept = new Set(terminalTabsAfterDeletingGroup(tabs, groupId));
+    const affected = tabs.filter((tab) => !kept.has(tab));
+    const wording = { close: `Delete ${groupName} and its terminals`, confirmLabel: "Stop and delete", label: "Delete group and terminals" };
+    if (!await confirmStopping(affected, wording)) return;
+    const remaining = terminalTabsAfterDeletingGroup(tabsRef.current, groupId);
     setTabs(remaining);
-    if (!remaining.some((tab) => tab.key === activeKey)) {
-      setActiveKey(remaining[0]?.key ?? null);
-    }
+    setActiveKey((current) => (remaining.some((tab) => tab.key === current) ? current : remaining[0]?.key ?? null));
     setGroupDefinitions((current) => current.filter((group) => group.id !== groupId));
     setCollapsedGroups((current) => {
       const next = { ...current };
       delete next[groupId];
       return next;
     });
-    setGroupMenu(null);
     setRenamingGroupId((current) => (current === groupId ? null : current));
   }
 
@@ -263,7 +317,7 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
     setTabMenu({
       key,
       left: Math.max(8, Math.min(event.clientX, window.innerWidth - 176)),
-      top: Math.max(8, Math.min(event.clientY, window.innerHeight - 84)),
+      top: Math.max(8, Math.min(event.clientY, window.innerHeight - 112)),
     });
   }
 
@@ -325,6 +379,12 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
     setRenamingKey(null);
   }
 
+  function restartTerminal(key) {
+    setTabMenu(null);
+    setActiveKey(key);
+    setRestartRequest((current) => ({ key, count: current.count + 1 }));
+  }
+
   function handleWorkspaceKeyDown(event) {
     const action = terminalWorkspaceShortcutAction(event, {
       active,
@@ -347,6 +407,7 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
   }
 
   return (
+    <>
     <div data-terminal-workspace="true" className="flex h-full min-h-0 bg-white" onKeyDownCapture={handleWorkspaceKeyDown}>
       <div className="relative min-h-0 min-w-0 flex-1">
         {tabs.map((tab) => (
@@ -355,11 +416,15 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
             active={active && activeKey === tab.key}
             findRequest={findRequest.key === tab.key ? findRequest.count : 0}
             projectRoot={tab.cwd}
+            restoreFolder={tab.restoreFolder}
+            startFolder={tab.startFolder}
+            restartRequest={restartRequest.key === tab.key ? restartRequest.count : 0}
             settings={settings}
             tabKey={tab.key}
             theme={theme}
             onCwdChange={applyWorkingDirectory}
             onLabelChange={applyShellLabel}
+            onStatusChange={applySessionStatus}
           />
         ))}
         {!tabs.length ? (
@@ -461,7 +526,9 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                 </div>
                 {!collapsed ? (
                   <div className="ml-3 border-l border-line py-0.5 pl-1">
-                    {group.items.map((tab) => (
+                    {group.items.map((tab) => {
+                      const status = terminalTabStatus(tab);
+                      return (
                       <div
                         ref={(element) => registerLayoutElement(`tab:${tab.key}`, element)}
                         key={tab.key}
@@ -498,17 +565,28 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                           />
                         ) : (
                           <button
+                            aria-current={activeKey === tab.key ? "true" : undefined}
                             className="flex min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-[11px] font-medium"
-                            title={`${tab.label} — ${tab.folderName}`}
+                            title={`${tab.label} — ${tab.folderName}${status ? `\n${status.description}. Right-click to restart.` : ""}`}
                             type="button"
                             onClick={() => setActiveKey(tab.key)}
                             onDoubleClick={() => beginRename(tab.key)}
                           >
                             <TerminalIcon aria-hidden="true" className="shrink-0" size={11} />
                             <span className="min-w-0 flex-1 truncate">{tab.label}</span>
-                            <span className="max-w-[4rem] shrink truncate text-[10px] font-normal text-muted">
-                              {tab.folderName}
-                            </span>
+                            {status ? (
+                              <span
+                                aria-label={status.description}
+                                className={`shrink-0 rounded border px-1 text-[10px] font-semibold leading-[14px] ${status.tone === "failed" ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300" : "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"}`}
+                                data-terminal-status={tab.status}
+                              >
+                                {status.text}
+                              </span>
+                            ) : (
+                              <span className="max-w-[4rem] shrink truncate text-[10px] font-normal text-muted">
+                                {tab.folderName}
+                              </span>
+                            )}
                           </button>
                         )}
                         <button
@@ -521,7 +599,8 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                           <X size={11} />
                         </button>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : null}
               </section>
@@ -576,7 +655,7 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
                 className="flex h-7 w-full items-center gap-2 rounded px-2 text-left text-red-700 hover:bg-red-50 dark:text-red-300"
                 role="menuitem"
                 type="button"
-                onClick={() => removeGroup(groupMenu.id)}
+                onClick={() => removeGroup(groupMenu.id, groupMenu.name)}
               >
                 <Trash2 size={12} />
                 {groupMenu.itemCount ? "Delete group and terminals" : "Delete group"}
@@ -597,6 +676,11 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
           style={{ left: tabMenu.left, top: tabMenu.top }}
           onClose={closeMenu}
         >
+          {terminalTabStatus(tabs.find((tab) => tab.key === tabMenu.key)) ? (
+            <button className="flex h-7 w-full items-center rounded px-2 text-left hover:bg-slate-100" role="menuitem" type="button" onClick={() => restartTerminal(tabMenu.key)}>
+              Restart terminal
+            </button>
+          ) : null}
           <button className="flex h-7 w-full items-center rounded px-2 text-left hover:bg-slate-100" role="menuitem" type="button" onClick={() => beginRename(tabMenu.key)}>
             Rename terminal
           </button>
@@ -606,10 +690,17 @@ export default function TerminalWorkspace({ active, projectRoot, settings, theme
         </PopupMenu>
       ) : null}
     </div>
+    {/* Outside the workspace, so the terminal shortcuts don't act on the question's keys. */}
+    {confirmDialog}
+    </>
   );
 }
 
-function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, projectRoot, settings, tabKey, theme }) {
+// restoreFolder: the folder a terminal that came back was last in; its first shell starts
+// there when it's inside the project, after a line saying it was restored.
+// startFolder: the folder a new terminal's first shell starts in, such as one chosen with
+// Open in terminal; the project folder when empty.
+function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, onStatusChange, projectRoot, restoreFolder = "", restartRequest = 0, settings, startFolder = "", tabKey, theme }) {
   const reduced = useReducedMotion();
   const reducedRef = useRef(reduced);
   reducedRef.current = reduced;
@@ -631,8 +722,17 @@ function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, 
   const activeRef = useRef(active);
   const initialThemeRef = useRef(theme);
   const initialSettingsRef = useRef(settings.terminal);
+  const restoreFolderRef = useRef(restoreFolder);
+  const startFolderRef = useRef(startFolder);
+  // A new shell in this tab uses the shell Settings › Terminal names now.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  // Starts a new shell after the last one ended or didn't start; set while the terminal is open.
+  const restartRef = useRef(null);
+  // Why the shell didn't start, shown with Try again; null otherwise.
+  const [startError, setStartError] = useState(null);
   // The shell and folder, named in what Ask Rem about selection attaches.
-  const placeRef = useRef({ shell: "", cwd: projectRoot });
+  const placeRef = useRef({ shell: "", cwd: startFolder || projectRoot });
   const contextMenuRef = useRef(null);
   // Right-click menu: where it opens and the text that was selected then.
   const [contextMenu, setContextMenu] = useState(null);
@@ -746,6 +846,10 @@ function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, 
   }, [findFocusRequest]);
 
   useEffect(() => {
+    if (restartRequest) restartRef.current?.();
+  }, [restartRequest]);
+
+  useEffect(() => {
     activeRef.current = active;
     if (!active) return;
     window.requestAnimationFrame(() => {
@@ -842,13 +946,30 @@ function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, 
     const unsubscribeData = bridge.onData((payload) => {
       if (payload?.id === sessionIdRef.current) terminal.write(payload.data ?? "");
     });
+    // "starting", "running", "exited" or "failed". Enter, Restart terminal or Try again
+    // starts a new shell in the same terminal once the last one has ended or failed.
+    let sessionState = "starting";
+    let sessionLifecycle = null;
+    // A dim line of Raticode's own, on a line of its own: it neither joins a prompt nor
+    // leaves a blank line. The cursor is only right once xterm has drawn what came before.
+    const noticeLine = (text) => `${terminal.buffer.active.cursorX ? "\r\n" : ""}\x1b[90m${text}\x1b[0m\r\n`;
+    const reportStatus = (status, details = {}) => {
+      sessionState = status;
+      setStartError(status === "failed" ? details.error : null);
+      onStatusChange?.(tabKey, { status, ...details });
+    };
     const unsubscribeExit = bridge.onExit((payload) => {
       if (payload?.id !== sessionIdRef.current) return;
-      terminal.writeln(`\r\n\x1b[90mProcess exited with code ${payload.exitCode ?? 0}.\x1b[0m`);
-      terminal.options.disableStdin = true;
+      sessionIdRef.current = "";
+      // The shell is gone, so there's nothing for closing the tab to close.
+      sessionLifecycle = null;
+      const exitCode = payload.exitCode ?? 0;
+      terminal.write("", () => terminal.write(noticeLine(terminalExitLine(exitCode))));
+      reportStatus("exited", { exitCode });
     });
     const inputDisposable = terminal.onData((data) => {
       if (sessionIdRef.current) void bridge.write(sessionIdRef.current, data).catch(() => {});
+      else if (data.includes("\r")) restartRef.current?.();
     });
     terminal.attachCustomKeyEventHandler((event) => {
       const clipboardDecision = handleTerminalClipboardShortcut(event, terminal);
@@ -891,28 +1012,58 @@ function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, 
     });
     resizeObserver.observe(container);
 
-    const sessionLifecycle = createDisposableTerminalSession(bridge, {
-      cols: terminal.cols,
-      cwd: projectRoot,
-      shell: terminalSettings.shell,
-      rows: terminal.rows,
-    }, {
-      onError(error) {
-        terminal.writeln(`\x1b[31mCould not start the terminal. ${error instanceof Error ? error.message : String(error)}\x1b[0m`);
-        terminal.options.disableStdin = true;
-      },
-      onReady(session) {
-        sessionIdRef.current = session.id;
-        placeRef.current = { shell: session.shell || "", cwd: session.cwd || placeRef.current.cwd };
-        onLabelChange?.(tabKey, session.shell);
-        onCwdChange?.(tabKey, session.cwd);
-        fitAddon.fit();
-        resizeSession();
-      },
-    });
+    // Starts a shell in folder. A new shell that can't start in the folder it was last
+    // in, such as one that was deleted, tries the project folder before giving up.
+    const startSession = (folder, fallbackFolder = "") => {
+      reportStatus("starting");
+      sessionLifecycle = createDisposableTerminalSession(bridge, {
+        cols: terminal.cols,
+        cwd: folder,
+        shell: settingsRef.current.terminal.shell,
+        rows: terminal.rows,
+      }, {
+        onError(error) {
+          if (fallbackFolder && fallbackFolder !== folder) {
+            startSession(fallbackFolder);
+            return;
+          }
+          sessionLifecycle = null;
+          const message = ipcErrorMessage(error, "The shell didn't start.");
+          terminal.writeln(`\x1b[31mCould not start the terminal. ${message}\x1b[0m`);
+          reportStatus("failed", { error: message });
+        },
+        onReady(session) {
+          sessionIdRef.current = session.id;
+          placeRef.current = { shell: session.shell || "", cwd: session.cwd || placeRef.current.cwd };
+          onLabelChange?.(tabKey, session.shell);
+          onCwdChange?.(tabKey, session.cwd);
+          reportStatus("running", { sessionId: session.id });
+          fitAddon.fit();
+          sentSize = "";
+          resizeSession();
+        },
+      });
+    };
+    restartRef.current = () => {
+      if (sessionState !== "exited" && sessionState !== "failed") return;
+      const folder = terminalRestartFolder(placeRef.current.cwd, projectRoot);
+      // Someone asked for this after the old shell's last output was drawn.
+      terminal.write(noticeLine(terminalRestartSeparator(terminal.cols, folder)));
+      startSession(folder, projectRoot);
+      window.requestAnimationFrame(() => terminal.focus());
+    };
+    if (restoreFolderRef.current) {
+      const folder = terminalRestartFolder(restoreFolderRef.current, projectRoot);
+      terminal.write(noticeLine(terminalRestartSeparator(terminal.cols, folder, { restored: true })));
+      startSession(folder, projectRoot);
+    } else {
+      // A folder that can't be used shows why; Try again tries it, then the project folder.
+      startSession(startFolderRef.current || projectRoot);
+    }
 
     return () => {
       sessionIdRef.current = "";
+      restartRef.current = null;
       resizeObserver.disconnect();
       inputDisposable.dispose();
       unsubscribeData();
@@ -924,9 +1075,9 @@ function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, 
       terminalRef.current = null;
       fitAddonRef.current = null;
       searchAddonRef.current = null;
-      sessionLifecycle.dispose();
+      sessionLifecycle?.dispose();
     };
-  }, [onCwdChange, onLabelChange, projectRoot, tabKey]);
+  }, [onCwdChange, onLabelChange, onStatusChange, projectRoot, tabKey]);
 
   const hasSelection = Boolean(contextMenu?.selection?.trim());
   const menuItem = "flex h-7 w-full items-center rounded px-2 text-left hover:bg-slate-100 focus-visible:bg-slate-100 focus-visible:outline-none disabled:cursor-default disabled:text-muted disabled:hover:bg-transparent";
@@ -940,6 +1091,33 @@ function TerminalSession({ active, findRequest = 0, onCwdChange, onLabelChange, 
         onContextMenu={openContextMenu}
         onPointerDown={(event) => { if (event.button === 0) terminalRef.current?.focus(); }}
       />
+      {startError !== null && active ? (
+        <div
+          className="absolute inset-x-3 bottom-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md border border-red-200 bg-white px-3 py-2 text-[11px] text-ink shadow-md dark:border-red-900"
+          role="alert"
+        >
+          <AlertTriangle aria-hidden="true" className="shrink-0 text-red-600 dark:text-red-400" size={14} />
+          <p className="min-w-0 flex-1 break-words"><span className="font-semibold">Couldn't start the terminal.</span> {startError}</p>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {terminalStartErrorIsAboutShell(startError) ? (
+              <button
+                className="h-6 rounded border border-line px-2 font-semibold text-ink transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent("raticode:open-terminal-settings"))}
+              >
+                Open Settings › Terminal
+              </button>
+            ) : null}
+            <button
+              className="h-6 rounded bg-brand-solid px-2 font-semibold text-on-brand transition-colors hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+              type="button"
+              onClick={() => restartRef.current?.()}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      ) : null}
       {find && active ? (
         <div
           aria-label="Find in terminal"

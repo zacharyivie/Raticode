@@ -10,13 +10,51 @@ import time
 import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from functools import wraps
+from typing import Any, Concatenate, ParamSpec, TypeVar
 from uuid import NAMESPACE_URL, uuid5
 
 from gofer.devices.registry import PairingError
 
 # Each phone's share of desktop thread history. When it is full, older threads make room.
 HISTORY_SHARE = 64 * 1024 * 1024
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _locked(
+    method: Callable[Concatenate[DeviceWorkspace, _P], _R],
+) -> Callable[Concatenate[DeviceWorkspace, _P], _R]:
+    """Run a read while holding the device database lock.
+
+    The registry's one connection is shared by every thread, and a transaction
+    belongs to the connection, so a read without the lock would see another
+    thread's uncommitted rows. The lock is reentrant: a call made inside
+    ``registry.transaction()`` on the same thread goes straight through.
+    """
+
+    @wraps(method)
+    def run(self: DeviceWorkspace, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self.app.registry.lock:
+            return method(self, *args, **kwargs)
+
+    run._holds_device_lock = True  # type: ignore[attr-defined]
+    return run
+
+
+def _transacted(
+    method: Callable[Concatenate[DeviceWorkspace, _P], _R],
+) -> Callable[Concatenate[DeviceWorkspace, _P], _R]:
+    """Run a write in its own transaction, or in the caller's when one is open."""
+
+    @wraps(method)
+    def run(self: DeviceWorkspace, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self.app.registry.transaction():
+            return method(self, *args, **kwargs)
+
+    run._holds_device_lock = True  # type: ignore[attr-defined]
+    return run
 
 
 def attachments(message: dict[str, Any], *, desktop: bool = False) -> list[dict[str, Any]]:
@@ -107,6 +145,17 @@ BUILTIN_RESOURCES = (
 )
 
 
+def _builtin_resources() -> tuple[tuple[str, str], ...]:
+    """The built-in switches, with Computer only while RT Computer Use is on."""
+    from gofer.ui.computer_tools import computer_use_enabled
+
+    return (
+        (*BUILTIN_RESOURCES, ("computer", "Computer"))
+        if computer_use_enabled()
+        else BUILTIN_RESOURCES
+    )
+
+
 def _resource_id(kind: str, key: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"raticode-resource:{kind}:{key}"))
 
@@ -128,7 +177,7 @@ def resource_options(context: dict[str, Any]) -> list[dict[str, Any]]:
             "kind": "builtin",
             "enabled": bool(getattr(resources, key)),
         }
-        for key, name in BUILTIN_RESOURCES
+        for key, name in _builtin_resources()
     ]
     for skill in resources.skills:
         label = skill.path.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1] or "Skill"
@@ -163,7 +212,7 @@ def apply_resource_selection(context: dict[str, Any], selected: list[str]) -> di
     chosen = set(selected)
     workflow = dict(context.get("workflow") or {})
     resources = AgentResources.model_validate(workflow.get("remResources") or {}).model_dump()
-    for key, _ in BUILTIN_RESOURCES:
+    for key, _ in _builtin_resources():
         resources[key] = _resource_id("builtin", key) in chosen
     for skill in resources["skills"]:
         identifier = _resource_id("skill", skill["path"])
@@ -181,16 +230,19 @@ class DeviceWorkspace:
     def __init__(self, application: Any) -> None:
         self.app = application
         self.db = application.registry.db
-        self.db.executescript("""
-          CREATE TABLE IF NOT EXISTS device_workspace_threads (
-            peer TEXT NOT NULL, thread TEXT NOT NULL, value BLOB NOT NULL,
-            PRIMARY KEY(peer,thread));
-          CREATE TABLE IF NOT EXISTS device_workspace_versions (
-            peer TEXT NOT NULL, thread TEXT NOT NULL, version INTEGER NOT NULL,
-            PRIMARY KEY(peer,thread));
-          CREATE TABLE IF NOT EXISTS device_workspace_denied (
-            peer TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY(peer,thread));
-        """)
+        # Every method that reads or writes self.db holds application.registry.lock
+        # (_locked or _transacted), since all threads share this one connection.
+        with application.registry.lock:
+            self.db.executescript("""
+              CREATE TABLE IF NOT EXISTS device_workspace_threads (
+                peer TEXT NOT NULL, thread TEXT NOT NULL, value BLOB NOT NULL,
+                PRIMARY KEY(peer,thread));
+              CREATE TABLE IF NOT EXISTS device_workspace_versions (
+                peer TEXT NOT NULL, thread TEXT NOT NULL, version INTEGER NOT NULL,
+                PRIMARY KEY(peer,thread));
+              CREATE TABLE IF NOT EXISTS device_workspace_denied (
+                peer TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY(peer,thread));
+            """)
         self.providers: list[dict[str, Any]] = []
         # The backend reads provider capabilities itself, so model choices work
         # even before the desktop window has synced since a restart.
@@ -227,6 +279,7 @@ class DeviceWorkspace:
         worker.start()
         return worker
 
+    @_locked
     def enabled(self) -> list[str]:
         return [
             r[0]
@@ -236,32 +289,37 @@ class DeviceWorkspace:
             )
         ]
 
+    @_transacted
     def enable(self, peer: str, enabled: bool) -> None:
-        with self.app.registry.transaction():
-            self.app._trusted(peer)
-            if self.app.registry._row(peer)["role"] != "controller":
-                raise PairingError("phone_required")
-            if enabled:
-                self.db.execute("INSERT OR IGNORE INTO device_workspace_peers VALUES (?)", (peer,))
-            else:
-                self.db.execute("DELETE FROM device_workspace_peers WHERE peer=?", (peer,))
-                for row in self.db.execute(
-                    "SELECT thread FROM device_workspace_threads WHERE peer=?", (peer,)
-                ).fetchall():
-                    self.app._revoke_thread_tree(peer, row[0])
-                self.db.execute("DELETE FROM device_workspace_threads WHERE peer=?", (peer,))
+        self.app._trusted(peer)
+        if self.app.registry._row(peer)["role"] != "controller":
+            raise PairingError("phone_required")
+        if enabled:
+            self.db.execute("INSERT OR IGNORE INTO device_workspace_peers VALUES (?)", (peer,))
+        else:
+            self.db.execute("DELETE FROM device_workspace_peers WHERE peer=?", (peer,))
+            for row in self.db.execute(
+                "SELECT thread FROM device_workspace_threads WHERE peer=?", (peer,)
+            ).fetchall():
+                self.app._revoke_thread_tree(peer, row[0])
+            self.db.execute("DELETE FROM device_workspace_threads WHERE peer=?", (peer,))
+            # Without workspace sharing the phone can't control the desktop either.
+            self.app.live.revoke(peer)
 
+    @_transacted
     def deny(self, peer: str, thread: str) -> None:
         self.db.execute(
             "INSERT OR IGNORE INTO device_workspace_denied VALUES (?,?)", (peer, thread)
         )
 
+    @_locked
     def value(self, peer: str, thread: str) -> dict[str, Any] | None:
         row = self.db.execute(
             "SELECT value FROM device_workspace_threads WHERE peer=? AND thread=?", (peer, thread)
         ).fetchone()
         return self.app._decode(peer, row[0]) if row else None
 
+    @_transacted
     def put(
         self,
         peer: str,
@@ -316,6 +374,7 @@ class DeviceWorkspace:
             return None
         return (0 if group == "archived" else 1, str(meta.get("updatedAt") or ""), thread)
 
+    @_transacted
     def _make_room(
         self,
         peer: str,
@@ -395,10 +454,12 @@ class DeviceWorkspace:
         self._taken_out.setdefault(peer, []).extend(removed)
         return removed
 
+    @_locked
     def taken_out(self, peer: str) -> list[str]:
         """Desktop IDs of threads taken out for room since the desktop last asked."""
         return self._taken_out.pop(peer, [])
 
+    @_locked
     def sync_token(self, peer: str, thread: str) -> str:
         version = self.db.execute(
             "SELECT version FROM device_workspace_versions WHERE peer=? AND thread=?",
@@ -415,6 +476,7 @@ class DeviceWorkspace:
         journal = hashlib.sha256(json.dumps(turns).encode()).hexdigest()
         return f"{version[0] if version else 0}:{last}:{bool(grant)}:{journal}"
 
+    @_locked
     def local_turns(self, peer: str, thread: str) -> list[dict[str, Any]]:
         value = self.value(peer, thread)
         native = (value or {}).get("metadata", {}).get("id")
@@ -433,6 +495,7 @@ class DeviceWorkspace:
             ).fetchall()[::-1]
         ]
 
+    @_locked
     def desktop_messages(self, peer: str, thread: str) -> list[dict[str, Any]]:
         from gofer.ui.device_transcript import project_device_turn
 
@@ -463,6 +526,7 @@ class DeviceWorkspace:
             messages[index:index] = projected
         return messages
 
+    @_transacted
     def exchange(
         self,
         peer: str,
@@ -478,110 +542,108 @@ class DeviceWorkspace:
         the phone when it needs room. The answer's ``removed_threads`` names threads
         taken out for room, which the window sends again once they change.
         """
-        with self.app.registry.transaction():
-            self.app._trusted(peer)
-            if peer not in self.enabled():
-                raise PairingError("workspace_sharing_disabled")
-            native = metadata.get("id")
-            if not isinstance(native, str) or not native or len(native) > 160:
-                raise PairingError("invalid_desktop_thread")
-            thread = wire_id(native)
-            if self.db.execute(
-                "SELECT 1 FROM device_workspace_denied WHERE peer=? AND thread=?", (peer, thread)
-            ).fetchone():
-                return {"revoked": True}
-            old = self.value(peer, thread)
-            if old and (old.get("delete_requested") or revision != old["revision"]):
-                return self.export(peer, thread)
-            if len(messages) > 10000 or len(json.dumps(messages).encode()) > 8 * 1024 * 1024:
-                # One thread over its own limit, which must not pause the phone's other threads.
-                raise PairingError("workspace_thread_too_large")
-            clean = []
-            for index, message in enumerate(messages):
-                if message.get("role") not in {"user", "assistant", "system"} or not isinstance(
-                    message.get("body"), str
-                ):
-                    continue
-                clean.append(
-                    {
-                        "id": str(message.get("id", f"legacy-{index}"))[:160],
-                        "role": message["role"],
-                        "body": message["body"],
-                        **presentation(message, bounded=False),
-                        # Kept so phone history can leave it out; never sent to the phone.
-                        **(
-                            {"kind": message["kind"]} if message.get("kind") in HIDDEN_KINDS else {}
-                        ),
-                        **(
-                            {"attachments": attachments(message, desktop=True)}
-                            if message.get("attachments")
-                            else {}
-                        ),
-                    }
-                )
-            context = {
-                **context,
-                "desktop_thread_id": native,
-                "allow_thread_create": bool(context.get("project_path")),
-                "revision": (old or {}).get("revision", 0) + 1,
-            }
-            forked = metadata.get("forkedFromThreadId")
-            if isinstance(forked, str) and 0 < len(forked) <= 160:
-                # Phone turns in a fork copy the parent's provider session, as the
-                # desktop's own turns do, until the fork has a session of its own.
-                context["forked_from"] = forked
-            current = self.db.execute(
-                "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
-            ).fetchone()
-            if current:
-                previous = self.app._decode(peer, current[0])
-                if previous.get("parent_thread"):
-                    context["parent_thread"] = previous["parent_thread"]
-                    context["allow_thread_create"] = False
-                changed = any(
-                    previous.get(k) != context.get(k)
-                    for k in ("project_path", "permission_mode", "workflow", "project_identity")
-                )
-                if changed and not context.get("desktop_parity"):
-                    self.app._revoke_thread_tree(peer, thread)
-            self.db.execute(
-                "INSERT OR REPLACE INTO device_grants VALUES (?,?,?)",
-                (peer, thread, self.app._encode(peer, context)),
+        self.app._trusted(peer)
+        if peer not in self.enabled():
+            raise PairingError("workspace_sharing_disabled")
+        native = metadata.get("id")
+        if not isinstance(native, str) or not native or len(native) > 160:
+            raise PairingError("invalid_desktop_thread")
+        thread = wire_id(native)
+        if self.db.execute(
+            "SELECT 1 FROM device_workspace_denied WHERE peer=? AND thread=?", (peer, thread)
+        ).fetchone():
+            return {"revoked": True}
+        old = self.value(peer, thread)
+        if old and (old.get("delete_requested") or revision != old["revision"]):
+            return self.export(peer, thread)
+        if len(messages) > 10000 or len(json.dumps(messages).encode()) > 8 * 1024 * 1024:
+            # One thread over its own limit, which must not pause the phone's other threads.
+            raise PairingError("workspace_thread_too_large")
+        clean = []
+        for index, message in enumerate(messages):
+            if message.get("role") not in {"user", "assistant", "system"} or not isinstance(
+                message.get("body"), str
+            ):
+                continue
+            clean.append(
+                {
+                    "id": str(message.get("id", f"legacy-{index}"))[:160],
+                    "role": message["role"],
+                    "body": message["body"],
+                    **presentation(message, bounded=False),
+                    # Kept so phone history can leave it out; never sent to the phone.
+                    **({"kind": message["kind"]} if message.get("kind") in HIDDEN_KINDS else {}),
+                    **(
+                        {"attachments": attachments(message, desktop=True)}
+                        if message.get("attachments")
+                        else {}
+                    ),
+                }
             )
-            sent = {m["id"] for m in clean}
-            removed = set((old or {}).get("removed_ids", []))
-            # A phone edit cut the thread at replace_from. Until the renderer's copy no
-            # longer has that message, the messages the edit removed stay removed.
-            cut = (old or {}).get("replace_from")
-            kept_cut = cut in sent
-            value = {
-                "metadata": metadata,
-                "messages": clean,
-                "revision": context["revision"],
-                "removed_ids": sorted(
-                    ((removed | {m["id"] for m in (old or {}).get("messages", [])}) - sent)
-                    | (removed & sent if kept_cut else set())
-                ),
-            }
-            if kept_cut:
-                value["replace_from"] = cut
-            self.put(peer, thread, value, running=running)
-            result = self.export(peer, thread)
-            taken = self.taken_out(peer)
-            return {**result, "removed_threads": taken} if taken else result
-
-    def remove(self, peer: str, thread: str) -> None:
-        with self.app.registry.transaction():
-            self.app._trusted(peer)
-            if peer not in self.enabled():
-                raise PairingError("workspace_sharing_disabled")
-            if self.value(peer, thread) is not None:
-                self.deny(peer, thread)
+        context = {
+            **context,
+            "desktop_thread_id": native,
+            "allow_thread_create": bool(context.get("project_path")),
+            "revision": (old or {}).get("revision", 0) + 1,
+        }
+        forked = metadata.get("forkedFromThreadId")
+        if isinstance(forked, str) and 0 < len(forked) <= 160:
+            # Phone turns in a fork copy the parent's provider session, as the
+            # desktop's own turns do, until the fork has a session of its own.
+            context["forked_from"] = forked
+        current = self.db.execute(
+            "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
+        ).fetchone()
+        if current:
+            previous = self.app._decode(peer, current[0])
+            if previous.get("parent_thread"):
+                context["parent_thread"] = previous["parent_thread"]
+                context["allow_thread_create"] = False
+            changed = any(
+                previous.get(k) != context.get(k)
+                for k in ("project_path", "permission_mode", "workflow", "project_identity")
+            )
+            if changed and not context.get("desktop_parity"):
                 self.app._revoke_thread_tree(peer, thread)
-                self.db.execute(
-                    "DELETE FROM device_workspace_threads WHERE peer=? AND thread=?", (peer, thread)
-                )
+        self.db.execute(
+            "INSERT OR REPLACE INTO device_grants VALUES (?,?,?)",
+            (peer, thread, self.app._encode(peer, context)),
+        )
+        sent = {m["id"] for m in clean}
+        removed = set((old or {}).get("removed_ids", []))
+        # A phone edit cut the thread at replace_from. Until the renderer's copy no
+        # longer has that message, the messages the edit removed stay removed.
+        cut = (old or {}).get("replace_from")
+        kept_cut = cut in sent
+        value = {
+            "metadata": metadata,
+            "messages": clean,
+            "revision": context["revision"],
+            "removed_ids": sorted(
+                ((removed | {m["id"] for m in (old or {}).get("messages", [])}) - sent)
+                | (removed & sent if kept_cut else set())
+            ),
+        }
+        if kept_cut:
+            value["replace_from"] = cut
+        self.put(peer, thread, value, running=running)
+        result = self.export(peer, thread)
+        taken = self.taken_out(peer)
+        return {**result, "removed_threads": taken} if taken else result
 
+    @_transacted
+    def remove(self, peer: str, thread: str) -> None:
+        self.app._trusted(peer)
+        if peer not in self.enabled():
+            raise PairingError("workspace_sharing_disabled")
+        if self.value(peer, thread) is not None:
+            self.deny(peer, thread)
+            self.app._revoke_thread_tree(peer, thread)
+            self.db.execute(
+                "DELETE FROM device_workspace_threads WHERE peer=? AND thread=?", (peer, thread)
+            )
+
+    @_locked
     def export(self, peer: str, thread: str) -> dict[str, Any]:
         value = self.value(peer, thread)
         if value is None:
@@ -644,6 +706,7 @@ class DeviceWorkspace:
             ),
         }
 
+    @_locked
     def messages(
         self,
         peer: str,
@@ -740,6 +803,7 @@ class DeviceWorkspace:
             if not for_dispatch or message.get("kind") not in {"thought", "turn-summary", "error"}
         ]
 
+    @_transacted
     def name_from_message(self, peer: str, thread: str, text: str) -> None:
         value = self.value(peer, thread)
         if not text.strip():
@@ -762,6 +826,7 @@ class DeviceWorkspace:
             (self.app._encode(peer, context), peer, thread),
         )
 
+    @_locked
     def catalog(self, peer: str, fingerprints: bool = False) -> dict[str, Any]:
         """The projects and providers this peer's grants cover; never a path.
 
@@ -811,6 +876,7 @@ class DeviceWorkspace:
             "providers": providers,
         }
 
+    @_transacted
     def handle(self, peer: str, event: dict[str, Any]) -> list[dict[str, Any]] | None:
         kind, payload, thread = event["type"], event["payload"], event["thread_id"]
         if kind == "catalog.request":
@@ -1013,6 +1079,7 @@ class DeviceWorkspace:
         result.update(self.details(peer, thread, context, resources=True))
         return result
 
+    @_locked
     def busy(self, peer: str, thread: str, context: dict[str, Any]) -> bool:
         """Whether a phone turn is queued or running here, or a desktop turn runs on it."""
         if self.db.execute(
@@ -1128,6 +1195,7 @@ class DeviceWorkspace:
             accounts[provider] = choice
         return accounts
 
+    @_locked
     def details(
         self,
         peer: str,
@@ -1200,6 +1268,7 @@ class DeviceWorkspace:
             }
         )
 
+    @_transacted
     def select_project(self, peer: str, thread: str, root: str) -> None:
         row = self.db.execute(
             "SELECT context FROM device_grants WHERE peer=? AND thread=?", (peer, thread)
@@ -1221,6 +1290,7 @@ class DeviceWorkspace:
             value.update(revision=context["revision"], context_modified=True)
             self.put(peer, thread, value)
 
+    @_locked
     def search(self, peer: str, payload: dict[str, Any]) -> dict[str, Any]:
         def normalize(text: str) -> str:
             return unicodedata.normalize("NFKC", text).lower()

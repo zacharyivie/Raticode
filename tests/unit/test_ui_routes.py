@@ -399,7 +399,7 @@ def test_no_workflow_route_is_left_in_the_if_chains() -> None:
         if key.split(" ")[0] in {"GET", "POST", "DELETE"}
         and key.split(" ")[1].split("/")[1:3] == ["api", "workflows"]
     }
-    assert len(keys) == 33
+    assert len(keys) == 34
     assert keys <= {route.key for route in ROUTES.routes}
 
 

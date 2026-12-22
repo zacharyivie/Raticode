@@ -3,26 +3,20 @@
 from __future__ import annotations
 
 import copy
-import http.client
-import ipaddress
 import json
 import re
-import socket
-import ssl
 import threading
-import time
 import unicodedata
 from html import escape
 from typing import Any, NoReturn
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlparse
 
 # parse_search_feed refuses DTDs and entity declarations before expat expands them.
 from xml.etree import ElementTree  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 from xml.parsers import expat  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 
-from gofer.core.network_policy import is_global_address
+from gofer.core import public_fetch
 from gofer.ui.brain_documents import MAX_TEXT
-from gofer.utils.http_read import read_before, response_before
 
 REPORT_QUERY_STOP_WORDS = frozenset(
     "a about also an and are as at be been by can could did do does for from had has have how i in "
@@ -88,94 +82,69 @@ def source_selection_description(report: dict[str, Any]) -> str:
 
 # A slow source can't hold a capture open longer than this, redirects included.
 CAPTURE_DEADLINE_SECONDS = 60
+CAPTURE_TYPES = {
+    "text/html",
+    "text/plain",
+    "application/xhtml+xml",
+    "application/xml",
+    "text/xml",
+    "application/rss+xml",
+}
+# What a capture says for each way the shared fetch can fail.
+_FETCH_MESSAGES = {
+    public_fetch.BAD_URL: "Capture requires a public HTTP or HTTPS URL",
+    public_fetch.NOT_FOUND: "The source could not be found",
+    public_fetch.PRIVATE_ADDRESS: (
+        "Captures cannot access private, loopback or local network addresses"
+    ),
+    public_fetch.TOO_MANY_REDIRECTS: "The source redirected too many times",
+    public_fetch.NO_LOCATION: "The source redirected without a destination",
+    public_fetch.TIMEOUT: "The source took too long to send the page",
+    public_fetch.TLS: "The secure connection to the source failed",
+}
 
 
-def fetch_public_page(
-    url: str, cancel: threading.Event, redirects: int = 0, deadline: float | None = None
-) -> str:
+def _check_capture_type(mime: str) -> None:
+    if mime not in CAPTURE_TYPES:
+        raise ValueError("Capture supports web pages and text; use import for other files")
+
+
+def fetch_public_page(url: str, cancel: threading.Event) -> str:
     """Pin a validated public address for each redirect; no cookies, proxy or LAN access.
 
     The whole capture, redirects included, ends after CAPTURE_DEADLINE_SECONDS: the
     connect, the status line, the headers and the body each wait only for the time left.
     """
-    if redirects > 4 or cancel.is_set():
-        raise ValueError("Capture cancelled or redirect limit exceeded")
-    if deadline is None:
-        deadline = time.monotonic() + CAPTURE_DEADLINE_SECONDS
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ValueError("The source took too long to send the page")
-    parsed = urlparse(url)
-    if (
-        parsed.scheme not in {"https", "http"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
-        raise ValueError("Capture requires a public HTTP or HTTPS URL")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    if port not in {80, 443}:
-        raise ValueError("Only standard web ports are supported")
-    addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
-    if not addresses or any(
-        # is_global alone passes IPv4 hidden in IPv6 forms such as ::127.0.0.1.
-        not is_global_address(ipaddress.ip_address(info[4][0]))
-        for info in addresses
-    ):
-        raise ValueError("Captures cannot access private, loopback or local network addresses")
-    connection = http.client.HTTPConnection(parsed.hostname, port=port, timeout=15)
-    # getresponse() reads the status line and headers a socket read at a time, so a source
-    # that drips them would otherwise get a fresh 15 seconds for every read.
-    connection.response_class = response_before(deadline, 15)
-    sock = socket.create_connection((str(addresses[0][4][0]), port), timeout=min(15, remaining))
-    if parsed.scheme == "https":
-        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parsed.hostname)
-    connection.sock = sock
     try:
-        path = parsed.path or "/"
-        if parsed.query:
-            path += "?" + parsed.query
-        connection.request(
-            "GET",
-            path,
+        page = public_fetch.fetch(
+            url,
             headers={
                 "User-Agent": "Raticode/SecondBrain",
                 "Accept": "text/html,text/plain,application/rss+xml,application/xml",
                 "Accept-Encoding": "identity",
             },
+            limit=MAX_TEXT,
+            deadline_seconds=CAPTURE_DEADLINE_SECONDS,
+            idle_seconds=15,
+            max_redirects=4,
+            ports=(80, 443),
+            statuses=(200,),
+            check_type=_check_capture_type,
+            cancel=cancel,
         )
-        try:
-            response = connection.getresponse()
-        except TimeoutError as exc:
-            raise ValueError("The source took too long to send the page") from exc
-        if response.status in {301, 302, 303, 307, 308}:
-            return fetch_public_page(
-                urljoin(url, response.getheader("Location") or ""), cancel, redirects + 1, deadline
-            )
-        if response.status != 200:
-            raise ValueError(f"The source returned HTTP {response.status}")
-        mime = response.getheader("Content-Type", "").split(";")[0]
-        if mime not in {
-            "text/html",
-            "text/plain",
-            "application/xhtml+xml",
-            "application/xml",
-            "text/xml",
-            "application/rss+xml",
-        }:
-            raise ValueError("Capture supports web pages and text; use import for other files")
-        try:
-            data = read_before(response, MAX_TEXT + 1, deadline, sock)
-        except TimeoutError as exc:
-            raise ValueError("The source took too long to send the page") from exc
-        if len(data) > MAX_TEXT:
-            raise ValueError("Captured page exceeds 2 MB")
-        if cancel.is_set():
-            raise InterruptedError("Capture cancelled")
-        encoding = re.search(r"charset=([^;\s]+)", response.getheader("Content-Type", ""))
-        return data.decode(encoding.group(1).strip('"') if encoding else "utf-8", errors="replace")
-    finally:
-        connection.close()
+    except public_fetch.PublicFetchError as exc:
+        if exc.code == public_fetch.CANCELLED:
+            raise InterruptedError("Capture cancelled") from None
+        if exc.code == public_fetch.BAD_URL and exc.reason == "port":
+            raise ValueError("Only standard web ports are supported") from None
+        if exc.code == public_fetch.HTTP_STATUS:
+            raise ValueError(f"The source returned HTTP {exc.status}") from None
+        raise ValueError(_FETCH_MESSAGES.get(exc.code, "The source did not answer")) from None
+    if page.truncated:
+        raise ValueError("Captured page exceeds 2 MB")
+    if cancel.is_set():
+        raise InterruptedError("Capture cancelled")
+    return public_fetch.decode_text(page.body, page.charset)
 
 
 def parse_search_feed(text: str) -> ElementTree.Element:

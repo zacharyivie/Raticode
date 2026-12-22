@@ -449,7 +449,7 @@ private fun WorkflowGate(client: LiveClient, key: String, loading: String, conte
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth()); Note("Checking what your desktop supports…")
             }
-        else -> DesktopGate(client, key, loading, content)
+        else -> DesktopGate(client, key, loading, content = content)
     }
 }
 

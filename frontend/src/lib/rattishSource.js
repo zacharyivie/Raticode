@@ -12,6 +12,21 @@ export function rattishRouteValue(edge, source = "") {
   };
 }
 
+// The route a new edge from `fromNode` saves. A rejected approval gate still finishes
+// successfully, so the first edge drawn from a gate with no routes goes ahead only after an
+// approval and the second, drawn while that one is its only route, catches the rest. The edge
+// inspector's Always/When/Otherwise can still change either.
+export function newRouteValue(fromNode, outgoingEdges, target) {
+  if (String(fromNode?.type ?? "").replaceAll("_", "-") !== "approval-gate") return target;
+  if (outgoingEdges.length === 0) {
+    return { target, mode: "when", predicateSource: `node.${fromNode.id}.output.approved` };
+  }
+  if (outgoingEdges.length === 1 && outgoingEdges[0].mode === "when") {
+    return { target, mode: "otherwise" };
+  }
+  return target;
+}
+
 export function sourceTextForSpan(source, span) {
   if (!source || !span) return "";
   const bytes = new TextEncoder().encode(source);

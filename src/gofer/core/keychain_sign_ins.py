@@ -32,6 +32,8 @@ import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from gofer.utils.regular_files import read_regular
+
 COPILOT_KEYCHAIN_SERVICE = "copilot-cli"
 COPILOT_TOKEN_ENV = "COPILOT_GITHUB_TOKEN"
 # Copilot reads these before its own sign-in, in this order.
@@ -83,11 +85,14 @@ def cursor_sign_in_missing(env: Mapping[str, str], home: Path | None = None) -> 
         return False
     config = env.get("XDG_CONFIG_HOME") or ""
     folder = Path(config) if os.path.isabs(config) else (home or Path.home()) / ".config"
+    # A write-limited Cursor turn can write this folder, so the file may be a link or a
+    # FIFO the turn planted: read_regular follows no link and never waits.
+    raw = read_regular(folder / "cursor" / "auth.json", _MAX_CONFIG_BYTES)
+    if raw is None:
+        return False
     try:
-        with (folder / "cursor" / "auth.json").open("rb") as handle:
-            raw = handle.read(_MAX_CONFIG_BYTES + 1)
         value = json.loads(raw.decode("utf-8", "replace"))
-    except (OSError, ValueError):
+    except ValueError:
         return False
     return isinstance(value, dict) and value.get("storedIn") == "os-secret-store"
 

@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.raticode.mobile.live.ChatImageMode
 import dev.raticode.mobile.live.ChatImages
 import dev.raticode.mobile.live.ChatLink
 import dev.raticode.mobile.live.ChatImage
@@ -27,18 +28,23 @@ internal class ChatImageSource(val enabled: Boolean, val state: (String) -> Chat
 internal val LocalChatImages = compositionLocalOf<ChatImageSource?> { null }
 
 /**
- * A web image from Rem's reply, fetched by the desktop. Without a desktop that can fetch it,
- * or when the fetch fails, the phone shows a card that opens the address only when tapped.
+ * A web image in Markdown, fetched by the desktop. In [ChatImageMode.LOAD] it loads on sight; in [ChatImageMode.TAP] a
+ * "Show image" tile asks the desktop for it only when tapped, and an image this phone already has shows at once.
+ * Without a desktop that can fetch it, or when the fetch fails, the phone shows a card that opens the address only
+ * when tapped.
  */
 @Composable
-internal fun ChatImageView(url: String, alt: String) {
+internal fun ChatImageView(url: String, alt: String, mode: ChatImageMode) {
     val source = LocalChatImages.current
     val enabled = source?.enabled == true && ChatImages.fetchable(url)
-    LaunchedEffect(url, enabled) { if (enabled) source?.request?.invoke(url) }
+    var tapped by remember(url) { mutableStateOf(false) }
+    val fetch = enabled && mode.fetches(tapped)
+    LaunchedEffect(url, fetch) { if (fetch) source?.request?.invoke(url) }
     val state = if (enabled) source?.state?.invoke(url) else null
     var zoomed by remember(url) { mutableStateOf(false) }
     val label = alt.ifBlank { "Image" }
     when (state) {
+        null if enabled && !fetch -> ShowImageTile(url, alt) { tapped = true }
         is ChatImage.Ready -> {
             val bitmap = remember(state.bitmap) { state.bitmap.asImageBitmap() }
             Image(bitmap, label, Modifier.widthIn(max = 480.dp).heightIn(max = 360.dp).clip(RoundedCornerShape(8.dp))
@@ -71,6 +77,23 @@ private fun ImageLink(url: String, label: String, note: String?) {
             Column(Modifier.weight(1f, fill = false)) {
                 Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(note ?: "Open $host in your browser", style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** Asks the desktop for a web image only when tapped, naming the site it loads from, like the desktop's tile. */
+@Composable
+private fun ShowImageTile(url: String, alt: String, onShow: () -> Unit) {
+    val host = remember(url) { runCatching { java.net.URI(url).host }.getOrNull().orEmpty().ifBlank { "the web" } }
+    Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant, onClick = onShow,
+        modifier = Modifier.heightIn(min = 48.dp)) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(ThreadIcons.Image, null, Modifier.size(18.dp))
+            Column(Modifier.weight(1f, fill = false)) {
+                Text("Show image · loads from $host", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (alt.isNotBlank()) Text(alt, style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

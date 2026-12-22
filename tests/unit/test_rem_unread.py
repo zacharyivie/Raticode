@@ -122,7 +122,10 @@ def test_the_waiting_line_names_its_rems_only_when_there_are_several() -> None:
     assert (
         unread.waiting_label(False, ["Rem", "Pax"]) == "Rem and Pax are waiting for more messages"
     )
-    assert unread.names_line(["Rem", "Pax", "Juno"]) == "Rem, Pax and Juno"
+    assert (
+        unread.waiting_label(True, ["Rem", "Pax", "Juno"])
+        == "Rem, Pax and Juno are waiting for you to finish typing"
+    )
 
 
 def test_no_model_is_asked_anything_before_the_messages_are_ready(waiting_home: RemHome):
@@ -312,6 +315,30 @@ def test_the_status_says_message_or_messages_by_how_many_rem_read(
     assert labels == [responding]
     assert unread.reading_label(len(bodies)) == reading
     assert unread.responding_label(len(bodies)) == responding
+
+
+def test_reading_state_for_one_message_has_no_batch() -> None:
+    assert unread.reading_state(["m1"], "owner-1") == {
+        "turn_state": "replying",
+        "pending": "m1",
+        "reply_owner": "owner-1",
+        "turn_label": "Reading your message",
+    }
+
+
+def test_reading_state_for_three_messages_lists_them_as_a_batch() -> None:
+    ids = ["m1", "m2", "m3"]
+    state = unread.reading_state(ids, "owner-1")
+    assert state == {
+        "turn_state": "replying",
+        "pending": "m3",
+        "reply_owner": "owner-1",
+        "turn_label": "Reading your messages",
+        "batch": ["m1", "m2", "m3"],
+    }
+    assert list(state) == ["turn_state", "pending", "reply_owner", "turn_label", "batch"]
+    state["batch"].append("m4")
+    assert ids == ["m1", "m2", "m3"]
 
 
 def test_a_message_needing_its_own_answer_gets_a_separate_reply(waiting_home: RemHome):
@@ -543,6 +570,27 @@ def test_an_edit_takes_the_unread_message_s_place_and_restarts_the_wait(waiting_
     conversation = home.store.conversation()["conversation"]
     assert conversation["turn_state"] == "replying"
     assert conversation["batch"] == ["one", "two-edit", "three"]
+
+
+@pytest.mark.parametrize("phone_first", [True, False], ids=["phone-first", "desktop-first"])
+def test_only_the_first_edit_of_an_unread_message_is_queued(
+    waiting_home: RemHome, phone_first: bool
+):
+    from gofer.ui.rem_home_models import RemConflict
+
+    home = waiting_home
+    home.submit_message({"request_id": "one", "body": "Check the build"})
+    desktop = {"request_id": "desktop", "body": "Check Linux", "replaces": "one"}
+    phone = {"request_id": "phone", "body": "Check macOS", "replaces": "one"}
+    first, late = (phone, desktop) if phone_first else (desktop, phone)
+    accepted = home.submit_message(first, source="phone" if phone_first else None)
+    assert accepted["replaced"] == "one"
+    with pytest.raises(RemConflict, match="already edited or taken back"):
+        home.submit_message(late, source=None if phone_first else "phone")
+    assert home.submit_message(first, source="phone" if phone_first else None) == accepted
+    [queued] = home.store.conversation()["waiting"]
+    assert queued["id"] == first["request_id"] and queued["body"] == first["body"]
+    assert home.store.find_message(late["request_id"], waiting=True) is None
 
 
 def test_take_back_removes_an_unread_message_and_hands_it_back(waiting_home: RemHome):

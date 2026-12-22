@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CheckCheck, ChevronDown, ChevronRight, MoreHorizontal, Play, Plus, Square, Target, X } from "lucide-react";
-import { dismissibleUpdates, groupTasks, taskMessageId, workingCounts } from "../lib/remHome.js";
-import { acknowledgeAllRemRuns, changeObjectivesOf, connectRemHome, deleteRemTask, dismissSideNotice, getState, openNewTask, openTaskSheet, scrollRemChatTo, setRemFilter, settleRemGroup, showRemMessage, tellSidePane, useRemHome } from "../lib/remHomeStore.js";
+import { Archive, CheckCheck, ChevronDown, ChevronRight, MoreHorizontal, Play, Plus, Square, Target, Undo2, X } from "lucide-react";
+import { DONE_PAGE, canMoveBackToDone, dismissibleUpdates, groupTasks, taskActivity, taskMessageId, workingCounts } from "../lib/remHome.js";
+import { ARCHIVED_PAGE, acknowledgeAllRemRuns, archiveRemTasks, archivedTotal, changeObjectivesOf, closeArchivedTasks, connectRemHome, deleteRemTask, dismissSideNotice, forgetArchiveUndo, getState, loadArchivedTasks, openNewTask, openTaskSheet, restoreRemTasks, scrollRemChatTo, setRemFilter, settleRemGroup, showRemMessage, tellSidePane, useRemHome } from "../lib/remHomeStore.js";
 import { modeLabel, selfWorkToggle, useRemsSelfWork } from "../lib/remKanban.js";
 import { everyRemObjectives, taskObjective } from "../lib/remObjectives.js";
 import { hasAddedRems, remById, replyingRems } from "../lib/rems.js";
@@ -19,7 +19,8 @@ import "./RemHome.css";
 // at once to the message that started it, opening the replies it is in. Another plugin in
 // the main area stays. Edit in its menu only opens the task.
 // [rem] is the Rem responsible for it, shown as a name tag while there are several Rems.
-function TaskRow({ task, activity, rem = null }) {
+// [onArchive] and [onRestore] add Archive and Move back to Done to its menu.
+function TaskRow({ task, activity, rem = null, onArchive = null, onRestore = null }) {
   const [confirming, setConfirming] = useState(false);
   const edit = () => openTaskSheet(task.id);
   const open = () => {
@@ -46,7 +47,7 @@ function TaskRow({ task, activity, rem = null }) {
         {objective ? <small className="rem-task-objective"><Target size={10} aria-hidden="true" /><span>{objective.text}</span></small> : null}
       </span>
     </button>
-    <RemMenu label={`${task.title} actions`} className="rem-task-menu" trigger={<MoreHorizontal size={15} />} items={taskActions(task, activity, { onEdit: edit, onDelete: () => setConfirming(true) })} />
+    <RemMenu label={`${task.title} actions`} className="rem-task-menu" trigger={<MoreHorizontal size={15} />} items={taskActions(task, activity, { onEdit: edit, onDelete: () => setConfirming(true), onArchive, onRestore })} />
   </li>;
 }
 
@@ -65,10 +66,29 @@ function DismissAll({ group, now }) {
   </button>;
 }
 
+// Archive all in the Done heading: every task Done shows moves to Archived tasks at once.
+// Nothing is deleted, and Undo in the Archived tasks heading brings them back.
+function ArchiveAll({ group }) {
+  const count = group.items.length;
+  return <button type="button" className="rem-side-group-action" aria-label={`Archive all: ${count} ${count === 1 ? "task" : "tasks"} in Done`}
+    title={`Move ${count === 1 ? "this task" : `all ${count} tasks`} in Done to Archived tasks. Nothing is deleted, and you can move ${count === 1 ? "it" : "them"} back.`}
+    onClick={() => void archiveRemTasks(group.items.map(item => item.task))}>
+    <Archive size={12} aria-hidden="true" /><span>Archive all</span>
+  </button>;
+}
+
+// Show more under a long list: the next rows of a group that shows a page at a time.
+function ShowMore({ count, onMore, busy = false }) {
+  return <li><button type="button" className="rem-side-more" disabled={busy} onClick={onMore}>{busy ? "Loading…" : `Show ${count} more`}</button></li>;
+}
+
 // `reveal` is a request to show this group (showRemGroup): it opens, scrolls into view
-// and takes focus.
+// and takes focus. Done shows DONE_PAGE rows at a time, so opening it stays quick however
+// many tasks finished this week.
 function Group({ group, now, reveal, remOf = null }) {
   const [open, setOpen] = useState(group.id !== "done");
+  const [shown, setShown] = useState(DONE_PAGE);
+  const done = group.id === "done";
   const heading = useRef(null);
   useEffect(() => {
     if (!reveal) return;
@@ -84,8 +104,55 @@ function Group({ group, now, reveal, remOf = null }) {
         <span>{group.label}</span><small>{group.items.length}</small>
       </button>
       {group.id === "attention" ? <DismissAll group={group} now={now} /> : null}
+      {done ? <ArchiveAll group={group} /> : null}
     </div>
-    {open ? <ul>{group.items.map(({ task, activity }) => <TaskRow key={task.id} task={task} activity={activity} rem={remOf ? remOf(task) : null} />)}</ul> : null}
+    {open ? <ul>
+      {(done ? group.items.slice(0, shown) : group.items).map(({ task, activity }) => <TaskRow key={task.id} task={task} activity={activity} rem={remOf ? remOf(task) : null}
+        onArchive={done ? () => void archiveRemTasks([task]) : null} />)}
+      {done && group.items.length > shown ? <ShowMore count={Math.min(DONE_PAGE, group.items.length - shown)} onMore={() => setShown(shown + DONE_PAGE)} /> : null}
+    </ul> : null}
+  </section>;
+}
+
+// Archived tasks: finished more than a week ago, or archived by the user, newest first.
+// Only the count comes with the task list; the tasks load a page at a time while the
+// group is open, and closing it lets them go. [rem] is the Rem picked (null: every Rem).
+function ArchivedGroup({ archived, rem, now, remOf = null }) {
+  const [open, setOpen] = useState(false);
+  const count = archivedTotal(archived.counts, rem);
+  const undo = archived.undo;
+  useEffect(() => {
+    if (!open) return undefined;
+    void loadArchivedTasks(rem);
+    return () => closeArchivedTasks();
+  }, [open, rem]);
+  // Undo after Archive all stays for two minutes.
+  useEffect(() => {
+    if (!undo) return undefined;
+    const timer = setTimeout(forgetArchiveUndo, 120000);
+    return () => clearTimeout(timer);
+  }, [undo]);
+  if (!count && !undo) return null;
+  const items = open && archived.rem === rem ? archived.items : [];
+  const left = Math.max(0, archived.total - items.length);
+  return <section className="rem-side-group" aria-label="Archived tasks">
+    <div className="rem-side-group-head">
+      <button type="button" className="rem-side-group-heading" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+        <span>Archived tasks</span><small>{count}</small>
+      </button>
+      {undo ? <button type="button" className="rem-side-group-action" title={`Move the ${undo.ids.length === 1 ? "task" : `${undo.ids.length} tasks`} you just archived back to Done`}
+        aria-label={`Undo: move ${undo.ids.length} archived ${undo.ids.length === 1 ? "task" : "tasks"} back to Done`} onClick={() => void restoreRemTasks(undo.ids)}>
+        <Undo2 size={12} aria-hidden="true" /><span>Undo</span>
+      </button> : null}
+    </div>
+    {open ? <ul>
+      {items.map(task => <TaskRow key={task.id} task={task} activity={taskActivity(task, now)} rem={remOf ? remOf(task) : null}
+        onRestore={canMoveBackToDone(task, now) ? () => void restoreRemTasks([task.id]) : null} />)}
+      {archived.error ? <li role="alert" className="rem-side-hint" data-error="true">{archived.error}</li>
+        : archived.loading && !items.length ? <li role="status" className="rem-side-hint">Loading archived tasks…</li>
+          : left ? <ShowMore count={Math.min(ARCHIVED_PAGE, left)} busy={archived.loading} onMore={() => void loadArchivedTasks(rem, { more: true })} /> : null}
+    </ul> : null}
   </section>;
 }
 
@@ -157,12 +224,15 @@ export default function RemHomeSidebar({ active, open, onOpen, projectOptions = 
   useEffect(() => {
     if (reveal && store.status !== "loading" && !groups.some(group => group.id === reveal.id)) settleRemGroup(reveal.seq);
   }, [reveal, store.status, groups]);
-  const tickets = useMemo(() => ({ ...store.taskTickets, ...store.chatTickets }), [store.taskTickets, store.chatTickets]);
+  const tickets = useMemo(() => ({ ...store.archived.tickets, ...store.taskTickets, ...store.chatTickets }), [store.archived.tickets, store.taskTickets, store.chatTickets]);
+  // The task sheet opens archived tasks too; one not loaded here it reads by itself.
+  const sheetTasks = useMemo(() => (store.archived.items.length ? [...store.tasks, ...store.archived.items] : store.tasks), [store.tasks, store.archived.items]);
+  const archivedShown = archivedTotal(store.archived.counts, filter) > 0 || Boolean(store.archived.undo);
   const panel = `rem-side min-h-0 min-w-0 flex-1 flex-col text-ink ${active ? "flex" : "hidden"}`;
   if (store.sheet) {
     return <section id="sidebar-panel-rem" role="tabpanel" aria-labelledby="sidebar-tab-rem" hidden={!active} className={`${panel} rem-side-task`}>
       <SideNotice message={store.sideNotice} />
-      <TaskSheet key={store.sheet.mode === "task" ? store.sheet.taskId : "new"} sheet={store.sheet} tasks={store.tasks} projectOptions={projectOptions} now={now} messages={store.messages} onShowMessage={showRemMessage} active={active} tickets={tickets} />
+      <TaskSheet key={store.sheet.mode === "task" ? store.sheet.taskId : "new"} sheet={store.sheet} tasks={sheetTasks} projectOptions={projectOptions} now={now} messages={store.messages} onShowMessage={showRemMessage} active={active} tickets={tickets} rems={store.rems} />
     </section>;
   }
   const who = picked ? picked.name : "Rem";
@@ -183,7 +253,10 @@ export default function RemHomeSidebar({ active, open, onOpen, projectOptions = 
       <SideObjectives store={store} picked={picked} added={added} selfWork={selfWork} />
       {store.decisions.items.length ? <RemDecisions decisions={store.decisions} project={projectRoot} /> : null}
       {store.status === "loading" && !store.tasks.length ? <p role="status" className="rem-side-hint">Checking in with Rem…</p>
-        : groups.length ? groups.map(group => <Group key={group.id} group={group} now={now} reveal={reveal?.id === group.id ? reveal : null} remOf={added ? remOf : null} />)
+        : groups.length || archivedShown ? <>
+          {groups.map(group => <Group key={group.id} group={group} now={now} reveal={reveal?.id === group.id ? reveal : null} remOf={added ? remOf : null} />)}
+          <ArchivedGroup archived={store.archived} rem={filter} now={now} remOf={added ? remOf : null} />
+        </>
           : <div className="rem-side-empty">
             <p>{added && !picked ? "Nothing on any Rem’s plate yet." : `Nothing on ${who}’s plate yet.`}</p>
             <p>Ask in the conversation, or add a task that runs on a schedule.</p>

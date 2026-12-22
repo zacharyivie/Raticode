@@ -10,6 +10,8 @@ const postPath = id => `/social/posts/${encodeURIComponent(id)}`;
 const variantPath = (id, variantId) => `${postPath(id)}/variants/${encodeURIComponent(variantId)}`;
 
 export const loadSocial = () => request("/social");
+// The 100 most recently changed posts, without accounts, templates or settings.
+export const listPosts = () => request("/social/posts");
 export const createPost = body => request("/social/posts", { method: "POST", body: body ?? {} });
 export const editPost = (id, body) => request(`${postPath(id)}/edit`, { method: "POST", body: body ?? {} });
 export const approvePost = (post, { publishNow = false } = {}) => request(`${postPath(post.id)}/approve`, { method: "POST", body: { content_hash: post.content_hash, publish_now: publishNow } });
@@ -72,6 +74,12 @@ export function laneFor(post) {
   if (state === "due" || variants.some(variant => variant.state === "due")) return "due";
   if (state === "published" || (variants.length && variants.every(variant => DONE_VARIANTS.has(variant.state) || variant.state === "cancelled"))) return "published";
   return "scheduled";
+}
+
+// How many posts wait on the user: proposals to approve, and posts in Due now or Problems.
+// Drafts and posts with changes requested wait on whoever proposed them.
+export function postsNeedYouCount(posts = []) {
+  return (posts || []).filter(post => post?.state === "proposed" || ["due", "problems"].includes(laneFor(post))).length;
 }
 
 export function groupPosts(posts = []) {

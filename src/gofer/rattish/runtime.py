@@ -19,7 +19,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
@@ -106,6 +106,7 @@ from gofer.utils.logging import get_logger
 from gofer.utils.open_target import checked_open_target
 from gofer.utils.paths import get_data_dir
 from gofer.utils.process import CapturedOutput, run_command_capture
+from gofer.utils.redaction import redact_value, sensitive_forms
 
 log = get_logger(__name__)
 # The data folder whose saved workflow secrets secret["NAME"] reads; None means the default.
@@ -231,6 +232,9 @@ class RuntimeContext:
     result_cache: ResultCache | None = None
     # Workflow inputs whose schema marks them, or a part of them, as a password.
     password_inputs: frozenset[str] = frozenset()
+    # Secret and password text a parent workflow passed into this child workflow.
+    # A step that reads text containing one treats it as a secret too.
+    inherited_sensitive_values: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,13 +331,21 @@ def load_ir(
             raise InvalidRattishIrError(
                 f"Node {node['id']!r} contract identity is stale or invalid."
             )
-        try:
-            _schema_validator(contract["configuration_schema"]).validate(node["configuration"])
-        except ValidationError as exc:
-            location = ".".join(str(part) for part in exc.absolute_path) or "$"
+        configuration_schema = contract["configuration_schema"]
+        for error in _schema_validator(configuration_schema).iter_errors(node["configuration"]):
+            # The compiler allows a required field such as url to come from "with".
+            # Only a declared local input can supply it, and only at the top level.
+            if (
+                error.validator == "required"
+                and error.schema is configuration_schema
+                and not error.absolute_path
+                and _required_fields_bound(node, contract)
+            ):
+                continue
+            location = ".".join(str(part) for part in error.absolute_path) or "$"
             raise InvalidRattishIrError(
-                f"Node {node['id']!r} configuration is invalid at {location}: {exc.message}"
-            ) from exc
+                f"Node {node['id']!r} configuration is invalid at {location}: {error.message}"
+            ) from error
         _validate_materialized_configuration(node, contract)
 
     for node in owned["nodes"]:
@@ -371,6 +383,25 @@ def load_ir(
                     f"Node {node['id']!r} child workflow dependency is unavailable or stale."
                 )
     return ValidatedRattishIR._from_validated(cast(dict[str, Any], owned))
+
+
+def _required_fields_bound(node: Mapping[str, Any], contract: Mapping[str, Any]) -> bool:
+    """Check the binding against the installed port, not just the name in the IR."""
+    ports = contract["input_ports"]["ports"]
+    bound = set()
+    for binding in node["bindings"]:
+        name = binding["name"]
+        port = ports.get(name)
+        if (
+            port is not None
+            and port["delivery"] == "local_binding"
+            and binding["destination_schema"] == port["schema"]
+            and binding["delivery"]
+            == {"kind": "local_binding", "name": name, "encoding": port["encoding"]}
+        ):
+            bound.add(name.replace("-", "_"))
+    missing = set(contract["configuration_schema"]["required"]).difference(node["configuration"])
+    return bool(missing) and missing <= bound
 
 
 def _validate_materialized_configuration(
@@ -446,6 +477,7 @@ async def execute_node(
     jev_client: JevClient | None = None,
     provider_choice: Mapping[str, Any] | None = None,
     result_cache: ResultCache | None = None,
+    inherited_sensitive_values: tuple[str, ...] = (),
 ) -> NodeExecutionResult:
     """Resolve inputs, dispatch one IR node, and validate successful output.
 
@@ -453,6 +485,8 @@ async def execute_node(
     fallback chain (see ``provider_fallback.provider_choices``) instead of its primary
     provider. ``result_cache`` lets a node with ``cache: DURATION`` reuse a saved answer
     (see ``result_cache``); without one, nothing is read from or saved to the cache.
+    ``inherited_sensitive_values`` holds the secret and password text a parent workflow
+    passed into this one; the node redacts and never caches any of it that it reads.
     """
     _require_validated_ir(ir)
     node = _find_node(ir, node_id)
@@ -483,6 +517,7 @@ async def execute_node(
         jev_client=jev_client,
         result_cache=result_cache,
         password_inputs=frozenset(password_input_names(ir)),
+        inherited_sensitive_values=inherited_sensitive_values,
     )
     bindings = ResolvedBindings(local={}, environment={}, stdin=None)
     cache_entry: tuple[str, int] | None = None
@@ -498,6 +533,12 @@ async def execute_node(
                 "template" if node["type"] == "prompt-file" else "",
             },
         )
+        if declared := _declared_secret_values(effective_node, bindings):
+            # Redacted from the output and errors, and never cached, like a secret.
+            bindings = replace(
+                bindings,
+                sensitive_values=tuple(dict.fromkeys((*bindings.sensitive_values, *declared))),
+            )
         cache_entry = _result_cache_entry(effective_node, context, bindings, result_cache)
         if cache_entry is not None and result_cache is not None:
             cached = result_cache.lookup(context.workflow_id, *cache_entry)
@@ -1029,6 +1070,10 @@ async def _workflow_handler(
             data_dir=context.data_dir,
             notification_adapter=context.notification_adapter,
             result_cache=context.result_cache,
+            # The child keeps redacting what the parent treats as secret, and passes it on.
+            inherited_sensitive_values=tuple(
+                dict.fromkeys((*context.inherited_sensitive_values, *bindings.sensitive_values))
+            ),
         )
     except InvalidRattishWorkflowInputError as exc:
         return HandlerResult(
@@ -1205,6 +1250,34 @@ def _remember_agent_result(
     path = _agent_memory_path(node_id, context)
     with atomic_binary_output(path) as output:
         output.write((json.dumps(turns, indent=2) + "\n").encode("utf-8"))
+
+
+def _declared_secret_values(node: Mapping[str, Any], bindings: ResolvedBindings) -> list[str]:
+    """The resolved text of the request fields an http-request step's secret-fields names.
+
+    This covers a value that didn't come from a secret, such as a token an earlier step
+    returned. headers.NAME and params.NAME match NAME whatever its case, because Rattish
+    lowercases unquoted map keys. json contributes each string in the payload.
+    """
+    if node["type"] != "http-request":
+        return []
+    configuration = node["configuration"]
+    values: list[str] = []
+    for entry in configuration.get("secret_fields") or ():
+        root, dotted, name = str(entry).partition(".")
+        if dotted and root in {"headers", "params"}:
+            fields = _binding_or_configuration(bindings, configuration, root)
+            if isinstance(fields, Mapping):
+                values.extend(
+                    str(value) for key, value in fields.items() if str(key).lower() == name.lower()
+                )
+        elif not dotted and root in {"url", "json", "body"}:
+            value = _binding_or_configuration(bindings, configuration, root)
+            if root == "json":
+                values.extend(_text_leaves(value))
+            elif value is not None:
+                values.append(str(value))
+    return [value for value in values if value]
 
 
 async def _http_request_handler(
@@ -1755,6 +1828,7 @@ async def _approval_gate_handler(
         reject_options=[str(value) for value in configuration.get("reject_options") or []],
         reply_mode=configuration.get("reply") or "none",
     )
+    request.next_steps = _approval_next_steps(node, request)
     store.create_or_update(request)
     if configuration["notify"]:
         try:
@@ -1803,6 +1877,114 @@ async def _approval_gate_handler(
     }
     # A rejected or timed-out decision is a successful gate output; routes branch on approved.
     return HandlerResult(True, output)
+
+
+# Parts of a gate's output that each answer fixes before anyone answers. Who answers, their
+# notes and their typed reply aren't known yet.
+_ANSWER_FIELDS = frozenset({"decision", "approved", "choice", "message", "subject"})
+
+
+def _approval_next_steps(
+    node: Mapping[str, Any], request: ApprovalRequest
+) -> list[dict[str, object]]:
+    """What each answer to a waiting gate runs next: approve and reject, or each option,
+    then the timeout's decision when the gate has a deadline.
+
+    Each entry names the route targets that fire for that answer (``runs``) and those whose
+    condition also reads something other than the gate's own answer (``mayRun``). Both
+    empty means the run ends there.
+    """
+    answers: list[tuple[dict[str, object], str, str | None]] = []
+    if request.options:
+        answers.extend(
+            ({"answer": "option", "option": option}, request.decision_for_choice(option), option)
+            for option in request.options
+        )
+    else:
+        answers.append(({"answer": "approve"}, "approved", None))
+        answers.append(({"answer": "reject"}, "rejected", None))
+    if request.timeout_seconds is not None:
+        timeout = "timeout" if request.timeout_decision == "timeout" else "rejected"
+        answers.append(({"answer": "timeout"}, timeout, None))
+    steps = []
+    for entry, decision, choice in answers:
+        output = {
+            "decision": decision,
+            "approved": decision == "approved",
+            "choice": choice,
+            "message": request.message,
+            "subject": request.subject_manifest_id,
+        }
+        runs, may_run = _gate_route_targets(node, output)
+        steps.append({**entry, "runs": runs, "mayRun": may_run})
+    return steps
+
+
+def _gate_route_targets(
+    node: Mapping[str, Any], output: Mapping[str, Any]
+) -> tuple[list[str], list[str]]:
+    """The targets whose routes fire for this gate output, in the order the run starts them,
+    and those that may fire because their condition reads more than the gate's answer."""
+    result = NodeExecutionResult(str(node["id"]), "success", output)
+    routes = [route for route in node["routes"] if "success" in route["eligible_outcomes"]]
+    runs: list[str] = []
+    may_run: list[str] = []
+    for route in routes:
+        if route["mode"] == "unconditional":
+            runs.append(route["target"])
+    conditional_unknown = False
+    conditional_matched = False
+    for route in routes:
+        if route["mode"] != "conditional":
+            continue
+        verdict = _gate_predicate(route["predicate"], result)
+        if verdict is None:
+            conditional_unknown = True
+            may_run.append(route["target"])
+        elif verdict:
+            conditional_matched = True
+            runs.append(route["target"])
+    if not conditional_matched:
+        otherwise = [route["target"] for route in routes if route["mode"] == "otherwise"]
+        (may_run if conditional_unknown else runs).extend(otherwise)
+    runs = list(dict.fromkeys(runs))
+    return runs, [target for target in dict.fromkeys(may_run) if target not in runs]
+
+
+def _gate_predicate(predicate: Mapping[str, Any], result: NodeExecutionResult) -> bool | None:
+    """A route condition on the gate's answer: True or False, or None when it also reads
+    something only the run knows, such as an input or another node's output."""
+    kind = predicate["kind"]
+    if kind == "logical":
+        left = _gate_predicate(predicate["left"], result)
+        right = _gate_predicate(predicate["right"], result)
+        settles: bool = predicate["operator"] == "or"
+        if settles in (left, right):
+            return settles
+        return None if None in (left, right) else not settles
+    if kind == "not":
+        operand = _gate_predicate(predicate["operand"], result)
+        return None if operand is None else not operand
+    references = list(_source_references({"kind": "expression", "expression": predicate}))
+    if not all(_reads_gate_answer(reference, result.node_id) for reference in references):
+        return None
+    try:
+        return _evaluate_predicate(
+            predicate, result, {}, (), {result.node_id: result.output}, {}, {}
+        )
+    except PredicateTypeMismatchError:
+        return None
+
+
+def _reads_gate_answer(reference: Mapping[str, Any], gate_id: str) -> bool:
+    path = reference["path"]
+    return (
+        reference["root"] == "node"
+        and reference["symbol"] == gate_id
+        and reference["channel"] == "output"
+        and bool(path)
+        and path[0].get("value") in _ANSWER_FIELDS
+    )
 
 
 def _rem_error(exc: Any) -> RuntimeErrorInfo:
@@ -3155,6 +3337,14 @@ def _resolve_bindings_in(node: Mapping[str, Any], context: RuntimeContext) -> Re
         for name in _password_inputs_read(source, context.password_inputs):
             # Raticode never saves a password input, so it is treated like a secret.
             sensitive_values.extend(_text_leaves(context.workflow_inputs.get(name)))
+        if context.inherited_sensitive_values:
+            # A parent's secret reaches a child as a plain input, so look for it in the text.
+            texts = _text_leaves(value)
+            sensitive_values.extend(
+                secret
+                for secret in context.inherited_sensitive_values
+                if secret and any(secret in text for text in texts)
+            )
         if delivery["kind"] == "environment":
             environment[delivery["name"]] = _environment_value(value)
         elif delivery["kind"] == "stdin":
@@ -3181,19 +3371,7 @@ def _resolve_bindings_in(node: Mapping[str, Any], context: RuntimeContext) -> Re
 
 
 def _redact_sensitive(value: Any, sensitive_values: tuple[str, ...]) -> Any:
-    if isinstance(value, str):
-        redacted = value
-        for secret in sorted((item for item in sensitive_values if item), key=len, reverse=True):
-            redacted = redacted.replace(secret, "[REDACTED]")
-        return redacted
-    if isinstance(value, list):
-        return [_redact_sensitive(item, sensitive_values) for item in value]
-    if isinstance(value, Mapping):
-        return {
-            _redact_sensitive(str(key), sensitive_values): _redact_sensitive(item, sensitive_values)
-            for key, item in value.items()
-        }
-    return value
+    return redact_value(value, sensitive_forms(sensitive_values))
 
 
 def _redact_runtime_error(

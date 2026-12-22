@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
@@ -48,11 +49,18 @@ internal object KanbanTabs {
     const val PROPOSED = "proposed"
     const val PEOPLE = "people"
     const val SELF = "self"
+    /** The board kept on this phone, which works without the computer too. */
+    const val PHONE = "phone"
 }
 
-private val SECTIONS = listOf(KanbanTabs.BOARD to "Board", KanbanTabs.PROPOSED to "Proposed", KanbanTabs.PEOPLE to "People", KanbanTabs.SELF to "Self-work")
+private val SECTIONS = listOf(KanbanTabs.BOARD to "Board", KanbanTabs.PROPOSED to "Proposed", KanbanTabs.PEOPLE to "People", KanbanTabs.SELF to "Self-work",
+    KanbanTabs.PHONE to "On this phone")
 private const val NEW = "new"
+/** The new-ticket form filled in from a ticket on this phone. */
+private const val COPY = "copy:"
 private const val TICKET = "ticket:"
+/** A ticket on this phone, or [PHONE_NEW_TICKET] for the new-ticket form of the board on this phone. */
+private const val PHONE_TICKET = "phone:"
 private const val PERSON = "person:"
 
 private fun columnTone(column: String?) = when (column) {
@@ -73,6 +81,8 @@ internal fun KanbanPage(client: LiveClient, tab: String, onTab: (String) -> Unit
                         openTicket: String? = null, onTicketOpened: () -> Unit = {}, onSelfWorkSettings: () -> Unit = {}) {
     // An open ticket or the new-ticket form, kept while the user switches apps.
     var top by rememberSaveable { mutableStateOf<String?>(null) }
+    // The column on screen in the board on this phone, kept while one of its tickets is open.
+    var phoneColumn by rememberSaveable { mutableIntStateOf(0) }
     // A ticket pill in Rem's chat opens its ticket here; one no longer on the board says so on its page.
     LaunchedEffect(openTicket) { if (openTicket != null) { top = TICKET + openTicket; onTicketOpened() } }
     // The board's filters and column, saved on this phone so they come back after leaving the board or closing the app.
@@ -101,14 +111,24 @@ internal fun KanbanPage(client: LiveClient, tab: String, onTab: (String) -> Unit
             client.kanbanRefused?.let { KanbanRefusal(it, client::dismissKanbanRefusal) }
             when {
                 open == NEW -> KanbanNewTicket(client, board, busy) { top = null }
+                // A phone ticket's page and its new-ticket form take the whole page, like the computer's.
+                open.orEmpty().startsWith(PHONE_TICKET) -> PhoneTicketPage(open!!.removePrefix(PHONE_TICKET), copying = client.phoneCopies,
+                    onCopy = { t: PhoneTicket -> top = COPY + t.id }.takeIf { client.connected && client.desktopControl && client.kanban == true && board != null }) { top = null }
+                open.orEmpty().startsWith(COPY) -> {
+                    val from = PhoneBoardStore.tickets.firstOrNull { it.id == open!!.removePrefix(COPY) }
+                    if (from == null) LaunchedEffect(open) { top = null }
+                    else KanbanNewTicket(client, board, busy, from) { top = null }
+                }
                 open.orEmpty().startsWith(PERSON) -> KanbanPersonPage(client, board, open!!.removePrefix(PERSON), busy, onTicket = { top = TICKET + it },
                     onBoard = { p -> setFilters(filters.copy(assignee = Kanban.boardFilterFor(p), project = Kanban.ALL, column = "todo")); onTab(KanbanTabs.BOARD); top = null }) { top = null }
                 open != null -> KanbanTicketPage(client, board, open.removePrefix(TICKET), busy, moves, onPerson = { top = PERSON + it }, onOpenTicket = { top = TICKET + it }) { top = null }
                 else -> {
-                    val status = when { !client.connected -> "Offline"; board == null -> "On your computer"
-                        else -> "${board.tickets.count(Kanban::onBoard)} tickets" }
+                    // The phone's own tab counts the tickets it shows, which need no computer.
+                    val status = when { tab == KanbanTabs.PHONE -> phoneBoardCount(PhoneBoardStore.tickets.size)
+                        !client.connected -> "Offline"; board == null -> "On your computer"
+                        else -> board.tickets.count(Kanban::onBoard).let { if (it == 1) "1 ticket" else "$it tickets" } }
                     Header("Global board", status, onBack) {
-                        TextButton(onClick = { top = NEW }, enabled = board != null && !busy && client.kanban == true, modifier = Modifier.testTag("kanbanNew")) { Text("New") }
+                        if (tab != KanbanTabs.PHONE) TextButton(onClick = { top = NEW }, enabled = board != null && !busy && client.kanban == true, modifier = Modifier.testTag("kanbanNew")) { Text("New") }
                     }
                     val proposed = board?.let { Kanban.proposed(it).size } ?: 0
                     PrimaryScrollableTabRow(SECTIONS.indexOfFirst { it.first == tab }.coerceAtLeast(0), edgePadding = 8.dp, containerColor = MaterialTheme.colorScheme.background, modifier = Modifier.testTag("kanbanTabs")) {
@@ -121,10 +141,14 @@ internal fun KanbanPage(client: LiveClient, tab: String, onTab: (String) -> Unit
                             })
                         }
                     }
-                    KanbanStateStrip(client, op, client.desktopViews.containsKey(op))
+                    if (tab != KanbanTabs.PHONE) KanbanStateStrip(client, op, client.desktopViews.containsKey(op))
                     Box(Modifier.weight(1f)) {
-                        if (client.desktopControl && client.kanban == false) KanbanUnsupported(client)
-                        else DesktopGate(client, op, if (tab == KanbanTabs.SELF) "Loading Rem's self-work…" else "Loading every ticket…") {
+                        // Tickets on this phone need nothing from the computer; copying one there does.
+                        if (tab == KanbanTabs.PHONE) Column(Modifier.fillMaxSize()) {
+                            PhoneBoardContent(phoneColumn, { phoneColumn = it }, onOpen = { top = PHONE_TICKET + it }, copying = client.phoneCopies)
+                        }
+                        else if (client.desktopControl && client.kanban == false) KanbanUnsupported(client)
+                        else DesktopGate(client, op, if (tab == KanbanTabs.SELF) "Loading Rem's self-work…" else "Loading every ticket…", savedNote = false) {
                             when (tab) {
                                 KanbanTabs.PROPOSED -> if (board != null) ProposedTab(client, board, busy) { top = TICKET + it }
                                 KanbanTabs.PEOPLE -> if (board != null) PeopleTab(client, board) { top = PERSON + it }
@@ -191,14 +215,16 @@ internal fun KanbanMoveNotice(moves: KanbanMoves, tickets: List<KanbanTicket>, f
 @Composable
 private fun KanbanStateStrip(client: LiveClient, key: String, loaded: Boolean) {
     val error = client.desktopErrors[key]
+    val saved = client.savedViewAt[key]
     val text = when {
+        // The board kept from an earlier session, until this session's read replaces it.
+        loaded && saved != null -> SavedViews.note(saved, System.currentTimeMillis(), client.connected, error, use24Hour = use24HourClock()) +
+            if (client.connected) "" else " Reconnect to make changes."
         !client.connected && loaded -> "Offline. This is the last you saw from your computer. Reconnect to make changes."
         client.connected && loaded && error != null -> "Couldn't refresh: $error"
         else -> return
     }
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth().testTag("kanbanStale")) {
-        Text(text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
-    }
+    SavedViewNote(text, "kanbanStale")
 }
 
 @RequiresApi(29)
@@ -392,11 +418,11 @@ private fun KanbanPrioritySheet(ticket: KanbanTicket, onChoose: (String) -> Unit
 
 /** A refused board change: what didn't save and why, kept until dismissed. */
 @Composable
-private fun KanbanRefusal(text: String, onDismiss: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth().testTag("kanbanRefused").semantics { liveRegion = LiveRegionMode.Polite }) {
+private fun KanbanRefusal(text: String, onDismiss: () -> Unit, tag: String = "kanbanRefused") {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth().testTag(tag).semantics { liveRegion = LiveRegionMode.Polite }) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp).testTag("kanbanRefusedDismiss")) { Text("Dismiss") }
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp).testTag("${tag}Dismiss")) { Text("Dismiss") }
         }
     }
 }
@@ -555,16 +581,16 @@ internal fun TicketDetailView(ticket: KanbanTicket, board: KanbanBoard?, timelin
             // Why Rem wrote it, folded to its first sentence.
             if ((ticket.autoApproved || ticket.proposed) && ticket.proposalReason.isNotBlank()) {
                 DetailCard(if (ticket.proposed) "Why Rem proposes it" else "Why Rem suggests it", Modifier.testTag("kanbanWhy"), icon = ThreadIcons.Lightbulb, tone = PillTone.ACCENT) {
-                    SummaryText(ticket.proposalReason, tag = "kanbanWhyText") { ChatMarkdown(ticket.proposalReason, compact = true) }
+                    SummaryText(ticket.proposalReason, tag = "kanbanWhyText") { ChatMarkdown(ticket.proposalReason, compact = true, images = ChatImageMode.NONE) }
                 }
             }
             if (ticket.proposed && ticket.duplicateOf.isNotBlank()) Callout("Might duplicate ${ticket.duplicateOf}", PillTone.WAIT, icon = ThreadIcons.Copy)
             // Both can run long; they fold so everything below stays close.
             if (ticket.summary.isNotBlank()) DetailCard("Last result", Modifier.testTag("kanbanResult"), icon = ThreadIcons.Succeeded, tone = PillTone.DONE) {
-                SummaryText(ticket.summary, tag = "kanbanResultText") { ChatMarkdown(ticket.summary, compact = true) }
+                SummaryText(ticket.summary, tag = "kanbanResultText") { ChatMarkdown(ticket.summary, compact = true, images = ChatImageMode.NONE) }
             }
             if (ticket.description.isNotBlank()) DetailCard("Details", Modifier.testTag("kanbanDetails"), icon = ThreadIcons.FileText) {
-                FoldableText(toggleColor = MaterialTheme.colorScheme.primary) { ChatMarkdown(ticket.description, compact = true) }
+                FoldableText(toggleColor = MaterialTheme.colorScheme.primary) { ChatMarkdown(ticket.description, compact = true, images = ChatImageMode.NONE) }
             }
             WaitsSection(board, ticket, busy, onAction, onOpenTicket)
             WaitedOnBySection(board, ticket, onOpenTicket)
@@ -843,7 +869,8 @@ private fun TicketEntry(entry: TicketComment) {
             if (headline.isNotBlank()) Text(headline, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
                 color = if (tone == PillTone.BAD) toneColors(PillTone.BAD).first else MaterialTheme.colorScheme.onSurface)
             if (move.isNotBlank()) Text(move, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (entry.body.isNotBlank()) Text(entry.body, style = MaterialTheme.typography.bodyMedium)
+            // Comments and status notes are Markdown, shown as the description and result are.
+            if (entry.body.isNotBlank()) ChatMarkdown(entry.body, compact = true, images = ChatImageMode.NONE)
             if (entry.checks.isNotEmpty()) {
                 Text(Kanban.checksLine(entry.checks), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 entry.checks.forEach { check ->
@@ -859,7 +886,7 @@ private fun TicketEntry(entry: TicketComment) {
                 TextButton(onClick = { open = !open }, contentPadding = PaddingValues(horizontal = 0.dp), modifier = Modifier.heightIn(min = 48.dp).testTag("kanbanEntryDetails")) {
                     Text(if (open) "Hide the full text" else "Show the full text")
                 }
-                if (open) Text(entry.details, style = MaterialTheme.typography.bodySmall)
+                if (open) ChatMarkdown(entry.details, compact = true, images = ChatImageMode.NONE)
             }
         }
     }
@@ -868,19 +895,22 @@ private fun TicketEntry(entry: TicketComment) {
 @RequiresApi(29)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?, busy: Boolean, onDone: () -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var body by rememberSaveable { mutableStateOf("") }
-    var priority by rememberSaveable { mutableStateOf("medium") }
-    var column by rememberSaveable { mutableStateOf("backlog") }
+private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?, busy: Boolean, from: PhoneTicket? = null, onDone: () -> Unit) {
+    var title by rememberSaveable { mutableStateOf(from?.title.orEmpty()) }
+    var body by rememberSaveable { mutableStateOf(from?.description.orEmpty()) }
+    var priority by rememberSaveable { mutableStateOf(from?.priority ?: "medium") }
+    var column by rememberSaveable { mutableStateOf(from?.let(PhoneBoard::copyColumn) ?: "backlog") }
     var assignee by rememberSaveable { mutableStateOf(Kanban.REM) }
     var kind by rememberSaveable { mutableStateOf("develop") }
     var project by rememberSaveable { mutableStateOf("") }
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onDone) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-        Text("New ticket", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+        Text(if (from == null) "New ticket" else "Copy to your computer", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
         Button(enabled = title.isNotBlank() && !busy && board != null, modifier = Modifier.testTag("kanbanCreate"), onClick = {
-            client.desktopAction(Kanban.TICKET, Kanban.createParams(title, body, priority, column, assignee, kind, project)); onDone()
+            val params = Kanban.createParams(title, body, priority, column, assignee, kind, project)
+            // A copy of a phone ticket marks it copied only once the computer says it made the ticket.
+            if (from != null) client.copyPhoneTicket(from.id, params) else client.desktopAction(Kanban.TICKET, params)
+            onDone()
         }) { Text("Add") }
     }
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -927,11 +957,12 @@ private fun ColumnScope.KanbanNewTicket(client: LiveClient, board: KanbanBoard?,
  */
 @RequiresApi(29)
 @Composable
-internal fun SelfWorkPage(client: LiveClient, onBack: (() -> Unit)?, onProjects: () -> Unit, onTicket: (String) -> Unit) {
+internal fun SelfWorkPage(client: LiveClient, onBack: (() -> Unit)?, onProjects: () -> Unit, onOpenReport: ((String) -> Unit)? = null,
+                          onTicket: (String) -> Unit) {
     // With added Rems, a picker at the top shows one Rem's own objectives; Rem's own page is the rest of this screen.
     val home = client.desktopViews["rem.home"] as? RemHome
     val settingsRems = (client.desktopViews[Rems.READ] as? RemsSettings)?.rems?.map { it.person }
-    val choices = Rems.objectiveChoices(home?.rems?.takeIf { it.size > 1 } ?: settingsRems.orEmpty(), client.desktopRems)
+    val choices = Rems.choices(home?.rems?.takeIf { it.size > 1 } ?: settingsRems.orEmpty(), client.desktopRems)
     var remId by rememberSaveable { mutableStateOf(Rems.DEFAULT_ID) }
     if (choices.none { it.id == remId }) remId = Rems.DEFAULT_ID
     val key = Kanban.selfWorkKey(remId)
@@ -953,7 +984,7 @@ internal fun SelfWorkPage(client: LiveClient, onBack: (() -> Unit)?, onProjects:
                 }
             } else DesktopGate(client, Kanban.SELF_WORK, "Loading Rem's self-work…") {
                 SelfWorkContent(client, busy, showSettings = true, onSettings = {}, projectsEnabled = client.kanbanParticipants != false,
-                    onProjects = onProjects, onTicket = onTicket)
+                    onProjects = onProjects, onOpenReport = onOpenReport, onTicket = onTicket)
             }
         }
     }
@@ -994,12 +1025,13 @@ private fun RemObjectivesContent(client: LiveClient, key: String, person: RemPer
 @RequiresApi(29)
 @Composable
 private fun SelfWorkContent(client: LiveClient, busy: Boolean, showSettings: Boolean, onSettings: () -> Unit, projectsEnabled: Boolean,
-                            onProjects: () -> Unit, onTicket: (String) -> Unit) {
+                            onProjects: () -> Unit, onOpenReport: ((String) -> Unit)? = null, onTicket: (String) -> Unit) {
     val view = client.desktopViews[Kanban.SELF_WORK] as? SelfWorkView ?: return
     SelfWorkBody(view, client.desktopViews[Kanban.BOARD] as? KanbanBoard, busy, client.connected, client.desktopErrors[Kanban.SELF_WORK],
-        showSettings, onSettings, projectsEnabled, onProjects, onTicket,
-        onStop = { client.desktopAction(Kanban.STOP, it) },
+        showSettings, onSettings, projectsEnabled, onProjects, onTicket, onOpenReport = onOpenReport,
+        onStop = client::saveSelfWorkStop,
         onObjectives = { client.desktopAction(Kanban.OBJECTIVES, it) },
+        onWindow = { client.desktopAction(Kanban.WINDOW, it) },
         onSeen = { client.desktopAction(Kanban.SEEN, Kanban.seenParams(it)) }) { client.desktopAction(Kanban.SETTINGS, it) }
 }
 
@@ -1030,14 +1062,16 @@ private fun SelfWorkAccountRow(row: SelfWorkAccount, enabled: Boolean, onChoose:
     }
 }
 
-/** What [SelfWorkContent] shows, from the desktop's answer alone; [onChange] sends `selfwork.settings` params. */
+/** What [SelfWorkContent] shows, from the desktop's answer alone; [onChange] sends `selfwork.settings` params, [onWindow] `selfwork.window` params. */
 @RequiresApi(29)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean, connected: Boolean, error: String?, showSettings: Boolean,
                           onSettings: () -> Unit, projectsEnabled: Boolean, onProjects: () -> Unit, onTicket: (String) -> Unit,
-                          onStop: (org.json.JSONObject) -> Unit = {},
+                          onOpenReport: ((String) -> Unit)? = null,
+                          onStop: suspend (org.json.JSONObject) -> String? = { null },
                           onObjectives: (org.json.JSONObject) -> Unit = {},
+                          onWindow: (org.json.JSONObject) -> Unit = {},
                           onSeen: (SelfWorkReport) -> Unit, onChange: (org.json.JSONObject) -> Unit) {
     val settings = view.settings
     // Opening this page reads the report, on every device.
@@ -1076,6 +1110,43 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
         delay(600)
         if (chosen != settings.paceLead) onChange(Kanban.settingsParams(settings, paceLead = chosen))
     }
+    // The Limits rows step the same way.
+    var pendingSession by remember { mutableStateOf<Long?>(null) }
+    var pendingDaily by remember { mutableStateOf<Long?>(null) }
+    var pendingRate by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(settings.revision, error) { pendingSession = null; pendingDaily = null; pendingRate = null }
+    LaunchedEffect(pendingSession) {
+        val chosen = pendingSession ?: return@LaunchedEffect
+        delay(600)
+        if (chosen != settings.sessionTokenLimit) onChange(Kanban.settingsParams(settings, sessionTokens = chosen))
+    }
+    LaunchedEffect(pendingDaily) {
+        val chosen = pendingDaily ?: return@LaunchedEffect
+        delay(600)
+        if (chosen != settings.dailyTokenLimit) onChange(Kanban.settingsParams(settings, dailyTokens = chosen))
+    }
+    LaunchedEffect(pendingRate) {
+        val chosen = pendingRate ?: return@LaunchedEffect
+        delay(600)
+        if (chosen != settings.rateLimitPercent) onChange(Kanban.settingsParams(settings, rateLimit = chosen))
+    }
+    // Keep the dialog outside the lazy list. A new window can move the stop row off screen during an edit.
+    var editingStop by remember { mutableStateOf<SelfWorkStop?>(null) }
+    editingStop?.let { initial ->
+        StopEditor(initial, view.stop, connected && !busy, onDismiss = { editingStop = null }, onSave = onStop)
+    }
+    // A refresh can replace the stop or move its row off screen before or after the Clear reply.
+    val scope = rememberCoroutineScope()
+    var clearingStop by remember { mutableStateOf(false) }
+    var clearFailure by remember { mutableStateOf<String?>(null) }
+    fun clearStop(stop: SelfWorkStop) {
+        clearFailure = null
+        clearingStop = true
+        scope.launch {
+            clearFailure = onStop(Kanban.clearStopParams(stop))
+            clearingStop = false
+        }
+    }
     var confirmingAutoApprove by remember { mutableStateOf(false) }
     if (confirmingAutoApprove) AlertDialog(onDismissRequest = { confirmingAutoApprove = false }, modifier = Modifier.testTag("selfWorkAutoApproveConfirm"),
         title = { Text("Let Rem approve tickets it proposes?") },
@@ -1111,21 +1182,34 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                 }
             }
         }
-        // Timed windows from a desktop that has them; set or cancel them in Rem's chat or on the computer.
+        // Timed windows from a desktop that has them; set them in Rem's chat or on the computer. End now and Cancel come from
+        // a desktop that takes them; one that already ended is refused with the desktop's reason.
         view.schedule?.takeIf { !it.isEmpty }?.let { schedule ->
+            val canCancel = schedule.cancellable && connected && !busy
             item {
                 SettingsGroup("Self-work windows") {
                     schedule.active?.let { window ->
-                        WindowRow("Now", window, settings.idleMinutes, "selfWorkActiveWindow")
+                        WindowRow("Now", window, settings.idleMinutes, "selfWorkActiveWindow",
+                            WindowAction("End now", "Self-work stops now and Rem posts what it did").takeIf { schedule.cancellable }, canCancel) {
+                            onWindow(Kanban.cancelWindowParams(window))
+                        }
                     }
                     schedule.upcoming.forEachIndexed { index, window ->
                         if (index > 0 || schedule.active != null) HorizontalDivider()
-                        WindowRow(if (index == 0) "Next" else "Later", window, settings.idleMinutes, "selfWorkUpcomingWindow")
+                        WindowRow(if (index == 0) "Next" else "Later", window, settings.idleMinutes, "selfWorkUpcomingWindow",
+                            WindowAction("Cancel", "Drop this window").takeIf { schedule.cancellable }, canCancel) {
+                            onWindow(Kanban.cancelWindowParams(window))
+                        }
                     }
                     schedule.lastPeriod?.let { period ->
                         if (schedule.active != null || schedule.upcoming.isNotEmpty()) HorizontalDivider()
                         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 6.dp).testTag("selfWorkLastPeriod"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Last time", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Last time", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (period.messageId.isNotBlank() && onOpenReport != null) {
+                                    TextButton(onClick = { onOpenReport(period.messageId) }) { Text("Open report") }
+                                }
+                            }
                             if (period.summary.isNotBlank()) Text(period.summary, style = MaterialTheme.typography.bodyMedium)
                             Text(listOfNotNull(Kanban.periodEnd(period), period.endedAt.takeIf { it.isNotBlank() }?.let { whenText(it, past = true) }).joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1136,7 +1220,13 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
         }
         // When self-work stops, from a desktop that has stop conditions; set or change it here, in chat or on the computer.
         view.stop?.let { stop ->
-            item { StopGroup(stop, selfWorkOn = settings.enabled, enabled = connected && !busy, onStop = onStop) }
+            item(key = "stop") { StopGroup(stop, selfWorkOn = settings.enabled, enabled = connected && !busy && !clearingStop,
+                onEdit = { editingStop = stop }, onClear = { clearStop(stop) }) }
+        }
+        clearFailure?.let { reason ->
+            item(key = "stopClearFailure") {
+                KanbanRefusal("Couldn't clear the stop. $reason", onDismiss = { clearFailure = null }, tag = "selfWorkStopClearRefused")
+            }
         }
         Kanban.boardOffNote(view)?.let { note ->
             item {
@@ -1161,7 +1251,7 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("selfWorkSettingsLink")) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Self-work settings", style = MaterialTheme.typography.bodyLarge)
-                    Text("On or off, threads, backlog pulling, allowance use and accounts are in Settings › Rem self-work.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("On or off, threads, backlog pulling, limits, allowance use and accounts are in Settings › Rem self-work.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -1186,6 +1276,13 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                 HorizontalDivider()
                 SwitchRow("Pull work from Backlog", Kanban.autoPullDetail(view), settings.autoPull, !busy && view.state.boardEnabled, "selfWorkAutoPull") {
                     onChange(Kanban.settingsParams(settings, autoPull = it))
+                }
+                // Only from a desktop that has it; on by default there.
+                settings.retryBlocked?.let { on ->
+                    HorizontalDivider()
+                    SwitchRow("Retry blocked tasks", Kanban.retryBlockedDetail(on), on, !busy, "selfWorkRetryBlocked") {
+                        onChange(Kanban.settingsParams(settings, retryBlocked = it))
+                    }
                 }
                 // Only from a desktop that has it; turning it on asks first, turning it off doesn't.
                 settings.autoApprove?.let { on ->
@@ -1254,6 +1351,37 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                 }
             }
         }
+        // Limits on what self-work spends, from a desktop that has them. Past one, Rem starts nothing new; running work finishes.
+        if (showSettings) settings.sessionTokenLimit?.let { savedSession ->
+            item {
+                val session = pendingSession ?: savedSession
+                val daily = pendingDaily ?: settings.dailyTokenLimit
+                val rate = pendingRate ?: settings.rateLimitPercent
+                val tokenMax = view.limits.tokenLimitMax
+                SettingsGroup("Limits") {
+                    view.state.limitReason.takeIf { it.isNotBlank() }?.let { reason ->
+                        Text(reason, Modifier.testTag("selfWorkLimitReason").semantics { liveRegion = LiveRegionMode.Polite },
+                            style = MaterialTheme.typography.bodySmall, color = toneColors(PillTone.WAIT).first)
+                    }
+                    StepRow("Tokens per session", "From when self-work starts until you’re back. 0 means no limit.", Kanban.tokenLabel(session),
+                        "selfWorkSessionTokens", "Lower tokens per session", "Raise tokens per session",
+                        !busy && Kanban.tokenStep(session, false, tokenMax) != session, !busy && Kanban.tokenStep(session, true, tokenMax) != session,
+                        { pendingSession = Kanban.tokenStep(session, false, tokenMax) }, { pendingSession = Kanban.tokenStep(session, true, tokenMax) })
+                    HorizontalDivider()
+                    StepRow("Tokens per day", "Self-work's tokens since midnight on this computer. 0 means no limit.", Kanban.tokenLabel(daily),
+                        "selfWorkDailyTokens", "Lower tokens per day", "Raise tokens per day",
+                        !busy && Kanban.tokenStep(daily, false, tokenMax) != daily, !busy && Kanban.tokenStep(daily, true, tokenMax) != daily,
+                        { pendingDaily = Kanban.tokenStep(daily, false, tokenMax) }, { pendingDaily = Kanban.tokenStep(daily, true, tokenMax) })
+                    HorizontalDivider()
+                    StepRow("Rate limit use", "Stops when a stored rate-limit window of the account self-work would run on is this full. 0 means no limit.", "$rate%",
+                        "selfWorkRateLimit", "Lower rate limit use", "Raise rate limit use",
+                        !busy && rate > 0, !busy && rate < view.limits.rateLimitMax,
+                        { pendingRate = Kanban.rateStep(rate, false, view.limits.rateLimitMax) }, { pendingRate = Kanban.rateStep(rate, true, view.limits.rateLimitMax) })
+                    Text("Token limits count what providers report. Calls a provider doesn’t report don’t count toward them.",
+                        Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
         // Only from a desktop that has it, and only for providers with accounts.
         if (showSettings && view.accounts.isNotEmpty()) item {
             SettingsGroup("Accounts") {
@@ -1285,7 +1413,7 @@ internal fun SelfWorkBody(view: SelfWorkView, board: KanbanBoard?, busy: Boolean
                 report.notes.size.takeIf { it > 0 }?.let { Fact(ThreadIcons.FileText, "Notes", "$it", PillTone.IDLE) })
             if (counts.isNotEmpty()) item { FactGrid(counts, Modifier.testTag("selfWorkReportCounts")) }
             if (report.summary.isNotBlank()) item {
-                DetailCard("Summary", icon = ThreadIcons.Log) { SummaryText(report.summary, tag = "selfWorkSummary") { ChatMarkdown(report.summary, compact = true) } }
+                DetailCard("Summary", icon = ThreadIcons.Log) { SummaryText(report.summary, tag = "selfWorkSummary") { ChatMarkdown(report.summary, compact = true, images = ChatImageMode.NONE) } }
             }
             if (report.ticketsAdded.isNotEmpty()) {
                 item { SectionTitle("Tickets added · ${report.ticketsAdded.size}") }
@@ -1600,9 +1728,7 @@ private fun selfWorkBoundary(view: SelfWorkView, board: KanbanBoard?): Pair<Stri
 
 /** When self-work stops: the condition and latest time, Rem's last check, and Edit or Clear; or how the last stop went. */
 @Composable
-private fun StopGroup(stop: SelfWorkStop, selfWorkOn: Boolean, enabled: Boolean, onStop: (org.json.JSONObject) -> Unit) {
-    var editing by remember { mutableStateOf(false) }
-    if (editing) StopEditor(stop, onDismiss = { editing = false }) { editing = false; onStop(it) }
+private fun StopGroup(stop: SelfWorkStop, selfWorkOn: Boolean, enabled: Boolean, onEdit: () -> Unit, onClear: () -> Unit) {
     if (!stop.active && !selfWorkOn && stop.last == null) return
     SettingsGroup("When to stop") {
         if (stop.active) {
@@ -1614,8 +1740,8 @@ private fun StopGroup(stop: SelfWorkStop, selfWorkOn: Boolean, enabled: Boolean,
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { editing = true }, enabled = enabled, modifier = Modifier.testTag("selfWorkStopEdit")) { Text("Edit") }
-                TextButton(onClick = { onStop(Kanban.clearStopParams(stop)) }, enabled = enabled, modifier = Modifier.testTag("selfWorkStopClear")) { Text("Clear") }
+                OutlinedButton(onClick = onEdit, enabled = enabled, modifier = Modifier.testTag("selfWorkStopEdit")) { Text("Edit") }
+                TextButton(onClick = onClear, enabled = enabled, modifier = Modifier.testTag("selfWorkStopClear")) { Text("Clear") }
             }
         } else {
             stop.last?.let {
@@ -1624,39 +1750,70 @@ private fun StopGroup(stop: SelfWorkStop, selfWorkOn: Boolean, enabled: Boolean,
             }
             if (selfWorkOn) {
                 Text("Stop self-work when something is done, or by a time at the latest.", style = MaterialTheme.typography.bodySmall)
-                OutlinedButton(onClick = { editing = true }, enabled = enabled, modifier = Modifier.testTag("selfWorkStopAdd")) { Text("Set when to stop") }
+                OutlinedButton(onClick = onEdit, enabled = enabled, modifier = Modifier.testTag("selfWorkStopAdd")) { Text("Set when to stop") }
             }
         }
     }
 }
 
 /** Edits the stop condition and the latest time; Save sends `selfwork.stop` params. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StopEditor(stop: SelfWorkStop, onDismiss: () -> Unit, onSave: (org.json.JSONObject) -> Unit) {
-    var condition by remember { mutableStateOf(if (stop.active) stop.condition else "") }
+private fun StopEditor(initial: SelfWorkStop, stop: SelfWorkStop?, enabled: Boolean, onDismiss: () -> Unit,
+                       onSave: suspend (org.json.JSONObject) -> String?) {
+    val scope = rememberCoroutineScope()
+    var base by remember { mutableStateOf(initial) }
+    var condition by remember { mutableStateOf(if (initial.active) initial.condition else "") }
     var time by remember { mutableStateOf("") }
     var day by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val changed = stop != null && stop.revision != base.revision
     val badTime = time.isNotBlank() && !Kanban.validClock(time)
-    // An unchanged latest time is kept as it is: the field holds a new time only.
-    val keepsTime = stop.active && stop.noLaterThan.isNotBlank() && time.isBlank()
-    AlertDialog(onDismissRequest = onDismiss, modifier = Modifier.testTag("selfWorkStopEditor"),
+    val keepsTime = base.active && base.noLaterThan.isNotBlank() && time.isBlank()
+    AlertDialog(onDismissRequest = { if (!saving) onDismiss() }, modifier = Modifier.testTag("selfWorkStopEditor"),
         title = { Text("When to stop self-work") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val scroll = rememberScrollState()
+            val focus = LocalFocusManager.current
+            LaunchedEffect(changed, failure) {
+                if (changed || failure != null) {
+                    focus.clearFocus()
+                    scroll.scrollTo(0)
+                }
+            }
+            Column(Modifier.verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                failure?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+                if (changed && stop != null) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.medium) {
+                        Column(Modifier.padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("The saved stop changed", style = MaterialTheme.typography.titleSmall)
+                            Text(if (stop.active) stop.label else "No stop is set.", style = MaterialTheme.typography.bodyMedium)
+                            Text("Update your draft to keep your edits and use the new values for untouched fields.", style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(onClick = {
+                                if (condition.trim() == (if (base.active) base.condition else "")) condition = if (stop.active) stop.condition else ""
+                                base = stop
+                                failure = null
+                            }, enabled = !saving, modifier = Modifier.testTag("selfWorkStopUpdate")) { Text("Update draft") }
+                        }
+                    }
+                }
                 OutlinedTextField(condition, { condition = it.take(Kanban.MAX_STOP_CONDITION) }, Modifier.fillMaxWidth().testTag("selfWorkStopCondition"),
-                    label = { Text("Stop when") }, placeholder = { Text("REM-205 to REM-212 are done") }, minLines = 2,
+                    enabled = !saving, label = { Text("Stop when") }, placeholder = { Text("REM-205 to REM-212 are done") }, minLines = 2, maxLines = 5,
                     supportingText = { Text("In your words. Rem checks it after each self-work task finishes.") })
                 OutlinedTextField(time, { time = it.take(5) }, Modifier.fillMaxWidth().testTag("selfWorkStopTime"),
-                    label = { Text("No later than (24-hour HH:MM)") }, singleLine = true, isError = badTime,
+                    enabled = !saving, label = { Text("No later than (24-hour HH:MM)") }, singleLine = true, isError = badTime,
                     placeholder = { Text("00:00") },
                     supportingText = { Text(when {
                         badTime -> "Use a 24-hour time such as 23:30."
-                        keepsTime -> "Now ${stop.noLaterThanLabel}. Leave empty to keep it."
+                        keepsTime -> "This draft keeps ${base.noLaterThanLabel}."
                         else -> "Optional. In your computer's time zone."
                     }) })
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("" to "Next", "today" to "Today", "tomorrow" to "Tomorrow").forEach { (value, text) ->
-                        FilterChip(selected = day == value, onClick = { day = value }, label = { Text(text) },
+                        FilterChip(selected = day == value, onClick = { day = value }, enabled = !saving, label = { Text(text) },
                             modifier = Modifier.testTag("selfWorkStopDay:${value.ifBlank { "next" }}"))
                     }
                 }
@@ -1664,22 +1821,40 @@ private fun StopEditor(stop: SelfWorkStop, onDismiss: () -> Unit, onSave: (org.j
         },
         confirmButton = {
             TextButton(onClick = {
-                val params = Kanban.stopParams(stop.takeIf { it.revision > 0 }, condition, time, day)
-                if (keepsTime) params.remove("no_later_than")
-                onSave(params)
-            }, enabled = !badTime && (condition.isNotBlank() || time.isNotBlank() || keepsTime), modifier = Modifier.testTag("selfWorkStopSave")) { Text("Save") }
+                val params = Kanban.stopParams(base, condition, time, day)
+                saving = true
+                failure = null
+                scope.launch {
+                    failure = onSave(params)
+                    saving = false
+                    if (failure == null) onDismiss()
+                }
+            }, enabled = enabled && !saving && stop != null && !changed && !badTime && (condition.isNotBlank() || time.isNotBlank() || keepsTime),
+                modifier = Modifier.testTag("selfWorkStopSave")) { Text(if (saving) "Saving…" else "Save") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text("Cancel") } })
 }
 
-/** One timed window: its label as the desktop formats it, then when it ends and what the switch does after. */
+/** A window's button, End now or Cancel, and what it does in the desktop's words. */
+private data class WindowAction(val label: String, val hint: String)
+
+/** One timed window: its label as the desktop formats it, then when it ends and what the switch does after, and [action] beside them. */
 @Composable
-private fun WindowRow(heading: String, window: SelfWorkWindow, idleMinutes: Int, tag: String) {
-    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 6.dp).testTag(tag), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(heading, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(window.label.ifBlank { "Self-work window" }, style = MaterialTheme.typography.bodyMedium)
-        Kanban.windowDetail(window, idleMinutes).takeIf { it.isNotBlank() }?.let {
-            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun WindowRow(heading: String, window: SelfWorkWindow, idleMinutes: Int, tag: String, action: WindowAction? = null, enabled: Boolean = false,
+                      onAction: () -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 6.dp).testTag(tag), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(heading, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(window.label.ifBlank { "Self-work window" }, style = MaterialTheme.typography.bodyMedium)
+            Kanban.windowDetail(window, idleMinutes).takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        action?.let {
+            // Screen readers hear what it does, as the desktop shows it on hover.
+            OutlinedButton(onClick = onAction, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).testTag("${tag}Cancel")
+                .semantics { contentDescription = "${it.label}. ${it.hint}" }) { Text(it.label, maxLines = 1) }
         }
     }
 }

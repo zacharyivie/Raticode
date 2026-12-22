@@ -4,8 +4,8 @@ The phone sees the Git state of the desktop projects its catalog names (open,
 shared projects), the same scope as workflows. It names a project by
 its catalog ID and never sends a path. Nothing here changes a repository: no
 fetch, pull, push, commit, stage or branch switch. Only Git's read commands run,
-with file system monitors off and optional locks skipped, as the desktop's own
-automatic status refresh does.
+with file system monitors off, optional locks skipped and no missing object
+fetched, as the desktop's own automatic status refresh does.
 
 Results carry repository-relative file names, branch names and commit subjects,
 which travel inside the paired end-to-end session like every desktop result. No
@@ -89,6 +89,8 @@ def git(root: str, *args: str, codes: tuple[int, ...] = (0,), input: str | None 
             env=_environment(),
             text=False,
             config=("core.quotepath=false",),
+            # Never fetch a missing object through the folder's own promisor remote.
+            lazy_fetch=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise GitError(SLOW) from exc

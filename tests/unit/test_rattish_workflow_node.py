@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import anyio
@@ -314,3 +315,123 @@ async def test_workflow_node_propagates_child_failure_and_timeout(
     assert result.error is not None
     assert result.error.kind == "child_workflow"
     assert result.error.code == expected_code
+
+
+def _phone_child_source() -> str:
+    return """Rattish: 1
+Workflow:
+  name: Phone child
+  interface-version: 1
+  inputs:
+    message:
+      schema: {"type": "string"}
+      required: true
+  outputs:
+    body:
+      from: node.notify.output.body
+      schema: {"type": "string"}
+Node notify:
+  type: notification
+  channel: phone
+  title: Child finished
+  with:
+    body: input.message
+"""
+
+
+def _forwarding_child_source(child: str) -> str:
+    """A middle workflow that hands its own input to another child."""
+    return f"""Rattish: 1
+Workflow:
+  name: Middle
+  interface-version: 1
+  inputs:
+    message:
+      schema: {{"type": "string"}}
+      required: true
+  outputs:
+    body:
+      from: node.inner.output.body
+      schema: {{"type": "string"}}
+Node inner:
+  type: workflow
+  workflow-path: {child}
+  with:
+    message: input.message
+"""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a_secret_passed_to_a_child_stays_redacted_in_its_phone_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    from gofer.core.phone_alerts import PhoneAlertStore
+
+    monkeypatch.setenv("CHILD_NOTICE_TOKEN", "tok-child-456")
+    _write(tmp_path / "leaf" / "workflow.rattish", _phone_child_source())
+    child = "leaf/workflow.rattish"
+    if nested:
+        _write(tmp_path / "middle" / "workflow.rattish", _forwarding_child_source(child))
+        child = "middle/workflow.rattish"
+    data_dir = tmp_path / "data"
+    parent = compile_rattish_file(
+        _write(
+            tmp_path / "parent.rattish",
+            _parent_source(child=child, binding='secret["CHILD_NOTICE_TOKEN"]'),
+        ),
+        data_dir=data_dir,
+    )
+
+    result = await execute_workflow(parent.ir, data_dir=data_dir)
+
+    assert result.outcome == "pass", result.error
+    (notice,) = PhoneAlertStore(data_dir).after(0)["alerts"]
+    assert notice["body"] == "[REDACTED]"
+    assert "tok-child-456" not in json.dumps(notice)
+    assert result.latest_node_outputs["child"] == {"body": "[REDACTED]"}
+
+
+@pytest.mark.anyio
+async def test_a_child_step_that_reads_a_passed_secret_never_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gofer.rattish.result_cache import cache_root
+    from tests.unit.test_rattish_provider_fallback import ScriptedProvider
+
+    monkeypatch.setenv("CHILD_CACHE_TOKEN", "do-not-cache-me")
+    _write(
+        tmp_path / "child" / "workflow.rattish",
+        """Rattish: 1
+Workflow:
+  name: Cached child
+  interface-version: 1
+  inputs:
+    message:
+      schema: {"type": "string"}
+      required: true
+Node summarize:
+  type: common-llm-task
+  provider: claude-code
+  target: hello
+  cache: 7d
+  with:
+    instructions: input.message
+""",
+    )
+    parent = _write(
+        tmp_path / "parent.rattish",
+        _parent_source(binding='secret["CHILD_CACHE_TOKEN"]'),
+    )
+    data_dir = tmp_path / "data"
+    provider = ScriptedProvider("claude-code")
+
+    for _ in range(2):
+        result = await run_rattish_file(
+            parent, data_dir=data_dir, subscriptions={"claude_code": provider}
+        )
+        assert result.status == "passed", result.document.get("error")
+
+    assert len(provider.calls) == 2
+    cached = list(cache_root(data_dir).rglob("*")) if cache_root(data_dir).exists() else []
+    assert not [path for path in cached if path.is_file()]

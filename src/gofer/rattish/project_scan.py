@@ -7,9 +7,15 @@ Raticode-managed folders, and stops at fixed depth and folder limits so opening 
 folder can't hang the app.
 
 Scans are not cached. The walk runs only when a project is opened and on the desktop's
-30-second discovery refresh, and takes about 16 ms on the Raticode repository; the workflow
-list the app polls every few seconds reads the registry, not the folders. A cache would
-hide a workflow file added a moment ago when someone presses Refresh.
+30-second discovery refresh; the workflow list the app polls every few seconds reads the
+registry, not the folders. A cache would hide a workflow file added a moment ago when
+someone presses Refresh.
+
+On the Raticode repository (826 folders) the walk takes about 18 ms when no other thread
+is running Python, and over 20 s beside one thread that keeps Python busy: every folder
+listing and file check gives Python up, and getting it back waits for the busy thread's
+switch interval (5 ms). The backend's busy watch (gofer.core.python_busy) logs the code
+that keeps Python busy like that.
 """
 
 from __future__ import annotations

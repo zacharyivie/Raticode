@@ -12,10 +12,12 @@ import { diagnosticFixes } from "../lib/rattishQuickFixes.js";
 const TerminalWorkspace = lazy(() => import("./TerminalWorkspace.jsx"));
 const WorkflowTestsPanel = lazy(() => import("./WorkflowTestsPanel.jsx"));
 const RunChangesPanel = lazy(() => import("./RunChangesPanel.jsx"));
-import { bottomPanelTabForShortcut, clamp } from "../lib/terminalWorkspace.js";
+import { bottomPanelTabForShortcut, hasSavedTerminalTabs } from "../lib/terminalWorkspace.js";
+import { clamp } from "../lib/numbers.js";
 import { trackPointerDrag } from "../lib/paneResize.js";
 import { useRovingChoice } from "../lib/useRovingChoice.js";
-import { bottomPanelStartState, openTerminalTab, terminalInEditor } from "../lib/workspaceLayout.js";
+import { bottomPanelStartState, NEW_TERMINAL_EVENT, newTerminalRequest, openTerminalTab, terminalInEditor } from "../lib/workspaceLayout.js";
+import { ViewSkeleton } from "./ViewSkeleton.jsx";
 export * from "../lib/terminalWorkspace.js";
 
 const PANEL_MIN_HEIGHT = 140;
@@ -42,7 +44,9 @@ export default function UnifiedBottomPanel({
   const [activeTab, setActiveTab] = useState(startState.tab);
   const [collapsed, setCollapsed] = useState(startState.collapsed);
   const [height, setHeight] = useState(settings.layout.bottomPanelHeight);
-  const [newTerminalRequest, setNewTerminalRequest] = useState(0);
+  // Each new-terminal request in order, as { folder, project }; the terminal workspace
+  // starts one terminal for each it hasn't seen.
+  const [newTerminalRequests, setNewTerminalRequests] = useState([]);
   const [terminalMounted, setTerminalMounted] = useState(startState.tab === "terminal");
   const [runsMounted, setRunsMounted] = useState(startState.tab === "runs");
   const [testsMounted, setTestsMounted] = useState(startState.tab === "tests");
@@ -56,10 +60,23 @@ export default function UnifiedBottomPanel({
   const [timelineMounted, setTimelineMounted] = useState(false);
   useEffect(() => { if (activeTab === "timeline" && !collapsed) setTimelineMounted(true); }, [activeTab, collapsed]);
 
+  // After a Terminal location switch, the terminals the old place saved show in the new one.
+  const editorTerminalRef = useRef(editorTerminal);
   useEffect(() => {
-    if (!editorTerminal) return;
-    setTerminalMounted(false);
-    setActiveTab((current) => current === "terminal" ? "timeline" : current);
+    const showSaved = editorTerminalRef.current !== editorTerminal && hasSavedTerminalTabs();
+    editorTerminalRef.current = editorTerminal;
+    if (editorTerminal) {
+      setTerminalMounted(false);
+      // A workspace mounted here later starts no terminals for requests made before.
+      setNewTerminalRequests([]);
+      setActiveTab((current) => current === "terminal" ? "timeline" : current);
+      if (showSaved) openTerminalTab();
+    } else if (showSaved) {
+      hasExplicitPanelSelectionRef.current = true;
+      setActiveTab("terminal");
+      setCollapsed(false);
+      setTerminalMounted(true);
+    }
   }, [editorTerminal]);
 
   const selectTab = useCallback((tab) => {
@@ -105,20 +122,22 @@ export default function UnifiedBottomPanel({
       setCollapsed((current) => !current);
     }
 
-    function newTerminal() {
+    // event.detail may name the folder the shell starts in and the project it belongs to.
+    function newTerminal(event) {
+      const request = newTerminalRequest(event?.detail);
       if (editorTerminal) {
-        openTerminalTab({ newTerminal: true });
+        openTerminalTab({ newTerminal: true, ...request });
         return;
       }
       selectTab("terminal");
-      setNewTerminalRequest((current) => current + 1);
+      setNewTerminalRequests((current) => [...current, request]);
     }
 
     function handleKeyDown(event) {
       if (matchesCommand(event, settings, "terminal.new") && !event.repeat) {
         event.preventDefault();
         event.stopPropagation();
-        newTerminal();
+        newTerminal(null);
         return;
       }
       if (!matchesCommand(event, settings, "panel.toggle") || event.repeat) return;
@@ -139,11 +158,11 @@ export default function UnifiedBottomPanel({
       togglePanel();
     }
 
-    window.addEventListener("gofer:new-terminal", newTerminal);
+    window.addEventListener(NEW_TERMINAL_EVENT, newTerminal);
     window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("gofer:toggle-bottom-panel", handleExternalToggle);
     return () => {
-      window.removeEventListener("gofer:new-terminal", newTerminal);
+      window.removeEventListener(NEW_TERMINAL_EVENT, newTerminal);
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("gofer:toggle-bottom-panel", handleExternalToggle);
     };
@@ -313,31 +332,31 @@ export default function UnifiedBottomPanel({
           <ProblemsPanel diagnostics={diagnostics} onApplyReplacement={onApplyReplacement} onAskRem={onAskRemAboutDiagnostic} onRevealDiagnostic={onRevealDiagnostic} source={diagnosticSource} />
         </div>
         <div className={activeTab === "timeline" ? "h-full" : "hidden"} role="tabpanel">
-          {timelineMounted ? <Suspense fallback={<p role="status" className="p-3 text-xs">Loading run history...</p>}><RunTimelinePanel {...timelineProps} collapsed={false} embedded height={height - 36} /></Suspense> : null}
+          {timelineMounted ? <Suspense fallback={<ViewSkeleton label="Loading run history" shape="lines" />}><RunTimelinePanel {...timelineProps} collapsed={false} embedded height={height - 36} /></Suspense> : null}
         </div>
         {runsMounted ? <div className={activeTab === "runs" ? "h-full" : "hidden"} role="tabpanel" aria-label="Runs">
           <RunSummary {...runsProps} embedded onClose={() => setCollapsed(true)} />
         </div> : null}
         {hasChanges && activeTab === "changes" && !collapsed ? (
           <div className="h-full" role="tabpanel" aria-label="Changes">
-            <Suspense fallback={<p role="status" className="p-3 text-xs text-muted">Loading changes...</p>}>
+            <Suspense fallback={<ViewSkeleton label="Loading changes" shape="lines" />}>
               <RunChangesPanel {...changesProps} theme={theme} />
             </Suspense>
           </div>
         ) : null}
         {testsMounted ? (
           <div className={activeTab === "tests" ? "h-full" : "hidden"} role="tabpanel" aria-label="Tests">
-            <Suspense fallback={<p role="status" className="p-3 text-xs text-muted">Loading tests...</p>}>
+            <Suspense fallback={<ViewSkeleton label="Loading tests" shape="lines" />}>
               <WorkflowTestsPanel {...testsProps} active={!collapsed && activeTab === "tests"} />
             </Suspense>
           </div>
         ) : null}
         {terminalMounted ? (
           <div className={activeTab === "terminal" ? "h-full" : "hidden"} role="tabpanel">
-            <Suspense fallback={<p role="status" className="p-3 text-xs text-muted">Loading terminal...</p>}><TerminalWorkspace
+            <Suspense fallback={<ViewSkeleton label="Loading the terminal" shape="lines" />}><TerminalWorkspace
               active={!collapsed && activeTab === "terminal"}
               projectRoot={projectRoot}
-              newTerminalRequest={newTerminalRequest}
+              newTerminalRequests={newTerminalRequests}
               settings={settings}
               theme={theme}
             /></Suspense>

@@ -1,8 +1,11 @@
 """The phone's file explorer: read-only browsing of open projects, by catalog ID."""
 
 import base64
+import concurrent.futures
 import json
 import os
+import stat
+import types
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +130,76 @@ def test_text_encodings():
     assert module._decode(bytes(range(1, 32)) * 10, True) is None
     # Latin-1 bytes late in a mostly UTF-8 file are replaced, as editors show them.
     assert module._decode(b"a" * 6000 + b"\xe9", True) == "a" * 6000 + "�"
+
+
+def test_utf16_text_keeps_its_last_character():
+    bom = b"\xff\xfe"
+    # A complete file with one stray byte keeps both characters.
+    assert module._decode(bom + "ab".encode("utf-16-le") + b"\x00", True) == "ab"
+    # A cut surrogate pair drops only that half, with or without an odd byte after it.
+    pair = bom + "a\U0001f600".encode("utf-16-le")
+    assert module._decode(pair[:-2], False) == "a"
+    assert module._decode(pair[:-1], False) == "a"
+    assert module._decode(pair, True) == "a\U0001f600"
+    assert module._decode(bom + b"\x00", True) == ""
+
+
+def test_text_reads_utf16_files_from_the_phone(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "wide.txt").write_bytes(b"\xff\xfe" + "ab".encode("utf-16-le") + b"\x00")
+    value = module.text(str(root), ["wide.txt"])
+    assert value["text"] == "ab" and not value["binary"] and not value["truncated"]
+    line = "x" * 99 + "\n"
+    (root / "wide.log").write_bytes(b"\xff\xfe" + (line * 2000).encode("utf-16-le"))
+    value = module.text(str(root), ["wide.log"])
+    assert value["truncated"] is True and not value["binary"]
+    assert value["text"].endswith("\n") and set(value["text"].splitlines()) == {"x" * 99}
+    assert len(value["text"].encode("utf-16-le")) + 2 <= module.TEXT_LIMIT
+
+
+def test_escaped_text_is_halved_to_fit_the_budget(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    # ESC counts as text, but each one takes six characters as escaped JSON.
+    (root / "colors.log").write_bytes(b"\x1b" * module.TEXT_LIMIT)
+    value = module.text(str(root), ["colors.log"])
+    assert not value["binary"] and value["truncated"] is True
+    assert set(value["text"]) == {"\x1b"} and len(value["text"]) == module.TEXT_LIMIT // 2
+    assert len(json.dumps(value["text"], ensure_ascii=True)) <= module.TEXT_BUDGET
+
+
+def test_missing_folders_empty_paths_and_fifos_are_refused(tmp_path, monkeypatch):
+    with pytest.raises(Refused) as caught:
+        module.listing(str(tmp_path / "gone"), [])
+    assert caught.value.code == "not_found"
+    assert str(caught.value) == "This project's folder is missing on your computer."
+    root = tmp_path / "project"
+    root.mkdir()
+    with pytest.raises(Refused) as caught:
+        module.text(str(root), [])
+    assert (caught.value.code, str(caught.value)) == ("invalid", module.NOT_FILE)
+    os.mkfifo(root / "pipe")
+
+    def refused_quickly() -> Refused:
+        # Nothing writes to the pipe, so a blocking open would never return.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            future = pool.submit(module.text, str(root), ["pipe"])
+            error = future.exception(timeout=5)
+        assert isinstance(error, Refused)
+        return error
+
+    error = refused_quickly()
+    assert (error.code, str(error)) == ("invalid", module.NOT_FILE)
+    # A FIFO swapped in after the first check is opened without blocking and refused.
+    checks = iter([True])
+    shim = types.SimpleNamespace(
+        S_ISLNK=stat.S_ISLNK, S_ISREG=lambda mode: next(checks, stat.S_ISREG(mode))
+    )
+    monkeypatch.setattr(module, "stat", shim)
+    error = refused_quickly()
+    assert (error.code, str(error)) == ("invalid", module.NOT_FILE)
+    assert next(checks, None) is None
 
 
 def test_links_paths_and_secrets_are_refused(desk):

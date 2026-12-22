@@ -17,9 +17,9 @@ from gofer.ui.rem_home import RemHome
 from gofer.ui.rem_home_models import Decision, TicketRequest
 from gofer.ui.rem_home_store import RUN_TICKET_ID
 from gofer.ui.rem_kanban import KanbanRefused, same_work
+from gofer.ui.rem_kanban import stored_settings as saved_settings
 from gofer.ui.rem_screen import acts
 from gofer.ui.rem_self_work import IDLE_AFTER, read_research
-from gofer.ui.rem_self_work import stored_settings as saved_settings
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_desktop_control import phone as phone
 
@@ -282,12 +282,35 @@ def wait_for(condition: Any, timeout: float = 30) -> None:
 # The board -----------------------------------------------------------------------
 
 
-def test_a_request_for_a_removed_organization_ticket_is_refused(board):
+def test_a_request_naming_an_organization_is_an_ordinary_board_request(board):
+    # Desktop, CLI and API requests that still carry organization_id: the board ignores it.
     home, _, _ = board
-    add(home, "Solo")
-    assert [t["title"] for t in home.kanban.board()["tickets"]] == ["Solo"]
-    with pytest.raises(KanbanRefused, match="Organizations was removed"):
-        home.kanban.act("user", {"action": "create", "title": "x", "organization_id": "gone"}, "r1")
+    home.kanban.act(
+        "user",
+        {
+            "action": "create",
+            "title": "Solo",
+            "project_dir": project_of(home),
+            "organization_id": "gone",
+        },
+        "r1",
+    )
+    created = ticket(home, "Solo")
+    assert created["scope"] == "rem" and "organization_id" not in created
+    # Every organization ticket was deleted, so an old one's ID is simply not found.
+    with pytest.raises(KanbanRefused, match="no longer exists") as refused:
+        home.kanban.act(
+            "user",
+            {
+                "action": "move",
+                "ticket_id": "org-ticket-1",
+                "organization_id": "gone",
+                "expected_revision": 1,
+                "column": "done",
+            },
+            "r2",
+        )
+    assert refused.value.code == "not_found"
 
 
 def test_rem_creates_tickets_from_chat(board):
@@ -1513,9 +1536,13 @@ def test_research_unreadable_twice_in_a_row_blocks_after_the_follow_up(board):
 
 def test_repair_or_block_spends_two_repairs_and_stops_on_a_repeat(board, monkeypatch):
     home: RemHome = board[0]
-    finished: list[str] = []
+    finished: list[tuple[str, str | None]] = []
     updates: list[dict[str, Any]] = []
-    monkeypatch.setattr(home, "_finish", lambda i, s, summary, e: finished.append(summary))
+    monkeypatch.setattr(
+        home,
+        "_finish",
+        lambda i, s, summary, e, repairs_used_up=None: finished.append((summary, repairs_used_up)),
+    )
     monkeypatch.setattr(home, "_update", lambda i, **fields: updates.append(fields))
 
     def gate(run: dict[str, Any], **fields: Any) -> bool:
@@ -1548,7 +1575,9 @@ def test_repair_or_block_spends_two_repairs_and_stops_on_a_repeat(board, monkeyp
         {"repair_count": 2, "unresolved_fingerprint": "f"}, repeated="f", repeat_reason="again"
     )
     assert gate({"repair_count": 2})
-    assert finished == ["again", "why", "why"] and updates == []
+    # Only spent repairs mark the block as used up; a repeat stops before that.
+    assert finished == [("again", None), ("why", "checks"), ("why", "checks")]
+    assert updates == []
 
 
 def test_research_repaired_after_an_unreadable_block_files_its_proposals(board):
@@ -1607,6 +1636,8 @@ def test_settings_validate_and_detect_conflicts(board):
         "pace_aim_percent": 97,
         "pace_lead_hours": 3,
         "auto_approve_proposals": False,
+        # On unless the user turns it off.
+        "retry_blocked": True,
         "provider_accounts": {},
         # Rem's one project holds every thread.
         "project_effort": {str(project): 100},
@@ -2044,6 +2075,36 @@ def test_phone_reads_and_changes_self_work_and_clears_the_report(linked):
     assert cleared["value"]["report"]["unseen"] is False
     # Both clients read the same record.
     assert home.self_work.view()["report"]["unseen"] is False
+
+
+def test_phone_ends_a_self_work_window_and_a_second_cancel_is_refused(linked):
+    from gofer.ui import rem_self_work_windows as windows
+
+    _, _, _, send, home, _ = linked
+    set_options(home, enabled=False)
+    soon = (home.self_work.clock() + timedelta(hours=2)).isoformat()
+    home.self_work.change_window({"action": "schedule", "end": {"at": soon}})
+    schedule = send("desktop.read", "selfwork.read")["value"]["schedule"]
+    # This desktop takes End now and Cancel from the phone.
+    assert schedule["cancellable"] is True
+    window_id = schedule["active"]["id"]
+    ended = send("desktop.action", "selfwork.window", {"action": "cancel", "window_id": window_id})
+    assert ended["ok"], ended
+    assert ended["value"]["schedule"]["active"] is None
+    with home.store.read() as db:
+        history = windows.read(db)["history"]
+    assert [(h["id"], h["status"]) for h in history] == [(window_id, "cancelled")]
+    again = send("desktop.action", "selfwork.window", {"action": "cancel", "window_id": window_id})
+    assert again == {
+        "ok": False,
+        "code": "conflict",
+        "detail": "That self-work window already ended.",
+    }
+    # Only cancel goes through here; schedule a window in Rem's chat or on the computer.
+    scheduled = send(
+        "desktop.action", "selfwork.window", {"action": "schedule", "window_id": window_id}
+    )
+    assert scheduled["ok"] is False
 
 
 def test_phone_starting_a_ticket_goes_through_the_same_claim(linked):

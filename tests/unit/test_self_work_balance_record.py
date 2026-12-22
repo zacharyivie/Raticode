@@ -6,6 +6,7 @@ self-work period, the thread-minutes its runs held, the runs it started and the 
 used, so it answers from the record.
 """
 
+import json
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -13,7 +14,11 @@ from gofer.core.usage_ledger import record_invocation, run_usage, usage_db
 from gofer.ui import rem_self_work_effort as effort
 from gofer.ui import rem_self_work_windows as windows
 from gofer.ui.rem_home import RemHome
+from gofer.ui.rem_home_models import ACTIVE
 from gofer.ui.rem_home_store import begin_cycle
+from gofer.ui.rem_kanban import stored_settings
+from gofer.ui.rem_self_work import BALANCE_RUNS, self_started
+from gofer.utils.instants import stored_instant
 from tests.unit.test_rem_kanban import BASE, at
 from tests.unit.test_rem_kanban import board as board
 from tests.unit.test_self_work_project_effort import trading_project
@@ -177,3 +182,82 @@ def test_held_minutes_end_where_the_user_took_the_run_over():
     assert effort.held_minutes(run, since, until) == 30
     assert effort.held_minutes({**run, "remote": {"computer": "x"}}, since, until) == 0
     assert effort.held_minutes({**run, "resumed": {}}, since, until) == 50
+
+
+def _balance_from_bodies(home: RemHome, since: datetime, until: datetime) -> list[dict[str, Any]]:
+    """The balance as it was worked out before: by decoding every self-work run's body."""
+    work = home.self_work
+    with home.store.read() as db:
+        roots = [root for root, _ in work.project_names(db)]
+        settings = stored_settings(db, home.store)
+        bodies = [
+            json.loads(body)
+            for (body,) in db.execute(
+                "SELECT body FROM runs WHERE json_extract(body,'$.self_work') IS NOT NULL"
+            )
+        ]
+    runs = [
+        run
+        for run in bodies
+        if self_started(run)
+        and (stored_instant(run.get("created_at")) or until) <= until
+        and (
+            run["state"] in ACTIVE
+            or run["state"] == "paused"
+            or (stored_instant(run.get("finished_at")) or since) >= since
+        )
+    ]
+    usage = run_usage((run["id"] for run in runs), home.data_dir, since=since, until=until)
+    shares = effort.percents(roots, settings.get(effort.SETTING))
+    return effort.balance(runs, roots, shares, usage, since, until, work._project_of)
+
+
+def test_the_balance_reads_only_runs_written_since_and_matches_decoding_every_body(
+    board, monkeypatch
+):
+    home, _, project = board
+    raticode, trading = str(project), trading_project(home, project)
+    with home.store.connect() as db:
+        windows.begin_period(db, BASE)
+    at(home, 120)
+    put_run(home, "r1", raticode, state="succeeded", created_at=minute(-30), finished_at=minute(30))
+    put_run(home, "r2", raticode, state="executing", created_at=minute(40))
+    put_run(home, "t1", trading, state="paused", created_at=minute(20), paused={"at": minute(110)})
+    put_run(home, "u1", trading, origin="user", state="succeeded", created_at=minute(5))
+    put_run(
+        home, "o1", raticode, state="succeeded", created_at=minute(-90), finished_at=minute(-60)
+    )
+    call(home, "c1", "r1", 10, input_tokens=1000, output_tokens=200)
+    call(home, "c2", "t1", 30, input_tokens=800, output_tokens=200)
+    converted: list[str] = []
+    convert = BALANCE_RUNS.convert
+
+    def counted(identity: str, columns: tuple[Any, ...]) -> dict[str, Any] | None:
+        converted.append(identity)
+        return convert(identity, columns)
+
+    monkeypatch.setattr(BALANCE_RUNS, "convert", counted)
+    since, until = BASE, BASE + timedelta(minutes=120)
+
+    record = home.self_work.balance()
+    assert record["projects"] == _balance_from_bodies(home, since, until)
+    assert sorted(converted) == ["o1", "r1", "r2", "t1", "u1"]
+
+    # Nothing written: no run is read again.
+    converted.clear()
+    assert home.self_work.balance() == record
+    assert converted == []
+
+    # A run written, one added and one removed: only the written and added ones are read.
+    put_run(home, "r2", raticode, state="succeeded", created_at=minute(40), finished_at=minute(90))
+    put_run(home, "t2", trading, state="executing", created_at=minute(100))
+    with home.store.connect() as db:
+        db.execute("DELETE FROM runs WHERE id='t1'")
+    converted.clear()
+    changed = home.self_work.balance()
+    assert sorted(converted) == ["r2", "t2"]
+    assert changed["projects"] == _balance_from_bodies(home, since, until)
+    assert changed["projects"] != record["projects"]
+    rows = {row["name"]: row for row in changed["projects"]}
+    assert rows["project"]["thread_minutes"] == 30 + 50
+    assert rows["agent-trading"]["runs_started"] == 1

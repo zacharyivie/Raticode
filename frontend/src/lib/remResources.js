@@ -1,4 +1,5 @@
 // Keep in sync with AgentResources defaults in src/gofer/core/prompt_envelope.py.
+// `computer` (RT Computer Use) is left out: missing means off, as on the backend.
 export const DEFAULT_REM_RESOURCES = { shell: true, web: true, agents: true, browser: false, skills: [], mcpServers: [] };
 
 // Capture a complete, independent configuration before starting a provider turn.
@@ -43,6 +44,7 @@ export function remToolSummary(config = DEFAULT_REM_RESOURCES) {
     resources.web ? "Web" : "",
     resources.agents ? "Subagents" : "",
     resources.browser ? "Browser" : "",
+    resources.computer ? "Computer" : "",
     count(resources.skills.filter((skill) => skill.enabled !== false), "skill", "skills"),
     count(resources.mcpServers.filter((server) => server.enabled !== false), "server", "servers"),
   ].filter(Boolean).join(" · ") || "No tools";

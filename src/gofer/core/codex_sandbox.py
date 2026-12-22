@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -175,8 +176,8 @@ def _toml(value: Any) -> str:
 def step_denied_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
     """What an unattended Codex turn's or workflow step's commands can't reach either.
 
-    The home credential stores Claude Code steps hide
-    (``agent_credentials.HOME_SECRET_PATHS``), a headless backend's owner token
+    The home credential stores and browser profiles Claude Code steps hide
+    (``agent_credentials.secret_paths``), a headless backend's owner token
     (``agent_credentials.data_secret_files``), and the user's session sockets, as
     write-limited turns and MCP servers lose them: the folders of the session and system
     buses, the SSH and GPG agents and the display
@@ -188,7 +189,7 @@ def step_denied_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
     ``split_denied``). Every other Unix socket is out of reach through the socket filter
     such a run starts with (``credential_mask.host_sockets_closed``).
     """
-    from gofer.core.agent_credentials import HOME_SECRET_PATHS, data_secret_files
+    from gofer.core.agent_credentials import data_secret_files, secret_paths
     from gofer.core.credential_mask import session_socket_files, session_socket_folders, x_cookie
 
     sockets = session_socket_folders(environ)
@@ -196,7 +197,7 @@ def step_denied_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
     if cookie is not None and any(cookie.is_relative_to(folder) for folder in sockets):
         cookie = None
     return [
-        *(Path(os.path.expanduser(path)) for path in HOME_SECRET_PATHS),
+        *(Path(os.path.expanduser(path)) for path in secret_paths()),
         *data_secret_files(),
         *sockets,
         *session_socket_files(environ),
@@ -585,7 +586,10 @@ def credential_guard(
         return guarded
     from gofer.core.credential_mask import files_masked
 
-    return files_masked(guarded, outside, platform=platform)
+    # A covered folder is read-only, so one Codex's commands may write keeps a cover on
+    # each hidden file in it instead.
+    writes = [workspace, *writable, *read_only_writable, Path(tempfile.gettempdir()), Path("/tmp")]
+    return files_masked(guarded, outside, writable=writes, platform=platform, data_dir=data_dir)
 
 
 def app_server_config(command: list[str]) -> dict[str, Any] | None:

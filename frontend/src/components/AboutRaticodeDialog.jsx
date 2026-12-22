@@ -1,30 +1,25 @@
 import { Check, Clipboard } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { appDetails, formatAppDetails, loadAppDetails } from "../lib/issueReport.js";
+import { useCopied } from "../lib/useCopied.js";
 import { Dialog } from "./Dialog.jsx";
 import RaticodeMark from "./RaticodeMark.jsx";
 
 // Help › About Raticode: the same details Report a Problem puts in an issue.
 export function AboutRaticodeDialog({ onClose }) {
   const [details, setDetails] = useState(() => appDetails());
-  const [copyState, setCopyState] = useState("idle");
-  const timerRef = useRef(null);
+  const { copied, copy: copyText } = useCopied();
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copyState = copied ? "copied" : copyFailed ? "failed" : "idle";
 
   useEffect(() => {
     let current = true;
     void loadAppDetails().then((loaded) => { if (current) setDetails(loaded); });
-    return () => { current = false; window.clearTimeout(timerRef.current); };
+    return () => { current = false; };
   }, []);
 
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(formatAppDetails(details));
-      setCopyState("copied");
-    } catch {
-      setCopyState("failed");
-    }
-    window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopyState("idle"), 1800);
+    setCopyFailed(!(await copyText(formatAppDetails(details))));
   }
 
   const rows = [["Version", details.version], ["OS", details.os], ["Architecture", details.arch], ["Electron", details.electron]];

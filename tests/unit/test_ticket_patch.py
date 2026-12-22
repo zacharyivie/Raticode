@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,10 @@ ENV = {
     "GIT_COMMITTER_NAME": "t",
     "GIT_COMMITTER_EMAIL": "t@x",
 }
+
+
+def comments(count: int) -> list[dict[str, object]]:
+    return [{"path": "a", "line": n, "body": "x"} for n in range(1, count + 1)]
 
 
 def commit(cwd: Path, files: dict[str, str], message: str) -> str:
@@ -79,6 +86,95 @@ def test_a_link_out_of_the_checkout_is_shown_as_a_link(repo: Path, tmp_path: Pat
     patch = ticket_patch.read_patch(str(repo), "feature", base_branch="dev", checkout=str(work))
     shown = {f["path"]: f["modified"] for f in patch["files"]}
     assert shown["peek"] == str(secret)
+
+
+def test_a_leftover_under_a_link_to_an_outside_folder_never_shows_its_text(
+    repo: Path, tmp_path: Path
+) -> None:
+    work = feature(repo, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("private outside text\n")
+    (work / "outlink").symlink_to(outside, target_is_directory=True)
+    (work / "scratch.txt").write_text("left over\n")
+
+    # The path goes through the link, so its parent resolves outside the checkout.
+    assert ticket_patch._read_worktree_file(work, "outlink/secret.txt", 1024) == b""
+    patch = ticket_patch.read_patch(str(repo), "feature", base_branch="dev", checkout=str(work))
+    shown = {f["path"]: f["modified"] for f in patch["files"]}
+    assert shown["outlink"] == str(outside)  # The link itself, not what it points at.
+    assert all("private outside text" not in (text or "") for text in shown.values())
+
+
+def test_a_fifo_leftover_reads_as_empty_without_waiting(repo: Path, tmp_path: Path) -> None:
+    work = feature(repo, tmp_path)
+    os.mkfifo(work / "pipe")
+    (work / "scratch.txt").write_text("left over\n")
+    found: dict[str, object] = {}
+
+    def read() -> None:
+        found["direct"] = ticket_patch._read_worktree_file(work, "pipe", 1024)
+        found["patch"] = ticket_patch.read_patch(
+            str(repo), "feature", base_branch="dev", checkout=str(work)
+        )
+
+    # Opening a FIFO for reading blocks until a writer comes, so a hang shows as a timeout.
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout=30)
+    if reader.is_alive():
+        with open(work / "pipe", "wb"):  # Release the stuck reader before failing.
+            pass
+        pytest.fail("Reading a FIFO leftover waited for a writer")
+    assert found["direct"] == b""
+    patch = found["patch"]
+    assert isinstance(patch, dict)
+    shown = {f["path"]: f["modified"] for f in patch["files"]}
+    assert shown.get("pipe", "") == "" and shown["scratch.txt"] == "left over\n"
+
+
+def test_a_leftover_over_the_limit_is_refused(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = feature(repo, tmp_path)
+    (work / "big.bin").write_bytes(b"x" * 64)
+    too_large = "^" + re.escape("This patch is too large to show here.") + "$"
+    with pytest.raises(ticket_patch.PatchError, match=too_large):
+        ticket_patch._read_worktree_file(work, "big.bin", 63)
+    assert ticket_patch._read_worktree_file(work, "big.bin", 64) == b"x" * 64
+
+    monkeypatch.setattr(ticket_patch, "MAX_PATCH_BYTES", 32)
+    with pytest.raises(ticket_patch.PatchError, match=too_large):
+        ticket_patch.read_patch(str(repo), "feature", base_branch="dev", checkout=str(work))
+
+
+def test_land_refuses_a_missing_base_or_branch(repo: Path, tmp_path: Path) -> None:
+    git(repo, "branch", "loose", "dev")
+    tip = git(repo, "rev-parse", "loose")
+    no_base = "^" + re.escape("This ticket's branch has no base branch to land in.") + "$"
+    for base in ("loose", "", "-f", "--force"):
+        with pytest.raises(ticket_patch.PatchError, match=no_base):
+            ticket_patch.land(str(repo), "loose", base, expected_tip=tip, message="m")
+
+    git(repo, "branch", "-D", "loose")
+    with pytest.raises(
+        ticket_patch.PatchError, match="^" + re.escape("Branch loose no longer exists.") + "$"
+    ):
+        ticket_patch.land(str(repo), "loose", "dev", expected_tip=tip, message="m")
+    assert git(repo, "rev-parse", "dev") == tip
+    assert not git(repo, "status", "--porcelain")
+
+
+def test_merge_state_refuses_a_deleted_base_branch(repo: Path, tmp_path: Path) -> None:
+    work = feature(repo, tmp_path)
+    tip = commit(work, {"feature.txt": "new\n"}, "feature")
+    git(repo, "branch", "release", "dev")
+    git(repo, "branch", "-D", "release")
+    gone = "^" + re.escape("The base branch release no longer exists.") + "$"
+    with pytest.raises(ticket_patch.PatchError, match=gone):
+        ticket_patch.merge_state(str(repo), "release", tip)
+    with pytest.raises(ticket_patch.PatchError, match=gone):
+        ticket_patch.land(str(repo), "feature", "release", expected_tip=tip, message="m")
 
 
 def test_merge_state_names_conflicts_without_touching_anything(repo: Path, tmp_path: Path) -> None:
@@ -178,3 +274,31 @@ def test_change_requests_read_as_one_message() -> None:
         ticket_patch.review_message(" ", [])
     rebase = ticket_patch.rebase_message("rem/fix", "dev", ["a.py", "b.py"])
     assert "Rebase rem/fix onto the current dev" in rebase and "a.py, b.py" in rebase
+
+
+@pytest.mark.parametrize(
+    ("bad", "sentence"),
+    [
+        ({"path": "a", "line": 1, "body": "x"}, "Line comments must be a list"),
+        ("a:1 x", "Line comments must be a list"),
+        (["a:1 x"], "Each line comment needs path, line and body"),
+        ([{"path": "a", "line": 0, "body": "x"}], "Each line comment needs a line number"),
+        ([{"path": "a", "line": True, "body": "x"}], "Each line comment needs a line number"),
+        ([{"path": "", "line": 1, "body": "x"}], "Each line comment needs a file path"),
+        (
+            comments(ticket_patch.MAX_COMMENTS + 1),
+            f"Send at most {ticket_patch.MAX_COMMENTS} line comments at once",
+        ),
+    ],
+    ids=["dict", "string", "not-a-dict", "line-0", "line-true", "empty-path", "too-many"],
+)
+def test_review_message_refuses_each_bad_line_comment_with_its_own_sentence(
+    bad: object, sentence: str
+) -> None:
+    with pytest.raises(ValueError, match="^" + re.escape(sentence) + "$"):
+        ticket_patch.review_message("Close.", bad)
+
+
+def test_review_message_takes_exactly_the_most_line_comments() -> None:
+    text = ticket_patch.review_message("", comments(ticket_patch.MAX_COMMENTS))
+    assert text.count("\n- a:") == ticket_patch.MAX_COMMENTS

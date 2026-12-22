@@ -1,3 +1,5 @@
+import { DEFAULT_COMPUTER_QUIET, computerQuietValue } from "./computerQuiet.js";
+import { DEFAULT_WAKE_WORD, wakeWordValue } from "./wakeWord.js";
 import { DEFAULT_REPORT_THEMES, normalizeReportThemes, reportOutputFormat } from "./reportThemes.js";
 import brandCompat from "./brandCompat.js";
 import { cloneJson } from "./jsonValue.js";
@@ -82,7 +84,8 @@ export const KEYBINDING_COMMANDS = [
   { id: "file.open", label: "Open file", group: "Application", scope: "global", defaultBinding: "Mod+KeyO" },
   { id: "project.open", label: "Open project folder", group: "Application", scope: "global", defaultBinding: "Mod+KeyK Mod+KeyO" },
   { id: "browser.open", label: "Open browser", group: "Application", scope: "global", defaultBinding: "Ctrl+KeyJ" },
-  { id: "browser.reopenClosedTab", label: "Reopen closed browser tab", group: "Application", scope: "global", defaultBinding: "Mod+Shift+KeyT" },
+  // Gives way to the code editor's Reopen closed tab while the code editor shows (App.jsx).
+  { id: "browser.reopenClosedTab", label: "Reopen closed browser tab", group: "Application", scope: "browser", defaultBinding: "Mod+Shift+KeyT" },
   { id: "view.graph", label: "Show graph editor", group: "Application", scope: "global", defaultBinding: "Mod+Digit1" },
   { id: "view.code", label: "Show code editor", group: "Application", scope: "global", defaultBinding: "Mod+Digit2" },
   { id: "view.toggleProjectPane", label: "Toggle project pane", group: "View", scope: "global", defaultBinding: "Ctrl+KeyB" },
@@ -91,6 +94,7 @@ export const KEYBINDING_COMMANDS = [
   // a web tab on show reloads its page with it (App.jsx handleApplicationShortcut).
   { id: "view.reloadWindow", label: "Reload window", group: "View", scope: "global", defaultBinding: "Mod+KeyR" },
   { id: "workflow.run", label: "Run workflow", group: "Workflow", scope: "global", defaultBinding: "Mod+Enter" },
+  { id: "voice.computer", label: "Start RT Computer Use", group: "Rem", scope: "global", defaultBinding: "Mod+Alt+KeyU" },
   // Ctrl+Alt+V, or Command+Option+V on a Mac. Pressing it again while listening means Done.
   { id: "voice.dictate", label: "Dictate a message", group: "Rem", scope: "global", defaultBinding: "Mod+Alt+KeyV" },
   // Works in every app once Settings > Devices > Dictate to Rem from any app is on.
@@ -100,6 +104,8 @@ export const KEYBINDING_COMMANDS = [
   { id: "file.new", label: "New file", group: "Code editor", scope: "code", defaultBinding: "Mod+KeyN" },
   { id: "file.save", label: "Save active file", group: "Code editor", scope: "code", defaultBinding: "Mod+KeyS" },
   { id: "file.close", label: "Close active file", group: "Code editor", scope: "code", defaultBinding: "Mod+KeyW" },
+  // While the code editor shows, wherever focus is (CodeWorkspace.jsx).
+  { id: "editor.reopenClosedTab", label: "Reopen closed tab", group: "Code editor", scope: "code", defaultBinding: "Mod+Shift+KeyT" },
   { id: "editor.find", label: "Find in file", group: "Code editor", scope: "code", defaultBinding: "Mod+KeyF" },
   { id: "editor.toggleWordWrap", label: "Toggle word wrap", group: "Code editor", scope: "code", defaultBinding: "Alt+KeyZ" },
   { id: "panel.toggle", label: "Toggle bottom panel", group: "Panel", scope: "global", defaultBinding: "Mod+Backquote" },
@@ -108,6 +114,9 @@ export const KEYBINDING_COMMANDS = [
   // The shell owns plain Ctrl keys (readline's Ctrl+F moves the cursor), so Windows and
   // Linux add Shift, as the terminal's Copy and Paste do. A Mac has Command for it.
   { id: "terminal.find", label: "Find in terminal", group: "Terminal", scope: "terminal", defaultBinding: /Mac|iPhone|iPad/i.test(globalThis.navigator?.platform ?? "") ? "Mod+KeyF" : "Ctrl+Shift+KeyF" },
+  // Anywhere in the window while Search has results. A focused terminal sends them to the shell (ProjectSearch.jsx).
+  { id: "search.nextResult", label: "Next search result", group: "Search", scope: "search", defaultBinding: "F4" },
+  { id: "search.previousResult", label: "Previous search result", group: "Search", scope: "search", defaultBinding: "Shift+F4" },
   { id: "graph.addNode", label: "Add node", group: "Graph editor", scope: "graph", defaultBinding: "Tab" },
   { id: "graph.selectAll", label: "Select all nodes", group: "Graph editor", scope: "graph", defaultBinding: "Mod+KeyA" },
   { id: "graph.deleteSelection", label: "Delete selection", group: "Graph editor", scope: "graph", defaultBinding: "Delete" },
@@ -212,7 +221,16 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
     effort: "",
     model: "",
     provider: "codex",
-    // Rem's own chat replies. An empty provider follows the settings above.
+    // Background RT Computer Use and Rem's own chat can each follow the
+    // thread defaults (empty provider) or choose their own provider, model and effort.
+    computerProvider: "",
+    computerModel: "",
+    computerEffort: "",
+    // Minutes of silence before live voice turns the microphone off, or "never".
+    computerQuiet: DEFAULT_COMPUTER_QUIET,
+    // RT Computer Use's wake word: off by default; the phrase that starts live voice.
+    computerWakeWordOn: false,
+    computerWakeWord: DEFAULT_WAKE_WORD,
     chatProvider: "",
     chatModel: "",
     chatEffort: "",
@@ -260,14 +278,15 @@ export function loadAppSettings(storage = globalThis.window?.localStorage) {
   }
 }
 
-export function saveAppSettings(settings, storage = globalThis.window?.localStorage) {
+export function saveAppSettings(settings, storage) {
   const normalized = normalizeAppSettings(settings);
   try {
-    storage?.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
+    if (storage === undefined) storage = globalThis.window?.localStorage;
+    storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
+    return true;
   } catch {
-    // Keep the settings for this session when storage is unavailable.
+    return false;
   }
-  return normalized;
 }
 
 export function normalizeAppSettings(value = {}) {
@@ -318,9 +337,10 @@ export function normalizeAppSettings(value = {}) {
   settings.browser.engine = webBrowserEngine(settings.browser.engine);
   settings.browser.externalEngine = enumValue(settings.browser.externalEngine, ["raticode", "gecko"], "raticode");
   settings.browser.agentBrowser = enumValue(settings.browser.agentBrowser, ["raticode", "external", "external-headless"], "raticode");
-  settings.browser.remSignInSites = siteListValue(settings.browser.remSignInSites);
-  settings.browser.remAllowedSites = siteListValue(settings.browser.remAllowedSites);
-  settings.browser.remBlockedSites = siteListValue(settings.browser.remBlockedSites);
+  // Recover usable sites from older settings. New edits must pass as a whole.
+  for (const key of SITE_LIST_KEYS) {
+    settings.browser[key] = [...new Set(siteListHosts(settings.browser[key]).filter(Boolean))].slice(0, SITE_LIST_LIMIT);
+  }
   settings.browser.remConfirm = enumValue(settings.browser.remConfirm, ["signed-in", "always", "never"], "signed-in");
   settings.browser.remEvaluate = settings.browser.remEvaluate !== false;
   settings.browser.remDownloads = enumValue(settings.browser.remDownloads, ["block", "allow"], "block");
@@ -342,6 +362,12 @@ export function normalizeAppSettings(value = {}) {
   settings.assistant.provider = safeString(settings.assistant.provider, "codex", 80);
   settings.assistant.model = safeString(settings.assistant.model, "", 160);
   settings.assistant.effort = safeString(settings.assistant.effort, "", 80);
+  settings.assistant.computerProvider = safeString(settings.assistant.computerProvider, "", 80);
+  settings.assistant.computerModel = safeString(settings.assistant.computerModel, "", 160);
+  settings.assistant.computerEffort = safeString(settings.assistant.computerEffort, "", 80);
+  settings.assistant.computerQuiet = computerQuietValue(settings.assistant.computerQuiet);
+  settings.assistant.computerWakeWordOn = settings.assistant.computerWakeWordOn === true;
+  settings.assistant.computerWakeWord = wakeWordValue(settings.assistant.computerWakeWord);
   settings.assistant.chatProvider = safeString(settings.assistant.chatProvider, "", 80);
   settings.assistant.chatModel = safeString(settings.assistant.chatModel, "", 160);
   settings.assistant.chatEffort = safeString(settings.assistant.chatEffort, "", 80);
@@ -378,6 +404,7 @@ export function updateSetting(settings, path, value) {
   const section = separatorIndex < 0 ? "" : normalizedPath.slice(0, separatorIndex);
   const key = separatorIndex < 0 ? "" : normalizedPath.slice(separatorIndex + 1);
   if (!section || !key || !(section in DEFAULT_APP_SETTINGS)) return settings;
+  if (section === "browser" && SITE_LIST_KEYS.includes(key) && siteListError(value)) return settings;
   return normalizeAppSettings({
     ...settings,
     [section]: { ...settings[section], [key]: value },
@@ -394,7 +421,7 @@ export function settingBinding(settings, commandId) {
 // one gesture and migrate previously accepted, unusable chords to their defaults.
 export const CHORD_COMMAND_IDS = new Set([
   "palette.commands", "palette.quickOpen", "settings.open", "file.open", "project.open", "browser.open", "browser.reopenClosedTab", "view.graph", "view.code",
-  "view.toggleProjectPane", "view.toggleAssistantPane", "view.reloadWindow", "workflow.run", "voice.dictate",
+  "view.toggleProjectPane", "view.toggleAssistantPane", "view.reloadWindow", "workflow.run", "voice.dictate", "voice.computer",
 ]);
 
 export function normalizedBinding(binding, platform = globalThis.navigator?.platform ?? "") {
@@ -595,23 +622,55 @@ function safeString(value, fallback, maxLength) {
   return typeof value === "string" ? value.trim().slice(0, maxLength) : fallback;
 }
 
-// Accepts "github.com", "https://github.com/x" or a comma-separated list.
-function siteListValue(value) {
-  const items = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/);
-  const sites = items.map((item) => {
-    let input = String(item ?? "").trim().toLowerCase().replace(/^\*\./, "");
-    if (!input) return "";
-    if (!/^[a-z][a-z\d+.-]*:\/\//.test(input)) input = `https://${input}`;
+const SITE_LIST_KEYS = ["remSignInSites", "remAllowedSites", "remBlockedSites"];
+const SITE_LIST_LIMIT = 200;
+
+// Keep a slot for every entry so the field can point to errors without echoing
+// pasted addresses that may contain credentials.
+function siteListHosts(value) {
+  const items = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/).filter(Boolean);
+  return items.map((item) => {
+    if (typeof item !== "string") return "";
+    const input = item.trim().toLowerCase();
+    // A wildcard belongs to a bare host. Consume at most one prefix so
+    // "*.https://example.com" fails the host and port check below.
+    const scheme = input.match(/^https?:\/\//)?.[0];
+    const address = scheme ? input.slice(scheme.length) : input.replace(/^\*\./, "");
+    // A missing colon (https//) or an empty port (ftp:/path) can otherwise
+    // turn the scheme into a hostname when URL parses the prefixed address.
+    if (!scheme && /^(?:[a-z][a-z\d+.-]*\/\/|https?\/)/.test(address)) return "";
+    const [authority] = address.split(/[/?#]/, 1);
+    if (!/^(?:\[[a-f\d:.]+\]|[^:@\\]+)(?::\d+)?$/.test(authority)) return "";
     try {
-      const url = new URL(input);
-      if (url.username || url.password) return "";
-      const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
-      return /^[a-z\d.:-]+$/.test(host) && !host.startsWith(".") && !host.includes("..") ? host : "";
+      const url = new URL(`https://${address}`);
+      const host = url.hostname.replace(/\.$/, "");
+      if (host.startsWith("[")) return host; // Keep IPv6 parseable on reload.
+      return /^[a-z\d.-]+$/.test(host) && !host.startsWith(".") && !host.includes("..") ? host : "";
     } catch {
       return "";
     }
   });
-  return [...new Set(sites.filter(Boolean))].slice(0, 200);
+}
+
+export function siteListError(value) {
+  const hosts = siteListHosts(value);
+  if (!Array.isArray(value) && (typeof value !== "string" || (!hosts.length && value.trim()))) {
+    return "Enter a site or leave the field blank to clear the list.";
+  }
+  const invalid = [];
+  hosts.forEach((host, index) => {
+    if (host.startsWith("[")) return;
+    const badLabel = host.split(".").some(label =>
+      !label || label.length > 63 || label.startsWith("-") || label.endsWith("-")
+    );
+    if (host.length > 253 || badLabel) invalid.push(index + 1);
+  });
+  if (invalid.length) {
+    const entries = invalid.length === 1 ? "entry" : "entries";
+    return `Check ${entries} ${invalid.join(", ")}. Use a site like example.com. The saved list still applies.`;
+  }
+  if (new Set(hosts).size > SITE_LIST_LIMIT) return `Use at most ${SITE_LIST_LIMIT} sites. The saved list still applies.`;
+  return "";
 }
 
 function searchUrlValue(value) {

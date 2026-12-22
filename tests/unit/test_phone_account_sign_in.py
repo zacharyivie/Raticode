@@ -21,7 +21,6 @@ import pytest
 from gofer.core import claude_accounts, codex_accounts, grok_accounts
 from gofer.core import provider_accounts as accounts
 from tests.unit.test_codex_accounts import codex as codex
-from tests.unit.test_codex_accounts import data_dir as data_dir
 from tests.unit.test_device_application import application as application
 from tests.unit.test_device_desktop_control import phone as phone
 from tests.unit.test_grok_accounts import grok as grok

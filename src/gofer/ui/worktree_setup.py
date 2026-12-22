@@ -30,6 +30,7 @@ access, and ``command_access`` says so for the approval card.
 from __future__ import annotations
 
 import codecs
+import difflib
 import hashlib
 import io
 import json
@@ -42,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -51,12 +52,16 @@ from urllib.request import url2pathname
 
 from gofer.core import credential_mask, trusted_code
 from gofer.core.command_slots import scoped_command, slice_environment
+from gofer.rattish.trigger_approval import MAX_DIFF_LINES
 from gofer.utils.atomic_output import replace_file
+from gofer.utils.list_text import and_list
+from gofer.utils.paths import resolves_inside
 from gofer.utils.process import (
     build_subprocess_env,
     run_repository_git,
     stop_process_tree,
 )
+from gofer.utils.regular_files import read_regular
 
 CONFIG_PATH = ".raticode/worktree-setup.json"
 APPROVALS_FILE = "worktree-setup-approvals.json"
@@ -513,6 +518,15 @@ def status(data_dir: Path | str, project: Path | str) -> dict[str, Any]:
             pending["effective"] = effective_config(parse_config(str(pending.get("text"))))
         except SetupConfigError as exc:
             pending["error"] = str(exc)
+    # The version waiting for approval, as the review picks it (worktreeSetup.js
+    # setupCandidate): the one a new worktree found, else the project's file.
+    candidate = (
+        pending
+        if pending and not pending.get("error")
+        else file
+        if file and not file.get("error") and state != "approved"
+        else None
+    )
     return {
         "project": str(folder),
         "key": key,
@@ -525,6 +539,30 @@ def status(data_dir: Path | str, project: Path | str) -> dict[str, Any]:
         # Why the approved commands no longer run (they were approved write-limited), or None.
         "writeLimitLost": lost_write_limit(approved),
         "pending": pending,
+        # What changed since the approved version, or None for a first setup or the same text.
+        "changes": changes_since_approval(approved, candidate),
+    }
+
+
+def changes_since_approval(
+    approved: dict[str, Any] | None, candidate: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """A unified diff from the approved setup text to the one waiting, cut at
+    ``MAX_DIFF_LINES`` lines, or None when there was no approval or the text is the same."""
+    if not approved or not candidate or candidate.get("sha256") == approved.get("sha256"):
+        return None
+    lines = list(
+        difflib.unified_diff(
+            str(approved.get("text") or "").splitlines(),
+            str(candidate.get("text") or "").splitlines(),
+            fromfile=f"approved/{CONFIG_PATH}",
+            tofile=f"now/{CONFIG_PATH}",
+            lineterm="",
+        )
+    )
+    return {
+        "diff": "\n".join(lines[:MAX_DIFF_LINES]),
+        "truncated": len(lines) > MAX_DIFF_LINES,
     }
 
 
@@ -975,13 +1013,6 @@ def _pins(
     ]
 
 
-def _inside(path: Path, folder: Path) -> bool:
-    try:
-        return path.resolve().is_relative_to(folder)
-    except (OSError, RuntimeError, ValueError):
-        return False
-
-
 def _editable_in_venv(venv: Path, project: Path) -> str | None:
     """The first package in a virtual environment installed in editable mode from inside
     ``project`` (``pip install -e .``, ``uv sync`` of the project itself), from the
@@ -1003,7 +1034,7 @@ def _editable_in_venv(venv: Path, project: Path) -> str | None:
         parsed = urlparse(url)
         if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
             continue
-        if _inside(Path(url2pathname(parsed.path)), project):
+        if resolves_inside(Path(url2pathname(parsed.path)), project):
             return record.parent.name.removesuffix(".dist-info").split("-")[0]
     return None
 
@@ -1027,9 +1058,9 @@ def _workspace_link_in_node_modules(modules: Path, project: Path) -> str | None:
         if entry.name.startswith("@") and not entry.is_symlink():
             candidates = entries(entry)
         for package in candidates:
-            if not package.is_symlink() or not _inside(package, project):
+            if not package.is_symlink() or not resolves_inside(package, project):
                 continue
-            if not _inside(package, own):
+            if not resolves_inside(package, own):
                 return package.relative_to(modules).as_posix()
     return None
 
@@ -1092,11 +1123,15 @@ def _python_name(name: str) -> str:
 
 
 def _read_pin_file(path: Path) -> str | None:
+    """The text of a pin file or an installed ``package.json``, or None. A worker can
+    commit a link or leave a FIFO where one is, so a link is never followed and a FIFO is
+    never waited on (``read_regular``)."""
+    data = read_regular(path, MAX_PIN_FILE_BYTES)
+    if data is None or len(data) > MAX_PIN_FILE_BYTES:
+        return None
     try:
-        if not path.is_file() or path.stat().st_size > MAX_PIN_FILE_BYTES:
-            return None
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
         return None
 
 
@@ -1169,6 +1204,9 @@ def _npm_lock_pins(text: str, prefix: str) -> dict[str, _Pin]:
         name = key[len(prefix) :]
         version = entry.get("version")
         if not name or "/node_modules/" in f"/{name}/" or not isinstance(version, str):
+            continue
+        # ``node_modules/../../x``: a name that would read outside node_modules.
+        if {"", ".", ".."} & set(re.split(r"[/\\]", name)):
             continue
         optional = bool(entry.get("optional") or entry.get("peer"))
         pins[name] = (name, {version}, optional)
@@ -1385,18 +1423,26 @@ def _read_ready(fd: int, wait: float) -> bytes | None:
 
 
 def _run_command(
-    command: str,
+    command: str | Sequence[str],
     worktree: Path,
     env: dict[str, str],
     deadline: float,
     cancel: threading.Event | None,
 ) -> dict[str, Any]:
+    """Run ``command``: a string through the shell, or an argument list as it is.
+
+    A sandboxed command is a list of thousands of arguments (each folder it hides). Joined
+    into one ``sh -c`` string it can pass Linux's 128 KiB limit for a single argument, and
+    then it doesn't start at all ("Argument list too long"), so wrapped commands are lists.
+    """
     started = time.monotonic()
-    step: dict[str, Any] = {"kind": "command", "command": command, "ok": False}
+    shell = isinstance(command, str)
+    shown = command if isinstance(command, str) else shlex.join(command)
+    step: dict[str, Any] = {"kind": "command", "command": shown, "ok": False}
     try:
         process = subprocess.Popen(
-            command,
-            shell=True,
+            command if isinstance(command, str) else list(command),
+            shell=shell,
             cwd=worktree,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -1559,7 +1605,7 @@ def _limit_failure(output: str, links: list[str], source: Path, worktree: Path) 
             "read: copy it instead of linking it, or install it in the worktree"
         )
     return (
-        f"{', '.join(named[:-1])} and {named[-1]} are links to the project folder, which "
+        f"{and_list(named)} are links to the project folder, which "
         "setup commands can only read: copy them instead of linking them, or install them "
         "in the worktree"
     )
@@ -1636,7 +1682,7 @@ def apply(
             # the slice or the write limit (and on Windows, where the shell is cmd) the
             # command runs as written.
             scoped = scoped_command(wrapped, {**env, **slice_environment()})
-            launched = command if scoped == shell else shlex.join(scoped)
+            launched: str | list[str] = command if scoped == shell else scoped
             step = {**_run_command(launched, worktree, env, deadline, cancel), "command": command}
             if limit is not None:
                 step["writeLimited"] = True

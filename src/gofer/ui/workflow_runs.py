@@ -28,9 +28,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gofer.utils.atomic_output import atomic_binary_output
+from gofer.utils.instants import stored_instant
+
+if TYPE_CHECKING:
+    from gofer.rattish.workspaces import RegistrySnapshot
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +87,7 @@ def parse_time(value: str | None, *, now: datetime | None = None) -> datetime | 
         amount, unit = int(match.group(1)), match.group(2).lower()
         return (now or datetime.now(UTC)) - timedelta(**{_UNITS[unit]: amount})
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         raise WorkflowRunsError(
             f"'{text}' isn't a time. Use an ISO time such as 2026-11-14T08:00 or a span "
@@ -104,13 +108,7 @@ def status_filter(value: str | None) -> str | None:
 
 
 def _aware(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return stored_instant(value) if isinstance(value, str) else None
 
 
 def _id_time(run_id: str) -> datetime | None:
@@ -449,6 +447,8 @@ def _workflow_runs(
     since: datetime | None,
     until: datetime | None,
     usage_waits: Mapping[str, Any] | None = None,
+    *,
+    registry: RegistrySnapshot | None = None,
 ) -> list[dict[str, Any]]:
     from gofer.core.approvals import ApprovalStore
     from gofer.rattish.run_usage import usage_payload
@@ -456,7 +456,7 @@ def _workflow_runs(
     from gofer.ui.api import _rattish_run_directory
 
     workflow_id = registered.workflow_id
-    directory = _rattish_run_directory(base, workflow_id)
+    directory = _rattish_run_directory(base, workflow_id, registry=registry)
     if not directory.is_dir():
         return []
     summaries = _WorkflowSummaries(base, workflow_id, directory)
@@ -609,7 +609,7 @@ def all_workflow_runs_payload(
     ``workflows`` lists every workflow the filters could pick, for a workflow menu.
     ``project_roots`` keeps only workflows in those projects (the phone's scope).
     """
-    from gofer.rattish.workspaces import list_registered_workflows
+    from gofer.rattish.workspaces import RegistrySnapshot
     from gofer.ui.api import _data_dir
 
     base = _data_dir(data_dir)
@@ -625,9 +625,13 @@ def all_workflow_runs_payload(
     roots = {os.path.realpath(os.fspath(root)) for root in project_roots or ()}
     chosen = {item.lower() for item in workflow_ids or () if item}
 
+    # One registry listing for the whole request, not one per workflow's run folder.
+    # Each request takes a new one, so a registration whose folder became a link out
+    # of its project is refused again every time.
+    registry = RegistrySnapshot.read(base)
     workflows = []
     names: set[str] = set()
-    for registered in list_registered_workflows(registry_dir=base):
+    for registered in registry.workflows:
         key = registered.workflow_id.lower()
         if key in names:
             continue  # The same ID registered twice shares one run folder.
@@ -644,7 +648,9 @@ def all_workflow_runs_payload(
         if chosen and registered.workflow_id.lower() not in chosen:
             continue
         try:
-            runs.extend(_workflow_runs(base, registered, start, end, usage_waits))
+            runs.extend(
+                _workflow_runs(base, registered, start, end, usage_waits, registry=registry)
+            )
         except Exception:  # noqa: BLE001 - one broken workflow folder must not hide the rest.
             log.warning("Could not list runs of %s", registered.workflow_id, exc_info=True)
     if wanted_status:

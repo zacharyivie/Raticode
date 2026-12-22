@@ -1,0 +1,15 @@
+Rattish: 1
+
+Workflow:
+  name: Approval route ignores answer
+
+Node approve:
+  type: approval-gate
+  message: Publish the report?
+  to: publish
+
+Node publish:
+  type: bash-command
+  command: echo publish
+  needs: approve
+  finish: pass

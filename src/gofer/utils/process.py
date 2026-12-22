@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +33,8 @@ class ProcessStreamEvent(TypedDict):
     stderr_truncated: NotRequired[bool]
     # The last ``STREAM_TAIL_BYTES`` of a cut stdout, which its kept start doesn't hold.
     stdout_tail: NotRequired[str]
+    # Set on the final exit event when ``quiet_stop`` ended the process.
+    quiet_stopped: NotRequired[bool]
 
 
 # With separate budgets, a cut stderr keeps this much of its end: errors print last.
@@ -64,6 +66,8 @@ CREDENTIAL_ENV_VARS = (
     "GOFER_UI_API_TOKEN",
     "GOFER_DESKTOP_GRANT_SECRET",
     "GOFER_BROWSER_ADMIN_TOKEN",
+    # RT Computer Use's admin token: whoever holds it can grant screen control.
+    "GOFER_COMPUTER_ADMIN_TOKEN",
     "RATICODE_TOKEN",
     "RATICODE_TOKEN_FILE",
     # Raticode reads the Jev key only from the keychain. One exported for another tool
@@ -148,6 +152,10 @@ def build_subprocess_env(
 # would likewise send checkout, reset and status into nested repositories. The env sets
 # GIT_GRAFT_FILE=/dev/null, and without ``advice.graftFileDeprecated=false`` git's notice
 # about it would lead every error message in place of git's real error.
+# ``log.showSignature=false``: with it on, ``git log`` and ``git show`` check the
+# signature of every signed commit they print and run ``gpg.program`` to do it. A
+# folder's own config can turn it on and name that program, and anyone can add a
+# commit with a ``gpgsig`` header, no key needed.
 NO_REPOSITORY_PROGRAMS = (
     "-c",
     "core.fsmonitor=false",
@@ -161,6 +169,8 @@ NO_REPOSITORY_PROGRAMS = (
     "status.submoduleSummary=false",
     "-c",
     "advice.graftFileDeprecated=false",
+    "-c",
+    "log.showSignature=false",
 )
 
 # For the git commands behind the user's own Commit button (commit_message.py and
@@ -183,13 +193,17 @@ COMMIT_BUTTON_GIT_SETTINGS = (
 # and ``--no-verify`` only partly skips: post-commit, post-checkout and
 # reference-transaction still run. Same list as the desktop's git-status.cjs, plus merge
 # drivers, which the backend's landing step can reach. The lfs keys name programs git-lfs
-# runs from inside its own filter. Raticode's own commit-msg hook comes in at command
-# scope (GIT_CONFIG_PARAMETERS), so it is never one of these.
+# runs from inside its own filter. The gpg keys name the programs git runs to sign a
+# commit (a repository can set ``commit.gpgSign`` for the landing rebase) or check a
+# signature (``merge.verifySignatures``); they become ``false``, so signing fails.
+# Raticode's own commit-msg hook comes in at command scope (GIT_CONFIG_PARAMETERS), so it
+# is never one of these.
 _REPOSITORY_COMMAND_KEYS = (
     r"^(filter\..+\.(clean|smudge|process)|diff\..+\.(textconv|command)|merge\..+\.driver"
     r"|hook\..+\.command"
     r"|lfs\.customtransfer\..+\.path|lfs\.standalonetransferagent"
-    r"|lfs\.extension\..+\.(clean|smudge))$"
+    r"|lfs\.extension\..+\.(clean|smudge)"
+    r"|gpg\.program|gpg\.(openpgp|x509|ssh)\.program|gpg\.ssh\.defaultkeycommand)$"
 )
 _TRUSTED_FILTER_COMMAND = re.compile(r"^git-lfs (?:filter-process|clean -- %f|smudge -- %f)$")
 _REPOSITORY_SCOPES = {"local", "worktree"}
@@ -206,6 +220,8 @@ _HARMLESS_COMMAND = {
     "textconv": "cat",
     "command": "true",
     "driver": "false",
+    "program": "false",
+    "defaultkeycommand": "false",
 }
 _LFS_FILTER_KEYS = ("filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process")
 
@@ -301,6 +317,7 @@ def run_repository_git(
     text: Literal[True] = True,
     git_dir: bool = False,
     config: Iterable[str] = (),
+    lazy_fetch: bool = True,
 ) -> subprocess.CompletedProcess[str]: ...
 
 
@@ -314,6 +331,7 @@ def run_repository_git(
     text: Literal[False],
     git_dir: bool = False,
     config: Iterable[str] = (),
+    lazy_fetch: bool = True,
 ) -> subprocess.CompletedProcess[bytes]: ...
 
 
@@ -327,6 +345,7 @@ def run_repository_git(
     text: bool,
     git_dir: bool = False,
     config: Iterable[str] = (),
+    lazy_fetch: bool = True,
 ) -> subprocess.CompletedProcess[Any]: ...
 
 
@@ -339,6 +358,7 @@ def run_repository_git(
     text: bool = True,
     git_dir: bool = False,
     config: Iterable[str] = (),
+    lazy_fetch: bool = True,
 ) -> subprocess.CompletedProcess[Any]:
     """Run git in a repository an agent can edit, with nothing the repository names run.
 
@@ -355,6 +375,14 @@ def run_repository_git(
     ui/generation_jobs.py), which runs ``git commit`` with the repository's hooks and
     signing on purpose.
 
+    With ``lazy_fetch=False`` git never fetches a missing object (``GIT_NO_LAZY_FETCH``,
+    and ``GIT_ALLOW_PROTOCOL=none`` for git older than 2.44).
+    A folder's own config can name a "promisor" remote, as a partial clone does, and a
+    read that needs a missing object would then fetch it through that remote, running the
+    folder's ``core.sshCommand`` or whatever transport it names. Automatic reads of a
+    project pass it off and fail on such an object instead; commands that must check out
+    a real partial clone, such as ``worktree add``, keep it on.
+
     Nested repositories in the checkout (gitlinks) are never looked inside, since git
     would run ``git status`` in each one with that repository's own filters
     (``_nested_status_safe``): ``status``, ``diff``, ``diff-files`` and ``diff-index``
@@ -366,6 +394,11 @@ def run_repository_git(
     settings = [part for setting in config for part in ("-c", setting)]
     base = build_subprocess_env() if env is None else env
     sealed = untrusted_repository_git_env(cwd, {**base, "GIT_TERMINAL_PROMPT": "0"})
+    if not lazy_fetch:
+        sealed["GIT_NO_LAZY_FETCH"] = "1"
+        # GIT_NO_LAZY_FETCH is new in git 2.44; older git, such as the git macOS ships,
+        # ignores it. Allowing no transport at all blocks the fetch on any git.
+        sealed["GIT_ALLOW_PROTOCOL"] = "none"
     args, stage_all = _nested_status_safe(args, git_dir=git_dir)
     if stage_all:
         # ``args`` is what came before ``add -A``, such as ``-c`` settings.
@@ -567,17 +600,22 @@ def _stage_all(
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def with_git_config(env: dict[str, str], settings: dict[str, str]) -> dict[str, str]:
+def git_config_count(env: Mapping[str, str]) -> int:
+    """How many GIT_CONFIG_KEY_/VALUE_ pairs ``env`` holds; 0 for a count git rejects."""
+    try:
+        return max(0, int(env.get("GIT_CONFIG_COUNT", "0")))
+    except ValueError:
+        return 0
+
+
+def with_git_config(env: Mapping[str, str], settings: Mapping[str, str]) -> dict[str, str]:
     """A copy of ``env`` with ``settings`` added after any GIT_CONFIG_COUNT entries in it.
 
     These have command-line precedence, above every config file, and their keys may
     contain ``=``.
     """
     merged = dict(env)
-    try:
-        index = max(0, int(merged.get("GIT_CONFIG_COUNT", "0")))
-    except ValueError:
-        index = 0
+    index = git_config_count(merged)
     for key, value in settings.items():
         merged[f"GIT_CONFIG_KEY_{index}"] = key
         merged[f"GIT_CONFIG_VALUE_{index}"] = value
@@ -589,23 +627,16 @@ def with_git_config(env: dict[str, str], settings: dict[str, str]) -> dict[str, 
 GIT_PUSH_BLOCKED_HELPER = "raticode-push-blocked-ask-the-user"
 
 
-def git_push_blocked_environment(parent: dict[str, str] | None = None) -> dict[str, str]:
-    """Env overrides that make every ``git push`` fail; fetch and commit still work.
+def git_push_blocked_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """Overrides for ``env`` that make every ``git push`` fail; fetch and commit still work.
 
-    Git rewrites each push URL to an unknown transport. This guards against
-    accidental pushes by agents. It is not a sandbox: a process that edits its
-    own environment or config can undo it.
+    ``env`` is the whole environment they will be merged into (parent included), so the
+    setting goes after every GIT_CONFIG_COUNT entry already there. Git rewrites each push
+    URL to an unknown transport. This guards against accidental pushes by agents. It is
+    not a sandbox: a process that edits its own environment or config can undo it.
     """
-    count = (os.environ if parent is None else parent).get("GIT_CONFIG_COUNT", "0")
-    try:
-        index = max(0, int(count))
-    except ValueError:
-        index = 0
-    return {
-        "GIT_CONFIG_COUNT": str(index + 1),
-        f"GIT_CONFIG_KEY_{index}": f"url.{GIT_PUSH_BLOCKED_HELPER}://.pushInsteadOf",
-        f"GIT_CONFIG_VALUE_{index}": "",
-    }
+    merged = with_git_config(env, {f"url.{GIT_PUSH_BLOCKED_HELPER}://.pushInsteadOf": ""})
+    return {key: value for key, value in merged.items() if env.get(key) != value}
 
 
 def env_with_executable_on_path(
@@ -820,6 +851,8 @@ class _ExitFields(TypedDict):
     stdout_truncated: NotRequired[bool]
     stderr_truncated: NotRequired[bool]
     stdout_tail: NotRequired[str]
+    # Never set by a budget; listed so the exit event's own fields unpack into it.
+    quiet_stopped: NotRequired[bool]
 
 
 class _SharedBudget:
@@ -950,6 +983,7 @@ async def stream_subprocess(
     on_stdout: Callable[[str], None] | None = None,
     protocol_stdout: bool = False,
     separate_budgets: bool = False,
+    quiet_stop: Callable[[], float | None] | None = None,
 ) -> AsyncGenerator[ProcessStreamEvent, None]:
     """Stream output, optionally leaving stdout framing intact for protocol readers.
 
@@ -961,6 +995,11 @@ async def stream_subprocess(
     ``separate_budgets`` each stream gets the whole budget and no note is written:
     stdout keeps its start, stderr keeps its start and its last ``STREAM_TAIL_BYTES``,
     and the final exit event says which stream was cut.
+
+    ``quiet_stop`` returns a number of seconds once the caller has what it needs from
+    the process, or None. When stdout has then printed nothing for that long and the
+    process hasn't finished, its process tree is stopped as Stop does (SIGTERM, then
+    SIGKILL) and the final exit event has ``quiet_stopped``. Output resets the wait.
     """
     merged_env = build_subprocess_env(env)
 
@@ -984,6 +1023,9 @@ async def stream_subprocess(
         output_done = anyio.Event()
         exited = False
         returncode: int | None = None
+        quiet_stopped = False
+        # When stdout last printed anything, for ``quiet_stop``.
+        stdout_at = time.monotonic()
 
         budget: _SharedBudget | _SeparateBudgets = (
             _SeparateBudgets if separate_budgets else _SharedBudget
@@ -1002,6 +1044,7 @@ async def stream_subprocess(
             stream_name: Literal["stdout", "stderr"],
             stream: anyio.abc.ByteReceiveStream | None,
         ) -> None:
+            nonlocal stdout_at
             if stream is None:
                 await send.send(_event("exit", stream_name))
                 return
@@ -1014,6 +1057,8 @@ async def stream_subprocess(
                     break
                 if not chunk:
                     break
+                if stream_name == "stdout":
+                    stdout_at = time.monotonic()
                 # Structured answers must survive even when retained tool logs fill up.
                 if stream_name == "stdout" and on_stdout is not None:
                     on_stdout(observer_decoder.decode(chunk))
@@ -1040,7 +1085,7 @@ async def stream_subprocess(
             await send.send(_event("exit", stream_name))
 
         async def wait_for_process() -> None:
-            nonlocal returncode
+            nonlocal returncode, quiet_stopped
             stopped = False
             timed_out = False
             # A child can retain the pipes after its parent exits. Keep Stop and
@@ -1052,6 +1097,11 @@ async def stream_subprocess(
                     break
                 if deadline is not None and time.monotonic() >= deadline:
                     timed_out = True
+                    await _terminate_process_tree(process)
+                    break
+                quiet_seconds = quiet_stop() if quiet_stop is not None else None
+                if quiet_seconds is not None and time.monotonic() - stdout_at >= quiet_seconds:
+                    quiet_stopped = True
                     await _terminate_process_tree(process)
                     break
                 if process.returncode is None:
@@ -1119,6 +1169,8 @@ async def stream_subprocess(
             "returncode": returncode if returncode is not None else 130,
             **budget.exit_fields(),
         }
+        if quiet_stopped:
+            final["quiet_stopped"] = True
         yield final
 
     from gofer.core.credential_mask import placeholders_cleared

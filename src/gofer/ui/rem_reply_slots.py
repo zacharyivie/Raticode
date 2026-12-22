@@ -111,13 +111,8 @@ def start(
         "id": slot,
         "rem_id": rem_id,
         "started_at": now(),
-        "turn_state": "replying",
-        "pending": ids[-1],
-        "reply_owner": owner,
-        "turn_label": unread_chat.reading_label(len(ids)),
+        **unread_chat.reading_state(ids, owner),
     }
-    if len(ids) > 1:
-        state["batch"] = list(ids)
     store.set_setting(db, key(slot, rem_id), state)
     return slot
 

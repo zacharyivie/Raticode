@@ -38,6 +38,7 @@ from gofer.social.providers.base import (
     classify,
     json_body,
     send,
+    text_with_link,
 )
 
 LABEL = "X"
@@ -127,7 +128,7 @@ class XAdapter(NoNativeScheduling):
     capabilities = Capabilities(text_limit=280, media=(), native_scheduling=False, lookup=False)
 
     def validate(self, request: PublishRequest) -> list[str]:
-        text = _content(request)
+        text = text_with_link(request)
         problems = []
         if not text.strip():
             problems.append("X needs text.")
@@ -144,7 +145,7 @@ class XAdapter(NoNativeScheduling):
         http: HttpClient,
         save_secrets: SaveSecrets,
     ) -> PublishResult:
-        body = json.dumps({"text": _content(request)}).encode()
+        body = json.dumps({"text": text_with_link(request)}).encode()
         response = await self._call(http, secrets, save_secrets, "POST", f"{API}/tweets", body)
         if response.status >= 300:
             error = classify(response, LABEL)
@@ -163,8 +164,10 @@ class XAdapter(NoNativeScheduling):
         response = await self._call(http, secrets, save_secrets, "GET", f"{API}/users/me", None)
         if response.status >= 300:
             raise classify(response, LABEL)
-        data = json_body(response).get("data") or {}
-        return {"name": f"@{data.get('username')}" if isinstance(data, dict) else "X"}
+        data = json_body(response).get("data")
+        username = data.get("username") if isinstance(data, dict) else None
+        # A reply without a username names the account after the platform, never "@None".
+        return {"name": f"@{username}" if isinstance(username, str) and username else LABEL}
 
     async def _call(
         self,
@@ -194,28 +197,27 @@ class XAdapter(NoNativeScheduling):
             )
             # Console keys don't expire, so a 401 means they were regenerated or revoked.
             return await send(http, request, LABEL)
-        for attempt in range(2):
-            token = secrets.get("access_token")
-            if not token:
-                raise PublishError("auth", "This X account has no access token saved.")
-            response = await send(
-                http,
-                HttpRequest(
-                    method,
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
-                    body=body,
-                    timeout_seconds=DEFAULT_TIMEOUT,
-                ),
-                LABEL,
-            )
-            if response.status != 401 or attempt or not secrets.get("refresh_token"):
-                return response
+        response = await self._send_bearer(http, secrets, method, url, body)
+        if response.status == 401 and secrets.get("refresh_token"):
+            # OAuth 2.0 tokens expire after about two hours: renew once and try again.
             await self._refresh(http, secrets, save_secrets)
+            response = await self._send_bearer(http, secrets, method, url, body)
         return response
+
+    async def _send_bearer(
+        self, http: HttpClient, secrets: dict[str, str], method: str, url: str, body: bytes | None
+    ) -> HttpResponse:
+        token = secrets.get("access_token")
+        if not token:
+            raise PublishError("auth", "This X account has no access token saved.")
+        request = HttpRequest(
+            method,
+            url,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            body=body,
+            timeout_seconds=DEFAULT_TIMEOUT,
+        )
+        return await send(http, request, LABEL)
 
     async def _refresh(
         self, http: HttpClient, secrets: dict[str, str], save_secrets: SaveSecrets
@@ -250,10 +252,3 @@ class XAdapter(NoNativeScheduling):
         if isinstance(data.get("refresh_token"), str):
             secrets["refresh_token"] = data["refresh_token"]
         save_secrets(dict(secrets))
-
-
-def _content(request: PublishRequest) -> str:
-    text = request.text
-    if request.link and request.link not in text:
-        text = f"{text}\n{request.link}" if text else request.link
-    return text

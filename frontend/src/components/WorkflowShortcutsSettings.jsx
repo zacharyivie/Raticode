@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { ChangesReview } from "./RattishTriggersSection.jsx";
 import { ShortcutKeyRecorder } from "./WorkflowShortcutDialog.jsx";
 import { formatKeybinding } from "../lib/settings.js";
+import { SETTINGS_LOADERS, settingsReadKey, useSettingsRead } from "../lib/settingsReads.js";
+import SettingsSkeleton from "./SettingsSkeleton.jsx";
 import {
   WORKFLOW_SHORTCUTS_CHANGED,
   WORKFLOW_SHORTCUT_REVIEW,
   bindingProblem,
   clashMessage,
   hasDesktopShortcuts,
-  listWorkflowShortcuts,
   needsReview,
   removeWorkflowShortcut,
   reviewLabel,
@@ -21,6 +22,11 @@ import {
   takeShortcutReview,
   useWorkflowShortcutStatus,
 } from "../lib/workflowShortcuts.js";
+
+export const WORKFLOW_SHORTCUTS_TEXT = {
+  title: "Workflow shortcuts",
+  description: "Keys that run a workflow from any app while Raticode is running. A workflow with no inputs runs straight away; one with a text input opens a small Run sheet filled from the clipboard. A notice reports the result, and clicking it opens the run. Add one from a workflow's menu: Add shortcut…",
+};
 
 // Review changes for one shortcut. Kept per ID so the source stays the same across renders.
 function ShortcutReview({ entry, onDone }) {
@@ -39,7 +45,6 @@ function ShortcutReview({ entry, onDone }) {
 // desktop notice opens it too.
 export default function WorkflowShortcutsSettings({ settings }) {
   const [shortcuts, setShortcuts] = useState(null);
-  const [error, setError] = useState("");
   const [rowError, setRowError] = useState({});
   const [copied, setCopied] = useState("");
   // The shortcut whose Review changes is open.
@@ -47,17 +52,11 @@ export default function WorkflowShortcutsSettings({ settings }) {
   const status = useWorkflowShortcutStatus();
   const desktop = hasDesktopShortcuts();
 
-  const load = useCallback(async () => {
-    try {
-      setShortcuts(await listWorkflowShortcuts({ details: true }));
-      setError("");
-    } catch (failure) {
-      setError(failure.message);
-    }
-  }, []);
+  // The list shows its last answer at once and refreshes behind it; a change reads it again.
+  const read = useSettingsRead(settingsReadKey("shortcuts"), SETTINGS_LOADERS.shortcuts, setShortcuts);
+  const load = read.reload;
 
   useEffect(() => {
-    void load();
     void syncDesktopShortcuts();
     const reload = () => void load();
     const review = () => {
@@ -111,16 +110,16 @@ export default function WorkflowShortcutsSettings({ settings }) {
   const byId = new Map((status?.shortcuts ?? []).map((item) => [item.id, item]));
   return (
     <div className="py-3" data-workflow-shortcuts-settings="">
-      <p className="text-xs font-semibold text-ink">Workflow shortcuts</p>
+      <p className="text-xs font-semibold text-ink">{WORKFLOW_SHORTCUTS_TEXT.title}</p>
       <p className="mt-1 max-w-[60ch] text-[10px] leading-4 text-muted">
-        Keys that run a workflow from any app while Raticode is running. A workflow with no inputs runs straight away; one with a text input opens a small Run sheet filled from the clipboard. A notice reports the result, and clicking it opens the run. Add one from a workflow&apos;s menu: Add shortcut…
+        {WORKFLOW_SHORTCUTS_TEXT.description}
       </p>
       {!desktop ? <p role="status" className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">Only the Raticode desktop app can listen for a key in other apps.</p> : null}
-      {error ? <p role="alert" className="mt-2 text-[11px] text-red-600">{error}</p> : null}
-      {shortcuts === null && !error ? <p role="status" className="mt-2 text-[11px] text-muted">Loading shortcuts…</p> : null}
+      {read.error ? <p role="alert" className="mt-2 text-[11px] text-red-600">{read.error}</p> : null}
+      {shortcuts === null && !read.error ? <div className="mt-2"><SettingsSkeleton label="Loading shortcuts…" rows={1} rowHeight={16} /></div> : null}
       {shortcuts?.length === 0 ? <p className="mt-2 text-[11px] text-muted" data-workflow-shortcuts-empty="">No workflow shortcuts yet.</p> : null}
       {shortcuts?.length ? (
-        <ul aria-label="Workflow shortcuts" className="mt-3 divide-y divide-line rounded-lg border border-line">
+        <ul aria-label={WORKFLOW_SHORTCUTS_TEXT.title} className="mt-3 divide-y divide-line rounded-lg border border-line">
           {shortcuts.map((entry) => {
             const state = byId.get(entry.id);
             const line = shortcutStateLine(entry, state);

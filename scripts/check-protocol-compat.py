@@ -2,9 +2,9 @@
 """Check that messages from the last desktop release still fit the current protocol.
 
 A phone or desktop that hasn't updated keeps sending what its release's fixtures show.
-Reads the fixtures from the newest v* tag with git and needs no network. Messages of a
-feature Raticode removed (``RETIRED`` and ``retired_organizations``) are skipped: the desktop answers them as
-unsupported, like any request it doesn't know.
+Reads the fixtures from the newest v* tag with git and needs no network. Live records
+have their own schema. The desktop answers messages for removed features as unsupported,
+so the check skips them (``RETIRED`` and ``retired_organizations``).
 
 Without a v* tag it fails, because CI fetches the tags and a missing tag there is a
 setup error. ``--skip-without-tags`` prints that it skipped and why instead: a local
@@ -83,13 +83,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         name: Draft202012Validator(
             json.loads((ROOT / PROTOCOL / f"{name}.schema.json").read_text())
         )
-        for name in (*NAMED_SCHEMAS, "event")
+        for name in (*NAMED_SCHEMAS, "event", "live")
     }
     names = git("ls-tree", "-r", "--name-only", tag, f"{PROTOCOL}/fixtures").split()
     failures = []
     for name in names:
         stem = Path(name).stem
         kind = stem if stem in NAMED_SCHEMAS else "event"
+        if stem.startswith("live."):
+            kind = "live"
         record = json.loads(git("show", f"{tag}:{name}"))
         if kind == "event" and (record.get("type") in RETIRED or retired_organizations(record)):
             continue

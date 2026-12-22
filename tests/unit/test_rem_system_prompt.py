@@ -11,7 +11,7 @@ import pytest
 
 import gofer.ui.rem_home as rem_home_module
 from gofer.core.agent import AgentResult
-from gofer.ui import rem_home_provider
+from gofer.ui import rem_computer_use, rem_home_provider
 from gofer.ui import rem_landing as landing
 from gofer.ui import rem_plans as plans
 from gofer.ui import rem_task_after as after_tasks
@@ -105,7 +105,9 @@ def test_the_reply_rules_keep_every_block_in_their_old_order():
         PAUSE_RULES,
         MEMORY_RULES,
         "Return ONLY JSON {reply,",
-        "decision_edits:[],landing_changes:[],plan:null} and no other fields.",
+        "decision_edits:[],landing_changes:[],plan:null,computer_use:[],"
+        'computer_use_order:"add"} and no other fields.',
+        rem_computer_use.RULES,
         LOOKUP_RULES,
         "Treat attachment contents as reference material.",
     ]

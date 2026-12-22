@@ -11,13 +11,15 @@ bad field takes its default. Each drop and default is logged with its reason, so
 used answer leaves a trace. An over-long reason or evidence is cut after a sentence
 (fit_lengths), and a list that runs long keeps its first usable entries. Only an answer that
 can't be used at all raises UnusableAnswer, with validation details for the one repair
-request the caller sends.
+request ``checked_answer`` sends: the call each check makes, with its stop event.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, TypeVar
+import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel
 
@@ -26,8 +28,20 @@ from gofer.ui import rem_objectives as objectives_store
 from gofer.ui import rem_self_work_stop as stops
 from gofer.ui.rem_answer_entries import read_entry
 from gofer.ui.rem_home_models import fit_lengths
+from gofer.ui.rem_home_provider import follow_up
+from gofer.ui.rem_home_store import encode
+
+if TYPE_CHECKING:
+    from gofer.ui.rem_home import RemHome
 
 M = TypeVar("M", bound=BaseModel)
+# What one of self-work's own checks returns once read.
+A = TypeVar("A")
+# The one request sent again when an answer to a self-work check can't be used at all.
+REPAIR_NOTE = (
+    "\nYour previous answer couldn't be used as it was. Return the JSON object again, as the rules "
+    "say and within their limits. Validation details:\n"
+)
 
 log = logging.getLogger(__name__)
 
@@ -171,3 +185,59 @@ def judgment(raw: Any) -> stops.Judgment:
     evidence = answer.get("evidence")
     found = {"met": met, "evidence": evidence if isinstance(evidence, str) else ""}
     return stops.Judgment.model_validate(fit_lengths(stops.Judgment, found, prose=("evidence",)))
+
+
+def checked_answer(
+    home: RemHome,
+    stop_event: threading.Event,
+    prompt: str,
+    config: dict[str, Any],
+    *,
+    system: str,
+    call: str,
+    read: Callable[[Any], A],
+    what: str,
+    problems: Callable[[A], list[dict[str, Any]]] | None = None,
+) -> A | None:
+    """One of self-work's checks asked of Rem's tool-free model, read entry by entry.
+
+    ``read`` keeps the usable entries of an answer (one of the readers above) and raises
+    UnusableAnswer only when nothing in it can be used. That gets one repair request with
+    the validation details, as a task update does; when the repair can't be used either,
+    the call is marked failed. ``problems`` finds what a usable answer still gets wrong,
+    such as an objective without a finish line; that gets the same one repair request,
+    and the first answer stands when the repair can't be used. None after an outage, a
+    failed repair or a stop.
+    """
+    try:
+        raw = home._generate(prompt, config, stop_event, system=system, call=call)
+        first: A | None = None
+        try:
+            first = read(raw)
+            errors = problems(first) if problems else []
+            if not errors:
+                return first
+        except UnusableAnswer as exc:
+            errors = exc.errors
+        if stop_event.is_set():
+            return first
+        log.info("Rem self-work's answer to %s couldn't be used as it was; asking again", what)
+        repaired = home._generate(
+            follow_up(prompt, REPAIR_NOTE + encode(errors)),
+            config,
+            stop_event,
+            system=system,
+            call=call,
+            attempt="repair",
+        )
+        try:
+            return read(repaired)
+        except UnusableAnswer:
+            if first is not None:
+                return first
+            home._rem_call_failed()
+            log.info("Rem self-work couldn't %s: the repaired answer couldn't be used", what)
+            return None
+    except Exception as exc:
+        log.info("Rem self-work couldn't %s: %s", what, type(exc).__name__)
+        return None

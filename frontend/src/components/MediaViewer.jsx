@@ -17,6 +17,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, ExternalLink, Maximize, X, ZoomIn, ZoomOut } from "lucide-react";
 import { Dialog } from "./Dialog.jsx";
+import { clamp } from "../lib/numbers.js";
 
 const TITLES = { image: "Picture", video: "Video", audio: "Sound" };
 const BAR_BUTTON = "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-white/85 hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-white";
@@ -46,7 +47,6 @@ function ownsArrows(target) {
   return ["VIDEO", "AUDIO", "INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName) || target?.isContentEditable;
 }
 
-const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
 // The box the picture is fitted into, which the zoom never changes, and the picture's
 // fitted size inside it.

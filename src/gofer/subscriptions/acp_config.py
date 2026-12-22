@@ -102,6 +102,25 @@ async def deny_acp_permission(method: str, params: dict[str, Any]) -> dict[str, 
     return {"outcome": {"outcome": "cancelled"}}
 
 
+def _grok_mcp_tool(identity: dict[str, Any], call: Any) -> str | None:
+    """The ``server__tool`` an offered Grok request runs, or None.
+
+    Grok stamps an MCP call either as itself (namespace ``mcp``) or, since Grok Build
+    1.0.9x, through its ``use_tool`` wrapper, which names the MCP tool in its input. The
+    caller still checks the server and tool against this turn's grants, so the wrapper
+    can only reach Raticode's own servers."""
+    name = identity.get("name")
+    if identity.get("namespace") == "mcp":
+        return name if isinstance(name, str) else None
+    if identity.get("namespace") != "grok_build" or name != "use_tool":
+        return None
+    raw = call.get("rawInput") if isinstance(call, dict) else None
+    if not isinstance(raw, dict) or raw.get("variant") != "UseTool":
+        return None
+    wrapped = raw.get("tool_name")
+    return wrapped if isinstance(wrapped, str) else None
+
+
 def grok_mcp_permission_handler(session_id: str, grants: dict[str, set[str]]) -> RequestHandler:
     """Authorize offered one-time MCP requests by Grok's canonical v1 stamp.
 
@@ -121,11 +140,12 @@ def grok_mcp_permission_handler(session_id: str, grants: dict[str, set[str]]) ->
             not isinstance(identity, dict)
             or type(identity.get("version")) is not int
             or identity["version"] != 1
-            or identity.get("namespace") != "mcp"
-            or not isinstance(identity.get("name"), str)
         ):
             return denied
-        server, separator, tool = identity["name"].partition("__")
+        name = _grok_mcp_tool(identity, call)
+        if name is None:
+            return denied
+        server, separator, tool = name.partition("__")
         allowed = owned_grants.get(server, frozenset())
         if not separator or not tool or (tool not in allowed and "*" not in allowed):
             return denied

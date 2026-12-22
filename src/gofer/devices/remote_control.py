@@ -26,6 +26,30 @@ def _digest(value: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def _phone_next(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A gate's next list in the phone's words and limits (event.schema.json)."""
+
+    def names(value: Any) -> list[str]:
+        items = value if isinstance(value, list) else []
+        return [str(item)[:160] for item in items if str(item)][:32]
+
+    result = []
+    for step in steps[:10]:
+        answer = step.get("answer")
+        if answer not in {"approve", "reject", "option", "timeout"}:
+            continue
+        entry: dict[str, Any] = {"answer": answer}
+        if answer == "option":
+            option = str(step.get("option") or "")[:60]
+            if not option:
+                continue
+            entry["option"] = option
+        entry["runs"] = names(step.get("runs"))
+        entry["may_run"] = names(step.get("mayRun"))
+        result.append(entry)
+    return result
+
+
 class RemoteControl:
     def __init__(self, application: Any) -> None:
         self.app = application
@@ -37,6 +61,8 @@ class RemoteControl:
         # buttons. Older phones reject unknown fields, so they never see options and
         # aren't sent gates they can't answer.
         self._choice_peers: set[str] = set()
+        # Phones that asked for what each answer runs next, for the same reason.
+        self._next_peers: set[str] = set()
 
     # Local authenticated settings API only.
     def enable(self, peer: str, enabled: bool) -> None:
@@ -90,13 +116,19 @@ class RemoteControl:
     def _snapshot(self, peer: str, event: dict[str, Any]) -> dict[str, Any]:
         allowed = self.allowed(peer)
         if event["type"] == "approval.request":
-            if event["payload"].get("include_choices") is True:
-                self._choice_peers.add(peer)
-            else:
-                self._choice_peers.discard(peer)
+            for flag, peers in (
+                ("include_choices", self._choice_peers),
+                ("include_next", self._next_peers),
+            ):
+                if event["payload"].get(flag) is True:
+                    peers.add(peer)
+                else:
+                    peers.discard(peer)
         choices = peer in self._choice_peers
+        steps = peer in self._next_peers
         approvals = [
             {k: v for k, v in item.items() if not k.startswith("_")}
+            | ({"next": item["_next"]} if steps else {})
             for item in (self.approvals(peer) if allowed else [])
             if choices or not item["_needs_choices"]
         ]
@@ -149,6 +181,7 @@ class RemoteControl:
                         **answer,
                         "_target": identity,
                         "_needs_choices": bool(request.options) or request.reply_mode == "required",
+                        "_next": _phone_next(request.next_steps),
                     }
                 )
         return result[:50]

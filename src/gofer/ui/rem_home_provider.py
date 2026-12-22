@@ -7,6 +7,7 @@ import base64
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,10 +28,11 @@ from gofer.core.provider_capabilities import (
     NO_IMAGE_ATTACHMENTS,
     resolve_provider_executable,
 )
-from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS
+from gofer.core.provider_groups import ACP_PERMISSION_MODE_PROVIDERS, provider_label
 from gofer.core.provider_profiles import ResolvedProviderSettings, resolve_provider_settings
+from gofer.core.provider_usage import TIMED_OUT_EXIT
 from gofer.subscriptions.antigravity import AntigravitySubscription
-from gofer.subscriptions.base import Subscription
+from gofer.subscriptions.base import STDERR_TAIL_CHARS, OutputWatch, Subscription
 from gofer.subscriptions.claude_code import ClaudeCodeSubscription
 from gofer.subscriptions.cli_providers import CliSubscription
 from gofer.subscriptions.codex import CodexSubscription
@@ -39,7 +41,14 @@ from gofer.utils.atomic_output import mkdir_without_links, replace_file
 from gofer.utils.images import sniff_image_type
 from gofer.utils.terminal_text import one_line
 
+log = logging.getLogger(__name__)
+
 REPLY_KEY = re.compile(r'"reply"\s*:\s*"')
+# A streamed chat reply (Claude Code with partial messages) that prints nothing for this
+# long has stalled and is stopped, so Rem can ask again at once. Partial text and thinking
+# records arrive every second or so while the model works; some calls instead went silent
+# after a few output tokens until the whole timeout ran out (2026-12-09: 8% of calls).
+CHAT_STALL_SECONDS = 30
 # How the decision object starts: an object opening on a key or closing empty, or a list
 # opening on an object. Prose such as "[Report](…)" or "{x} is" starts some other way.
 DECISION_START = re.compile(r'\{\s*["}]|\[\s*\{')
@@ -230,15 +239,20 @@ def draft_reply(text: str) -> str:
     The model writes one JSON object; this reads its "reply" value up to the
     last complete character, so a half-received escape is never shown.
     """
+    return _reply_so_far(text)[0]
+
+
+def _reply_so_far(text: str) -> tuple[str, bool]:
+    """draft_reply's text, and whether the reply string's closing quote has arrived."""
     match = REPLY_KEY.search(text)
     if not match:
-        return ""
+        return "", False
     out: list[str] = []
     index = match.end()
     while index < len(text):
         char = text[index]
         if char == '"':
-            break
+            return "".join(out), True
         if char == "\\":
             if index + 1 >= len(text):
                 break
@@ -258,7 +272,48 @@ def draft_reply(text: str) -> str:
             continue
         out.append(char)
         index += 1
-    return "".join(out)
+    return "".join(out), False
+
+
+# How often the reply being written goes to the chat at most. The phone reads it every
+# 0.7 s and the desktop's chat every 2.5 s.
+DRAFT_INTERVAL = 0.3
+
+
+class ReplyDraft:
+    """Hands on_reply the reply's text as the model writes it, a few times a second.
+
+    Text that arrives within DRAFT_INTERVAL of the last hand-off waits, and the next
+    delta after the interval hands it over, even one that only writes the fields after
+    the reply. The reply's closing quote hands it over at once. Claude Code's deltas
+    often arrive many at a time, and the fields after the reply (task prompts) can take
+    a minute: a draft that dropped the text it held back showed "I'm star" until the
+    whole decision arrived (2026-12-09).
+    """
+
+    def __init__(
+        self, on_reply: Callable[[str], None], clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._on_reply = on_reply
+        self._clock = clock
+        self._written: list[str] = []
+        self._shown = ""
+        self._shown_at: float | None = None
+        self._done = False
+
+    def __call__(self, delta: str) -> None:
+        if self._done:
+            return
+        self._written.append(delta)
+        draft, closed = _reply_so_far("".join(self._written))
+        moment = self._clock()
+        if draft == self._shown:
+            self._done = closed
+            return
+        if not closed and self._shown_at is not None and moment - self._shown_at < DRAFT_INTERVAL:
+            return
+        self._shown, self._shown_at, self._done = draft, moment, closed
+        self._on_reply(draft)
 
 
 # Rem's chat prompts carry its memories, so they shouldn't stay behind in a
@@ -550,6 +605,8 @@ def generate_text(
                 image_paths.append(path)
         extra: list[str] = []
         subscription: Subscription
+        # What sees a streamed reply's text as it grows; only Claude Code streams it.
+        grow: Callable[[str], None] | None = None
         if name == "codex":
             # Image options come first: --image takes several values, so an option
             # must follow it before the prompt argument.
@@ -567,7 +624,7 @@ def generate_text(
                 'approval_policy="never"',
                 # resource_cli_args turns image viewing on with file reading.
                 "-c",
-                "tools.view_image=false",
+                "features.view_image=false",
                 "-c",
                 "features.plugins=false",
                 "-c",
@@ -597,18 +654,8 @@ def generate_text(
                 # A private file keeps the rules out of argv, where other local accounts
                 # could read them and long text could hit the limit.
                 extra += ["--system-prompt-file", str(rules_file(data_dir, system_prompt))]
-            grow: Callable[[str], None] | None = None
             if on_reply is not None:
-                written: list[str] = []
-                shown = [""]
-
-                def grow(text: str) -> None:
-                    written.append(text)
-                    draft = draft_reply("".join(written))
-                    if draft != shown[0]:
-                        shown[0] = draft
-                        on_reply(draft)
-
+                grow = ReplyDraft(on_reply)
                 extra.append("--include-partial-messages")
             subscription = _RemClaude(grow, images, as_blocks(prompt))
         elif name == "antigravity":
@@ -637,6 +684,10 @@ def generate_text(
             }
         )
         while True:
+            # Only a streamed reply can be told silent from busy: other calls print
+            # nothing until they answer, so they wait out the whole timeout.
+            watch = OutputWatch(stall_seconds=CHAT_STALL_SECONDS if grow is not None else None)
+            subscription.watch = watch
             result = asyncio.run(
                 Agent(
                     AgentConfig(
@@ -653,6 +704,7 @@ def generate_text(
                     max_output_bytes=4_000_000 if on_reply is not None else 100000,
                 )
             )
+            log_call(name, watch, result.duration_seconds, result.exit_code)
             # Should a later Claude Code use more cache marks of its own, the API
             # refuses a fifth: the call goes again without Rem's, uncached but answered.
             if (
@@ -671,6 +723,41 @@ def generate_text(
     return result.message or result.output or ""
 
 
+def log_call(provider: str, watch: OutputWatch, elapsed: float, exit_code: int) -> None:
+    """Log one of Rem's provider calls: the model and effort its command line passed, and
+    for a call that ran out of time or stalled, what it printed last.
+
+    Only kinds of records and the CLI's stderr go to the log, never the prompt or reply.
+    """
+    from gofer.devices.app_log import redact
+
+    model, effort = (
+        "not recorded" if value is None else value or "the CLI's default"
+        for value in (watch.model, watch.effort)
+    )
+    log.debug(
+        "Rem's %s call: model %s, effort %s, %.1f s",
+        provider_label(provider),
+        model,
+        effort,
+        elapsed,
+    )
+    if not watch.stalled and exit_code != TIMED_OUT_EXIT:
+        return
+    log.warning(
+        "Rem's %s call %s after %.1f s (model %s, effort %s): %.1f s since its last output, "
+        "last record %s; stderr ends: %s",
+        provider_label(provider),
+        "stalled" if watch.stalled else "timed out",
+        elapsed,
+        model,
+        effort,
+        watch.silent_seconds,
+        watch.last_record or "none",
+        redact(watch.stderr_tail)[-STDERR_TAIL_CHARS:] or "(empty)",
+    )
+
+
 class ProviderFailure(ValueError):
     """The provider's CLI ended the call without an answer.
 
@@ -679,13 +766,11 @@ class ProviderFailure(ValueError):
     """
 
     def __init__(self, provider: str, detail: str) -> None:
-        from gofer.core.provider_usage import PROVIDER_LABELS
-
         self.provider = provider
         # How many times Rem tried the call again before giving up (rem_home.failure_reason).
         self.retried = 0
         self.detail = one_line(detail)[:2000] or "it ended without saying why"
-        label = PROVIDER_LABELS.get(provider, provider)
+        label = provider_label(provider)
         super().__init__(f"{label} stopped with this error: {self.detail}")
 
 

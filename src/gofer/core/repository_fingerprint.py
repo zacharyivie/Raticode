@@ -51,6 +51,7 @@ def _read(root: str) -> str | None:
             "HEAD",
             timeout=TIMEOUT_SECONDS,
             env={**build_subprocess_env(), "LC_ALL": "C"},
+            lazy_fetch=False,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None

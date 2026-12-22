@@ -31,6 +31,21 @@ def test_default_rem_is_always_first_and_named_rem(store: RemHomeStore) -> None:
         assert store.setting(db, "self_work")["max_threads"] == 3
 
 
+def test_omitted_pictures_use_least_used_colors_in_palette_order(store: RemHomeStore) -> None:
+    with store.connect() as db:
+        added = [rems.add(db, store, {"name": f"Rat{i}"}) for i in range(12)]
+        expected = [*rems.PICTURES, *rems.PICTURES[:4]]
+        assert [item["picture"] for item in added] == expected
+        assert [item["picture"] for item in rems.added(db, store)] == expected
+
+        # Former Rems keep their pictures but no longer count toward the next choice.
+        rems.remove(db, store, added[1]["id"], {})
+        assert rems.add(db, store, {"name": "Pax"})["picture"] == "amber"
+        rems.remove(db, store, added[2]["id"], {})
+        assert rems.add(db, store, {"name": "Cody", "picture": "teal"})["picture"] == "teal"
+        assert rems.former(db, store)[added[2]["id"]]["picture"] == "rose"
+
+
 def test_add_edit_remove_keep_settings_per_rem(store: RemHomeStore, tmp_path: Path) -> None:
     project = str(tmp_path / "auto-day-trading")
     with store.connect() as db:
@@ -498,3 +513,102 @@ def test_a_rem_added_with_a_blank_name_gets_an_unused_rat_name(
         # A typed name another Rem has is still refused, not renamed.
         with pytest.raises(rems.RemRefused, match="already a Rem named"):
             rems.add(db, store, {"name": shown.upper()})
+
+
+def test_listing_counts_each_rems_open_tickets_and_objectives_for_remove(
+    store: RemHomeStore, tmp_path: Path
+) -> None:
+    with store.connect() as db:
+        hamtaro = rems.add(db, store, {"name": "Hamtaro"})["id"]
+        statuses = ["backlog", "todo", "in_progress", "done", "archived"]
+        for index, status in enumerate(statuses):
+            db.execute(
+                "INSERT INTO kanban_tickets VALUES(?, ?, ?)",
+                (f"h{index}", status, f'{{"assignee_rem": "{hamtaro}"}}'),
+            )
+        # A ticket without assignee_rem is the default Rem's.
+        db.execute("INSERT INTO kanban_tickets VALUES('r1', 'blocked', '{}')")
+        items: list[dict[str, Any]] = [
+            {"id": f"o{n}", "text": f"Objective number {n}"} for n in range(5)
+        ]
+        items.append({"id": "done", "text": "Finished objective here", "done": True})
+        store.set_setting(db, f"self_work_objectives@{hamtaro}", {"revision": 1, "items": items})
+        listed = {item["id"]: item for item in rems.listing(db, store, tmp_path)["rems"]}
+        assert (listed[hamtaro]["open_tickets"], listed[hamtaro]["open_objectives"]) == (3, 5)
+        assert (listed["rem"]["open_tickets"], listed["rem"]["open_objectives"]) == (1, 0)
+
+
+def test_listing_names_the_rem_each_rems_tickets_go_to_as_its_instructions_say(
+    store: RemHomeStore, tmp_path: Path
+) -> None:
+    with store.connect() as db:
+        cody = rems.add(
+            db,
+            store,
+            {
+                "name": "Cody",
+                "instructions": "Security reviews that create tickets for Rem to handle.",
+            },
+        )["id"]
+        # "Rem fixes them" names who fixes, not whom the tickets go to.
+        pax = rems.add(
+            db,
+            store,
+            {
+                "name": "Pax",
+                "instructions": "Security review. File findings on the board; Rem fixes them.",
+            },
+        )["id"]
+        listed = {item["id"]: item for item in rems.listing(db, store, tmp_path)["rems"]}
+        assert listed[cody]["tickets_go_to"] == "rem"
+        assert listed[pax]["tickets_go_to"] is None
+        assert listed["rem"]["tickets_go_to"] is None
+        # Saving new instructions changes it on the next listing.
+        rems.edit(db, store, pax, {"instructions": "Assign every finding to Cody."})
+        listed = {item["id"]: item for item in rems.listing(db, store, tmp_path)["rems"]}
+        assert listed[pax]["tickets_go_to"] == cody
+
+
+def test_picture_parts_survive_reopening_and_legacy_edits(store: RemHomeStore) -> None:
+    parts = {"version": 1, "face": "sleepy", "ears": "folded", "fur": "rose", "background": "sky"}
+    with store.connect() as db:
+        old = rems.add(db, store, {"name": "Pax", "picture": "amber"})
+        item = rems.add(db, store, {"name": "Cody", "picture_parts": parts})
+        assert item["picture"] == "rose"
+    with store.connect() as db:
+        assert rems.added(db, store) == [old, {**item, "picture_parts": parts}]
+        assert "picture_parts" not in old
+        assert rems.edit(db, store, item["id"], {"name": "Juno"})["picture_parts"] == parts
+        changed = rems.edit(db, store, item["id"], {"picture": "lime"})
+        assert changed["picture_parts"] == {**parts, "fur": "lime"}
+        assert changed["picture"] == "lime"
+        rems.remove(db, store, old["id"], {})
+        assert rems.former(db, store)[old["id"]] == {"name": "Pax", "picture": "amber"}
+
+
+def test_picture_parts_are_checked_before_saving(store: RemHomeStore) -> None:
+    parts = {"version": 1, "face": "curious", "ears": "round", "fur": "teal", "background": "lime"}
+    with store.connect() as db:
+        item = rems.add(db, store, {"name": "Pax", "picture": "violet"})
+        before = rems.stored(db, store)
+        invalid: Any
+        for invalid in (
+            None,
+            [],
+            "teal",
+            {},
+            {**parts, "version": True},
+            {**parts, "version": 1.0},
+            {**parts, "version": 2},
+            {**parts, "extra": "field"},
+            {**parts, "face": []},
+            *({**parts, key: "unknown"} for key in parts),
+            *({key: val for key, val in parts.items() if key != missing} for missing in parts),
+        ):
+            with pytest.raises(rems.RemRefused):
+                rems.add(db, store, {"name": "Cody", "picture_parts": invalid})
+            with pytest.raises(rems.RemRefused):
+                rems.edit(db, store, item["id"], {"name": "Juno", "picture_parts": invalid})
+        with pytest.raises(rems.RemRefused, match="default Rem"):
+            rems.edit(db, store, "rem", {"picture_parts": parts})
+        assert rems.stored(db, store) == before

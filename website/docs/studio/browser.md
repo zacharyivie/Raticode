@@ -16,7 +16,7 @@ pageClass: docs-layout
 
 - Click **Browser** in the plugin rail, or press `Ctrl+J` from anywhere.
 - Links that open a page, Rem's tabs and pages sent from your phone also land here.
-- Type a URL, or words to search with your search URL.
+- Type a URL, or words to search with your search URL. Text with a colon, such as an error message like `error: cannot find module`, is searched too (*fixed in Raticode 0.8.0: before, it was refused*). An address the Browser doesn't open, such as `mailto:` or `chrome://settings`, shows why under the address bar.
 
 Set the **Home page** and **Search URL** in **Settings > Browser**. Put `{query}` where the search terms go.
 
@@ -175,11 +175,17 @@ Rem doesn't see your tabs unless you share them:
 | Setting | What it does |
 | --- | --- |
 | **Rem's browser** | Where Rem opens pages: **Raticode browser tabs** (in the background, using your default browser), or an external browser window, shown or hidden, through Playwright (needs Node.js) |
-| **Sites where Rem uses your sign-ins** | Rem browses signed out, in its own profile. Listed sites may use your sign-ins, and Rem asks before clicking submit or Send-style buttons or running scripts on them. A site's sign-in often lives on its parent domain, so listing `mail.example.com` also makes Rem ask on `example.com` and its other subdomains. |
-| **Sites Rem may open** / **Sites Rem may not open** | Allow and block lists. Subdomains are included, and the block list wins. |
+| **Sites where Rem uses your sign-ins** | Rem browses signed out, in its own profile. Raticode empties that profile (cookies, site storage, service workers and cache), and Rem's container in Firefox or Chrome, when Raticode starts and whenever Rem's browser access has ended for every thread and none of Rem's tabs is open. Threads that use the browser at the same time share it. Listed sites may use your sign-ins, which come back after each emptying, and Rem asks before clicking submit or Send-style buttons or running scripts on them. A site's sign-in often lives on its parent domain, so listing `mail.example.com` also makes Rem ask on `example.com` and its other subdomains. |
+| **Sites Rem may open** / **Sites Rem may not open** | Allow and block lists. Subdomains are included, and the block list wins. An address written with a final dot, such as `example.com.`, is the same site (*fixed in Raticode 0.8.0: before, it got past the block list*). |
 | **Approve Rem's browser actions** | Whether Rem asks before clicking a form's submit button or a button such as Send or Delete, uploading files or running page scripts. Rem never asks before pressing Enter or another key, so Enter in a search box, a message field or a form goes through without a prompt. |
 | **Let Rem run page scripts** | Turn off to limit Rem to reading, clicking and typing |
 | **Downloads started by Rem** | **Block** (Rem is told instead) or **Save to Downloads** |
+
+In each of the three site lists, enter up to 200 distinct sites separated by commas or spaces. You can paste a web address such as `https://docs.example.com/help`. Raticode saves just `docs.example.com`. Leave usernames and passwords out of addresses.
+
+Press **Enter** or leave the field to save. If any entry is invalid, such as `https://` without a site, the message below the field tells you which entries to fix. The entire previous list stays in effect. If you close Settings before fixing the list, you'll see the saved sites when you reopen it.
+
+To clear a list, delete everything in the field and press **Enter**. Clearing **Sites Rem may open** lets Rem open any site except those on **Sites Rem may not open**.
 
 <AppScreenshot name="settings-browser-rem" caption="What Rem may do in the browser, in Settings > Browser." />
 
@@ -188,6 +194,8 @@ Pages in Rem's own tabs can't write to your clipboard, and a page can't use a po
 ### What Rem can do in a tab
 
 In every browser Rem can open, list and close its tabs, go to an address, back, forward and reload, read the page, click, hover, type, press keys, choose from lists, scroll, upload files from the thread's project folders, answer a page's dialogs, wait for text, take a screenshot and run a page script. It can also read and control audio and video: what's playing, the title and artist the page reports, position and volume, and play, pause, seek, volume and mute. Playing or pausing needs no approval; it's the same as pressing the page's play button.
+
+Rem won't upload key or credential files, whatever your approval setting: `.env` files, keys and certificates (such as `.pem`, `.key` or `.p12`), SSH keys, tools' sign-in files such as `auth.json` or `.netrc`, and `.git/config`, which can hold a token in a remote address. Any file whose name suggests a sign-in, token, password or secret (such as `.npmrc`, `.envrc`, `prod.env`, `terraform.tfstate` or a deploy key), and anything inside a `.git`, `.ssh`, `.gnupg`, `.aws`, `.docker` or `.kube` folder, is refused too. This also holds for a link that points to one of them, and for a file with a second hard link, whose other name could be a key file. Example files such as `.env.example` upload as usual. When a page needs one of these files, Rem tells you, and you choose it in the tab yourself.
 
 ### What Rem reads on a page
 

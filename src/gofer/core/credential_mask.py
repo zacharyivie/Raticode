@@ -18,10 +18,14 @@ gets that one account folder back (``account_folders``), since the CLI keeps its
 and sessions there; the files in it that can make the CLI run a program (its settings,
 ``config.toml``, hooks and plugins) stay read-only, and missing ones are covered by empty
 read-only folders and placeholder files, so the turn can't plant a hook in its own
-account either. The other accounts' folders stay covered. A chat turn also covers
-every private Second Brain this way (``hidden``). Without bubblewrap, and
-on macOS and Windows, the command runs as before; ``unavailable_reason`` says why for
-docs and preflight.
+account either. The other accounts' folders stay covered. The CLI also gets its own
+folder in ``provider-configs`` back, read-only, since it reads its MCP config file there
+(``gofer.core.provider_configs``). A chat turn holding a Computer grant gets that one
+grant file in ``computer-grants`` back, read-only, since RT Computer Use's tool server
+starts inside the mask too (``grant_files``); the other turns' grant files stay
+covered. A chat turn also covers every private Second Brain
+this way (``hidden``). Without bubblewrap, and on macOS and Windows, the command runs as
+before; ``unavailable_reason`` says why for docs and preflight.
 
 Unattended turns on those five providers (self-work, reviews and handed-over tasks)
 also get a write limit (``WriteLimit``), like Claude Code's
@@ -31,12 +35,13 @@ its git object quarantine, the git paths its branch needs, and the provider's ow
 folders (``PROVIDER_STATE_FOLDERS``), whose program files stay read-only and whose
 folders holding them can't be renamed, nor can the folders between a writable folder of
 the turn's and a state folder linked into it (``_writable_ancestry``). The home
-credential stores (``agent_credentials.HOME_SECRET_PATHS``, such as ``~/.ssh`` and
-``~/.config/gh``) are covered too, apart from any inside the provider's own state
-folders (Grok's default sign-in). Such a turn never runs without bubblewrap, nor when
-a program file is a symbolic link the turn could swap (``linked_program_files``):
-``write_limit_unavailable_reason`` says why it's refused. Nor does one whose state folder
-is reached through a link in a folder the turn can write (``write_limit``).
+credential stores and browser profiles (``agent_credentials.secret_paths``, such as
+``~/.ssh``, ``~/.config/gh`` and ``~/.mozilla/firefox``) are covered too, apart from
+any inside the provider's own state folders (Grok's default sign-in). Such a turn never
+runs without bubblewrap, nor when a program file is a symbolic link the turn could swap
+(``linked_program_files``): ``write_limit_unavailable_reason`` says why it's refused. Nor
+does one whose state folder is reached through a link in a folder the turn can write
+(``write_limit``).
 
 A read-only folder still lets a program connect to the sockets in it, so a write-limited
 command also loses the user's session sockets (``SESSION_SOCKET_FOLDERS``): through the
@@ -54,6 +59,12 @@ command, and an unattended Codex run (``host_sockets_closed``), also starts with
 ``socket_filter``'s system call filter: it can't make a Unix socket of its own, so it
 reaches no socket file or abstract name on the computer, including one made after it
 started. Pipes, connected socket pairs and the network stay as they were.
+
+An unattended Claude Code turn with Claude Code's own sandbox on hides its files with
+that sandbox, which covers each hidden file only as each shell command starts. So on
+Linux the whole CLI also starts in a folder cover of the files and folders its settings
+deny (``claude_files_covered``), without the socket filter, so a file replaced during a
+command stays hidden from it.
 """
 
 from __future__ import annotations
@@ -63,6 +74,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -71,7 +83,13 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from gofer.core import socket_filter
-from gofer.core.agent_credentials import credential_folders, data_secret_files
+from gofer.core.agent_credentials import (
+    PROVIDER_CONFIGS_FOLDER,
+    XDG_DEFAULTS,
+    credential_folders,
+    data_secret_files,
+)
+from gofer.core.provider_configs import own_folders
 from gofer.core.provider_groups import UNSANDBOXED_CLI_PROVIDERS
 
 if TYPE_CHECKING:
@@ -86,6 +104,32 @@ ENABLED = True
 _MARKER = ("--die-with-parent", "--unshare-pid", "--dev-bind", "/", "/")
 # Starts every write-limited command: the same, with the disk bound read-only.
 _WRITE_LIMIT_MARKER = ("--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/")
+# bubblewrap stops with "Exceeded maximum number of arguments 9000" past this many
+# arguments (MAX_ARGS in bubblewrap.c). It counts all of them, the command it starts and
+# what ``--args`` reads included, so a cover past it is split across nested bubblewraps
+# (``_boxed``).
+BUBBLEWRAP_MAX_ARGS = 9000
+# Room each bubblewrap of a split cover keeps for the options that start it, the later
+# bubblewraps' own starts and the socket filter's ``--seccomp``.
+_BOX_ROOM = 64
+# Starts each bubblewrap of a split cover past the first, read from its ``--args``
+# file: a box of its own inside the one before, with its own process list, so its
+# command can't reach the earlier boxes' folders through their processes' /proc entries.
+_LAYER_START = (*_MARKER, "--proc", "/proc")
+# Opens each later bubblewrap's ``--args`` file on file descriptors 3 to 8, in order,
+# then starts the first bubblewrap. $0 is how many files follow. Single digits, which
+# every /bin/sh takes; the socket filter's loader uses 9.
+LAYER_LOADER = (
+    "/bin/sh",
+    "-c",
+    'n=$0; fd=3; while [ "$n" -gt 0 ]; do eval "exec $fd<\\"\\$1\\""; shift; '
+    'fd=$((fd + 1)); n=$((n - 1)); done; exec "$@"',
+)
+_FIRST_LAYER_FD = 3
+_MAX_LATER_LAYERS = 6
+# In the name of the folder in ``provider-configs`` holding a split cover's ``--args``
+# files, after this process's ID (``_layer_files``).
+LAYER_FOLDER_PART = "bwrap-layers-"
 
 
 def unavailable_reason(
@@ -100,31 +144,379 @@ def unavailable_reason(
     return None
 
 
+def _bubblewrap_start(command: list[str]) -> list[str]:
+    """``command`` from its first bubblewrap on, without the socket filter's loader
+    (``socket_filter.LOADER``) or a split cover's (``LAYER_LOADER``) and their files."""
+    part = socket_filter.bubblewrap_part(command)
+    if tuple(part[: len(LAYER_LOADER)]) == LAYER_LOADER and len(part) > len(LAYER_LOADER):
+        count = part[len(LAYER_LOADER)]
+        if count.isdigit():
+            return part[len(LAYER_LOADER) + 1 + int(count) :]
+    return part
+
+
 def is_masked(command: list[str]) -> bool:
     """Whether ``command`` starts bubblewrap here, after the socket filter's loader or not."""
-    bwrap = socket_filter.bubblewrap_part(command)
+    bwrap = _bubblewrap_start(command)
     return tuple(bwrap[1 : 1 + len(_MARKER)]) in {_MARKER, _WRITE_LIMIT_MARKER}
 
 
+def _later_layer(command: list[str], bwrap: str) -> bool:
+    """Whether ``command`` starts one of a split cover's later bubblewraps (``_boxed``)."""
+    return (
+        len(command) >= 4
+        and command[0] == bwrap
+        and command[1] == "--args"
+        and command[2].isdigit()
+        and command[3] == "--"
+    )
+
+
 def inner_command(command: list[str]) -> list[str]:
-    """The command a masked command starts (after bubblewrap's ``--``), else ``command``."""
+    """The command a masked command starts (after bubblewrap's ``--``, and after each
+    later bubblewrap of a split cover), else ``command``."""
     if not is_masked(command) or "--" not in command:
         return command
-    return command[command.index("--") + 1 :]
+    bwrap = _bubblewrap_start(command)[0]
+    inner = command[command.index("--") + 1 :]
+    while _later_layer(inner, bwrap):
+        inner = inner[4:]
+    return inner
+
+
+def box_prefix(command: list[str]) -> list[str]:
+    """What a masked command runs before its own command (``inner_command``): every
+    bubblewrap and loader, so another command can start in the same box."""
+    return command[: len(command) - len(inner_command(command))]
+
+
+@dataclass(frozen=True, slots=True)
+class FolderCover:
+    """bubblewrap arguments that hide files by covering the folders that hold them.
+
+    An empty read-only file bound over a hidden file holds only that file: when a program
+    outside the box renames a new file into its place (an editor's save, ``npm config
+    set``, a CLI refreshing its token), the box sees the new one. So each folder holding a
+    hidden file gets an empty folder of the box's own (``--tmpfs``), and every other
+    entry of the folder is bound back onto it; a symbolic link is made again as a link.
+    A file renamed into place, or made later under a hidden name, never shows in the box.
+
+    A mount sits on the host folder's own directory entry, and since Linux 3.18 a folder
+    renamed or removed outside the box takes the mounts on it along (or detaches them),
+    so a new folder made in its place would show its files. So the parent of each covered
+    folder, and of each ``hidden`` folder, is covered the same way, without the covered
+    folder bound back: its cover then sits on a folder of the box's own, which nothing
+    outside the box can rename (``folder_cover``).
+
+    ``arguments`` cover the folders, outer ones first; ``files`` are the hidden files
+    they hide, which need no cover of their own; ``folders`` are the covered folders,
+    which ``read_only_again`` makes read-only once every later mount inside them is in
+    place (bubblewrap can't make a mount point in a read-only folder).
+
+    ``blocks`` are ``arguments`` split by folder, one per covered folder in the same
+    order, and ``groups`` number them: a folder covered inside another covered folder is
+    never bound back there, so the two share a group and stay in one bubblewrap
+    (``_boxed``), where both bind their entries back from the disk as it is outside.
+    """
+
+    arguments: tuple[str, ...] = ()
+    files: tuple[Path, ...] = ()
+    folders: tuple[Path, ...] = ()
+    blocks: tuple[tuple[str, ...], ...] = ()
+    groups: tuple[int, ...] = ()
+
+    def read_only_again(self) -> list[str]:
+        return [arg for path in self.folders for arg in ("--remount-ro", str(path))]
+
+
+_UNHELD_LOGGED: set[Path] = set()
+
+
+def _log_unheld(folder: Path) -> None:
+    """Note once per folder that its cover isn't held by a cover on its parent."""
+    if folder in _UNHELD_LOGGED:
+        return
+    _UNHELD_LOGGED.add(folder)
+    logger.info(
+        "The cover on %s stays only while the folder does: a program outside the box "
+        "that renames or replaces it shows the new folder, since its parent can't be "
+        "covered too",
+        folder,
+    )
+
+
+def folder_cover(
+    files: Iterable[Path],
+    *,
+    hidden: Iterable[Path] = (),
+    writable: Iterable[Path] = (),
+    emptied: Iterable[Path] = (),
+    shown_again: Iterable[Path] = (),
+    bind: str = "--ro-bind-try",
+) -> FolderCover:
+    """Cover the folder of each of ``files`` (``FolderCover``), grouped so each folder is
+    covered once, for a box that lasts a whole turn.
+
+    A file is left to a cover of its own when its folder is, or is inside, one of the
+    ``writable`` folders, which are bound later and would show it again; when its folder
+    is inside one of the ``emptied`` folders (and not inside a ``shown_again`` one in
+    them), whose entries the cover would show again; when it is inside one of the
+    ``hidden`` folders, whose cover hides it anyway; and when its folder is ``/`` or
+    can't be listed. A file reached through a symbolic link has the link's folder and the
+    real file's folder covered. ``hidden`` folders sitting in a covered folder aren't
+    bound back, so the caller covers each with an empty folder later. ``bind`` binds the
+    other entries back: read-only on a read-only disk, ``--bind-try`` on a writable one.
+
+    The parent of each covered folder and of each ``hidden`` one is covered too, unless
+    it is ``/``, the home folder's parent (which holds other users' folders, and one
+    emptied around the home folder), or a folder the rules above leave uncovered, or it is
+    inside a ``hidden`` folder; nor for a ``hidden`` folder reached through a link, whose
+    later cover follows the link. Such a cover is logged once (``_log_unheld``).
+    """
+    writes = [Path(os.path.realpath(path)) for path in writable if os.path.lexists(path)]
+    shut = [Path(os.path.realpath(path)) for path in emptied if os.path.isdir(path)]
+    shown = [Path(os.path.realpath(path)) for path in shown_again if os.path.isdir(path)]
+    folders = [Path(os.path.realpath(path)) for path in hidden if os.path.isdir(path)]
+
+    def coverable(folder: Path) -> bool:
+        if folder == Path(folder.anchor) or not os.access(folder, os.R_OK | os.X_OK):
+            return False
+        if any(folder.is_relative_to(path) for path in writes):
+            return False
+        # Inside an emptied folder only through a folder shown again in it.
+        return not any(
+            folder.is_relative_to(path)
+            and not any(
+                again.is_relative_to(path) and folder.is_relative_to(again) for again in shown
+            )
+            for path in shut
+        )
+
+    names: dict[Path, set[str]] = {}
+    covered: list[Path] = []
+    for value in files:
+        path = Path(os.path.abspath(value))
+        if not os.path.lexists(path) or path.is_dir():
+            continue
+        real = Path(os.path.realpath(path))
+        if any(real.is_relative_to(folder) for folder in folders):
+            continue
+        places = {(Path(os.path.realpath(path.parent)), path.name), (real.parent, real.name)}
+        if not all(coverable(folder) for folder, _name in places):
+            continue
+        for folder, name in places:
+            names.setdefault(folder, set()).add(name)
+        covered.append(Path(value))
+    home_parent = Path(os.path.realpath(Path.home())).parent
+
+    def hold(folder: Path) -> None:
+        """Cover ``folder``'s parent without ``folder`` in it, so the cover on ``folder``
+        sits on the box's own folder; else log that a rename outside can undo it."""
+        parent = folder.parent
+        if (
+            parent == folder
+            or parent == home_parent
+            or any(parent.is_relative_to(path) for path in folders)
+            or not coverable(parent)
+        ):
+            _log_unheld(folder)
+            return
+        names.setdefault(parent, set()).add(folder.name)
+
+    for folder in list(names):
+        hold(folder)
+    for value in hidden:
+        path = Path(os.path.abspath(value))
+        if not os.path.isdir(path):
+            continue
+        # Inside another hidden folder, its cover goes with that one's.
+        if any(path != outer and path.is_relative_to(outer) for outer in folders):
+            continue
+        # A linked folder stays, so the later cover follows the link to the real one.
+        if Path(os.path.realpath(path)) != path:
+            _log_unheld(path)
+            continue
+        hold(path)
+    # A covered folder in another one is made again by its own cover, never bound back,
+    # so no cover sits on the host's entry for it.
+    for folder in list(names):
+        if folder.parent != folder and folder.parent in names:
+            names[folder.parent].add(folder.name)
+    blocks: list[tuple[str, ...]] = []
+    order = sorted(names, key=lambda folder: (len(folder.parts), str(folder)))
+    # Each folder's group is its outermost covered folder's: see FolderCover.groups.
+    group: dict[Path, int] = {}
+    for folder in order:
+        group[folder] = group[folder.parent] if folder.parent in group else len(group)
+        try:
+            mode = stat.S_IMODE(folder.stat().st_mode)
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError as exc:
+            # Nothing is bound back: the folder reads as empty, never as it was.
+            logger.warning("Couldn't list %s to cover a hidden file in it: %s", folder, exc)
+            mode, entries = 0o700, []
+        args = ["--perms", f"{mode:04o}", "--tmpfs", str(folder)]
+        for entry in entries:
+            if entry.name in names[folder]:
+                continue
+            target = str(folder / entry.name)
+            if entry.is_symlink():
+                try:
+                    link = os.readlink(target)
+                except OSError:
+                    continue
+                # A target reading as an option (``--``) would end the mounts early for
+                # whatever reads the command back (``inner_command``).
+                if not link.startswith("-"):
+                    args += ["--symlink", link, target]
+            else:
+                args += [bind, target, target]
+        blocks.append(tuple(args))
+    return FolderCover(
+        tuple(arg for block in blocks for arg in block),
+        tuple(covered),
+        tuple(order),
+        tuple(blocks),
+        tuple(group[folder] for folder in order),
+    )
+
+
+def _boxed(
+    bwrap: str,
+    head: list[str],
+    cover: FolderCover,
+    tail: list[str],
+    command: list[str],
+    *,
+    data_dir: Path | None,
+) -> list[str]:
+    """``command`` started by ``bwrap`` with ``head``, ``cover``'s folders and ``tail``.
+
+    bubblewrap refuses more than ``BUBBLEWRAP_MAX_ARGS`` arguments, and a cover binds
+    back every other entry of each folder it covers, so many hidden files, as in the
+    user's other projects' worktrees, can pass that. Then the same mounts are split
+    across nested bubblewraps: each later one starts inside the one before, sees its
+    folders as they are, and adds the next part (``_LAYER_START``), so the command sees
+    every mount as one bubblewrap would make it. Each group of folders
+    (``FolderCover.groups``) stays in one bubblewrap, in the cover's order, since a
+    folder binds its entries back from what the bubblewrap before shows; ``tail``, the
+    empty folders, files and read-only remounts after the cover, comes last. The first
+    bubblewrap keeps only ``head``; the parts are read with ``--args`` from files in a
+    folder of ``provider-configs`` (``_layer_files``), which no turn can read or change,
+    opened by ``LAYER_LOADER`` before the first bubblewrap starts, so the command line
+    stays short too. A cover that can't be split that way is logged, and left whole.
+    """
+    single = [bwrap, *_MARKER, *head, *cover.arguments, *tail, "--", *command]
+    if len(single) - 1 <= BUBBLEWRAP_MAX_ARGS:
+        return single
+    budget = BUBBLEWRAP_MAX_ARGS - len(command) - _BOX_ROOM - len(_LAYER_START)
+    sizes: dict[int, int] = {}
+    for block, group in zip(cover.blocks, cover.groups, strict=True):
+        sizes[group] = sizes.get(group, 0) + len(block)
+    # Every part goes in a later bubblewrap, so the command line itself stays short.
+    layers: list[set[int]] = []
+    room = -1
+    for group, size in sizes.items():
+        if size > room:
+            layers.append(set())
+            room = budget
+        if size > room:
+            break
+        layers[-1].add(group)
+        room -= size
+    tail_alone = not layers or len(tail) > room
+    if (
+        any(size > budget for size in sizes.values())
+        or len(tail) > budget
+        or len(layers) + tail_alone > _MAX_LATER_LAYERS
+    ):
+        logger.warning(
+            "A folder cover of %d bubblewrap arguments can't be split into nested "
+            "bubblewraps of %d each, so bubblewrap will refuse it",
+            len(single) - 1,
+            BUBBLEWRAP_MAX_ARGS,
+        )
+        return single
+    parts = [
+        [
+            arg
+            for block, group in zip(cover.blocks, cover.groups, strict=True)
+            if group in layer
+            for arg in block
+        ]
+        for layer in layers
+    ]
+    if tail_alone:
+        parts.append([])
+    parts[-1] += tail
+    files = _layer_files([[*_LAYER_START, *part] for part in parts], data_dir)
+    inner = list(command)
+    for index in reversed(range(len(files))):
+        inner = [bwrap, "--args", str(_FIRST_LAYER_FD + index), "--", *inner]
+    return [
+        *LAYER_LOADER,
+        str(len(files)),
+        *(str(path) for path in files),
+        bwrap,
+        *_MARKER,
+        *head,
+        "--",
+        *inner,
+    ]
+
+
+def _layer_files(layers: list[list[str]], data_dir: Path | None) -> list[Path]:
+    """Files holding each of ``layers``' arguments, as bubblewrap's ``--args`` reads them.
+
+    They go in a folder of their own in ``provider-configs`` (``provider_configs``), named
+    for this process and what they hold, so the same cover uses the same files again and
+    the backend clears them when it next starts. Every turn's commands are kept out of
+    that folder, so none can change what a later bubblewrap mounts.
+    """
+    import hashlib
+
+    from gofer.core.provider_configs import configs_root, owner_only_root
+    from gofer.utils.atomic_output import mkdir_without_links, replace_file
+
+    data = [b"".join(os.fsencode(arg) + b"\0" for arg in layer) for layer in layers]
+    digest = hashlib.sha256(b"\1".join(data)).hexdigest()[:24]
+    root = configs_root(data_dir)
+    owner_only_root(root)
+    folder = root / f"{os.getpid()}-{LAYER_FOLDER_PART}{digest}"
+    mkdir_without_links(folder)
+    paths: list[Path] = []
+    for index, content in enumerate(data):
+        path = folder / f"layer-{index + 2}.args"
+        try:
+            current = path.read_bytes() if not path.is_symlink() else None
+        except FileNotFoundError:
+            current = None
+        if current != content:
+            replace_file(path, content)
+        paths.append(path)
+    return paths
 
 
 def files_masked(
     command: list[str],
     files: Iterable[Path],
     *,
+    writable: Iterable[Path] = (),
     platform: str | None = None,
     which: Callable[[str], str | None] | None = None,
+    data_dir: Path | None = None,
 ) -> list[str]:
-    """``command`` started with each of ``files`` covered by an empty, read-only file.
+    """``command`` started with each of ``files`` hidden for the whole run.
 
     For a sandboxed Codex turn, whose own sandbox can deny only one file
-    (``codex_sandbox.PROFILE_FILE_LIMIT``). Without bubblewrap the files stay readable
-    and the command runs as it was.
+    (``codex_sandbox.PROFILE_FILE_LIMIT``). Each file's folder is covered
+    (``folder_cover``), its other entries bound back as they were, since Codex itself
+    writes its sessions in the home folder and its own sandbox limits what its commands
+    write; the covered folder itself is read-only. A file in one of the turn's
+    ``writable`` folders, which Codex's commands may write, gets an empty read-only file
+    over it instead. Without bubblewrap the files stay readable and the command runs as
+    it was. A cover too long for one bubblewrap is split (``_boxed``), with its later
+    parts in ``data_dir``'s ``provider-configs``.
     """
     paths = [Path(path) for path in files if os.path.lexists(path) and not Path(path).is_dir()]
     if not ENABLED or not paths or not command or is_masked(command):
@@ -137,10 +529,13 @@ def files_masked(
             "%d credential file(s) stay readable to %s: %s", len(paths), command[0], reason
         )
         return command
-    mounts: list[str] = ["--proc", "/proc"]
+    cover = folder_cover(paths, writable=writable, bind="--bind-try")
+    tail: list[str] = []
     for path in paths:
-        mounts += ["--ro-bind", os.devnull, str(path)]
-    return [bwrap, *_MARKER, *mounts, "--", *command]
+        if path not in cover.files:
+            tail += ["--ro-bind", os.devnull, str(path)]
+    tail += cover.read_only_again()
+    return _boxed(bwrap, ["--proc", "/proc"], cover, tail, command, data_dir=data_dir)
 
 
 # Files and folders in a kept account folder that name programs the CLI starts: Claude
@@ -180,6 +575,17 @@ GROK_PROGRAM_FILES = (
     "pager.toml",
     "statusline.sh",
     "bin",
+)
+# Grok loads its global rules from these in ~/.grok (and from its rules folder, already
+# a program folder above), in every later session. A Raticode Grok account keeps its
+# own: a turn on one may change its instructions, as a Claude Code or Codex one may.
+GROK_INSTRUCTION_FILES = (
+    "AGENTS.md",
+    "Agents.md",
+    "AGENT.md",
+    "CLAUDE.md",
+    "Claude.md",
+    "CLAUDE.local.md",
 )
 # Environment variables naming the account folder a CLI uses.
 ACCOUNT_FOLDER_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME")
@@ -299,14 +705,23 @@ def _hidden_paths(hidden: Iterable[Path], covered: list[Path]) -> list[Path]:
 
 
 def mask_arguments(
-    folders: Iterable[Path], keep: Iterable[Path] = (), hidden: Iterable[Path] = ()
+    folders: Iterable[Path],
+    keep: Iterable[Path] = (),
+    hidden: Iterable[Path] = (),
+    shown: Iterable[Path] = (),
+    grant_files: Iterable[Path] = (),
 ) -> list[str]:
     """bubblewrap arguments that cover each existing folder with an empty read-only one.
 
     A file is covered with an empty read-only file instead. Each ``keep`` folder inside
     a covered folder is bound back, with its program files read-only and each missing
     one covered by a read-only placeholder (``_program_files``). The placeholders come
-    from a folder in the covered folder, which the command can't see. ``hidden`` are
+    from a folder in the covered folder, which the command can't see. Each ``shown``
+    folder inside a covered folder is bound back read-only, such as the command's own
+    provider config folder (``provider_configs.own_folders``). Each of ``grant_files``
+    that sits directly in a covered folder is bound back read-only on its own, such as
+    the turn's RT Computer Use grant (``computer_tools.turn_grant_files``); the folder's
+    other files stay hidden. Only a regular file counts, never a link. ``hidden`` are
     more folders and files to cover, such as private Second Brains
     (``chat._private_brains_in_turn``) or a write-limited turn's home credential stores
     (``WriteLimit.hidden``); unlike credential folders, a missing one is never created.
@@ -314,6 +729,16 @@ def mask_arguments(
     from gofer.core.codex_sandbox import existing_denied
 
     kept = [Path(os.path.abspath(path)) for path in keep if Path(path).is_dir()]
+    readable = [Path(os.path.abspath(path)) for path in shown if Path(path).is_dir()]
+    # Neither the file nor its folder may be a link: one could lead into another covered
+    # folder, such as paired-device keys.
+    granted = [
+        Path(os.path.abspath(path))
+        for path in grant_files
+        if os.path.isfile(path)
+        and not os.path.islink(path)
+        and not os.path.islink(os.path.dirname(os.path.abspath(path)))
+    ]
     args: list[str] = ["--proc", "/proc"]
     covered = existing_denied(folders)
     for path in [*covered, *_hidden_paths(hidden, covered)]:
@@ -331,6 +756,14 @@ def mask_arguments(
                     for item in missing:
                         source = _stub_source(path / STUB_SOURCE_FOLDER, item.suffix)
                         args += ["--ro-bind", str(source), str(item)]
+        for folder in readable:
+            for variant in dict.fromkeys((folder, folder.resolve())):
+                if variant != path and variant.is_relative_to(path):
+                    args += ["--ro-bind", str(variant), str(variant)]
+        for file in granted:
+            for variant in dict.fromkeys((file, file.resolve())):
+                if variant.parent == path:
+                    args += ["--ro-bind", str(variant), str(variant)]
         args += ["--remount-ro", str(path)]
     return args
 
@@ -385,27 +818,313 @@ def release_placeholders(stubs: Iterable[MountStubs]) -> None:
         release_mount_stubs(entry)
 
 
-def _claude_sandboxed(command: list[str]) -> bool:
-    """Whether a Claude Code command turns on Claude Code's own sandbox (``--settings``)."""
+def _claude_sandbox_settings(command: list[str]) -> dict[str, object] | None:
+    """The ``--settings`` of a Claude Code command that turn on Claude Code's own sandbox.
+
+    The settings are inline JSON, or a file when they were too long for one argument
+    (``chat.INLINE_SETTINGS_LIMIT``). None when no settings turn the sandbox on.
+    """
     import json
 
     for index, arg in enumerate(command[:-1]):
         if arg != "--settings":
             continue
+        raw = command[index + 1]
+        if not raw.lstrip().startswith("{"):
+            try:
+                raw = Path(raw).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
         try:
-            settings = json.loads(command[index + 1])
+            settings = json.loads(raw)
         except ValueError:
             continue
         if isinstance(settings, dict) and (settings.get("sandbox") or {}).get("enabled") is True:
-            return True
-    return False
+            return settings
+    return None
+
+
+def _claude_sandboxed(command: list[str]) -> bool:
+    """Whether a Claude Code command turns on Claude Code's own sandbox (``--settings``)."""
+    return _claude_sandbox_settings(command) is not None
+
+
+# Logged once per backend: why unattended Claude Code turns run without the folder cover.
+_CLAUDE_COVER_SKIP_LOGGED: list[str] = []
+
+
+def _log_claude_cover_skipped(reason: str) -> None:
+    if _CLAUDE_COVER_SKIP_LOGGED:
+        return
+    _CLAUDE_COVER_SKIP_LOGGED.append(reason)
+    logger.warning(
+        "Unattended Claude Code turns run without Raticode's folder cover, so a command "
+        "already running can read a hidden file replaced during it: %s",
+        reason,
+    )
+
+
+_NESTED_PROBE_ERRORS: dict[str, str | None] = {}
+
+
+def nested_bubblewrap_error(bwrap: str, layers: int = 1) -> str | None:
+    """Why Claude Code's sandbox couldn't start inside Raticode's box here, or None.
+
+    Runs a bubblewrap inside one started like ``files_masked``'s, once per backend:
+    Claude Code builds a bubblewrap box for each shell command, and a computer that
+    refuses one inside another would stop every such turn. ``layers`` is how many
+    nested bubblewraps Raticode's box takes when its cover is split (``_boxed``).
+    """
+    import subprocess
+
+    key = bwrap if layers == 1 else f"{bwrap}\0{layers}"
+    if key in _NESTED_PROBE_ERRORS:
+        return _NESTED_PROBE_ERRORS[key]
+    probe = [
+        bwrap,
+        *_MARKER,
+        "--proc",
+        "/proc",
+        "--",
+        *(arg for _ in range(layers - 1) for arg in (bwrap, *_LAYER_START, "--")),
+        bwrap,
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--unshare-pid",
+        "--unshare-net",
+        "--proc",
+        "/proc",
+        "true",
+    ]
+    error: str | None = None
+    try:
+        result = subprocess.run(probe, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        error = f"bubblewrap couldn't start: {exc}"
+    else:
+        if result.returncode != 0:
+            detail = result.stderr.strip()[:300] or f"exit code {result.returncode}"
+            error = f"bubblewrap couldn't start: {detail}"
+    _NESTED_PROBE_ERRORS[key] = error
+    return error
+
+
+def _expanded(value: str, home: Path) -> Path | None:
+    """A settings path as an absolute path, or None for a pattern."""
+    if any(char in value for char in "*?["):
+        return None
+    if value == "~" or value.startswith("~/"):
+        value = str(home) + value[1:]
+    return Path(os.path.abspath(value)) if os.path.isabs(value) else None
+
+
+def _string_list(value: object) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _hook_paths(settings: Mapping[str, object]) -> list[Path]:
+    """The absolute paths in the hook commands of ``settings`` (the command-slot hook)."""
+    import shlex
+
+    found: list[Path] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            command = value.get("command")
+            if isinstance(command, str):
+                try:
+                    words = shlex.split(command)
+                except ValueError:
+                    words = command.split()
+                found.extend(Path(word) for word in words if os.path.isabs(word))
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(settings.get("hooks"))
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeCoverPlan:
+    """What an unattended Claude Code turn's folder cover hides (``claude_files_covered``).
+
+    ``files`` and ``folders`` are the hidden files and folders of its settings' denyRead
+    list; ``writable`` are the folders nothing inside of is covered, since the CLI or its
+    commands write or read there.
+    """
+
+    files: tuple[Path, ...] = ()
+    folders: tuple[Path, ...] = ()
+    writable: tuple[Path, ...] = ()
+
+
+def claude_cover_plan(
+    settings: Mapping[str, object],
+    command: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> ClaudeCoverPlan:
+    """Which of a sandboxed Claude Code turn's denied paths the folder cover hides.
+
+    Each existing file and folder in its settings' ``denyRead`` list, apart from the
+    files the CLI itself needs (``~/.claude.json``, ``~/.claude`` and the turn's
+    ``CLAUDE_CONFIG_DIR``) and a denied folder holding a path the turn reads or writes,
+    such as Raticode's data folder with the turn's scratch folder and own MCP config
+    file in it, or Claude Code's temp folders. Claude Code's sandbox goes on hiding
+    what is inside those for each command, as it hides every denied path.
+    """
+    environ = {**os.environ, **(env or {})}
+    home = Path(environ.get("HOME") or Path.home())
+    sandbox = settings.get("sandbox")
+    filesystem = sandbox.get("filesystem") if isinstance(sandbox, dict) else None
+    filesystem = filesystem if isinstance(filesystem, dict) else {}
+
+    def paths(name: str) -> list[Path]:
+        found = (_expanded(value, home) for value in _string_list(filesystem.get(name)))
+        return [path for path in found if path is not None]
+
+    kept = [home / ".claude.json", home / ".claude"]
+    if environ.get("CLAUDE_CONFIG_DIR"):
+        kept.append(Path(os.path.abspath(environ["CLAUDE_CONFIG_DIR"])))
+    # The turn's own temp folders (its scratch folder); /tmp itself is never covered.
+    temp = [
+        Path(os.path.abspath(value))
+        for name in ("CLAUDE_CODE_TMPDIR", "TMPDIR")
+        if (value := (env or {}).get(name))
+    ]
+    writes = [*paths("allowWrite"), Path(os.path.abspath(cwd or Path.cwd())), *temp]
+    arguments = [Path(arg) for arg in command if os.path.isabs(arg) and os.path.lexists(arg)]
+    needed = [
+        *paths("allowRead"),
+        *writes,
+        *kept,
+        *arguments,
+        *_hook_paths(settings),
+    ]
+    needed_variants = {
+        variant for path in needed for variant in (path, Path(os.path.realpath(path)))
+    }
+
+    def holds_needed(folder: Path) -> bool:
+        real = Path(os.path.realpath(folder))
+        return any(
+            path.is_relative_to(folder) or path.is_relative_to(real) for path in needed_variants
+        )
+
+    kept_variants = {variant for path in kept for variant in (path, Path(os.path.realpath(path)))}
+    temp_roots = {Path("/tmp"), Path("/var/tmp"), Path(os.path.realpath(tempfile.gettempdir()))}
+    files: list[Path] = []
+    folders: list[Path] = []
+    left: list[Path] = []
+    for path in paths("denyRead"):
+        if not os.path.lexists(path):
+            continue
+        real = Path(os.path.realpath(path))
+        if any(v.is_relative_to(k) for v in (path, real) for k in kept_variants):
+            continue
+        # A cover on a temp root (a hidden file's folder, or the folder holding that)
+        # would freeze what Claude Code makes in it.
+        near = {path.parent, path.parent.parent, real.parent, real.parent.parent}
+        if os.path.isdir(path):
+            if holds_needed(path):
+                left.append(path)
+            elif not ({path.parent, real.parent} & temp_roots):
+                folders.append(path)
+        elif path not in needed_variants and not (near & temp_roots):
+            files.append(path)
+    writable = [
+        *(path for path in writes if os.path.isdir(path)),
+        *(path for path in kept if os.path.isdir(path)),
+        *left,
+    ]
+    return ClaudeCoverPlan(
+        tuple(dict.fromkeys(files)),
+        tuple(dict.fromkeys(folders)),
+        tuple(dict.fromkeys(writable)),
+    )
+
+
+def claude_files_covered(
+    command: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    data_dir: Path | None = None,
+) -> list[str]:
+    """An unattended Claude Code turn, with its sandbox on, started in a folder cover.
+
+    Claude Code's sandbox builds a new bubblewrap box for each shell command and mounts
+    an empty file over each hidden file as that command starts, so a command already
+    running when a program outside renames a new file into place reads the new one. So
+    the whole CLI starts in Raticode's bubblewrap, where the folder holding each hidden
+    file and folder of its settings (``claude_cover_plan``) is covered (``folder_cover``,
+    with its parent-folder hold), every other entry bound back writable, as for Codex
+    (``files_masked``), since Claude Code's sandbox already limits what its commands
+    write, and each hidden folder is an empty read-only folder. The CLI's own
+    ``~/.claude.json``, ``~/.claude`` and account folder stay as they are; Claude Code
+    saves ``.claude.json`` in place when it can't make a temp file in a covered home.
+    Claude Code's sandbox and permission rules run inside unchanged, and no socket
+    filter is loaded, since Claude Code's sandbox reaches the network through sockets of
+    its own. A watched turn (no sandbox in its settings) is left alone. On macOS
+    Seatbelt checks each access by its path, so a replaced file stays hidden there.
+    Where bubblewrap can't start, or can't start Claude Code's box inside it, the turn
+    runs as before, and that is logged once. A cover too long for one bubblewrap is
+    split (``_boxed``), with its later parts in ``data_dir``'s ``provider-configs``.
+    """
+    if not ENABLED or not command or is_masked(command):
+        return command
+    settings = _claude_sandbox_settings(command)
+    if settings is None:
+        return command
+    platform = platform or sys.platform
+    if not platform.startswith("linux"):
+        return command
+    which = which or shutil.which
+    bwrap = which("bwrap")
+    if bwrap is None:
+        _log_claude_cover_skipped("bubblewrap (bwrap) isn't installed")
+        return command
+    error = nested_bubblewrap_error(bwrap)
+    if error is not None:
+        _log_claude_cover_skipped(error)
+        return command
+    plan = claude_cover_plan(settings, command, env=env, cwd=cwd)
+    if not plan.files and not plan.folders:
+        return command
+    folders = _hidden_paths(plan.folders, [])
+    cover = folder_cover(plan.files, hidden=folders, writable=plan.writable, bind="--bind-try")
+    tail: list[str] = []
+    for folder in folders:
+        tail += ["--tmpfs", str(folder)]
+    for folder in folders:
+        tail += ["--remount-ro", str(folder)]
+    tail += cover.read_only_again()
+    boxed = _boxed(bwrap, ["--proc", "/proc"], cover, tail, command, data_dir=data_dir)
+    layers = 1 + sum(1 for arg in boxed[: len(boxed) - len(command)] if arg == "--args")
+    if layers > 1:
+        # A split cover puts Claude Code's box inside more bubblewraps than the probe had.
+        error = nested_bubblewrap_error(bwrap, layers)
+        if error is not None:
+            _log_claude_cover_skipped(error)
+            return command
+    return boxed
 
 
 def needs_mask(provider: str, command: list[str]) -> bool:
     """Whether this provider command runs its tools without a sandbox that hides the folders.
 
     Codex with Raticode's permission profile and Claude Code with its sandbox on already
-    hide them, and a second bubblewrap layer around them isn't needed.
+    hide them, and this mask isn't needed around them; their hidden files get a folder
+    cover instead (``files_masked``, ``claude_files_covered``).
     """
     if provider == "codex":
         from gofer.core.codex_sandbox import is_guarded
@@ -427,11 +1146,18 @@ def mask_unsandboxed(
     data_dir: Path | None = None,
     check: list[str] | None = None,
     hidden: Iterable[Path] = (),
+    grant_files: Iterable[Path] = (),
 ) -> list[str]:
     """``command`` masked when ``needs_mask`` says so for ``check`` (default ``command``)."""
     if not needs_mask(provider, check if check is not None else command):
         return command
-    return masked_command(command, data_dir=data_dir, keep=account_folders(env), hidden=hidden)
+    return masked_command(
+        command,
+        data_dir=data_dir,
+        keep=account_folders(env),
+        hidden=hidden,
+        grant_files=grant_files,
+    )
 
 
 def masked_command(
@@ -443,10 +1169,13 @@ def masked_command(
     write_limit: WriteLimit | None = None,
     platform: str | None = None,
     which: Callable[[str], str | None] | None = None,
+    grant_files: Iterable[Path] = (),
 ) -> list[str]:
     """``command`` started so it can't see Raticode's credential folders, where possible.
 
-    ``hidden`` folders are covered the same way (``mask_arguments``). With
+    ``hidden`` folders are covered the same way (``mask_arguments``). ``grant_files``
+    are the turn's own grant files, bound back read-only one by one, since the tool
+    servers the CLI starts run inside the mask too. With
     ``write_limit`` the disk is read-only too, apart from the limit's folders, and the
     command can't reach the computer's Unix sockets (``socket_filter``); such a command
     never runs without both (``WriteLimitUnavailable``).
@@ -463,22 +1192,32 @@ def masked_command(
             raise WriteLimitUnavailable(str(reason))
         logger.warning("Credential folders stay visible to %s: %s", command[0], reason)
         return command
+    folders = credential_folders(data_dir)
+    cover = FolderCover()
     if write_limit is not None:
-        hidden = [*hidden, *write_limit.hidden]
-    mounts = mask_arguments(credential_folders(data_dir), keep, hidden)
+        # A hidden file's folder is covered, so a file renamed into its place during the
+        # turn stays hidden too; the others are covered one by one with the folders.
+        hidden = list(hidden)
+        cover = hidden_file_cover(write_limit, [*folders, *hidden])
+        hidden = [*hidden, *(path for path in write_limit.hidden if path not in cover.files)]
+    # The CLI reads its own provider config file, the one its command names.
+    configs = [path for path in folders if path.name == PROVIDER_CONFIGS_FOLDER]
+    mounts = mask_arguments(folders, keep, hidden, own_folders(command, configs), grant_files)
     if write_limit is None:
         return [bwrap, *_MARKER, *mounts, "--", *command]
     # The credential folders are covered last, so no writable folder shows one again;
-    # then the emptied folders turn read-only, with every mount inside them in place.
+    # then the emptied and covered folders turn read-only, with every mount inside them
+    # in place.
     read_only_again = [
         arg for path in _emptied_folders(write_limit) for arg in ("--remount-ro", str(path))
     ]
     limited = [
         bwrap,
         *_WRITE_LIMIT_MARKER,
-        *write_limit_arguments(write_limit),
+        *write_limit_arguments(write_limit, cover),
         *mounts,
         *read_only_again,
+        *cover.read_only_again(),
         "--",
         *command,
     ]
@@ -601,21 +1340,16 @@ class StateFolder:
     it is set, for a CLI that follows it: ``path`` then starts with that variable's
     default in the home folder, such as ``.config/``. The home folder's copy stays a
     state folder too when it is there (``provider_state_folders``).
+
+    ``home_env`` names the variable (GROK_HOME, COPILOT_HOME) that names the folder
+    itself when it is set. The home folder's copy is then not a state folder.
     """
 
     path: str
     program_files: tuple[str, ...] = ()
     private: tuple[str, ...] = ()
     xdg: str | None = None
-
-
-# Each XDG variable's default folder in the home folder.
-XDG_DEFAULTS = {
-    "XDG_CONFIG_HOME": ".config",
-    "XDG_DATA_HOME": ".local/share",
-    "XDG_STATE_HOME": ".local/state",
-    "XDG_CACHE_HOME": ".cache",
-}
+    home_env: str | None = None
 
 
 # The folders among the program files of an account folder or a Grok folder.
@@ -633,9 +1367,10 @@ _PROGRAM_FOLDERS = frozenset(
     }
 )
 # Where each provider without a sandbox keeps its sign-in, sessions, logs and caches. A
-# write-limited turn may write these, but none of their program files. Grok's folder is
-# GROK_HOME's when that names one outside Raticode's accounts (which the mask's
-# ``keep`` binds back with GROK_PROGRAM_FILES read-only).
+# write-limited turn may write these, but none of their program files, which include the
+# global instruction files every later session loads. Copilot's folder is COPILOT_HOME's
+# when that is set, and Grok's is GROK_HOME's when that names one outside Raticode's
+# accounts (which the mask's ``keep`` binds back with GROK_PROGRAM_FILES read-only).
 PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
     "cursor": (
         StateFolder(
@@ -654,6 +1389,8 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
                 "argv.json",
                 "skills/",
                 "skills-cursor/",
+                # User rules kept as files, which every later Cursor session loads.
+                "rules/",
             ),
             # cursor-agent 2026.11 writes its run's sandbox policy here as it starts
             # (sandbox-policy-<hash>) and removes it after; a turn that couldn't failed
@@ -679,7 +1416,11 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
                 "plugins/",
                 "agents/",
                 "skills/",
+                # User-level instructions every later Copilot session loads.
+                "copilot-instructions.md",
+                "instructions/",
             ),
+            home_env="COPILOT_HOME",
         ),
     ),
     "opencode": (
@@ -701,6 +1442,8 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
                 "commands/",
                 "mode/",
                 "modes/",
+                # Global rules every later OpenCode session loads.
+                "AGENTS.md",
             ),
             # OpenCode keeps its folders where the XDG variables say, when they are set.
             xdg="XDG_CONFIG_HOME",
@@ -718,7 +1461,25 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
                 "settings.json",
                 "trustedFolders.json",
                 "extensions/",
+                "GEMINI.md",
+                "AGENTS.md",
+                # agy 1.5.30 loads its shared hooks, global plugins (each with its own
+                # hooks, MCP servers, sidecars, skills and rules), sidecars, skills,
+                # workflows and global rules from config/, and config.json says which
+                # plugins are on. It writes config.json only on its first run, and
+                # projects/default-cli-project.json and .migrated, which stay writable.
                 "config/mcp_config.json",
+                "config/config.json",
+                "config/hooks.json",
+                "config/plugins/",
+                "config/sidecars/",
+                "config/skills/",
+                "config/workflows/",
+                "config/workflows.json",
+                "config/global_workflows/",
+                "config/rules/",
+                "config/GEMINI.md",
+                "config/AGENTS.md",
                 "antigravity/mcp_config.json",
                 "antigravity-cli/settings.json",
                 "antigravity-cli/mcp/",
@@ -732,10 +1493,14 @@ PROVIDER_STATE_FOLDERS: dict[str, tuple[StateFolder, ...]] = {
     "grok": (
         StateFolder(
             ".grok",
-            tuple(
-                f"{name}/" if name in _PROGRAM_FOLDERS else name
-                for name in (*PROGRAM_FILES, *GROK_PROGRAM_FILES)
+            (
+                *(
+                    f"{name}/" if name in _PROGRAM_FOLDERS else name
+                    for name in (*PROGRAM_FILES, *GROK_PROGRAM_FILES)
+                ),
+                *GROK_INSTRUCTION_FILES,
             ),
+            home_env="GROK_HOME",
         ),
     ),
 }
@@ -789,7 +1554,7 @@ def provider_state_folders(
     """
     found: list[tuple[Path, tuple[str, ...]]] = []
     for folder in PROVIDER_STATE_FOLDERS.get(provider, ()):
-        path = _state_path(provider, folder, env, home)
+        path = _state_path(folder, env, home)
         found.append((path, folder.program_files))
         default = (home or Path.home()) / folder.path
         if folder.xdg and path != default and default.is_dir():
@@ -803,20 +1568,19 @@ def private_state_folders(
     """The folders in ``provider``'s state folders it writes for one run only
     (``StateFolder.private``)."""
     return [
-        _state_path(provider, folder, env, home) / name.rstrip(_FOLDER_SUFFIX)
+        _state_path(folder, env, home) / name.rstrip(_FOLDER_SUFFIX)
         for folder in PROVIDER_STATE_FOLDERS.get(provider, ())
         for name in folder.private
     ]
 
 
-def _state_path(
-    provider: str, folder: StateFolder, env: Mapping[str, str] | None, home: Path | None
-) -> Path:
-    """Where ``folder`` is: in the home folder, or where its XDG variable or GROK_HOME
-    moves it. A variable that isn't an absolute path is ignored, as the CLIs ignore it."""
+def _state_path(folder: StateFolder, env: Mapping[str, str] | None, home: Path | None) -> Path:
+    """Where ``folder`` is: in the home folder, or where its ``home_env`` (GROK_HOME,
+    COPILOT_HOME) or XDG variable moves it. An XDG variable that isn't an absolute path
+    is ignored, as the CLIs ignore it."""
     values = env or {}
-    if provider == "grok" and values.get("GROK_HOME"):
-        return Path(values["GROK_HOME"])
+    if folder.home_env and values.get(folder.home_env):
+        return Path(values[folder.home_env])
     path = (home or Path.home()) / folder.path
     if folder.xdg:
         moved = values.get(folder.xdg) or ""
@@ -829,11 +1593,11 @@ def _state_path(
 def home_secrets(own: Iterable[Path] = ()) -> list[Path]:
     """The home credential stores on this computer, apart from those in ``own`` folders.
 
-    ``agent_credentials.HOME_SECRET_PATHS``, the stores sandboxed Claude Code turns and
-    unattended Codex turns can't read either. ``own`` are the running provider's own
+    ``agent_credentials.secret_paths``, the stores and browser profiles sandboxed Claude
+    Code turns and unattended Codex turns can't read either. ``own`` are the running provider's own
     folders, so Grok keeps its default sign-in (``~/.grok/auth.json``).
     """
-    from gofer.core.agent_credentials import HOME_SECRET_PATHS
+    from gofer.core.agent_credentials import secret_paths
 
     folders: list[Path] = []
     for folder in own:
@@ -841,7 +1605,7 @@ def home_secrets(own: Iterable[Path] = ()) -> list[Path]:
             if variant not in folders:
                 folders.append(variant)
     found: list[Path] = []
-    for value in HOME_SECRET_PATHS:
+    for value in secret_paths():
         path = Path(os.path.abspath(os.path.expanduser(value)))
         if not path.exists():
             continue
@@ -1281,27 +2045,56 @@ def _stub_source(folder: Path, suffix: str) -> Path:
     return path
 
 
-def write_limit_arguments(limit: WriteLimit) -> list[str]:
+def hidden_file_cover(limit: WriteLimit, hidden: Iterable[Path] = ()) -> FolderCover:
+    """The folder cover of ``limit``'s hidden files (``folder_cover``), on its read-only disk.
+
+    ``hidden`` are more folders covered later, such as Raticode's credential folders; a
+    file in one of them, or in the turn's writable, emptied or session socket folders,
+    keeps a cover of its own.
+    """
+    emptied = _emptied_folders(limit)
+    home = Path(os.path.realpath(Path.home()))
+    return folder_cover(
+        [path for path in limit.hidden if not os.path.isdir(path)],
+        hidden=[*(path for path in limit.hidden if os.path.isdir(path)), *hidden],
+        writable=limit.writable,
+        emptied=[*emptied, *session_socket_folders()],
+        shown_again=[home] if any(home.is_relative_to(path) for path in emptied) else [],
+    )
+
+
+def write_limit_arguments(limit: WriteLimit, cover: FolderCover | None = None) -> list[str]:
     """bubblewrap arguments after ``--ro-bind / /`` for ``limit``.
 
     A private ``/dev`` and an empty folder over each emptied folder (with the home
-    folder bound back read-only when one holds it), empty folders over
+    folder bound back read-only when one holds it), the folders of the hidden files
+    covered (``cover``, by default ``hidden_file_cover``), empty folders over
     the session sockets' folders, an empty file over the X cookie and their variables
     unset, then each writable path bound back (outer folders first), then the read-only
     paths and stubs inside them, an empty folder of its own over each private folder, and
     last an empty file over each session socket no
     folder covers (``session_socket_files``), so a writable folder can't show one again.
-    ``masked_command`` makes the emptied folders read-only after the credential folders
-    are covered, since bubblewrap can't make a mount point in a read-only folder.
+    ``masked_command`` makes the emptied and covered folders read-only after the
+    credential folders are covered, since bubblewrap can't make a mount point in a
+    read-only folder.
     """
     args = ["--dev", "/dev"]
     emptied = _emptied_folders(limit)
-    for path in emptied:
-        args += ["--tmpfs", str(path)]
     home = Path(os.path.realpath(Path.home()))
-    if any(home.is_relative_to(path) for path in emptied):
+    # A folder holding the home folder is emptied before the home folder is bound back
+    # and its hidden files' folders are covered; any other after, so no cover's entries
+    # bound back show what is in it.
+    outer = [path for path in emptied if home.is_relative_to(path)]
+    for path in outer:
+        args += ["--tmpfs", str(path)]
+    if outer:
         # The home folder stays as the read-only disk shows it, programs and all.
         args += ["--ro-bind", str(home), str(home)]
+    # Before the writable folders, which stay bound last over the covered folders.
+    args += (cover if cover is not None else hidden_file_cover(limit)).arguments
+    for path in emptied:
+        if path not in outer:
+            args += ["--tmpfs", str(path)]
     for name in SESSION_SOCKET_ENV:
         args += ["--unsetenv", name]
     folders = session_socket_folders()

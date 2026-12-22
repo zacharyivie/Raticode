@@ -22,7 +22,7 @@ from gofer.core.provider_profiles import (
     validate_provider_settings,
 )
 from gofer.rattish import agent_sandbox, shells
-from gofer.rattish.diagnostics import RattishDiagnostic, RattishError, SourcePosition, SourceSpan
+from gofer.rattish.diagnostics import RattishDiagnostic, RattishError, SourceSpan
 from gofer.rattish.project_paths import path_kind, project_path
 from gofer.rattish.prompt_templates import PromptTemplateError, validate_prompt_template
 from gofer.rattish.provider_fallback import provider_choices, sign_in
@@ -133,7 +133,7 @@ def _trigger_file_input_diagnostics(ir: Mapping[str, Any]) -> list[RattishDiagno
                 f"{listed}: nobody is there to choose a file."
             ),
             file=ir["source_map"]["workflow"]["file"],
-            span=_source_span(ir["source_map"]["workflow"]),
+            span=SourceSpan.from_json(ir["source_map"]["workflow"]),
             details={"inputs": names},
             suggestions=(
                 "Make the input optional (required: false), or run this workflow yourself "
@@ -178,7 +178,7 @@ def run_preflight(
                 phase="preflight",
                 message="The workflow has no nodes to execute.",
                 file=ir["source_map"]["workflow"]["file"],
-                span=_source_span(ir["source_map"]["workflow"]),
+                span=SourceSpan.from_json(ir["source_map"]["workflow"]),
                 details={"workflow_id": ir["workflow"]["id"]},
                 suggestions=("Add at least one Node declaration.",),
             )
@@ -205,7 +205,7 @@ def run_preflight(
                         phase="preflight",
                         message=problem[1],
                         file=node["source_span"]["file"],
-                        span=_source_span(node["source_span"]),
+                        span=SourceSpan.from_json(node["source_span"]),
                         details={
                             "node": node["id"],
                             "secret": secret_name,
@@ -222,7 +222,7 @@ def run_preflight(
                     phase="preflight",
                     message=(f"Runtime handler {node['runtime_handler']!r} is not installed."),
                     file=node["source_span"]["file"],
-                    span=_source_span(node["source_span"]),
+                    span=SourceSpan.from_json(node["source_span"]),
                     details={
                         "node": node["id"],
                         "handler": node["runtime_handler"],
@@ -253,7 +253,7 @@ def run_preflight(
                     phase="preflight",
                     message=failure.message,
                     file=node["source_span"]["file"],
-                    span=_source_span(node["source_span"]),
+                    span=SourceSpan.from_json(node["source_span"]),
                     details={"node": node["id"], "check": declaration["id"], **failure.details},
                     suggestions=failure.suggestions or (declaration["description"],),
                 )
@@ -282,7 +282,7 @@ def _worktree_diagnostics(
             phase="preflight",
             message=message,
             file=where["file"],
-            span=_source_span(where),
+            span=SourceSpan.from_json(where),
             details={"workflow_id": ir["workflow"]["id"], "field": "workspace"},
             suggestions=(suggestion,),
         )
@@ -1818,13 +1818,6 @@ def _jev_configured(node: Mapping[str, Any], context: PreflightContext) -> Prefl
             {},
         )
     return None
-
-
-def _source_span(value: Mapping[str, Any]) -> SourceSpan:
-    return SourceSpan(
-        SourcePosition(**value["start"]),
-        SourcePosition(**value["end"]),
-    )
 
 
 DEFAULT_PREFLIGHT_CHECKS = PreflightRegistry(

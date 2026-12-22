@@ -13,7 +13,7 @@ export const docsSidebar: DefaultTheme.SidebarItem[] = [
   },
   {
     text: 'Working with Rem', collapsed: false,
-    items: [page("Rem's home & tasks", 'rem/home'), page('Several Rems', 'rem/rems'), page('Global board & self-work', 'rem/board'), page('Chat & threads', 'rem/chat'), page('Providers, models & effort', 'rem/providers'), page('Tools, skills & MCP', 'rem/resources'), page('Attachments & dictation', 'rem/attachments'), page('Usage & allowances', 'rem/usage')],
+    items: [page("Rem's home & tasks", 'rem/home'), page('Several Rems', 'rem/rems'), page('Global board & self-work', 'rem/board'), page('Chat & threads', 'rem/chat'), page('Providers, models & effort', 'rem/providers'), page('Tools, skills & MCP', 'rem/resources'), page('RT Computer Use', 'rem/computer-use'), page('Attachments & dictation', 'rem/attachments'), page('Usage & allowances', 'rem/usage')],
   },
   {
     text: 'Building workflows', collapsed: false,

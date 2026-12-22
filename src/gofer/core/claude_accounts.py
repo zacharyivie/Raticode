@@ -29,6 +29,7 @@ from gofer.core.provider_accounts import (
     ACCOUNT_ID_PATTERN,
     NEEDS_SIGN_IN,
     READING_FRESH_SECONDS,
+    SIGN_IN_ENDING_SOON,
     SIGN_IN_TIMEOUT_SECONDS,
     SIGNED_IN,
     STATUS_TIMEOUT_SECONDS,
@@ -48,8 +49,10 @@ from gofer.core.provider_accounts import (
     forget_status,
     remove_account,
     rename_account,
+    sign_in_ends_soon,
     sign_ins,
 )
+from gofer.utils.instants import stored_instant
 
 if TYPE_CHECKING:
     from gofer.core.provider_profiles import ProviderProfile
@@ -65,6 +68,7 @@ __all__ = [
     "READING_FRESH_SECONDS",
     "SETUP_ALLOWLIST",
     "SIGNED_IN",
+    "SIGN_IN_ENDING_SOON",
     "SIGN_IN_TIMEOUT_SECONDS",
     "STATUS_TIMEOUT_SECONDS",
     "STATUS_TTL_SECONDS",
@@ -82,6 +86,7 @@ __all__ = [
     "forget_status",
     "remove_account",
     "rename_account",
+    "sign_in_ends_soon",
     "sign_ins",
 ]
 
@@ -116,18 +121,18 @@ def parse_status(payload: Any, *, now: datetime | None = None) -> dict[str, Any]
     """Read ``claude auth status --json``. Keeps the plan; identity becomes a hash.
 
     The email is returned for display only and is never written anywhere.
+    ``sign_in_ends_soon`` says a working sign-in ends within SIGN_IN_ENDING_SOON.
     """
     if not isinstance(payload, dict):
         return {"state": UNAVAILABLE, "reason": "Claude Code gave no sign-in status."}
     expires = payload.get("loginExpiresAt")
     expired = False
     if isinstance(expires, str) and expires:
-        try:
-            expired = datetime.fromisoformat(expires.replace("Z", "+00:00")) <= (
-                now or datetime.now(UTC)
-            )
-        except ValueError:
+        ends = stored_instant(expires)
+        if ends is None:
             expires = None
+        else:
+            expired = ends <= (now or datetime.now(UTC))
     signed_in = payload.get("loggedIn") is True and not expired
     method = payload.get("authMethod") if isinstance(payload.get("authMethod"), str) else None
     identity_parts = [str(payload.get(key) or "").strip().lower() for key in ("email", "orgId")]
@@ -148,6 +153,7 @@ def parse_status(payload: Any, *, now: datetime | None = None) -> dict[str, Any]
             None,
         ),
         "login_expires_at": expires if isinstance(expires, str) else None,
+        "sign_in_ends_soon": signed_in and sign_in_ends_soon(expires, now=now),
         "email": payload.get("email")
         if signed_in and isinstance(payload.get("email"), str)
         else None,

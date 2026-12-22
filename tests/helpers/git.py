@@ -21,6 +21,12 @@ IDENTITY = (
     "user.email=test@example.invalid",
     "-c",
     "commit.gpgsign=false",
+    # Git runs automatic maintenance detached after a commit; its lock file and packs
+    # would appear in a throwaway repository while a test reads or lists it.
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
 )
 TIMEOUT_SECONDS = 120
 

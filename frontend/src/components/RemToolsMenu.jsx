@@ -29,6 +29,8 @@ export default function RemToolsMenu({ open, onOpenChange, thread, sending, valu
     const close = (event) => {
       if (event.type === "keydown") {
         if (event.key !== "Escape") return;
+        // A confirm dialog opened from the menu closes on its own; the menu stays.
+        if (event.target?.closest?.('[aria-modal="true"]')) return;
         event.stopPropagation();
         onOpenChange(false);
         triggerRef.current?.focus();

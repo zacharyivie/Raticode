@@ -26,8 +26,8 @@ from typer.core import TyperGroup
 from gofer.cli import client_options as opts
 from gofer.cli.client import CliError, ExitCode, Output
 from gofer.cli.commands import _resources as res
-from gofer.cli.commands._backend import require_user
-from gofer.cli.commands._resources import Backend, failure, finish, quote, session, table
+from gofer.cli.commands._backend import require_user, segment
+from gofer.cli.commands._resources import Backend, failure, finish, session, table
 
 # Collected here, then added to `Raticode rattish` and `Raticode rattish triggers` by
 # register(). A separate plural `workflows` group was removed on purpose in April 2026.
@@ -106,7 +106,7 @@ def _workflow(backend: Backend, workflow_id: str) -> dict[str, Any]:
 
 
 def _run_path(workflow_id: str, run_id: str) -> str:
-    return f"/workflows/{quote(workflow_id)}/logs/{quote(run_id)}"
+    return f"/workflows/{segment(workflow_id)}/logs/{segment(run_id)}"
 
 
 # A run started in the background can take a moment to appear in the run list.
@@ -116,7 +116,7 @@ _NEW_RUN_GRACE = 30.0
 def _listed_run(backend: Backend, workflow_id: str, run_id: str) -> dict[str, Any] | None:
     # The run list carries awaitingApproval, which the full log doesn't.
     page = backend.request(
-        "GET", f"/workflows/{quote(workflow_id)}/logs", query={"q": run_id, "limit": 50}
+        "GET", f"/workflows/{segment(workflow_id)}/logs", query={"q": run_id, "limit": 50}
     )
     for run in page.get("runs", []):
         if run.get("id") == run_id:
@@ -197,7 +197,7 @@ def show_workflow(
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         workflow = _workflow(backend, workflow_id)
         if source:
-            document = backend.request("GET", f"/workflows/{quote(workflow_id)}/document")
+            document = backend.request("GET", f"/workflows/{segment(workflow_id)}/document")
             workflow["source"] = (document.get("document") or {}).get("source")
         return workflow
 
@@ -230,7 +230,7 @@ def _checked_file_inputs(
     from gofer.rattish.file_inputs import FileInputError, FileInputSpec, check_file
 
     plan = backend.request(
-        "POST", f"/workflows/{quote(workflow_id)}/run", {"inputs": {}, "dryRun": True}
+        "POST", f"/workflows/{segment(workflow_id)}/run", {"inputs": {}, "dryRun": True}
     ).get("plan")
     declared = plan.get("inputs") if isinstance(plan, dict) else None
     if not isinstance(declared, dict):
@@ -327,7 +327,7 @@ def run_workflow(
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         if not from_node and any(isinstance(value, str) for value in values.values()):
             body["inputs"] = _checked_file_inputs(backend, workflow_id, values)
-        result = backend.request("POST", f"/workflows/{quote(workflow_id)}/run", body)
+        result = backend.request("POST", f"/workflows/{segment(workflow_id)}/run", body)
         if dry_run:
             return {"plan": result.get("plan")}
         run = dict(result.get("run") or {})
@@ -371,11 +371,11 @@ def stop_workflow(
     --run it stops every running run of the workflow.
     """
     current = session("rattish stop", output, endpoint, token_file, data_dir)
-    path = (
-        f"/workflows/{quote(workflow_id)}" + (f"/runs/{quote(run_id)}" if run_id else "") + "/stop"
-    )
 
     def call(backend: Backend, _out: Output) -> dict[str, Any]:
+        # Built in here so a blank or slashed ID refuses with the usual envelope.
+        run = f"/runs/{segment(run_id)}" if run_id is not None else ""
+        path = f"/workflows/{segment(workflow_id)}{run}/stop"
         try:
             return dict(backend.request("POST", path))
         except CliError as exc:
@@ -452,7 +452,7 @@ def resume_workflow(
         body["onlyNode"] = only_node
 
     def call(backend: Backend, out: Output) -> dict[str, Any]:
-        path = f"/workflows/{quote(workflow_id)}/runs/{quote(run_id)}/resume"
+        path = f"/workflows/{segment(workflow_id)}/runs/{segment(run_id)}/resume"
         run = dict(backend.request("POST", path, body).get("run") or {})
         new_id = str(run.get("id") or run.get("runId") or "")
         if wait and new_id:
@@ -543,7 +543,7 @@ def list_runs(
 
     finish(
         current,
-        lambda b, _o: b.request("GET", f"/workflows/{quote(workflow_id)}/logs", query=query),
+        lambda b, _o: b.request("GET", f"/workflows/{segment(workflow_id)}/logs", query=query),
         text,
     )
 
@@ -626,7 +626,7 @@ def rerun_run(
 
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         run = dict(
-            backend.request("POST", f"/rattish/runs/{quote(run_id)}/rerun", body).get("run") or {}
+            backend.request("POST", f"/rattish/runs/{segment(run_id)}/rerun", body).get("run") or {}
         )
         new_id = str(run.get("id") or run.get("runId") or "")
         owner = str(run.get("workflowId") or workflow_id or "")
@@ -727,7 +727,7 @@ def run_failure(
             key: value for key, value in (("workflowId", workflow_id), ("nodeId", node_id)) if value
         }
         return dict(
-            backend.request("GET", f"/rattish/runs/{quote(run_id)}/failure", query=query or None)
+            backend.request("GET", f"/rattish/runs/{segment(run_id)}/failure", query=query or None)
         )
 
     finish(current, call, lambda data: str(data.get("text") or "").rstrip())
@@ -754,7 +754,7 @@ def run_changes(
 
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         query = {"workflowId": workflow_id} if workflow_id else None
-        return dict(backend.request("GET", f"/rattish/runs/{quote(run_id)}/changes", query=query))
+        return dict(backend.request("GET", f"/rattish/runs/{segment(run_id)}/changes", query=query))
 
     finish(current, call, lambda data: _changes_text(data, diff=diff))
 
@@ -791,7 +791,7 @@ def land_run(
 
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         require_user("land a run's changes")
-        result = dict(backend.request("POST", f"/rattish/runs/{quote(run_id)}/land", body))
+        result = dict(backend.request("POST", f"/rattish/runs/{segment(run_id)}/land", body))
         if result.get("conflict"):
             raise failure(str(result.get("message")), ExitCode.CONFLICT, data=result)
         return result
@@ -820,7 +820,7 @@ def discard_run(
 
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         require_user("discard a run's changes")
-        return dict(backend.request("POST", f"/rattish/runs/{quote(run_id)}/discard", body))
+        return dict(backend.request("POST", f"/rattish/runs/{segment(run_id)}/discard", body))
 
     finish(current, call, lambda data: f"Discarded {data.get('branch')} and its worktree.")
 
@@ -839,7 +839,7 @@ def run_logs(
 
     def call(backend: Backend, out: Output) -> dict[str, Any]:
         if run_id is None:
-            path = f"/workflows/{quote(workflow_id)}/logs/latest"
+            path = f"/workflows/{segment(workflow_id)}/logs/latest"
             return dict(backend.request("GET", path).get("log") or {})
         return dict(backend.request("GET", _run_path(workflow_id, run_id)).get("log") or {})
 
@@ -961,7 +961,7 @@ def list_approvals(
         current,
         lambda b, _o: b.request(
             "GET",
-            f"/workflows/{quote(workflow_id)}/approvals",
+            f"/workflows/{segment(workflow_id)}/approvals",
             query={"all": "0" if pending else "1"},
         ),
         text,
@@ -987,12 +987,12 @@ def _decide_request(
     data_dir: opts.DataDir,
 ) -> None:
     current = session(f"rattish {decision}", output, endpoint, token_file, data_dir)
-    path = f"/workflows/{quote(workflow_id)}/approvals/{quote(run_id)}/{quote(node_id)}/{decision}"
 
     def decide(backend: Backend, out: Output) -> Any:
         # A workflow run by Rem or a worker must not approve its own gate.
         require_user(f"{decision} a workflow approval")
-        return backend.request("POST", path, body)
+        gate = f"{segment(workflow_id)}/approvals/{segment(run_id)}/{segment(node_id)}"
+        return backend.request("POST", f"/workflows/{gate}/{decision}", body)
 
     def text(data: Any) -> str:
         choice = ((data.get("approval") or {}).get("decision") or {}).get("choice")
@@ -1066,7 +1066,7 @@ def export_workflow(
         result = dict(
             backend.request(
                 "POST",
-                f"/rattish/workflows/{quote(workflow_id)}/export",
+                f"/rattish/workflows/{segment(workflow_id)}/export",
                 {"outputPath": relative},
             )
         )
@@ -1250,11 +1250,11 @@ def apply_triggers(
             if not changes:
                 result["unchanged"].append(match["id"])
                 continue
-            backend.request("POST", f"/rattish/triggers/{quote(match['id'])}", changes)
+            backend.request("POST", f"/rattish/triggers/{segment(match['id'])}", changes)
             result["updated"].append(match["id"])
         if prune:
             for leftover in existing.values():
-                backend.request("DELETE", f"/rattish/triggers/{quote(leftover['id'])}")
+                backend.request("DELETE", f"/rattish/triggers/{segment(leftover['id'])}")
                 result["removed"].append(leftover["id"])
         return result
 

@@ -435,7 +435,7 @@ async def test_every_call_writes_one_usage_row_including_failures(tmp_path: Path
 
 def test_jev_has_a_usage_label_but_is_not_a_coding_provider() -> None:
     from gofer.core.provider_capabilities import CLI_PROVIDERS
-    from gofer.core.provider_usage import PROVIDER_LABELS
+    from gofer.core.provider_groups import PROVIDER_LABELS
     from gofer.rattish.provider_runtime import default_provider_subscriptions
 
     assert PROVIDER_LABELS["jev"] == "Jev (TypeSafe)"

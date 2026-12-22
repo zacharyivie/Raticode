@@ -142,9 +142,9 @@ def test_tab_list_and_search_template_are_bounded() -> None:
 
 def test_local_api_offers_no_pages_while_no_phone_uses_the_desktop(tmp_path):
     from gofer.devices.control import DeviceControl
-    from tests.unit.test_device_pairing import TestSecrets
+    from tests.helpers.stand_ins import MemorySecrets
 
-    control = DeviceControl(tmp_path, store=TestSecrets())
+    control = DeviceControl(tmp_path, store=MemorySecrets())
     try:
         control.action({"action": "enable"})
         assert control.application is not None

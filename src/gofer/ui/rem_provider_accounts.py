@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from gofer.core.provider_accounts import AUTO
+from gofer.core.provider_groups import provider_label
 
 DEFAULT_PROVIDER = "claude_code"
 MAX_ACCOUNT_NAME = 128
@@ -61,7 +62,6 @@ def check_rem_selection(config: Mapping[str, Any], *, blank_provider: str) -> No
     rather than failing the lookup.
     """
     from gofer.core.provider_capabilities import PROVIDER_BINARIES
-    from gofer.core.provider_usage import PROVIDER_LABELS
 
     work = set(PROVIDER_BINARIES) | ({""} if blank_provider == "" else set())
     for key, use, allowed in (
@@ -79,7 +79,7 @@ def check_rem_selection(config: Mapping[str, Any], *, blank_provider: str) -> No
     # The first, Claude-only account setting; see configured_account.
     legacy = config.get("claude_account", "")
     if not isinstance(legacy, str) or len(legacy) > MAX_ACCOUNT_NAME:
-        raise ValueError(named.format(PROVIDER_LABELS["claude_code"]))
+        raise ValueError(named.format(provider_label("claude_code")))
     accounts = config.get("provider_accounts", {})
     if not isinstance(accounts, Mapping):
         raise ValueError("Pick one account for each provider shown.")
@@ -87,7 +87,7 @@ def check_rem_selection(config: Mapping[str, Any], *, blank_provider: str) -> No
         if not isinstance(provider, str) or provider not in PROVIDER_BINARIES:
             raise ValueError("Pick accounts only for the providers shown.")
         if not isinstance(account, str) or len(account) > MAX_ACCOUNT_NAME:
-            raise ValueError(named.format(PROVIDER_LABELS.get(provider, provider)))
+            raise ValueError(named.format(provider_label(provider)))
 
 
 def validate_self_work_accounts(value: Any) -> dict[str, str]:

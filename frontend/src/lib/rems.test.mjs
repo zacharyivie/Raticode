@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { DEFAULT_REMS, belongsTo, completeMention, mentionAt, mentionMatches, otherReplies, pictureFilter, remById, replyingLanes, replyingRems, routedNote, sameRems, showsRemNames, startsRun, mentionKey, hasAddedRems, newRemName, pendingRems, waitingRems, pictureSkin, workingWords } from "./rems.js";
+import { contrastRatio } from "./colorContrast.js";
+import { DEFAULT_REMS, belongsTo, completeMention, mentionAt, mentionMatches, otherReplies, pictureFilter, remById, replyingLanes, replyingRems, routedNote, sameRems, sendToChoices, showsRemNames, startsRun, mentionKey, hasAddedRems, newRemName, pendingRems, waitingRems, pictureSkin, workingWords, removeQuestion, suggestPicture, ticketsGoToLine } from "./rems.js";
 
 const REMS = [
   { id: "rem", name: "Rem", picture: "rem", default: true },
@@ -44,6 +45,18 @@ test("only an automatic route shows the small note", () => {
   assert.equal(routedNote({ routed_to: ["hamtaro-1a2b"], auto_routed: true }, REMS), "Auto-routed to Hamtaro");
   assert.equal(routedNote({ routed_to: ["hamtaro-1a2b"] }, REMS), "");
   assert.equal(routedNote({ routed_to: ["rem"], auto_routed: true }, REMS), "");
+});
+
+test("the note says when Rem couldn't decide, and who you sent the message to", () => {
+  const guess = { routed_to: ["hamtaro-1a2b"], auto_routed: true, route_guess: true };
+  assert.equal(routedNote(guess, REMS), "Auto-routed to Hamtaro, the first Rem with this project; Rem couldn't decide");
+  assert.match(routedNote(guess, REMS), /Rem couldn't decide/);
+  assert.equal(routedNote({ routed_to: ["pax-9f00"], sent_by_you: true }, REMS), "Sent to Pax by you");
+  assert.equal(routedNote({ routed_to: ["rem"], sent_by_you: true }, REMS), "Sent to Rem by you");
+  // Send to… lists every Rem the message isn't with, Rem included, and nothing without a note.
+  assert.deepEqual(sendToChoices(guess, REMS).map(rem => rem.name), ["Rem", "Pax"]);
+  assert.deepEqual(sendToChoices({ routed_to: ["pax-9f00"], sent_by_you: true }, REMS).map(rem => rem.name), ["Rem", "Hamtaro"]);
+  assert.deepEqual(sendToChoices({ routed_to: ["pax-9f00"] }, REMS), []);
 });
 
 test("removed Rems keep their name and pictures get their colour", () => {
@@ -133,16 +146,28 @@ test("Settings › Rems shows a change still saving on its Rem, self-work switch
     { rem: "pax-9f00", change: { enabled: true, revision: 7 } },
     { rem: "pax-9f00", change: { picture: "amber", max_threads: 4 } },
     { rem: "pax-9f00", change: { auto_approve_proposals: true, confirm_auto_approve: true } },
+    { rem: "pax-9f00", change: { retry_blocked: false } },
     { rem: "rem", change: { projects: ["/a", "/b"] } },
   ]);
   const pax = shown.rems[1];
-  assert.deepEqual(pax.self_work, { enabled: true, auto_approve_proposals: true });
+  assert.deepEqual(pax.self_work, { enabled: true, auto_approve_proposals: true, retry_blocked: false });
   assert.equal(pax.picture, "amber");
   assert.equal(pax.max_threads, 4);
   assert.equal("revision" in pax || "confirm_auto_approve" in pax, false);
   assert.deepEqual(shown.rems[0].projects, ["/a", "/b"]);
   assert.equal(shown.revision, 7);
   assert.equal(view.rems[1].self_work.enabled, false, "the listing itself is left as it was");
+});
+
+test("a fallback list and Stop using fallback model show before the save answers", () => {
+  const view = { revision: 2, rems: [{ id: "rem", name: "Rem", fallback_providers: [], fallback: { kind: "fallback", provider: "codex" } }] };
+  const [rem] = pendingRems(view, [
+    { rem: "rem", change: { fallback_providers: [{ provider: "cursor", model: "" }] } },
+    { rem: "rem", change: { stop_fallback: true } },
+  ]).rems;
+  assert.deepEqual(rem.fallback_providers, [{ provider: "cursor", model: "" }]);
+  assert.equal(rem.fallback, null);
+  assert.equal("stop_fallback" in rem, false);
 });
 
 test("Settings › Rem › Rems describes each Rem in one line, and the folded group names them", async () => {
@@ -160,6 +185,16 @@ test("Settings › Rem › Rems describes each Rem in one line, and the folded g
   assert.equal(remNamesLine([rem]), "Rem");
   assert.equal(remNamesLine([rem, cody]), "Rem and Cody");
   assert.equal(remNamesLine([rem, { name: "Pax" }, cody]), "Rem, Pax and Cody");
+});
+
+test("Add a Rem can suggest each tied picture, before and after all colours are used", () => {
+  const pictures = ["teal", "amber", "rose"];
+  const rems = [{ ...REMS[0], picture: "amber" }, { picture: "teal" }, { picture: "rose", removed: true }];
+  for (const more of [[], pictures.map(picture => ({ picture }))]) {
+    const view = { pictures, rems: [...rems, ...more] };
+    assert.equal(suggestPicture(view, () => 0), "amber");
+    assert.equal(suggestPicture(view, () => 0.99), "rose");
+  }
 });
 
 test("Add a Rem keeps a typed name and otherwise sends the suggested rat name", () => {
@@ -200,7 +235,65 @@ test("the strip's pulse uses each Rem's skin colour, stops for reduced motion, a
   const count = rule(".rem-strip-count");
   assert.match(count, /color: #fff/);
   const alpha = Number(/background: rgb\(0 0 0 \/ ([.\d]+)\)/.exec(count)[1]);
-  const channel = 255 * (1 - alpha) / 255;
-  const linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-  assert.ok(1.05 / (linear + 0.05) >= 4.5, `count contrast over white is ${(1.05 / (linear + 0.05)).toFixed(2)}`);
+  const veiled = Array(3).fill(255 * (1 - alpha));
+  const ratio = contrastRatio([255, 255, 255], veiled);
+  assert.ok(ratio >= 4.5, `count contrast over white is ${ratio.toFixed(2)}`);
+});
+
+test("Remove names what goes to Rem with a Rem, what is deleted, and leaves out what it doesn't have", () => {
+  const rem = (fields = {}) => ({ id: "hamtaro-1a2b", name: "Hamtaro", projects: [], self_work: { enabled: false }, open_tickets: 0, tasks: 0, open_objectives: 0, ...fields });
+  assert.equal(removeQuestion(rem({ open_tickets: 3, tasks: 2, open_objectives: 5, projects: ["/a", "/b"], self_work: { enabled: true } })),
+    "Remove Hamtaro? Its 3 open tickets, 2 tasks and 5 objectives go to Rem. Its list of 2 projects and its self-work settings are deleted "
+    + "and won't come back if you add a Rem with this name again. Running work finishes, and old messages keep its name.");
+  assert.equal(removeQuestion(rem({ open_tickets: 1, projects: ["/a"] })),
+    "Remove Hamtaro? Its 1 open ticket goes to Rem. Its list of 1 project is deleted and won't come back if you add a Rem with this name again. "
+    + "Running work finishes, and old messages keep its name.");
+  assert.equal(removeQuestion(rem({ tasks: 1, open_objectives: 1, self_work: { enabled: true } })),
+    "Remove Hamtaro? Its 1 task and 1 objective go to Rem. Its self-work settings are deleted and won't come back if you add a Rem with this name again. "
+    + "Running work finishes, and old messages keep its name.");
+  assert.match(removeQuestion(rem({ self_work: { enabled: true } })), /Its self-work settings are deleted/);
+  // Nothing of its own: only what always holds.
+  assert.equal(removeQuestion(rem()), "Remove Hamtaro? Running work finishes, and old messages keep its name.");
+  // An older backend without the counts names no tickets, tasks or objectives.
+  assert.doesNotMatch(removeQuestion({ name: "Pax", projects: ["/a"] }), /ticket|task|objective|NaN|undefined/);
+});
+
+test("The line under What it's for names the Rem the backend says gets its tickets, by name", () => {
+  assert.equal(ticketsGoToLine({ id: "pax-9f00", tickets_go_to: "rem" }, REMS), "Tickets it files go to Rem.");
+  assert.equal(ticketsGoToLine({ id: "pax-9f00", tickets_go_to: "hamtaro-1a2b" }, REMS), "Tickets it files go to Hamtaro.");
+  assert.equal(ticketsGoToLine({ id: "pax-9f00", tickets_go_to: null }, REMS),
+    "No Rem named: tickets it files stay with it, or go to a Rem that has their project.");
+  // A Rem the list doesn't have yet keeps its id rather than a blank.
+  assert.equal(ticketsGoToLine({ id: "pax-9f00", tickets_go_to: "juno-1" }, REMS), "Tickets it files go to juno-1.");
+  // An older backend sends nothing: no line.
+  assert.equal(ticketsGoToLine({ id: "pax-9f00" }, REMS), "");
+});
+
+test("chat and pending edits keep picture parts across face-only and colour-only changes", () => {
+  const parts = { version: 1, face: "cheerful", ears: "round", fur: "teal", background: "lime" };
+  const pax = { ...REMS[2], picture_parts: parts };
+  const listed = sameRems([pax]);
+  assert.deepEqual(listed[1], pax);
+  assert.equal(sameRems([pax], listed), listed);
+  const sleepy = { ...parts, face: "sleepy" };
+  const changed = sameRems([{ ...pax, picture_parts: sleepy }], listed);
+  assert.deepEqual(changed[1].picture_parts, sleepy);
+  assert.deepEqual(remById([], pax.id, { [pax.id]: pax }), { ...pax, removed: true });
+  const view = pendingRems({ rems: listed }, [
+    { rem: pax.id, change: { picture_parts: { ...sleepy, fur: "amber" } } },
+  ]);
+  assert.equal(view.rems[1].picture, "amber");
+  const recoloured = pendingRems(view, [{ rem: pax.id, change: { picture: "rose" } }]);
+  assert.deepEqual(recoloured.rems[1].picture_parts, { ...sleepy, fur: "rose" });
+  assert.equal(view.rems[1].picture_parts.fur, "amber");
+  assert.equal(listed[1].picture_parts.fur, "teal");
+});
+
+test("a pending work model change clears only the previous resolved model", () => {
+  const rem = { id: "pax", config: { provider: "codex" }, work_model: "gpt-5.5" };
+  const pending = config => pendingRems({ rems: [rem] }, [{ rem: "pax", change: { config } }]).rems[0];
+  assert.equal(pending({ ...rem.config, model: "gpt-5.4" }).work_model, undefined);
+  assert.equal(pending({ provider: "cursor" }).work_model, undefined);
+  assert.equal(pending({ ...rem.config, chat_provider: "cursor" }).work_model, "gpt-5.5");
+  assert.equal(rem.work_model, "gpt-5.5");
 });

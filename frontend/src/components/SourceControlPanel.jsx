@@ -33,11 +33,11 @@ function changeDescription(entry) {
 // its state and runs the Git actions.
 export default function SourceControlPanel({ state, rootPath, activeFilePath, sidebarView, confirm, onOpenFile, onSelectProject }) {
   const {
-    sourceControl, loadSourceControlStatus, loadGitPanels, changeSourceControl, gitBusy, gitOperationBusy,
+    sourceControl, loadSourceControlStatus, loadGitPanels, changeSourceControl, gitBusy, stagingBusy, gitOperationBusy,
     gitStatusPending, gitOperationRef, setIntegrationBusy, integrationChanged, gitError, setGitError,
     gitNotice, setGitNotice, blockedBranch, setBlockedBranch, remote, setRemote, sourceTab, setSourceTab,
     stagedCount, commitMessage, editCommitMessage, generatingMessage, loadingCommitJob,
-    generateCommitMessage, gitHistory, setGitHistory, historyQuery, setHistoryQuery, historyRefs,
+    generateCommitMessage, gitHistory, setGitHistory, commitRems, historyQuery, setHistoryQuery, historyRefs,
     setHistoryRefs, historyLimit, setHistoryLimit, expandedCommits, setExpandedCommits, copiedCommitHash,
     copyCommitHash, historyMenu, setHistoryMenu, openHistoryMenu, historyAction, branchRequest,
     setBranchRequest, branchDraft, setBranchDraft, worktrees, worktreeMenu, setWorktreeMenu, openBranchMenu,
@@ -127,14 +127,14 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                     <summary className="cursor-pointer px-1 py-1 text-[11px] font-semibold text-ink">
                       <span className="inline-flex w-[calc(100%-1rem)] items-center gap-1 align-middle">
                         <span className="min-w-0 flex-1">{title} · {entries.length}</span>
-                        <button aria-label={group === "staged" ? "Unstage all changes" : "Stage all changes"} title={group === "staged" ? "Unstage all changes" : "Stage all changes"} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 hover:text-ink focus-visible:outline disabled:opacity-40" disabled={gitBusy || !entries.some(entry => group !== "staged" || entry.status !== "!")} type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); void changeSourceControl(group === "staged" ? "unstage" : "stage", entries.filter(entry => group !== "staged" || entry.status !== "!").map((entry) => entry.path)); }}>{group === "staged" ? <Minus size={12} /> : <Plus size={12} />}</button>
+                        <button aria-label={group === "staged" ? "Unstage all changes" : "Stage all changes"} title={group === "staged" ? "Unstage all changes" : "Stage all changes"} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 hover:text-ink focus-visible:outline disabled:opacity-40" disabled={stagingBusy || !entries.some(entry => group !== "staged" || entry.status !== "!")} type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); void changeSourceControl(group === "staged" ? "unstage" : "stage", entries.filter(entry => group !== "staged" || entry.status !== "!").map((entry) => entry.path)); }}>{group === "staged" ? <Minus size={12} /> : <Plus size={12} />}</button>
                         <button aria-label={`Discard all ${group} changes`} title={`Discard all ${group} changes`} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 hover:text-red-700 focus-visible:outline disabled:opacity-40" disabled={gitBusy || !entries.length || entries.some(entry => entry.status === "!")} type="button" onClick={(event) => { event.preventDefault(); event.stopPropagation(); void changeSourceControl(group === "staged" ? "revert-staged" : "revert", entries.filter(entry => group !== "staged" || entry.status !== "!").map((entry) => entry.path)); }}><Trash2 size={12} /></button>
                       </span>
                     </summary>
                     {entries.map((entry) => <div key={entry.path} className={`scm-file flex min-h-12 items-center gap-1 rounded px-2 ${samePath(activeFilePath, joinWorkspacePath(rootPath, entry.path)) ? "bg-indigo-50" : "hover:bg-slate-50"}`}>
                       <span aria-hidden="true" title={changeDescription(entry)} className="w-3 shrink-0 text-[10px] text-muted">{entry.status}</span>
                       <button className="min-w-0 flex-1 truncate text-left text-[11px] text-ink" title={entry.path} type="button" onClick={() => onOpenFile?.(joinWorkspacePath(rootPath, entry.path), { diff: true, gitGroup: entry.status === "!" ? "unstaged" : group })}><span className="block truncate text-xs font-medium">{workspaceBasename(entry.path)}</span><span className="block truncate text-[11px] text-muted">{entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : ""}</span><span className="sr-only">, {changeDescription(entry)}</span></button>
-                      <button aria-label={`${group === "staged" ? "Unstage" : "Stage"} ${entry.path}`} title={group === "staged" ? "Unstage change" : "Stage change"} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 focus-visible:outline disabled:opacity-40" disabled={gitBusy || (group === "staged" && entry.status === "!")} type="button" onClick={() => void changeSourceControl(group === "staged" ? "unstage" : "stage", entry.path)}>{group === "staged" ? <Minus size={12} /> : <Plus size={12} />}</button>
+                      <button aria-label={`${group === "staged" ? "Unstage" : "Stage"} ${entry.path}`} title={group === "staged" ? "Unstage change" : "Stage change"} className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 focus-visible:outline disabled:opacity-40" disabled={stagingBusy || (group === "staged" && entry.status === "!")} type="button" onClick={() => void changeSourceControl(group === "staged" ? "unstage" : "stage", entry.path)}>{group === "staged" ? <Minus size={12} /> : <Plus size={12} />}</button>
                       <button aria-label={`Discard ${group} changes to ${entry.path}`} title="Discard changes" className="grid h-7 w-7 shrink-0 place-items-center rounded text-muted hover:bg-slate-100 hover:text-red-700 focus-visible:outline disabled:opacity-40" disabled={gitBusy || entry.status === "!"} type="button" onClick={() => void changeSourceControl(group === "staged" ? "revert-staged" : "revert", entry.path)}><Trash2 size={12} /></button>
                     </div>)}
                   </details>;
@@ -278,6 +278,7 @@ export default function SourceControlPanel({ state, rootPath, activeFilePath, si
                         <span className={`block text-[11px] font-medium leading-4 text-ink ${isExpanded ? "whitespace-pre-wrap break-words" : "truncate"}`}>{isExpanded ? (commit.message || commit.subject) : commit.subject}</span>
                         <GitHistoryRefs commit={commit} />
                         <span className="scm-history-meta text-[10px] leading-3 text-muted">
+                          {commitRems?.[commit.hash] ? <span className="scm-history-rem" title={`Made by ${commitRems[commit.hash].name}'s task`} aria-label={`Rem: ${commitRems[commit.hash].name}`}>{commitRems[commit.hash].name}</span> : null}
                           <span className="scm-history-author" title={commit.author}>{commit.author}</span>
                           <span className="scm-history-when">
                             <span aria-hidden="true">·</span>

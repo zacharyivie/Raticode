@@ -1,6 +1,9 @@
 // Several Rems in one chat: names, pictures, "@" completion and the per-Rem filter.
 // The backend's rules live in src/gofer/ui/rems.py; the phone mirrors these in Rems.kt.
 
+import { plural } from "./numbers.js";
+import { andList } from "./listText.js";
+
 const DEFAULT_REM_ID = "rem";
 
 // Each added Rem's picture is Rem's rat in another colour: a hue turn from Rem's indigo.
@@ -56,11 +59,17 @@ export function remOf(item) {
   return item?.rem_id || DEFAULT_REM_ID;
 }
 
+// Keep colour-only pictures unchanged. A picture with parts also carries its fur
+// colour in picture for clients that only know the colour.
+export function remPictureFields(rem, fallback = "rem") {
+  return { picture: String(rem.picture || fallback), ...(rem.picture_parts ? { picture_parts: rem.picture_parts } : {}) };
+}
+
 // The Rem with this id, a removed Rem's kept name, or the default Rem.
 export function remById(rems = [], id = DEFAULT_REM_ID, former = {}) {
   const found = rems.find(rem => rem.id === id);
   if (found) return found;
-  if (former?.[id]) return { id, name: former[id].name, picture: former[id].picture || "slate", removed: true };
+  if (former?.[id]) return { id, name: former[id].name, ...remPictureFields(former[id], "slate"), removed: true };
   return rems.find(rem => rem.id === DEFAULT_REM_ID) || { id: DEFAULT_REM_ID, name: "Rem", picture: "rem", default: true };
 }
 
@@ -87,6 +96,22 @@ export function completeMention(draft, mention, name) {
   return { draft: next, caret: mention.start + name.length + 2 };
 }
 
+export function isAddedRem(rem) {
+  return rem.id !== DEFAULT_REM_ID && !rem.default && !rem.removed;
+}
+
+// Choose once when Add a Rem opens. Unused colours tie at zero.
+export function suggestPicture({ pictures, rems }, random = Math.random) {
+  const counts = new Map(pictures.map(picture => [picture, 0]));
+  for (const rem of rems) {
+    if (!isAddedRem(rem) || !counts.has(rem.picture)) continue;
+    counts.set(rem.picture, counts.get(rem.picture) + 1);
+  }
+  const least = Math.min(...counts.values());
+  const choices = pictures.filter(picture => counts.get(picture) === least);
+  return choices[Math.floor(random() * choices.length)];
+}
+
 // Add a Rem's name fields: the name the user typed, kept as typed, or, left blank, the
 // unused rat name the form showed (the listing's suggested_name). The backend keeps that
 // one if it is still free and otherwise picks another unused name.
@@ -101,12 +126,24 @@ export function routedTo(message) {
   return Array.isArray(message?.routed_to) ? message.routed_to : [];
 }
 
-// "Auto-routed to Hamtaro" under a message Rem routed on its own; nothing when the user named the Rem.
+// The line under a message of yours about who has it: "Auto-routed to Hamtaro" when Rem routed it on
+// its own, saying so when Rem couldn't decide and gave work to the first Rem with the project, and
+// "Sent to Pax by you" after Send to…. Nothing when you named the Rem.
 export function routedNote(message, rems = [], former = {}) {
-  const targets = routedTo(message).filter(id => id !== DEFAULT_REM_ID);
+  const all = routedTo(message);
+  const named = ids => ids.map(id => remById(rems, id, former).name).join(", ");
+  if (message?.sent_by_you && all.length) return `Sent to ${named(all)} by you`;
+  const targets = all.filter(id => id !== DEFAULT_REM_ID);
   if (!message?.auto_routed || !targets.length) return "";
-  const names = targets.map(id => remById(rems, id, former).name);
-  return `Auto-routed to ${names.join(", ")}`;
+  if (message.route_guess) return `Auto-routed to ${named(targets)}, the first Rem with this project; Rem couldn't decide`;
+  return `Auto-routed to ${named(targets)}`;
+}
+
+// The Rems Send to… beside that line offers: every Rem the message isn't with, Rem included.
+export function sendToChoices(message, rems = []) {
+  if (!routedNote(message, rems)) return [];
+  const targets = routedTo(message);
+  return rems.filter(rem => !targets.includes(rem.id));
 }
 
 // Whether a message belongs in the chat filtered to one Rem: that Rem's own messages, and
@@ -147,7 +184,7 @@ export const DEFAULT_REMS = Object.freeze([Object.freeze({ id: DEFAULT_REM_ID, n
 export function sameRems(next, current = DEFAULT_REMS) {
   if (!Array.isArray(next) || !next.length) return current?.length === 1 && current[0].id === DEFAULT_REM_ID ? current : DEFAULT_REMS;
   const cleaned = next.filter(rem => rem && typeof rem.id === "string" && rem.id)
-    .map(rem => ({ id: rem.id, name: String(rem.name || "Rem"), picture: String(rem.picture || "rem"), ...(rem.id === DEFAULT_REM_ID ? { default: true } : {}) }));
+    .map(rem => ({ id: rem.id, name: String(rem.name || "Rem"), ...remPictureFields(rem), ...(rem.id === DEFAULT_REM_ID ? { default: true } : {}) }));
   const withDefault = cleaned.some(rem => rem.id === DEFAULT_REM_ID) ? cleaned : [DEFAULT_REMS[0], ...cleaned];
   return JSON.stringify(withDefault) === JSON.stringify(current) ? current : withDefault;
 }
@@ -199,7 +236,7 @@ export function replyingLanes(conversation, rems = [], former = {}) {
 // Settings › Rems while changes save: each pending change laid over its Rem in the last
 // listing, oldest first, so a switch, box or picture shows the new value at once. The
 // self-work switches live in the Rem's self_work; the revision only goes to the backend.
-const SELF_WORK_SWITCHES = new Set(["enabled", "auto_pull_backlog", "auto_approve_proposals"]);
+const SELF_WORK_SWITCHES = new Set(["enabled", "auto_pull_backlog", "auto_approve_proposals", "retry_blocked"]);
 const SENT_ONLY = new Set(["revision", "confirm_auto_approve"]);
 
 export function pendingRems(view, pending = []) {
@@ -210,9 +247,15 @@ export function pendingRems(view, pending = []) {
       const next = { ...shown, self_work: { ...(shown.self_work || {}) } };
       for (const [key, value] of Object.entries(change || {})) {
         if (SENT_ONLY.has(key)) continue;
+        // "Stop using fallback model" ends the fallback at once.
+        if (key === "stop_fallback") { next.fallback = null; continue; }
         if (SELF_WORK_SWITCHES.has(key)) next.self_work[key] = value;
         else next[key] = value;
       }
+      // A pending work selection supersedes the model resolved for the previous configuration.
+      if (next.config?.provider !== shown.config?.provider || next.config?.model !== shown.config?.model) delete next.work_model;
+      if (change?.picture_parts) next.picture = change.picture_parts.fur;
+      else if (change?.picture && shown.picture_parts) next.picture_parts = { ...shown.picture_parts, fur: change.picture };
       return next;
     }, rem)),
   };
@@ -240,9 +283,52 @@ export function remWorkLine(rem, withThreads = true) {
   ].filter(Boolean).join(" · ");
 }
 
+// What Remove asks before an added Rem goes, naming what happens to what it has: "Remove
+// Hamtaro? Its 3 open tickets, 2 tasks and 5 objectives go to Rem. Its list of 2 projects and
+// its self-work settings are deleted and won't come back if you add a Rem with this name again.
+// Running work finishes, and old messages keep its name." A part with nothing in it is left out.
+// Only the list of projects goes; the project folders stay. The phone's Rems.removeQuestion
+// says the same.
+export function removeQuestion(rem) {
+  if (!rem) return "";
+  const tickets = Number(rem.open_tickets) || 0;
+  const tasks = Number(rem.tasks) || 0;
+  const objectives = Number(rem.open_objectives) || 0;
+  const projects = Array.isArray(rem.projects) ? rem.projects.length : 0;
+  const moved = [
+    tickets ? plural(tickets, "open ticket", "open tickets") : null,
+    tasks ? plural(tasks, "task", "tasks") : null,
+    objectives ? plural(objectives, "objective", "objectives") : null,
+  ].filter(Boolean);
+  const single = moved.length === 1 && tickets + tasks + objectives === 1;
+  const deleted = [
+    projects ? `its list of ${plural(projects, "project", "projects")}` : null,
+    rem.self_work?.enabled ? "its self-work settings" : null,
+  ].filter(Boolean);
+  const verb = deleted.length > 1 || !projects ? "are" : "is";
+  const gone = deleted.length
+    ? `${remNamesLine(deleted.map(name => ({ name })))} ${verb} deleted and won't come back if you add a Rem with this name again.`
+    : null;
+  return [
+    `Remove ${rem.name}?`,
+    moved.length ? `Its ${remNamesLine(moved.map(name => ({ name })))} ${single ? "goes" : "go"} to Rem.` : null,
+    gone ? gone[0].toUpperCase() + gone.slice(1) : null,
+    "Running work finishes, and old messages keep its name.",
+  ].filter(Boolean).join(" ");
+}
+
+// The line under an added Rem's What it's for field: the Rem the backend reads its
+// instructions as handing the tickets it files to ("Tickets it files go to Rem."), from the
+// listing's tickets_go_to. Blank from a backend too old to send it. The phone's
+// Rems.ticketsGoToLine says the same.
+export function ticketsGoToLine(rem, rems = []) {
+  if (!rem || rem.tickets_go_to === undefined) return "";
+  if (!rem.tickets_go_to) return "No Rem named: tickets it files stay with it, or go to a Rem that has their project.";
+  const to = rems.find(item => item.id === rem.tickets_go_to);
+  return `Tickets it files go to ${to?.name || rem.tickets_go_to}.`;
+}
+
 // The Rems group's header line while it's folded: who there is, such as "Rem, Pax and Cody".
 export function remNamesLine(rems = []) {
-  const names = rems.map(rem => rem.name).filter(Boolean);
-  if (names.length <= 1) return names[0] || "";
-  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return andList(rems.map(rem => rem.name).filter(Boolean));
 }

@@ -11,6 +11,7 @@
     "phone-only": "A phone screen's own data (overview cards, drafts, file explorer, media, developer log). Scripts use the filesystem and the commands above.",
     "source-control": "Source control. Use git directly; wrapping it would be a second git.",
     "browser": "Controls Raticode's browser tabs, which need a display.",
+    "computer-use": "RT Computer Use's approvals, Resume and Stop are the user's answers on the desktop's on-screen bar or the phone's remote, so no script, workflow or agent can approve what Rem does on the screen.",
     "window-settings": "App settings that the desktop window owns and applies. Most are UI preferences a script doesn't need.",
     "user-decision": "Your decision on a ticket: approve its plan, accept or send back its review, land its branch, request changes from its patch, or reopen it. Each one lets agents start work or changes your branches. The CLI doesn't offer these yet; decide in the ticket's sheet on the Kanban board.",
     "protocol-reply": "Sent by the desktop to a phone: a reply, snapshot, progress update or error for one of the phone's requests. Nothing to call.",
@@ -184,6 +185,12 @@
     "GET /api/rem/calls": {
       "cli": "rem context"
     },
+    "GET /api/rem/commits": {
+      "cli": "rem commits list"
+    },
+    "GET /api/rem/commits/landing": {
+      "cli": "rem commits landing"
+    },
     "GET /api/rem/context": {
       "cli": [
         "rem settings show",
@@ -191,6 +198,9 @@
       ]
     },
     "GET /api/rem/conversation": {
+      "cli": "api"
+    },
+    "GET /api/rem/conversation-threads/*": {
       "cli": "api"
     },
     "GET /api/rem/decisions": {
@@ -324,6 +334,9 @@
     "GET /api/workflows/*/tests": {
       "cli": "rattish test"
     },
+    "GET /api/workflows/*/tests/case-from-run/*": {
+      "cli": "api"
+    },
     "GET /api/workflows/*/tests/results/*": {
       "cli": "rattish test"
     },
@@ -367,6 +380,9 @@
     "POST /api/chat/commit-message": {
       "excluded": "window-ui"
     },
+    "POST /api/chat/computer-queue": {
+      "excluded": "window-ui"
+    },
     "POST /api/chat/steer": {
       "cli": "threads steer"
     },
@@ -395,6 +411,9 @@
       "excluded": "window-ui"
     },
     "POST /api/chat/transcribe/model": {
+      "excluded": "window-ui"
+    },
+    "POST /api/chat/transcribe/prepare": {
       "excluded": "window-ui"
     },
     "POST /api/chat/transcribe/start": {
@@ -739,6 +758,9 @@
     "POST /api/rem/messages": {
       "cli": "rem say"
     },
+    "POST /api/rem/messages/*/route": {
+      "cli": "rem send-to"
+    },
     "POST /api/rem/messages/*/take-back": {
       "cli": "rem take-back"
     },
@@ -750,6 +772,9 @@
     },
     "POST /api/rem/objectives/ask": {
       "cli": "selfwork objectives"
+    },
+    "POST /api/rem/conversation-threads": {
+      "cli": "api"
     },
     "POST /api/rem/conversation-threads/*": {
       "cli": "rem conversation-thread"
@@ -792,6 +817,12 @@
     },
     "POST /api/rem/tasks": {
       "cli": "rem tasks create"
+    },
+    "POST /api/rem/tasks/archive": {
+      "cli": [
+        "rem tasks archive",
+        "rem tasks unarchive"
+      ]
     },
     "POST /api/rem/tasks/*/pause": {
       "cli": "rem tasks pause"
@@ -1011,6 +1042,18 @@
     },
     "PUT /api/rem/screenshot-review": {
       "cli": "rem screenshot-review set"
+    },
+    "POST /api/computer/phone-phrase": {
+      "excluded": "window-ui"
+    },
+    "POST /api/computer/rem-answer": {
+      "excluded": "computer-use"
+    },
+    "POST /api/computer/rem-check": {
+      "excluded": "computer-use"
+    },
+    "POST /api/computer/goal-stop": {
+      "excluded": "computer-use"
     }
   },
   "phoneOperations": {
@@ -1019,6 +1062,12 @@
     },
     "browser.tabs": {
       "excluded": "browser"
+    },
+    "computer.control": {
+      "excluded": "computer-use"
+    },
+    "computer.status": {
+      "excluded": "computer-use"
     },
     "computers.list": {
       "cli": "computers list"
@@ -1150,6 +1199,9 @@
     "rem.notices": {
       "cli": "rem notices"
     },
+    "rem.conversation_threads.read": {
+      "cli": "api"
+    },
     "rem.conversation_thread": {
       "cli": "rem conversation-thread"
     },
@@ -1189,6 +1241,9 @@
     "rem.search": {
       "cli": "rem search"
     },
+    "rem.send_to": {
+      "cli": "rem send-to"
+    },
     "rem.take_back": {
       "cli": "rem take-back"
     },
@@ -1200,6 +1255,9 @@
     },
     "rem.task.delete": {
       "cli": "rem tasks delete"
+    },
+    "rem.task.edit": {
+      "cli": "rem tasks edit"
     },
     "rem.task.pause": {
       "cli": "rem tasks pause"
@@ -1236,6 +1294,9 @@
     },
     "selfwork.stop": {
       "cli": "selfwork stop-when"
+    },
+    "selfwork.window": {
+      "cli": "selfwork window"
     },
     "settings.get": {
       "excluded": "window-settings"
@@ -1485,6 +1546,9 @@
     "gofer:clipboard-read": {
       "excluded": "window-ui"
     },
+    "gofer:computer-voice": {
+      "excluded": "window-ui"
+    },
     "gofer:close-media-preview": {
       "excluded": "window-ui"
     },
@@ -1513,6 +1577,9 @@
       "excluded": "window-ui"
     },
     "gofer:developer-log": {
+      "excluded": "window-ui"
+    },
+    "gofer:computer-overlay-action": {
       "excluded": "window-ui"
     },
     "gofer:dictation-overlay-action": {
@@ -1695,6 +1762,9 @@
     "gofer:set-feature-preview": {
       "excluded": "window-settings"
     },
+    "gofer:terminal-busy": {
+      "excluded": "window-ui"
+    },
     "gofer:terminal-close": {
       "excluded": "window-ui"
     },
@@ -1727,6 +1797,15 @@
     },
     "gofer:write-text-file": {
       "excluded": "file-explorer"
+    },
+    "gofer:computer-phone-ready": {
+      "excluded": "window-ui"
+    },
+    "gofer:computer-instruction-result": {
+      "excluded": "window-ui"
+    },
+    "gofer:computer-turn-ended": {
+      "excluded": "window-ui"
     }
   },
   "commands": {
@@ -1746,7 +1825,6 @@
     "devices list": "backend",
     "doctor": "offline",
     "licenses": "offline",
-    "org": "hidden",
     "projects list": "backend",
     "projects setup": "backend",
     "provider account add": "offline",
@@ -1833,6 +1911,8 @@
     "rattish triggers webhook-port": "offline",
     "rattish wait": "backend",
     "rem cancel-reply": "backend",
+    "rem commits landing": "backend",
+    "rem commits list": "backend",
     "rem context": "backend",
     "rem decisions add": "backend",
     "rem decisions cancel-edit": "backend",
@@ -1886,6 +1966,7 @@
     "rem runs wake": "backend",
     "rem say": "backend",
     "rem search": "backend",
+    "rem send-to": "backend",
     "rem settings apply": "backend",
     "rem settings export": "backend",
     "rem settings show": "backend",
@@ -1895,6 +1976,7 @@
     "rem skill path": "offline",
     "rem skill remove": "offline",
     "rem take-back": "backend",
+    "rem tasks archive": "backend",
     "rem tasks create": "backend",
     "rem tasks delete": "backend",
     "rem tasks edit": "backend",
@@ -1905,6 +1987,7 @@
     "rem tasks run": "backend",
     "rem tasks show": "backend",
     "rem tasks switch-over": "backend",
+    "rem tasks unarchive": "backend",
     "rem tasks wait": "backend",
     "rem tasks wake": "backend",
     "rem thread send": "backend",
@@ -1947,6 +2030,7 @@
     "tokens list": "offline",
     "tokens revoke": "offline",
     "ui browser": "hidden",
+    "ui computer": "hidden",
     "ui reports": "hidden",
     "ui second-brain": "hidden",
     "ui serve": "offline",

@@ -7,6 +7,8 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const { createBrowserGuest } = require("../browser-guest.cjs");
 const { RATICODE_HOME_URL } = require("../browser-utils.cjs");
+const { DEFAULT_APP_SETTINGS, updateSetting } = require("../../src/lib/settings.js");
+const { browserApplicationKeybindings } = require("../../src/lib/browserShortcuts.js");
 
 class FakeContents extends EventEmitter {
   constructor({ url = "https://example.com/page", streamed = false } = {}) {
@@ -358,6 +360,37 @@ test("The print key prints the page", async () => {
   pressKey(contents, { key: "p", control: true });
   assert.equal(events.prints, 1);
 });
+
+for (const platform of ["linux", "win32", "darwin"]) {
+  test(`A focused page keeps typing and editing keys when graph shortcuts change on ${platform}`, () => {
+    const mod = platform === "darwin" ? { meta: true } : { control: true };
+    const { contents, events, session } = guestTab({
+      platform,
+      session: { applicationKeybindings: browserApplicationKeybindings(DEFAULT_APP_SETTINGS.keybindings) },
+    });
+    for (const key of ["f", "Tab", "Delete", "=", "-"]) {
+      assert.equal(pressKey(contents, { key }), false, key);
+    }
+    for (const key of ["c", "x", "v", "a", "z", "s", "n"]) {
+      assert.equal(pressKey(contents, { key, ...mod }), false, `Mod+${key}`);
+    }
+    const changed = updateSetting(DEFAULT_APP_SETTINGS, "keybindings.graph.fit", "KeyQ");
+    session.applicationKeybindings = browserApplicationKeybindings(changed.keybindings);
+    assert.equal(pressKey(contents, { key: "f" }), false);
+    assert.equal(pressKey(contents, { key: "q" }), false);
+    assert.deepEqual(events.commands, []);
+
+    for (const key of ["f", "l", "r"]) assert.equal(pressKey(contents, { key, ...mod }), true);
+    pressKey(contents, { key: "P", shift: true, ...mod });
+    pressKey(contents, { key: "F4" });
+    assert.deepEqual(events.commands, [
+      ["find"], ["focus-location"],
+      ["application-shortcut", { commandId: "palette.commands" }],
+      ["application-shortcut", { commandId: "search.nextResult" }],
+    ]);
+    assert.deepEqual(contents.calls, ["reload"]);
+  });
+}
 
 test("App shortcuts in a page go to the app as commands", () => {
   const { contents, events } = guestTab({ session: { applicationKeybindings: { "workbench.action.quickOpen": "Ctrl+Shift+KeyE" } } });

@@ -1,4 +1,5 @@
 import { ChevronRight, Download, FolderOpen, Loader2, Moon, RefreshCw, Settings as SettingsIcon, Sparkles, Sun, X } from "lucide-react";
+import { ComputerWakeChip } from "./ComputerVoice.jsx";
 import { useEffect, useRef, useState } from "react";
 import { PALETTE_COMMAND_ID, QUICK_OPEN_COMMAND_ID } from "../lib/commandPalette.js";
 import { rememberEditingTarget } from "../lib/focusedEditing.js";
@@ -126,6 +127,9 @@ export function GlobalToolbar({
   updateState,
   updateNotice,
   updatedNotice = null,
+  // RT Computer Use's wake word state (ComputerWakeChip), null while it's off.
+  wakeState = null,
+  onOpenWakeSettings,
   view = "graph",
   onApplyUpdate,
   onCheckForUpdates,
@@ -156,6 +160,7 @@ export function GlobalToolbar({
       </div>
       {/* In a narrow window the notices truncate so Settings and the theme button stay on screen. */}
       <div className="flex min-w-0 items-center gap-1">
+        {wakeState ? <ComputerWakeChip state={wakeState} onOpenSettings={onOpenWakeSettings} /> : null}
         {updatedNotice ? (
           <div role="status" aria-label="Raticode updated" className="mr-1 flex h-6 min-w-0 items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 pl-2 text-xs text-indigo-800 dark:border-indigo-400/30 dark:bg-indigo-400/10 dark:text-indigo-200">
             <Sparkles aria-hidden="true" size={13} className="shrink-0" />

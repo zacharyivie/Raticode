@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlarmClock, AlertCircle, BellRing, Check, CheckCircle2, Clock3, Hammer, Hourglass, Moon, MousePointerClick, Pause, PauseCircle, PencilLine, Play, RotateCw, StopCircle, Telescope, Trash2, Workflow, Wrench, XCircle } from "lucide-react";
+import { AlarmClock, AlertCircle, Archive, ArchiveRestore, BellRing, Check, CheckCircle2, Clock3, Hammer, Hourglass, Moon, MousePointerClick, Pause, PauseCircle, PencilLine, Play, RotateCw, StopCircle, Telescope, Trash2, Workflow, Wrench, XCircle } from "lucide-react";
 import { TASK_TYPES, canRetryPrerequisite, runControls } from "../lib/remHome.js";
 import SteadySpinner from "./SteadySpinner.jsx";
 import { acknowledgeRemRun, cancelRemRun, draftRemWorkflow, pauseRemRun, pauseRemTask, resumeRemRun, resumeRemTask, runRemTaskNow, wakeRemRun } from "../lib/remHomeStore.js";
@@ -65,7 +65,9 @@ export function RemMenu({ label, trigger, items, className = "" }) {
 }
 
 // Task controls shared by the sidebar menu and the task sheet footer.
-export function taskActions(task, activity, { onEdit, onDelete }) {
+// [onArchive] offers Archive (a task in Done) and [onRestore] Move back to Done (one the
+// user archived that finished within the last week).
+export function taskActions(task, activity, { onEdit, onDelete, onArchive = null, onRestore = null }) {
   const running = activity.kind === "running" || activity.kind === "queued";
   // A task waiting for others can be started now, which drops what it waits for; a held
   // one also offers to run each named task that didn't succeed again. Times, the self-work
@@ -90,6 +92,8 @@ export function taskActions(task, activity, { onEdit, onDelete }) {
     // Offered once a Daily, Weekly or Custom cron task has passed twice (rem_task_workflow).
     task.workflow_offer ? { id: "make-workflow", label: "Make it a workflow", icon: Workflow, onSelect: () => void draftRemWorkflow(task) } : null,
     activity.kind === "attention" && !activity.held ? { id: "dismiss", label: "Dismiss", icon: Check, onSelect: () => void acknowledgeRemRun(task) } : null,
+    onArchive ? { id: "archive", label: "Archive", icon: Archive, onSelect: onArchive } : null,
+    onRestore ? { id: "restore", label: "Move back to Done", icon: ArchiveRestore, onSelect: onRestore } : null,
     { id: "delete", label: "Delete…", icon: Trash2, danger: true, onSelect: onDelete },
   ].filter(Boolean);
 }

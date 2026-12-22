@@ -49,7 +49,7 @@ from typing import Any
 
 from gofer.core.file_locks import exclusive_file_lock
 from gofer.utils.atomic_output import replace_file
-from gofer.utils.private_files import private_file_problem
+from gofer.utils.private_files import create_private_text, private_file_problem
 
 log = logging.getLogger(__name__)
 
@@ -264,13 +264,10 @@ def write_private_file(path: Path, text: str) -> None:
 
 def create_private_file(path: Path, text: str) -> None:
     """Write [text] to a new file only this account can read; refuse to overwrite."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(path, flags, 0o600)
+        create_private_text(path, text)
     except FileExistsError as exc:
         raise HeadlessError(f"{path} already exists; choose a new file") from exc
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(text)
 
 
 def check_private_file(path: Path, *, secret: bool) -> None:
@@ -594,12 +591,15 @@ _SEGMENT = r"[^/]+"
 # entry matches a route (tests/unit/test_cli_agent_safety.py).
 _AGENT_READS: frozenset[str] = frozenset(
     {
-        # Rem: chat history, tasks, threads, runs, notices, objectives, decisions, the
-        # landing settings and memories. Rem's context stays denied above.
+        # Rem: chat history, tasks, threads, runs, commits' Rems, notices, objectives,
+        # decisions, the landing settings and memories. Rem's context stays denied above.
         "/api/rem/conversation",
+        "/api/rem/conversation-threads/{root_id}",
         "/api/rem/history",
         "/api/rem/tasks",
         "/api/rem/tasks/{task_id}",
+        "/api/rem/commits",
+        "/api/rem/commits/landing",
         "/api/rem/objectives",
         "/api/rem/threads/{thread_id}",
         "/api/rem/threads/{thread_id}/context",
@@ -637,6 +637,9 @@ _AGENT_READS: frozenset[str] = frozenset(
         "/api/workflows/{workflow_id}/retention",
         "/api/workflows/{workflow_id}/tests",
         "/api/workflows/{workflow_id}/tests/results/{result_id}",
+        # Add to tests: a run's saved inputs (never its password inputs) and trigger events
+        # as an unsaved case. It writes nothing.
+        "/api/workflows/{workflow_id}/tests/case-from-run/{run_id}",
         "/api/workflow-shortcuts",
         "/api/workflow-shortcuts/target",
         "/api/workflow-shortcuts/{shortcut_id}",

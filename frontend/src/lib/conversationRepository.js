@@ -1,9 +1,9 @@
 import { loadConversationMessages, saveConversationMessages, removeConversationMessages } from "./conversationStorage.js";
+import { threadMessagesKey as keyFor } from "./threadStorage.js";
 
 // History pages count conversation messages; thoughts and hidden context are extra.
 const CONVERSATION_PAGE_SIZE = 15;
 const SEARCH_PAGE_SIZE = 40;
-const keyFor = id => `gofer-flow-chat-thread:${id}`;
 // 0: thought, loaded on demand. 1: counted message. 2: hidden context.
 const laneOf = message => message.kind === "thought" ? 0 : message.kind === "memory" || message.kind === "continuation-context" ? 2 : 1;
 // Index of the first row of the latest page: everything after the message
@@ -109,7 +109,12 @@ export function createConversationRepository({ indexedDB = globalThis.indexedDB,
       if (!durable) { saveConversationMessages(keyFor(id), messages, storage); return true; }
       const ids = new Set(messages.map(message => message.id));
       const removed = previous.filter(message => !ids.has(message.id)).map(message => message.id);
-      const changed = resequence ? messages : messages.filter(message => !persisted.includes(message));
+      let changed = messages;
+      if (!resequence) {
+        // Edits keep the message ID but replace the object.
+        const persistedMessages = new Set(persisted);
+        changed = messages.filter(message => !persistedMessages.has(message));
+      }
       return enqueue(async () => {
         await migrate(id);
         if (changed.length || removed.length) await write(id, changed, removed, undefined, { resequence });

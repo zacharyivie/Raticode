@@ -195,6 +195,165 @@ def test_rem_writes_only_high_order_goals(board, text):
     assert texts(home) == [text]
 
 
+def refused(home: RemHome, payload: dict[str, Any], **who: Any) -> objectives.ObjectiveRefused:
+    """The refusal ``payload`` gets, after checking the list didn't change."""
+    before = listed(home)
+    with pytest.raises(objectives.ObjectiveRefused) as caught:
+        change(home, payload, **who)
+    assert listed(home) == before
+    return caught.value
+
+
+@pytest.mark.parametrize("text", ["", "x" * (objectives.TEXT_MAX + 1)])
+def test_an_add_with_no_text_or_too_much_is_refused(board, text):
+    home, _, _ = board
+    for payload in ({"action": "add", "text": text}, {"action": "add", "items": [{"text": text}]}):
+        for who in ({"actor": "user"}, {"actor": "rem", "source": "chat"}):
+            error = refused(home, payload, **who)
+            assert error.code == "invalid"
+            assert str(error) == "Write the objective in a short sentence."
+    assert listed(home) == []
+
+
+def test_an_add_that_differs_only_in_case_and_punctuation_is_a_conflict(board):
+    home, _, _ = board
+    change(home, {"action": "add", "text": "Raise UX quality of the studio"}, actor="user")
+    for who in ({"actor": "user"}, {"actor": "rem", "source": "chat"}):
+        error = refused(home, {"action": "add", "text": "raise  UX-quality of the studio!"}, **who)
+        assert error.code == "conflict"
+        assert str(error) == "That objective is already on the list."
+    assert texts(home) == ["Raise UX quality of the studio"]
+
+
+def test_only_rem_may_set_the_objectives(board):
+    home, _, _ = board
+    change(home, {"action": "add", "text": "Keep the docs honest"}, actor="user")
+    error = refused(
+        home, {"action": "set", "items": [{"text": "Raise UX quality of the studio"}]}, actor="user"
+    )
+    assert error.code == "invalid"
+    assert str(error) == "Choose add, edit, remove, check or uncheck."
+    assert texts(home) == ["Keep the docs honest"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Finish REM-42 across the board",  # a ticket key
+        "Fix bugs",  # fewer than three words
+        "Speed up the rem_home.py module",  # a file
+    ],
+)
+def test_rems_set_refuses_an_entry_that_is_not_a_high_order_goal(board, text):
+    home, _, _ = board
+    change(home, {"action": "add", "text": "Keep the docs honest"}, actor="user")
+    error = refused(
+        home,
+        {"action": "set", "items": [{"text": "Raise UX quality of the studio"}, {"text": text}]},
+        actor="rem",
+        source="chat",
+    )
+    assert error.code == "invalid"
+    assert str(error) == objectives.high_order_problem(text) != ""
+    assert texts(home) == ["Keep the docs honest"]
+
+
+def test_the_three_high_order_refusals_each_say_what_is_wrong():
+    assert objectives.high_order_problem("Finish REM-42 across the board") == (
+        "An objective names a goal, not a ticket; put single tasks on the board."
+    )
+    assert objectives.high_order_problem("Fix bugs") == (
+        "An objective needs at least three words naming an area and a direction."
+    )
+    assert objectives.high_order_problem("Speed up the rem_home.py module") == (
+        "An objective names an area to improve, not one file; that's a ticket."
+    )
+    assert objectives.high_order_problem("Raise UX quality of the studio") == ""
+
+
+def test_rems_set_that_names_an_open_objective_again_keeps_its_id(board):
+    home, _, _ = board
+    change(home, {"action": "add", "text": "Raise UX quality of the studio"}, actor="user")
+    change(home, {"action": "add", "text": "Keep the docs honest"}, actor="user")
+    kept = next(i for i in listed(home) if i["text"] == "Raise UX quality of the studio")
+    change(
+        home,
+        {
+            "action": "set",
+            "items": [
+                {
+                    "text": "Raise UX quality of the studio.",
+                    "done_when": "No studio UX ticket is left open",
+                },
+                {"text": "Improve reliability of the Second Brain tools"},
+            ],
+        },
+        actor="rem",
+        source="chat",
+    )
+    by_text = {i["text"]: i for i in listed(home)}
+    assert set(by_text) == {
+        "Raise UX quality of the studio.",
+        "Improve reliability of the Second Brain tools",
+    }
+    renamed = by_text["Raise UX quality of the studio."]
+    assert renamed["id"] == kept["id"] and renamed["created_at"] == kept["created_at"]
+    assert renamed["done_when"] == "No studio UX ticket is left open"
+    assert by_text["Improve reliability of the Second Brain tools"]["id"] != kept["id"]
+
+
+def test_an_edit_to_no_text_or_rems_edit_naming_a_file_is_refused(board):
+    home, _, _ = board
+    change(home, {"action": "add", "text": "Raise UX quality of the studio"}, actor="user")
+    identity = listed(home)[0]["id"]
+    for who in ({"actor": "user"}, {"actor": "rem", "source": "chat"}):
+        error = refused(home, {"action": "edit", "id": identity, "text": "   "}, **who)
+        assert error.code == "invalid"
+        assert str(error) == "Write the objective first, or remove it."
+    named = "Raise UX quality of studio.css"
+    error = refused(
+        home, {"action": "edit", "id": identity, "text": named}, actor="rem", source="chat"
+    )
+    assert error.code == "invalid"
+    assert str(error) == "An objective names an area to improve, not one file; that's a ticket."
+    # The user may still name a file in their own words.
+    change(home, {"action": "edit", "id": identity, "text": named}, actor="user")
+    assert texts(home) == [named]
+
+
+def test_a_full_list_drops_the_oldest_stale_done_objectives_first(board):
+    home, _, _ = board
+    stamp = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def item(name: str, minutes: int, **state: Any) -> dict[str, Any]:
+        moment = (stamp + timedelta(minutes=minutes)).isoformat()
+        return {"id": name, "text": f"Goal {name} of the list", "created_at": moment, **state}
+
+    def done(name: str, minutes: int, stale: bool) -> dict[str, Any]:
+        moment = (stamp + timedelta(minutes=minutes)).isoformat()
+        return item(name, minutes, done=True, done_at=moment, **({"stale": True} if stale else {}))
+
+    # This session's done objectives are older than every stale one, and still kept.
+    current = [done(f"c{n}", n, stale=False) for n in range(10)]
+    stale = [done(f"s{n:03d}", 100 + n, stale=True) for n in range(objectives.MAX_STORED - 15)]
+    opened = [item(f"o{n}", 1000 + n, done=False) for n in range(5)]
+    stored_list(home, [*opened, *stale, *current])
+    assert len(stored_objectives(home)["items"]) == objectives.MAX_STORED
+    change(home, {"action": "add", "text": "One goal past the limit"}, actor="user")
+    change(home, {"action": "add", "text": "Two goals past the limit"}, actor="user")
+    ids = {i["id"] for i in stored_objectives(home)["items"]}
+    assert len(ids) == objectives.MAX_STORED
+    assert "s000" not in ids and "s001" not in ids and "s002" in ids
+    assert {i["id"] for i in current} <= ids and {i["id"] for i in opened} <= ids
+    # Pure: with no stale ones left to drop, the oldest done ones go next; open ones never.
+    rows = [done(f"d{n}", n, stale=False) for n in range(3)] + [
+        item(f"p{n}", 10 + n, done=False) for n in range(objectives.MAX_STORED - 1)
+    ]
+    trimmed = objectives._trim(rows)
+    assert [i["id"] for i in trimmed if i.get("done")] == ["d2"]
+    assert len(trimmed) == objectives.MAX_STORED
+
+
 def test_rem_keeps_only_a_few_open_objectives_of_its_own(board):
     home, _, _ = board
     finish = "Its open reliability tickets are all done"
@@ -789,6 +948,23 @@ def test_with_open_objectives_only_tickets_that_advance_one_start(board):
     for title in ("Render the side pane lazily", "Debounce board polling"):
         assert [r.get("objective", {}).get("id") for r in runs if r["recipe"]["title"] == title]
         assert all(r["objective"]["id"] == goal for r in runs if r["recipe"]["title"] == title)
+    # Their cards share one conversation thread, named after the objective, and the
+    # ranking, which serves no objective, goes in the thread for other self-work.
+    with home.store.read() as db:
+        cards = {
+            str(title): str(root or identity)
+            for identity, title, root in db.execute(
+                "SELECT id, json_extract(body, '$.work.title'), json_extract(body, '$.reply_root') "
+                "FROM messages WHERE id LIKE 'queued-%'"
+            )
+        }
+    served = cards["Render the side pane lazily"]
+    assert cards["Debounce board polling"] == served
+    ranking = next(root for title, root in cards.items() if title.startswith("Rank the backlog"))
+    threads = {t["id"]: t for t in home.store.conversation()["conversation_threads"]}
+    assert threads[served]["title"] == "Improve Raticode UI responsiveness"
+    assert threads[served]["replies"] >= 1
+    assert threads[ranking]["title"] == "Other self-work"
     # The report says once which tickets were left alone, however many passes ran.
     left = report_rows(home, "off_objective")
     assert sorted(r["title"] for r in left) == ["Export the board to CSV", "Rewrite the README"]

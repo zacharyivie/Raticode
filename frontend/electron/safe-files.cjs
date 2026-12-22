@@ -136,14 +136,69 @@ async function createDirectory(target, authorize, { mode = 0o777 } = {}) {
 
 async function copyPath(source, destination, { authorizeSource, authorizeDestination, replace = false }) {
   if (replace) return replacePath(source, destination, { authorizeSource, authorizeDestination, move: false });
-  const sourceRoot = realpathForContainment(source);
-  const destinationRoot = realpathForContainment(destination);
-  authorizeSource(sourceRoot);
-  const authorizeCopyDestination = (target) => {
+  return installCopy(realpathForContainment(source), realpathForContainment(destination), { authorizeSource, authorizeDestination });
+}
+
+function copyDestinationCheck(sourceRoot, authorizeDestination) {
+  return (target) => {
     // Check later directory resolutions too, in case an ancestor becomes a link.
     if (isPathInside(target, sourceRoot)) throw new Error("Cannot copy a directory into itself.");
     authorizeDestination(target);
   };
+}
+
+// Copy into a hidden sibling first and rename it into place only once the whole
+// copy succeeded, so a refused or failed copy leaves nothing at the destination.
+async function installCopy(sourceRoot, destinationRoot, { authorizeSource, authorizeDestination, beforeInstall = async () => {} }) {
+  authorizeSource(sourceRoot);
+  const authorizeCopyDestination = copyDestinationCheck(sourceRoot, authorizeDestination);
+  authorizeCopyDestination(destinationRoot);
+  return withDirectory(path.dirname(destinationRoot), authorizeCopyDestination, async (parent, verifyDestination) => {
+    const target = path.join(parent, path.basename(destinationRoot));
+    const requireAbsent = async () => {
+      try { await fsp.lstat(target); }
+      catch (error) { if (error.code === "ENOENT") return; throw error; }
+      throw new Error("Destination already exists.");
+    };
+    await requireAbsent();
+    await withStaging(parent, destinationRoot, verifyDestination, async (staging) => {
+      await copyTree(sourceRoot, staging.path, { authorizeSource, authorizeDestination });
+      await beforeInstall();
+      await verifyDestination();
+      await requireAbsent();
+      await fsp.rename(staging.entry, target);
+      staging.installed = true;
+    });
+  });
+}
+
+// The staging name is a sibling of the final path, so relative links keep the
+// same depth and are checked as they will resolve once the copy is installed.
+async function withStaging(parent, destinationRoot, verifyDestination, work) {
+  const holder = await fsp.mkdtemp(path.join(parent, ".raticode-transfer-"));
+  const holderName = path.basename(holder);
+  const name = `${holderName}.incoming`;
+  const staging = { holder, holderName, path: path.join(path.dirname(destinationRoot), name), entry: path.join(parent, name), installed: false, keepHolder: false };
+  const cleanUp = async () => {
+    // Cleanup uses the pinned parent. A changed directory must not redirect it.
+    await verifyDestination();
+    if (!staging.installed) await fsp.rm(staging.entry, { recursive: true, force: true });
+    if (!staging.keepHolder) await fsp.rm(holder, { recursive: true, force: true });
+  };
+  let result;
+  try { result = await work(staging); }
+  catch (error) {
+    // Report why the transfer failed, not a later problem cleaning up after it.
+    await cleanUp().catch(() => {});
+    throw error;
+  }
+  await cleanUp();
+  return result;
+}
+
+async function copyTree(sourceRoot, destinationRoot, { authorizeSource, authorizeDestination }) {
+  const authorizeCopyDestination = copyDestinationCheck(sourceRoot, authorizeDestination);
+  authorizeSource(sourceRoot);
   authorizeCopyDestination(destinationRoot);
   async function copy(currentSource, currentDestination) {
     const stat = await fsp.lstat(currentSource);
@@ -243,11 +298,20 @@ async function movePath(source, destination, { authorizeSource, authorizeDestina
       try { await fsp.rename(entry, target); }
       catch (error) {
         if (error.code !== "EXDEV") throw error;
-        // Across volumes, retain the original until the entire copy succeeds.
+        // Across volumes, retain the original until the entire copy succeeds,
+        // and install the copy only while the original still matches it.
         const beforeCopy = await treeVersion(sourceRoot, authorizeSource);
-        await copyPath(sourceRoot, destinationRoot, { authorizeSource, authorizeDestination });
+        await installCopy(sourceRoot, destinationRoot, {
+          authorizeSource, authorizeDestination,
+          beforeInstall: async () => {
+            await verifySource();
+            if (!sameFile(stat, await fsp.lstat(entry)) || beforeCopy !== await treeVersion(sourceRoot, authorizeSource)) throw new Error("Source changed while moving. The original was kept.", { cause: error });
+          },
+        });
         await verifySource();
         await verifyDestination();
+        // Check the whole tree again, not only its top: an edit to a nested file made
+        // while the copy was installed would otherwise be deleted with the original.
         if (!sameFile(stat, await fsp.lstat(entry)) || beforeCopy !== await treeVersion(sourceRoot, authorizeSource)) throw new Error("Source changed while moving. The original and copied destination were kept.", { cause: error });
         await fsp.rm(entry, { recursive: stat.isDirectory() });
       }
@@ -277,18 +341,11 @@ async function replacePath(source, destination, { authorizeSource, authorizeDest
     // Capture descendants too before copying so replacement retains those edits.
     const originalVersion = original ? await treeVersion(destinationRoot, authorizeDestination) : null;
     await verifyDestination();
-    const holder = await fsp.mkdtemp(path.join(parent, ".raticode-transfer-"));
-    const holderName = path.basename(holder);
-    // The staging path is a sibling of the final path, so relative links retain
-    // the same depth and interpretation when a copied folder is installed.
-    const stagingName = `${holderName}.incoming`;
-    const staging = path.join(path.dirname(destinationRoot), stagingName);
-    const stagedEntry = path.join(parent, stagingName);
-    const backup = path.join(holder, "original");
-    let backedUp = false, installed = false, preserveBackup = false;
-    try {
+    return withStaging(parent, destinationRoot, verifyDestination, async (staging) => {
+      const backup = path.join(staging.holder, "original");
+      let backedUp = false;
       const version = await treeVersion(sourceRoot, authorizeSource);
-      await copyPath(sourceRoot, staging, { authorizeSource, authorizeDestination });
+      await copyTree(sourceRoot, staging.path, { authorizeSource, authorizeDestination });
       await verifyDestination();
       if (version !== await treeVersion(sourceRoot, authorizeSource)) throw new Error("Source changed while transferring. Retry the action.");
       await withDirectory(path.dirname(sourceRoot), authorizeSource, async (sourceParent, verifySource) => {
@@ -302,11 +359,11 @@ async function replacePath(source, destination, { authorizeSource, authorizeDest
         if (original && originalVersion !== await treeVersion(destinationRoot, authorizeDestination)) throw new Error("Destination changed while transferring. Retry the action.");
         await verifyDestination();
         if (original) { await fsp.rename(target, backup); backedUp = true; }
-        try { await fsp.rename(stagedEntry, target); installed = true; }
+        try { await fsp.rename(staging.entry, target); staging.installed = true; }
         catch (error) {
           if (backedUp) {
             try { await fsp.rename(backup, target); backedUp = false; }
-            catch { preserveBackup = true; throw new Error(`Replacement failed. The original is saved in ${path.join(path.dirname(destinationRoot), holderName, "original")}.`); }
+            catch { staging.keepHolder = true; throw new Error(`Replacement failed. The original is saved in ${path.join(path.dirname(destinationRoot), staging.holderName, "original")}.`); }
           }
           throw error;
         }
@@ -316,12 +373,7 @@ async function replacePath(source, destination, { authorizeSource, authorizeDest
           await fsp.rm(sourceEntry, { recursive: sourceStat.isDirectory() });
         }
       });
-    } finally {
-      // Cleanup uses the pinned parent. A changed directory must not redirect it.
-      await verifyDestination();
-      if (!installed) await fsp.rm(stagedEntry, { recursive: true, force: true });
-      if (!preserveBackup) await fsp.rm(holder, { recursive: true, force: true });
-    }
+    });
   });
 }
 

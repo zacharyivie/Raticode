@@ -7,8 +7,10 @@ const { Worker, isMainThread, parentPort, workerData } = require("node:worker_th
 const run = promisify(execFile);
 const digest = (buffer) => createHash("sha256").update(buffer).digest("hex");
 const safeFiles = require("./safe-files.cjs");
+const { runGit } = require("./git-status.cjs");
 // The earlier brand's variable name still works for existing benchmark setups.
 const LEGACY_READ_CONCURRENCY_ENV = `${require("./brand-compat.json").brand.toUpperCase()}_SEARCH_READ_CONCURRENCY`;
+const FILE_LIMIT = 2 * 1024 * 1024;
 const excluded = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next"]);
 
 function compileRegex(source, flags, field) {
@@ -21,6 +23,35 @@ function compileGlobs(value) {
     const source = glob.split(/(\*\*\/|\*\*|\*|\?)/).map((part) => part === "**/" ? "(?:.*/)?" : part === "**" ? ".*" : part === "*" ? "[^/]*" : part === "?" ? "[^/]" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
     return new RegExp(`${glob.includes("/") ? "^" : "(?:^|/)"}${source}(?:/|$)`);
   });
+}
+
+// Ignoring case, the search matches "ſ" (long s) for s and the Kelvin sign for k,
+// which git's -i doesn't, and git folds letters past ASCII by its own rules. Git then
+// looks only for the query's longest stretch of other ASCII characters; the full query
+// is matched here.
+function gitSearchText(query, matchCase) {
+  if (matchCase) return query;
+  return query.split(/[\u0080-\uffff]|[ks]/i).reduce((longest, part) => part.length > longest.length ? part : longest, "");
+}
+
+// The files git finds the text in, read with Source Control's settings: no filesystem
+// monitor, no optional locks and the repository's own commands turned off. Tracked and
+// untracked files it doesn't ignore are the same set ls-files lists. No -I: a
+// .gitattributes `binary` marks text files git would skip. Null means search every file.
+async function filesHoldingText(root, query, matchCase) {
+  const text = gitSearchText(query, matchCase);
+  if (!text) return null;
+  const args = ["-C", root, "grep", "-l", "-z", "--untracked", "--no-textconv", "--no-recurse-submodules", "--no-full-name", "--no-color", "-F", ...(matchCase ? [] : ["-i"]), "-e", text, "--", "."];
+  let output;
+  try { output = await runGit(args, { timeout: 3000, withStderr: true }); }
+  catch (error) {
+    // Exit code 1 means no file holds the text.
+    if (error.code !== 1) return null;
+    output = error;
+  }
+  // A file git couldn't read is reported here; the full scan counts it as skipped.
+  if (output.stderr) return null;
+  return new Set(String(output.stdout).split("\0").filter(Boolean));
 }
 
 async function scanProject(root, options = {}) {
@@ -46,11 +77,20 @@ async function scanProject(root, options = {}) {
     const replaced = line.replace(single, options.replacement);
     return replaced.slice(match.index, replaced.length - (line.length - match.index - match[0].length));
   }
+  // For a replace, the matches each file lists by line and column; a file without a
+  // list has every match replaced.
+  const selections = new Map();
+  if (replacing && options.includeContent && Array.isArray(options.files)) {
+    for (const file of options.files) if (Array.isArray(file.matches)) selections.set(file.path, new Set(file.matches.map(({ lineNumber, column }) => `${lineNumber}:${column}`)));
+  }
   const deadline = Date.now() + 10000;
   let candidates;
+  // Files git found the text in, or null to read every candidate.
+  let listed = null;
   try {
     const { stdout } = await run("git", ["-c", "core.fsmonitor=false", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 });
     candidates = [...new Set(stdout.split("\0").filter(Boolean))].sort();
+    if (!options.regex && options.gitPrefilter !== false) listed = await filesHoldingText(root, query, Boolean(options.matchCase));
   } catch {
     candidates = [];
     async function walk(directory) {
@@ -79,9 +119,14 @@ async function scanProject(root, options = {}) {
     try {
       // Do not follow symlinks, including links in parent directories.
       if (await fs.realpath(target) !== target) return {};
-      const buffer = await safeFiles.readFile(target, { maxBytes: 2 * 1024 * 1024 });
+      if (listed && !listed.has(relativePath)) {
+        // Git read it and found no match. What the read below would skip is still counted.
+        const entry = await fs.lstat(target);
+        return !entry.isFile() || entry.size > FILE_LIMIT ? { skipped: true } : {};
+      }
+      const buffer = await safeFiles.readFile(target, { maxBytes: FILE_LIMIT });
       if (buffer.includes(0) || !Buffer.from(buffer.toString("utf8")).equals(buffer)) return {};
-      if (buffer.length > 2 * 1024 * 1024) return { skipped: true };
+      if (buffer.length > FILE_LIMIT) return { skipped: true };
       return { buffer, target };
     } catch { return { skipped: true }; }
   }
@@ -101,6 +146,10 @@ async function scanProject(root, options = {}) {
     if (!buffer) continue;
     try {
       const matches = [];
+      const selected = selections.get(target);
+      // Line index to the selected matches on it: where each starts, how long it is
+      // and what it becomes.
+      const chosen = new Map();
       const lines = buffer.toString("utf8").split(/\r?\n/);
       for (let index = 0; index < lines.length; index++) {
         pattern.lastIndex = 0;
@@ -109,6 +158,10 @@ async function scanProject(root, options = {}) {
           const start = Math.max(0, match.index - 12);
           const entry = { lineNumber: index + 1, column: match.index + 1, text: lines[index].slice(start, match.index + match[0].length + 120), offset: match.index - start, length: match[0].length };
           if (replacing) entry.replacement = replacementFor(lines[index], match);
+          if (selected?.has(`${entry.lineNumber}:${entry.column}`)) {
+            if (!chosen.has(index)) chosen.set(index, []);
+            chosen.get(index).push({ start: match.index, length: match[0].length, text: entry.replacement });
+          }
           matches.push(entry);
           result.count++;
         }
@@ -118,7 +171,17 @@ async function scanProject(root, options = {}) {
         const file = { path: target, relativePath, matches, hash: digest(buffer) };
         if (replacing && options.includeContent) {
           file.previous = buffer.toString("utf8");
-          file.content = buffer.toString("utf8").split(/(\r?\n)/).map((line, index) => index % 2 ? line : line.replace(pattern, options.regex ? options.replacement : () => options.replacement)).join("");
+          if (selected) {
+            const found = [...chosen.values()].reduce((total, list) => total + list.length, 0);
+            // A listed match the scan didn't find means the file changed.
+            file.unmatched = found < selected.size;
+            file.replaced = found;
+            // Right to left on each line, so the earlier matches' columns still hold.
+            file.content = file.previous.split(/(\r?\n)/).map((line, index) => index % 2 ? line : (chosen.get(index / 2) || []).reduceRight((text, { start, length, text: replaced }) => text.slice(0, start) + replaced + text.slice(start + length), line)).join("");
+          } else {
+            file.replaced = matches.length;
+            file.content = file.previous.split(/(\r?\n)/).map((line, index) => index % 2 ? line : line.replace(pattern, options.regex ? options.replacement : () => options.replacement)).join("");
+          }
         }
         result.files.push(file);
       }
@@ -163,21 +226,35 @@ async function listProjectFiles(root) {
   };
 }
 // Regex runs off the Electron main thread so pathological expressions can be stopped.
-function runSearchWorker(root, options) {
-  return new Promise((resolve, reject) => {
+function startSearchWorker(root, options) {
+  let cancel;
+  const promise = new Promise((resolve, reject) => {
     const worker = new Worker(__filename, { workerData: { root, options } });
     const timer = setTimeout(() => { void worker.terminate(); reject(new Error("Search timed out. Simplify the expression or exclude more files.")); }, 12000);
+    cancel = () => { clearTimeout(timer); void worker.terminate(); resolve({ cancelled: true }); };
     worker.once("message", (message) => { clearTimeout(timer); if (message.error) reject(new Error(message.error)); else resolve(message.result); });
     worker.once("error", (error) => { clearTimeout(timer); reject(error); });
     worker.once("exit", (code) => { clearTimeout(timer); if (code) reject(new Error("Search worker stopped.")); });
   });
+  return { promise, cancel };
 }
+function runSearchWorker(root, options) {
+  return startSearchWorker(root, options).promise;
+}
+// One search per window: a new one stops the worker of the one before it, whose call
+// resolves as { cancelled: true }.
+const windowSearches = new Map();
 // Results carry each match's replacement text, never whole files.
-function searchProject(root, options = {}) {
-  return runSearchWorker(root, { ...options, includeContent: false });
+function searchProject(root, options = {}, { windowId } = {}) {
+  if (windowId !== undefined) windowSearches.get(windowId)?.cancel();
+  const search = startSearchWorker(root, { ...options, includeContent: false });
+  if (windowId === undefined) return search.promise;
+  windowSearches.set(windowId, search);
+  const settled = () => { if (windowSearches.get(windowId) === search) windowSearches.delete(windowId); };
+  search.promise.then(settled, settled);
+  return search.promise;
 }
 
-const FILE_LIMIT = 2 * 1024 * 1024;
 const UNDO_LIMIT = 20 * 1024 * 1024;
 // The latest replace only, in memory: each changed file's earlier text and the
 // hash of what the replace wrote. The next replace or a restart drops it.
@@ -189,14 +266,27 @@ function insideRoot(root) {
   };
 }
 
+const position = (value) => Number.isSafeInteger(value) && value >= 1;
+// Each file is { path, hash } with an optional matches: [{ lineNumber, column }] that
+// limits the replace to those matches.
+function replaceTargets(files) {
+  if (!Array.isArray(files) || !files.length) throw new Error("Search again before replacing.");
+  return files.map(({ path: filePath, hash, matches }) => {
+    if (matches === undefined) return { path: filePath, hash };
+    if (!Array.isArray(matches) || !matches.length || !matches.every((match) => position(match?.lineNumber) && position(match?.column))) throw new Error("Search again before replacing.");
+    return { path: filePath, hash, matches: matches.map(({ lineNumber, column }) => ({ lineNumber, column })) };
+  });
+}
+
 async function replaceProject(root, options = {}) {
-  if (typeof options.replacement !== "string" || !Array.isArray(options.files) || !options.files.length) throw new Error("Search again before replacing.");
+  if (typeof options.replacement !== "string") throw new Error("Search again before replacing.");
+  const targets = replaceTargets(options.files);
   lastReplace = null;
-  const result = await runSearchWorker(root, { ...options, includeContent: true });
+  const result = await runSearchWorker(root, { ...options, files: targets, includeContent: true });
   if (result.truncated) throw new Error("Narrow your search before replacing. Results are incomplete.");
-  const files = options.files.map((expected) => {
+  const files = targets.map((expected) => {
     const file = result.files.find((entry) => entry.path === expected.path);
-    if (!file || file.hash !== expected.hash) throw new Error("Files changed since the search. Refresh the results before replacing.");
+    if (!file || file.hash !== expected.hash || file.unmatched) throw new Error("Files changed since the search. Refresh the results before replacing.");
     return file;
   });
   let count = 0;
@@ -214,7 +304,7 @@ async function replaceProject(root, options = {}) {
       const previous = Buffer.from(file.previous, "utf8");
       const written = Buffer.from(file.content, "utf8");
       await safeFiles.writeFile(file.path, written, { expectedHash: file.hash, digest, maxBytes: FILE_LIMIT, authorize: insideRoot(root) });
-      count += file.matches.length;
+      count += file.replaced;
       changed.push(file.path);
       undo.bytes += previous.length + written.length;
       if (undo.bytes <= UNDO_LIMIT) undo.files.push({ path: file.path, relativePath: file.relativePath, previous, hash: digest(written), size: written.length });

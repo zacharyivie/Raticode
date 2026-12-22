@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.raticode.mobile.live.ChatImageMode
 import dev.raticode.mobile.live.ChatLink
 import dev.raticode.mobile.live.ChatLinks
 import dev.raticode.mobile.live.CodeHighlight
@@ -63,9 +64,10 @@ internal val LocalChatLinks = staticCompositionLocalOf<ChatLinkHandler?> { null 
 internal class LinkContext(val handler: ChatLinkHandler?, val source: LinkSource?, val style: TextLinkStyles, val mentions: List<String> = emptyList(),
                            val tickets: Map<String, dev.raticode.mobile.live.RemTicket> = emptyMap(),
                            val inline: Map<String, androidx.compose.foundation.text.InlineTextContent> = emptyMap(),
-                           val keyWidths: Map<String, Dp> = emptyMap(), val inTable: Boolean = false) {
+                           val keyWidths: Map<String, Dp> = emptyMap(), val inTable: Boolean = false,
+                           val images: ChatImageMode = ChatImageMode.TAP) {
     /** The same links for text in a table cell. */
-    fun inTableCell() = LinkContext(handler, source, style, mentions, tickets, inline, keyWidths, inTable = true)
+    fun inTableCell() = LinkContext(handler, source, style, mentions, tickets, inline, keyWidths, inTable = true, images = images)
 }
 
 /**
@@ -93,8 +95,13 @@ private fun markdownStyle(): MarkdownStyle = LocalMarkdownStyle.current ?: Mater
     MarkdownStyle(type.bodyLarge, type.bodySmall, 6.dp, 6.dp, listOf(type.titleLarge, type.titleMedium) + List(4) { type.titleSmall }, 6.dp)
 }
 
+/**
+ * [images] is how web images load, by the desktop's rules: a reply's RemMessage.imageMode, [ChatImageMode.LOAD] for an
+ * opened file, [ChatImageMode.NONE] for ticket text, and tap-to-load ([ChatImageMode.TAP]) everywhere else.
+ */
 @Composable
-internal fun ChatMarkdown(value: String, compact: Boolean = false, source: LinkSource? = null, mentions: List<String> = emptyList()) {
+internal fun ChatMarkdown(value: String, compact: Boolean = false, source: LinkSource? = null, mentions: List<String> = emptyList(),
+                          images: ChatImageMode = ChatImageMode.TAP) {
     val document = remember(value) { markdownParser.parse(value) }
     val color = MaterialTheme.colorScheme.primary
     // Board ticket keys the desktop found on the board show as pills; Rem's chat provides them.
@@ -105,7 +112,7 @@ internal fun ChatMarkdown(value: String, compact: Boolean = false, source: LinkS
     val ticketInline = ticketInlineContent(named, tickets, tableTextStyle())
     val links = LinkContext(LocalChatLinks.current, source,
         TextLinkStyles(SpanStyle(color = color, textDecoration = TextDecoration.Underline), pressedStyle = SpanStyle(color = color, background = color.copy(alpha = .14f))),
-        mentions, tickets, ticketInline.content, ticketInline.keyWidths)
+        mentions, tickets, ticketInline.content, ticketInline.keyWidths, images = images)
     val style = markdownStyle()
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) style.compactSpacing else style.spacing)) { MarkdownBlocks(document, compact, links) }
 }
@@ -154,11 +161,13 @@ private fun MarkdownBlocks(parent: Node, compact: Boolean, links: LinkContext) {
             is Heading -> Text(inlineMarkdown(block, links), Modifier.semantics { heading() },
                 style = style.headings[(block.level - 1).coerceIn(0, style.headings.lastIndex)], inlineContent = links.inline)
             else -> {
-                // Images render below their paragraph's text, in order, like desktop's inline images.
+                // Images render below their paragraph's text, in order, like desktop's inline images. Without images
+                // their alt text stays in the paragraph instead.
                 val text = inlineMarkdown(block, links)
-                if (text.isNotBlank() || markdownImages(block).isEmpty())
+                val shown = if (links.images == ChatImageMode.NONE) emptyList() else markdownImages(block)
+                if (text.isNotBlank() || shown.isEmpty())
                     Text(text, style = body, inlineContent = links.inline)
-                markdownImages(block).forEach { (url, alt) -> ChatImageView(url, alt) }
+                shown.forEach { (url, alt) -> ChatImageView(url, alt, links.images) }
             }
         }
         node = block.next
@@ -360,7 +369,8 @@ internal fun inlineMarkdown(node: Node, links: LinkContext): AnnotatedString = b
                     if (link == null) visit(current)
                     else linked(link) { if (current.firstChild == null) append(current.destination) else visitPlain(current) }
                 }
-                is Image, is TaskListItemMarker -> {}
+                is Image -> if (links.images == ChatImageMode.NONE) append(altText(current))
+                is TaskListItemMarker -> {}
                 is HtmlInline -> append(current.literal)
                 else -> visit(current)
             }

@@ -74,7 +74,7 @@ arguments: {"query": "{{topic}}", "maxResults": 5, "include_closed": false}
 ```
 
 - <span v-pre>`{{name}}`</span> puts in a value bound with `with`. A value that is only <span v-pre>`"{{name}}"`</span> keeps its type, so a bound number stays a number and a bound object stays an object.
-- `arguments: "{{name}}"` takes the whole object from one binding. A bound string must hold a JSON object.
+- <span v-pre>`arguments: "{{name}}"`</span> takes the whole object from one binding. A bound string must hold a JSON object.
 - `with: arguments: node.prep.output` replaces the authored arguments for the run.
 - A Rattish block map works too, but its unquoted keys ignore case, so `maxResults:` would reach the tool as `maxresults`. The Studio warns about such keys. Quote them (`"maxResults": 5`) or use JSON.
 

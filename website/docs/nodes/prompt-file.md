@@ -30,7 +30,7 @@ Node step:
 ```
 
 - Use inline `template` or `template-path`, not both.
-- `variables` holds string values. Extra `with` bindings add more locals. Refer to them as `{{name}}`.
+- `variables` holds string values. Extra `with` bindings add more locals. Refer to them as <span v-pre>`{{name}}`</span>.
 - By default the node creates missing parent folders and replaces an existing file. Set `overwrite: false` to keep an existing prompt.
 - Output includes the rendered `content`, `prompt`, `path` and the input map.
 

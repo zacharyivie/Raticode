@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
+from gofer.utils.list_text import and_list
+
 # Rem reads unread messages this long after the newest one and after the last keystroke.
 QUIET_SECONDS = 10.0
 # No keystroke or dictation report for this long means the user stopped typing.
@@ -39,13 +41,6 @@ TYPING_LABEL = "Waiting for you to finish typing"
 QUIET_LABEL = "Waiting for more messages"
 
 
-def names_line(names: list[str]) -> str:
-    """ "Cody", "Rem and Cody" or "Rem, Pax and Cody"."""
-    if len(names) <= 1:
-        return "".join(names)
-    return f"{', '.join(names[:-1])} and {names[-1]}"
-
-
 def waiting_label(typing: bool, names: list[str] | None = None) -> str:
     """The waiting line, naming the Rems the unread messages go to when there are several.
 
@@ -56,12 +51,29 @@ def waiting_label(typing: bool, names: list[str] | None = None) -> str:
     if not names:
         return plain
     verb = "is" if len(names) == 1 else "are"
-    return f"{names_line(names)} {verb} {plain[0].lower()}{plain[1:]}"
+    return f"{and_list(names)} {verb} {plain[0].lower()}{plain[1:]}"
 
 
 def reading_label(count: int) -> str:
     """What the chat shows while Rem reads [count] messages and gathers their context."""
     return "Reading your messages" if count > 1 else "Reading your message"
+
+
+def reading_state(ids: list[str], owner: str) -> dict[str, Any]:
+    """The reply fields that start [owner]'s reply to the messages [ids], oldest first.
+
+    The default Rem's conversation, an added Rem's lane and an extra reply all begin
+    their reply with these; ``batch`` lists the messages only when there are several.
+    """
+    state: dict[str, Any] = {
+        "turn_state": "replying",
+        "pending": ids[-1],
+        "reply_owner": owner,
+        "turn_label": reading_label(len(ids)),
+    }
+    if len(ids) > 1:
+        state["batch"] = list(ids)
+    return state
 
 
 def responding_label(count: int) -> str:
@@ -123,9 +135,19 @@ def next_batch(waiting: list[dict[str, Any]]) -> list[dict[str, Any]]:
     A message Raticode sent for the user is read alone. Otherwise every typed message
     from the start of the list, up to MAX_BATCH, stopping at one that shares the screen:
     its screen goes with the reply to it (the last of the batch), so it ends the batch.
+    Phrases said in one live voice session that waited behind a reply are read together
+    too, in the order they were said, up to MAX_BATCH.
     """
     if not waiting:
         return []
+    session = waiting[0].get("voice_session")
+    if waiting[0].get("source") == "voice" and session:
+        spoken: list[dict[str, Any]] = []
+        for entry in waiting[:MAX_BATCH]:
+            if entry.get("source") != "voice" or entry.get("voice_session") != session:
+                break
+            spoken.append(entry)
+        return spoken
     if not typed(waiting[0]):
         return [waiting[0]]
     batch: list[dict[str, Any]] = []
@@ -168,6 +190,9 @@ def read_together(messages: list[dict[str, Any]]) -> dict[str, Any]:
             entry["files"] = files
         if message.get("source") == "phone":
             entry["from_phone"] = True
+        if message.get("source") == "voice":
+            # Said aloud in live voice: Rem tidies what speech recognition heard.
+            entry["from_voice"] = True
         shown.append(entry)
     return {"id": messages[-1]["id"], "messages": shown}
 

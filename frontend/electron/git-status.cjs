@@ -19,7 +19,7 @@ function runnerMap(collection, runner) {
 function isGitRead(args) {
   const offset = args[0] === "-C" ? 2 : 0;
   const [command, subcommand] = args.slice(offset);
-  return ["status", "rev-parse", "for-each-ref", "rev-list", "show", "diff", "log", "check-ref-format", "cat-file", "ls-files"].includes(command)
+  return ["status", "rev-parse", "for-each-ref", "rev-list", "show", "diff", "log", "check-ref-format", "cat-file", "ls-files", "grep"].includes(command)
     || (command === "branch" && subcommand === "--show-current")
     || (command === "remote" && !subcommand)
     || (command === "stash" && ["list", "show"].includes(subcommand))
@@ -124,7 +124,9 @@ function readPorcelain(projectRoot, runner, includeBranch = false) {
 // every command a repository-scoped setting names (CWE-78). An empty hook command makes
 // git fail, so hooks become `true` instead. Filters from the user's global or system
 // config, and git-lfs set up with `git lfs install --local`, still run.
-const REPOSITORY_COMMAND_KEYS = "^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|hook\\..+\\.command)$";
+// The gpg keys name the program `git log` and `git show` run to check a signed commit's
+// signature when the repository also sets `log.showSignature`; reads pin that off too.
+const REPOSITORY_COMMAND_KEYS = "^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|hook\\..+\\.command|gpg\\.program|gpg\\.(openpgp|x509|ssh)\\.program|gpg\\.ssh\\.defaultkeycommand)$";
 const TRUSTED_FILTER_COMMAND = /^git-lfs (?:filter-process|clean -- %f|smudge -- %f)$/;
 const REPOSITORY_SCOPES = new Set(["local", "worktree"]);
 const commandOverrideReads = new Map();
@@ -144,11 +146,28 @@ function parseRepositoryCommandConfig(output) {
     // A required filter with no command fails the read; mark it optional instead.
     if (key.startsWith("filter.")) overrides.add(`${key.slice(0, key.lastIndexOf("."))}.required`);
   }
-  return [...overrides].flatMap(key => ["-c", `${key}=${harmlessCommand(key)}`]);
+  return [...overrides].map(key => [key, harmlessCommand(key)]);
+}
+
+// Git settings for one command as GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and
+// GIT_CONFIG_VALUE_<n>, added after any entries `environment` already holds. Keys a
+// repository named (a filter `x=y`, a hook `a=b`, a diff driver with a space) never go
+// through `-c key=value`: `-c` splits at the first "=", so `filter.x=y.clean=` became
+// the key `filter.x` and the planted command still ran, and a key with a space and "="
+// made every read fail. Settings here are command scope, like `-c`.
+function configEnvironment(settings, environment = process.env) {
+  const inherited = /^\d+$/.test(String(environment.GIT_CONFIG_COUNT ?? "")) ? Number(environment.GIT_CONFIG_COUNT) : 0;
+  if (!settings.length) return {};
+  const env = { GIT_CONFIG_COUNT: String(inherited + settings.length) };
+  settings.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${inherited + index}`] = key;
+    env[`GIT_CONFIG_VALUE_${inherited + index}`] = value;
+  });
+  return env;
 }
 
 function harmlessCommand(key) {
-  if (key.endsWith(".required")) return "false";
+  if (key.endsWith(".required") || key.startsWith("gpg.")) return "false";
   return key.startsWith("hook.") ? "true" : "";
 }
 
@@ -315,6 +334,7 @@ async function runGit(args, options = {}) {
   const overrides = mutates ? [] : await repositoryCommandOverrides(args, options, execFileImpl);
   if (mutates) gitReadGeneration += 1;
   const command = withoutNestedStatus(args);
+  const environment = { ...process.env, ...options.env };
   return new Promise((resolve, reject) => {
     const child = execFileImpl(
       "git",
@@ -323,22 +343,30 @@ async function runGit(args, options = {}) {
       // `diff.submodule=short` pins git's default against a global `diff.submodule=diff`,
       // which makes a patch diff run `git diff` inside a nested repository whose commit
       // changed, where that repository's own diff programs run.
-      mutates ? [...MUTATING_SETTINGS, ...command] : ["-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false", ...overrides, ...command],
+      // `log.showSignature=false`: a folder's own config could turn on signature checks,
+      // so `git log` and `git show` would run its `gpg.program` on a signed commit.
+      mutates ? [...MUTATING_SETTINGS, ...command] : ["-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false", "-c", "log.showSignature=false", ...command],
       {
         cwd: options.cwd,
         encoding: options.encoding || "utf8",
         maxBuffer: GIT_OUTPUT_LIMIT,
         windowsHide: true,
-        timeout: 120000,
-        env: { ...process.env, ...options.env, GIT_TERMINAL_PROMPT: "0", ...(!mutates ? { GIT_OPTIONAL_LOCKS: "0" } : {}) },
+        timeout: options.timeout || 120000,
+        // The repository's command overrides go in the environment (configEnvironment).
+        // GIT_NO_LAZY_FETCH: in a folder whose own config names a promisor remote, a read
+        // that needs a missing object would fetch it, running the folder's core.sshCommand
+        // (or any transport it names). Automatic reads never fetch; they fail instead.
+        // Git older than 2.44 ignores GIT_NO_LAZY_FETCH; GIT_ALLOW_PROTOCOL=none allows no
+        // transport, so the fetch fails there too.
+        env: { ...environment, ...configEnvironment(overrides, environment), GIT_TERMINAL_PROMPT: "0", ...(!mutates ? { GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" } : {}) },
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (mutates) gitReadGeneration += 1;
         if (error) {
-          reject(error);
+          reject(options.withStderr ? Object.assign(error, { stdout, stderr }) : error);
           return;
         }
-        resolve(stdout);
+        resolve(options.withStderr ? { stdout, stderr } : stdout);
       },
     );
     if (options.input != null && child?.stdin) {
@@ -626,8 +654,26 @@ async function changeGitHunk(targetPath, action, line, options = {}) {
   const diff = await runner(["-C", root, "diff", ...(group === "staged" ? ["--cached"] : []), "--no-color", "--no-ext-diff", "--no-textconv",
     "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--", `:(literal)${relativePath}`], { encoding: "buffer" });
   const patch = singleHunkPatch(Buffer.isBuffer(diff) ? diff : Buffer.from(String(diff)), line, action);
-  await runner(["-C", root, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", ...(action === "unstage" ? ["--reverse"] : []), "-"], { input: patch });
+  await runner(["-C", root, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", ...(action === "unstage" ? ["--reverse"] : []), "-"], { input: patch, env: await noIndexHooks(root, runner) });
   return { root };
+}
+
+// Writing the index runs the repository's post-index-change hooks. The nested-repository
+// refusal can't see every layout an agent can build (a forged `.git` file whose
+// `commondir` names the project's Git folder, a project folder that isn't a repository,
+// an opened project that is the agent's own repository), so staging one change runs no
+// hook at all: no hooks folder, and every `hook.<name>.command` in any config made
+// harmless. The whole-file Stage and the Commit button keep the repository's hooks.
+// The settings go in the environment (configEnvironment), never `-c key=value`: a hook
+// named `a=b` (`hook.a=b.command`) would become the key `hook.a` and keep its command.
+const NO_HOOKS_FOLDER = "/dev/null";
+
+async function noIndexHooks(root, runner, environment = process.env) {
+  // Exit code 1 means no hook is named in config.
+  const named = await Promise.resolve(runner(["-C", root, "config", "-z", "--name-only", "--get-regexp", "^hook\\..+\\.command$"]))
+    .then(output => String(output), () => "");
+  const keys = [...new Set(named.split("\0").filter(Boolean))];
+  return configEnvironment([["core.hooksPath", NO_HOOKS_FOLDER], ...keys.map(key => [key, "true"])], environment);
 }
 
 async function switchGitBranch(projectRoot, branch, options = {}) {
@@ -856,11 +902,13 @@ async function readGitHistory(projectRoot, options = {}) {
   const missing = new Set(unavailable.map(ref => ref.id));
   if (selected?.some(ref => ref !== "HEAD" && !categories.has(ref) && !missing.has(ref) && !refs.some(item => item.id === ref))) throw new Error("Choose an existing history branch or tag.");
   const limit = Math.min(5000, Math.max(100, Math.trunc(Number(options.limit) || 100)));
-  // Refs by name, not --branches/--remotes/--tags, which would also walk the missing ones.
+  // The commits checked above, not ref names or --branches/--remotes/--tags: a ref
+  // deleted or moved since for-each-ref (landing cleanup removes branches) would
+  // otherwise fail the whole log with "bad revision". Labels come from the refs list.
   const revisions = [...new Set((selected ?? ["HEAD", ...categories]).flatMap(ref => {
-    if (ref === "HEAD") return head ? [ref] : [];
-    if (categories.has(ref)) return refs.filter(item => item.type === ref).map(item => item.id);
-    return missing.has(ref) ? [] : [ref];
+    if (ref === "HEAD") return head ? [head] : [];
+    if (categories.has(ref)) return refs.filter(item => item.type === ref).map(item => item.hash);
+    return refs.filter(item => item.id === ref).map(item => item.hash);
   }))];
   if (!revisions.length) return { active: true, commits: [], refs, unavailable, head, root, hasMore: false };
   // Through stdin: a repository with thousands of tags would pass the command line limit.
@@ -1109,5 +1157,6 @@ module.exports = {
   sourceControlStatus,
   applyStash,
   nestedRepositorySettings,
+  MUTATING_SETTINGS,
   NO_RECURSE,
 };

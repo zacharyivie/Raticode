@@ -31,13 +31,6 @@ RESTORED = (
 
 
 @pytest.fixture
-def data_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "data"
-    path.mkdir()
-    return path
-
-
-@pytest.fixture
 def source(tmp_path: Path) -> Path:
     path = tmp_path / "project" / "workflow.rattish"
     path.parent.mkdir()

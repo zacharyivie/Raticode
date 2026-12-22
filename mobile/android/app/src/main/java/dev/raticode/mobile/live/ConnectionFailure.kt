@@ -6,10 +6,17 @@ import java.net.ConnectException
 import java.net.NoRouteToHostException
 import javax.net.ssl.SSLException
 
-/** Only fixed diagnostics reach UI; exception messages may contain private transport data. */
-internal class ConnectionFailure(val guidance: String) : IOException(guidance)
+/**
+ * Only fixed diagnostics reach UI; exception messages may contain private transport data. [unreached] is true when the
+ * desktop never answered: the socket didn't open, or the desktop went quiet mid-session. Only then can it be asleep,
+ * so only then does the phone offer to wake it. A desktop that took the connection is awake, whatever failed after.
+ */
+internal class ConnectionFailure(val guidance: String, val unreached: Boolean = false) : IOException(guidance)
 
 internal enum class ConnectionStage { CONNECTING, AUTHENTICATION, BINDING, CONFIRMATION, READY }
+
+/** A failure on this phone after the desktop let it in: the desktop is awake, so this says not to look there. */
+internal const val PHONE_FAILURE_GUIDANCE = "Your desktop answered, but Raticode on this phone hit an error and is reconnecting. The Developer log names it under This phone."
 
 internal const val NO_ADDRESS_GUIDANCE = "No desktop Wi-Fi address is saved. Enter the address and port shown in desktop Paired devices."
 

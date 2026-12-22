@@ -76,6 +76,15 @@ Fields for this node only. The [shared node fields](./index.md#shared-node-field
 
 Input ports and output fields come from the child workflow's public interface. Output follows the child's declared output schema.
 
+## Secrets and passwords in a child
+
+A `with` binding can pass a [secret](../workflows/inputs.md#secrets) or a `"format": "password"` input into a child input, even one the child declares as plain text. The child still treats the value as secret:
+
+- Any child step that reads text containing it shows `[REDACTED]` in place of the value in its output and errors.
+- A [phone notice](./notification.md#phone-notices) from the child sends `[REDACTED]` instead.
+- A child step with `cache:` that reads it saves no answer to the result cache, and an agent or common LLM task step doesn't add the exchange to its `memory`.
+- A child that passes the value on to its own child keeps it secret there too.
+
 ## Preflight and limits
 
 Compiling needs a child interface it can resolve. Preflight checks the child's resources too. You still need to review the child's commands, paths and provider settings.

@@ -3,9 +3,11 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import select
 import socket
 import threading
 import time
+from http.server import ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,19 +24,40 @@ def tool_server() -> Any:
     server.close()
 
 
-def request(url: str, body: Any, headers: dict[str, str] | None = None) -> tuple[int, Any]:
+def request(
+    url: str, body: Any, headers: dict[str, str] | None = None, *, method: str = "POST"
+) -> tuple[int, Any]:
+    """Send one request; a body of None sends no body at all."""
     endpoint = urlsplit(url)
     # A deadline, not a wait: a tool call such as save_report writes the store twice, and
     # under a full parallel run 2 s timed out on clean dev too (2026-12-04). The tests of
     # the server's own timeouts open their own connections below.
     connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=30)
     try:
-        connection.request("POST", endpoint.path, json.dumps(body), headers or {})
+        sent = None if body is None else json.dumps(body)
+        connection.request(method, endpoint.path, sent, headers or {})
         response = connection.getresponse()
         data = response.read()
         return response.status, json.loads(data) if data else None
     finally:
         connection.close()
+
+
+def raw_request(url: str, header_lines: list[str], body: bytes = b"", path: str = "") -> int:
+    """Send bytes http.client won't: repeated or missing lengths, chunked bodies, odd paths.
+
+    Headers and body go out in one write, so the server never closes with unread
+    bytes and resets the reply.
+    """
+    endpoint = urlsplit(url)
+    head = f"POST {path or endpoint.path} HTTP/1.1\r\nHost: {endpoint.netloc}\r\n"
+    head += "".join(f"{line}\r\n" for line in header_lines) + "\r\n"
+    with socket.create_connection((str(endpoint.hostname), int(endpoint.port)), timeout=2) as s:
+        s.sendall(head.encode() + body)
+        reply = b""
+        while b"\r\n" not in reply and (chunk := s.recv(4096)):
+            reply += chunk
+    return int(reply.split(b" ")[1])
 
 
 @pytest.fixture
@@ -46,11 +69,9 @@ def memory_tool_server(monkeypatch: pytest.MonkeyPatch) -> Any:
         server.server_port = 12345
         server.RequestHandlerClass = handler
 
-    monkeypatch.setattr(tool_server_module.ThreadingHTTPServer, "__init__", initialize)
+    monkeypatch.setattr(ThreadingHTTPServer, "__init__", initialize)
     for method in ("serve_forever", "shutdown", "server_close"):
-        monkeypatch.setattr(
-            tool_server_module.ThreadingHTTPServer, method, lambda *_args, **_kw: None
-        )
+        monkeypatch.setattr(ThreadingHTTPServer, method, lambda *_args, **_kw: None)
     server = ToolServer()
     yield server
     server.close()
@@ -172,6 +193,95 @@ def test_tools_reject_browser_origin_and_unknown_tools(tool_server: ToolServer) 
     assert request(url, body)[1]["error"]["code"] == -32602
     assert request(url, [], {})[0] == 400
     assert request(url, body, {"Content-Length": str(MAX_REQUEST_BYTES + 1)})[0] == 413
+
+
+def test_tools_refuse_other_methods_and_unframed_bodies(tool_server: ToolServer) -> None:
+    url = tool_server.register(lambda _name, _args: pytest.fail("must not be called"), [])
+    for method in ("GET", "DELETE"):
+        assert request(url, None, method=method) == (405, None), method
+    # The body must be framed by exactly one Content-Length.
+    chunked = ["Transfer-Encoding: chunked"]
+    assert raw_request(url, chunked, b"2\r\n{}\r\n0\r\n\r\n") == 400
+    assert raw_request(url, ["Content-Length: 2", "Content-Length: 2"], b"{}") == 411
+    assert raw_request(url, []) == 411
+    assert request(url, None, {"Content-Length": "-1"}) == (413, None)
+    # The grant is still usable after every refusal.
+    assert request(url, {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0] == 200
+
+
+def test_unknown_mcp_method_is_method_not_found(tool_server: ToolServer) -> None:
+    url = tool_server.register(lambda _name, _args: pytest.fail("must not be called"), [])
+    status, reply = request(url, {"jsonrpc": "2.0", "id": 7, "method": "resources/list"})
+    assert status == 200
+    assert reply["id"] == 7
+    assert reply["error"]["code"] == -32601
+
+
+def test_non_ascii_token_is_refused_without_breaking_the_server(tool_server: ToolServer) -> None:
+    tools = [{"name": "identity", "inputSchema": {"type": "object"}}]
+    url = tool_server.register(lambda _name, _args: "granted", tools)
+    token = url.rsplit("/", 1)[1]
+    # Raw bytes reach the handler as Latin-1 text, so the token is no longer ASCII.
+    assert raw_request(url, ["Content-Length: 0"], path=f"/{token[:-1]}é") == 401
+    assert (
+        raw_request(url, ["Content-Length: 0", f"Authorization: Bearer {token}é"], path="/") == 401
+    )
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "identity"}}
+    assert request(url, body)[0] == 200
+
+
+def test_full_callback_slots_refuse_one_more_request(tool_server: ToolServer) -> None:
+    callback_slots = 8
+    url = tool_server.register(lambda _name, _args: pytest.fail("must not be called"), [])
+    endpoint = urlsplit(url)
+    address = (str(endpoint.hostname), int(endpoint.port))
+    held: list[socket.socket] = []
+    try:
+        # Each request sends its headers and withholds its body. The first eight take
+        # the callback slots and wait for bodies; the rest are refused at once.
+        for _ in range(tool_server_module.MAX_CONNECTIONS):
+            connection = socket.create_connection(address, timeout=2)
+            held.append(connection)
+            connection.sendall(
+                f"POST {endpoint.path} HTTP/1.1\r\nHost: {endpoint.netloc}\r\n"
+                "Content-Length: 10\r\n\r\n".encode()
+            )
+        refused: list[bytes] = []
+        waiting = list(held)
+        deadline = time.monotonic() + 3
+        while len(refused) < len(held) - callback_slots and time.monotonic() < deadline:
+            ready, _, _ = select.select(waiting, [], [], 0.1)
+            for connection in ready:
+                waiting.remove(connection)
+                refused.append(connection.recv(4096))
+        assert len(refused) == len(held) - callback_slots
+        assert all(reply.startswith(b"HTTP/1.0 503 ") for reply in refused)
+        # Wait for a free connection slot, so the next request is read rather than
+        # dropped while a refused handler finishes.
+        handler_slots = tool_server._server._handler_slots
+        assert handler_slots.acquire(timeout=2)
+        handler_slots.release()
+        assert request(url, {"jsonrpc": "2.0", "id": 1, "method": "ping"}) == (503, None)
+    finally:
+        for connection in held:
+            connection.close()
+    # Closing the held requests frees their slots.
+    deadline = time.monotonic() + 3
+    while request(url, {"jsonrpc": "2.0", "id": 2, "method": "ping"})[0] != 200:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_register_refuses_past_the_grant_cap_and_after_close(tool_server: ToolServer) -> None:
+    urls = [tool_server.register(lambda _name, _args: None, []) for _ in range(128)]
+    with pytest.raises(ValueError, match="^Too many active Raticode tool sessions\\.$"):
+        tool_server.register(lambda _name, _args: None, [])
+    # Revoking one grant frees its place.
+    tool_server.revoke(urls[0])
+    tool_server.register(lambda _name, _args: None, [])
+    tool_server.close()
+    with pytest.raises(ValueError, match="^Raticode tools are closed\\.$"):
+        tool_server.register(lambda _name, _args: None, [])
 
 
 @pytest.mark.parametrize("identifier", ["\ud800", "\udfff", "café 🐀"])
@@ -370,7 +480,10 @@ def test_trickled_request_releases_connection_and_callback_slots(
         sender.join(timeout=2)
         assert calls == []
         # Acquire the complete capacity to prove the stalled reader released it.
-        for slots, count in [(server._slots, 8), (server._connection_slots, 16)]:
+        for slots, count in [
+            (server._slots, 8),
+            (server._server._handler_slots, tool_server_module.MAX_CONNECTIONS),
+        ]:
             acquired = 0
             try:
                 for _ in range(count):

@@ -7,6 +7,7 @@ from gofer.core.codex_sandbox import credential_guard, step_denied_paths
 from gofer.core.provider_capabilities import resolve_provider_executable
 from gofer.core.provider_permissions import provider_permission_args
 from gofer.core.provider_profiles import ResolvedProviderSettings
+from gofer.core.provider_speed import codex_model_args
 from gofer.subscriptions import base as subscription_base
 from gofer.subscriptions.base import Subscription
 
@@ -41,7 +42,7 @@ class CodexSubscription(Subscription):
         ]
         if provider_settings:
             if provider_settings.model:
-                cmd += ["--model", provider_settings.model]
+                cmd += codex_model_args(provider_settings.model)
             if provider_settings.effort:
                 cmd += ["-c", f'model_reasoning_effort="{provider_settings.effort}"']
             cmd += provider_settings.extra_args

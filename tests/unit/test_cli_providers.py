@@ -359,6 +359,139 @@ def test_copilot_1_0_114_ends_its_json_output_with_a_result_record():
     assert not ended(message).completed
 
 
+COPILOT_LIVE = Path(__file__).parents[1] / "fixtures" / "ui_review_live" / "copilot-1.0.122.jsonl"
+
+
+def copilot_fed(*records: dict[str, Any]) -> CliOutput:
+    output = CliOutput("copilot", json_output=True)
+    output.feed(wire(*records))
+    return output
+
+
+def copilot_tool_updates(output: CliOutput) -> list[tuple[str, str, str]]:
+    """(tool, its path or command, status) for each tool update in the events."""
+    updates = []
+    for event in output.events:
+        trace = event["trace"]
+        args = json.loads(trace["input"])
+        updates.append((trace["title"], args.get("path") or args["command"], trace["status"]))
+    return updates
+
+
+def test_copilot_1_0_122_recorded_turn_gives_its_answer_and_tool_calls():
+    """The real Copilot 1.0.122 run from 2026-12-07: a shell cp, a view of the copied
+    file and a view of a file that isn't there, then the answer "Red."."""
+    output = CliOutput("copilot", json_output=True)
+    shown = output.feed(COPILOT_LIVE.read_text(encoding="utf-8"))
+
+    assert output.text == "Red." and "".join(shown) == "Red."
+    assert output.completed is True
+    assert output.error is None and output.error_kind is None and output.parse_error is None
+    assert output.session_id == "efbfebc1-23a9-43a7-a98f-b431a67a808c"
+    cp = "cp {FOLDER}/red-board.png {FOLDER}/taken-board.png"
+    assert copilot_tool_updates(output) == [
+        ("bash", cp, "running"),
+        ("bash", cp, "completed"),
+        ("view", "{FOLDER}/taken-board.png", "running"),
+        ("view", "{FOLDER}/taken-board.png", "completed"),
+        ("view", "{FOLDER}/missing-board.png", "running"),
+        ("view", "{FOLDER}/missing-board.png", "failed"),
+    ]
+    assert output.events[1]["trace"]["exitCode"] == 0
+    # This run wrote no assistant.usage records, so no usage is counted today. Its final
+    # assistant.message carries outputTokens 6; whether that should count as partial
+    # usage is an open Bolster-objective decision, not settled by this test.
+    assert output.usage == {}
+
+
+def test_copilot_usage_counts_each_identified_record_once():
+    def usage(identity: str | None, tokens: int) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "type": "assistant.usage",
+            # Copilot SDK's assistant.usage field names.
+            "data": {
+                "model": "gpt-test",
+                "inputTokens": tokens,
+                "outputTokens": tokens // 10,
+                "cacheReadTokens": tokens // 2,
+            },
+        }
+        if identity is not None:
+            record["id"] = identity
+        return record
+
+    output = copilot_fed(usage("u1", 100), usage("u1", 100), usage("u2", 50), usage(None, 7000))
+    # u1 counts once, the repeat of u1 and the record without an id count zero times.
+    assert output.usage == {
+        "input_tokens": 150,
+        "output_tokens": 15,
+        "cache_read_tokens": 75,
+        "total_tokens": 165,
+        "source": "provider_metadata",
+    }
+    assert output.usage_parts == {("copilot", "usage", "u1"), ("copilot", "usage", "u2")}
+    assert copilot_fed(usage(None, 7000)).usage == {}
+
+
+def test_copilot_shutdown_completes_only_when_routine():
+    routine = copilot_fed({"type": "session.shutdown", "data": {"shutdownType": "routine"}})
+    assert routine.completed is True and routine.error is None
+
+    failed = copilot_fed(
+        {
+            "type": "session.shutdown",
+            "data": {"shutdownType": "error", "errorReason": "Model quota exhausted"},
+        }
+    )
+    assert failed.completed is False
+    assert failed.error == "Model quota exhausted"
+
+    session_error = copilot_fed({"type": "session.error", "data": {"message": "Auth expired"}})
+    assert session_error.completed is False and session_error.error == "Auth expired"
+
+
+def test_copilot_aborted_idle_is_a_cancelled_turn():
+    output = copilot_fed({"type": "assistant.idle", "data": {"aborted": True}})
+    assert output.error == "Copilot turn cancelled" and output.completed is False
+
+
+def test_copilot_resume_into_another_session_is_a_session_identity_error():
+    output = copilot_fed(
+        {"type": "session.start", "data": {"sessionId": "s1"}},
+        {"type": "session.resume", "data": {"sessionId": "s2"}},
+    )
+    assert output.error_kind == "session_identity"
+    assert output.error == "Provider changed session identity during the turn"
+
+    same = copilot_fed(
+        {"type": "session.start", "data": {"sessionId": "s1"}},
+        {"type": "session.resume", "data": {"sessionId": "s1"}},
+    )
+    assert same.error is None and same.error_kind is None and same.session_id == "s1"
+
+
+def test_copilot_reasoning_is_a_thought():
+    output = copilot_fed(
+        {"type": "assistant.reasoning", "data": {"reasoningId": "r", "content": "Check it."}}
+    )
+    assert output.events == [{"type": "thought", "text": "Check it."}]
+    assert output.text == ""
+
+
+def test_copilot_subagent_records_are_ignored():
+    output = copilot_fed(
+        {"type": "assistant.message", "agentId": "a", "data": {"messageId": "m", "content": "x"}},
+        {"type": "assistant.reasoning", "agentId": "a", "data": {"content": "thinking"}},
+        {"type": "assistant.usage", "agentId": "a", "id": "u", "data": {"input_tokens": 9}},
+        {"type": "session.shutdown", "agentId": "a", "data": {"shutdownType": "error"}},
+        {"type": "session.start", "agentId": "a", "data": {"sessionId": "sub"}},
+        {"type": "result", "agentId": "a", "exitCode": 0},
+    )
+    assert output.text == "" and output.events == [] and output.usage == {}
+    assert output.records == 0 and output.session_id is None
+    assert output.completed is False and output.error is None
+
+
 def test_opencode_config_preserves_auth_environment_and_exact_tool_grants(monkeypatch):
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", json.dumps({"theme": "custom"}))
     monkeypatch.setenv("EXAMPLE_AUTH_TOKEN", "test-value")
@@ -395,8 +528,9 @@ def test_cursor_plugin_contains_only_owned_config_and_cleans_on_failure():
             config = json.loads((path / ".mcp.json").read_text())
             assert manifest["name"].startswith("raticode-")
             # Cursor's extension loader uses the directory basename for the
-            # plugin identity and rejects roots directly under /tmp.
-            assert path.parent.name.startswith("raticode-provider-")
+            # plugin identity and rejects roots directly under /tmp. The run's folder
+            # is in the data folder's provider-configs, which every sandbox hides.
+            assert path.parent.parent.name == "provider-configs"
             assert path.name == manifest["name"]
             assert next(iter(config["mcpServers"].values())) == {
                 "command": BRAIN_CLI,
@@ -969,3 +1103,74 @@ async def test_execute_fails_with_stop_text_when_run_limit_stopped_the_call(monk
     assert not result.success
     assert result.output == result.message == "This run reached its token limit."
     assert result.exit_code == 0
+
+
+# Every Cursor and Copilot argv, environment key and config file a turn with Raticode's
+# Second Brain server and one secret-keyed server gets, per tool mode, as checked in.
+PINNED_INVOCATIONS = Path(__file__).parents[1] / "fixtures/cli-mcp-invocations.json"
+PINNED_MODES: dict[str, dict[str, Any]] = {
+    "read-only": {"shell": False, "web": False, "read_only": True},
+    "write": {"shell": False, "web": False},
+    "shell": {"shell": True, "web": False},
+    "web": {"shell": False, "web": True},
+    "tool-free": {"shell": False, "web": False, "read_only": True, "tool_free": True},
+}
+
+
+def pinned_invocation(provider: str, mode: str, tmp_path: Path) -> dict[str, Any]:
+    switches = dict(PINNED_MODES[mode])
+    brain = {"name": "second_brain", "type": "stdio", "command": BRAIN_CLI}
+    resources = AgentResources.model_validate(
+        {
+            "shell": switches.pop("shell"),
+            "web": switches.pop("web"),
+            "mcpServers": [
+                {**brain, "args": ["ui", "second-brain"]},
+                {
+                    "name": "search",
+                    "url": "https://search.example/mcp",
+                    "secretHeaders": [{"header": "X-Api-Key", "secret": "SEARCH_KEY"}],
+                },
+            ],
+        }
+    )
+    resources.mcpServers[1] = resources.mcpServers[1].with_secret_values(
+        {"X-Api-Key": "search-key-value"}
+    )
+    session = tmp_path / "session"
+
+    def files() -> dict[str, Any]:
+        return {
+            str(path.relative_to(session)): json.loads(path.read_text())
+            for path in sorted(session.rglob("*"))
+            if path.is_file()
+        }
+
+    with cli_invocation(
+        provider,
+        [provider],
+        resources,
+        env={"KEEP": "1"},
+        second_brain_cli_path=Path(BRAIN_CLI),
+        session_dir=session,
+        **switches,
+    ) as (command, env):
+        written = files()
+        record = {"argv": command, "env": sorted(env), "files": written}
+        if "CURSOR_CONFIG_DIR" in env:
+            record["CURSOR_CONFIG_DIR"] = env["CURSOR_CONFIG_DIR"]
+    record["kept"] = sorted(files())
+    pinned: dict[str, Any] = json.loads(
+        json.dumps(record, ensure_ascii=False).replace(str(session), "<session>")
+    )
+    return pinned
+
+
+@pytest.mark.parametrize("mode", list(PINNED_MODES))
+@pytest.mark.parametrize("provider", ["cursor", "copilot"])
+def test_cursor_and_copilot_invocations_match_pinned_argv_and_config(provider, mode, tmp_path):
+    expected = json.loads(PINNED_INVOCATIONS.read_text())[provider][mode]
+    actual = pinned_invocation(provider, mode, tmp_path)
+    assert actual == expected
+    # Key order too: each file's text is exactly json.dumps of what it holds.
+    assert json.dumps(actual) == json.dumps(expected)

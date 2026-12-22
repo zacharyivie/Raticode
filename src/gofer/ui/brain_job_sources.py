@@ -7,6 +7,7 @@ from typing import Any
 
 from gofer.ui.brain_documents import safe_relative
 from gofer.ui.brain_queries import saved_matches
+from gofer.utils.instants import stored_instant
 
 
 def source_rules(
@@ -116,11 +117,8 @@ def source_rules(
 
 
 def timestamp(value: Any) -> datetime | None:
-    try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-    except ValueError:
-        return None
+    moment = stored_instant(str(value))
+    return moment.astimezone(UTC) if moment else None
 
 
 def source_date(doc: dict[str, Any], field: str) -> datetime | None:

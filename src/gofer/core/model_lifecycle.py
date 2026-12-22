@@ -29,6 +29,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from gofer.core.http import HttpRequest, HttpResponse, UrllibHttpClient
+from gofer.core.provider_groups import provider_label
 from gofer.core.provider_profiles import ResolvedProviderSettings, resolved_provider_env
 from gofer.utils.atomic_output import replace_file
 
@@ -44,10 +45,6 @@ _ANTHROPIC_MAX_PAGES = 10
 OFFICIAL_HOSTS = {
     "anthropic_api": "api.anthropic.com",
     "openai_api": "api.openai.com",
-}
-PROVIDER_LABELS = {
-    "anthropic_api": "Anthropic API",
-    "openai_api": "OpenAI API",
 }
 
 
@@ -310,7 +307,7 @@ def pinned_problem(
         return None
     day = today or today_utc()
     replacement = replacement_for(settings.subscription, model)
-    label = PROVIDER_LABELS[settings.subscription]
+    label = provider_label(settings.subscription)
     if pinned.retires is not None and pinned.retires <= day:
         return ModelProblem(
             code="RATTISH_PREFLIGHT_MODEL_RETIRED",
@@ -397,7 +394,7 @@ def _unlisted_problem(
     today: date | None,
 ) -> ModelProblem:
     subscription = settings.subscription
-    label = PROVIDER_LABELS[subscription]
+    label = provider_label(subscription)
     replacement: str | None = None
     if pinned_model(subscription, model) is not None:
         replacement = replacement_for(subscription, model)

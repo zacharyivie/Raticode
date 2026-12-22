@@ -124,9 +124,9 @@
       "license": "MIT",
       "version": "6.8.9"
     },
-    "electron@45.6.1": {
+    "electron@45.8.2": {
       "license": "MIT",
-      "version": "45.6.1"
+      "version": "45.8.2"
     },
     "escape-string-regexp@5.0.0": {
       "license": "MIT",
@@ -488,9 +488,9 @@
       "license": "MIT",
       "version": "0.23.2"
     },
-    "semver@7.7.4": {
+    "semver@7.8.6": {
       "license": "ISC",
-      "version": "7.7.4"
+      "version": "7.8.6"
     },
     "set-cookie-parser@2.7.3": {
       "license": "MIT",
@@ -876,7 +876,7 @@
     },
     "pypdf": {
       "license": "BSD-3-Clause",
-      "version": "7.1.1"
+      "version": "7.2.0"
     },
     "pytest": {
       "license": "MIT",

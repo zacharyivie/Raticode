@@ -26,7 +26,8 @@ forwarded. Its run carries ``remote_origin``, naming the sending desktop, and it
 name that desktop as their author. Rem admits it under its own worker limit and counts
 it as ``rem``, after the user's own work here, as it does self-work. When the run ends
 its answer, report path and usage go back; a Stop from the sender stops the run here
-first.
+first. While the user has that desktop locked (gofer.devices.phone_guard), its tasks
+wait here instead of starting, and the sender shows why.
 """
 
 from __future__ import annotations
@@ -46,8 +47,10 @@ from gofer.devices.job_extensions import (
     REM_TASK_CHECKS,
     REM_TASK_PROMPT,
 )
+from gofer.devices.phone_guard import DESKTOP_LOCKED_PREFIX
 from gofer.devices.registry import PairingError
 from gofer.ui.rem_home_models import ACTIVE, RemConflict, desktop_author
+from gofer.ui.rem_home_store import with_internals
 from gofer.ui.rem_placement import start_for
 from gofer.utils.logging import get_logger
 
@@ -69,6 +72,24 @@ MAX_ANSWER = 256 * 1024
 
 def offline_reason(name: str) -> str:
     return f"Waiting for {name} to come back; this run's work is there"
+
+
+def locked_wait(name: str) -> str:
+    """What the sending desktop shows while [name] holds its tasks for the user's Unlock."""
+    return (
+        f"Waiting until this computer is unlocked on {name}: it flagged a request from here "
+        f"as suspicious. If you sent it, open Raticode on {name}, then Settings > Devices > "
+        "Paired devices, and choose Unlock on this computer's entry."
+    )
+
+
+def locked_refusal(name: str) -> str:
+    """Why a task [name] refused because it locked this computer's work there."""
+    return (
+        f"{name} locked the work this computer sends there: it flagged a request from here "
+        f"as suspicious and stopped it. If you sent it, open Raticode on {name}, then "
+        "Settings > Devices > Paired devices, and choose Unlock on this computer's entry."
+    )
 
 
 def answered_on(run: dict[str, Any]) -> dict[str, str] | None:
@@ -97,6 +118,9 @@ class RemoteTasks:
         self.follow_seconds = FOLLOW_SECONDS
         self.next_follow = 0.0
         self.error: str | None = None
+        # Paired desktops whose handed-over tasks wait for the user's Unlock (phone_guard),
+        # read by Rem's tick outside its lock and checked before a queued one starts.
+        self.locked: frozenset[str] = frozenset()
 
     def _application(self) -> Any:
         return getattr(self.fleet, "application", None) if self.fleet is not None else None
@@ -229,7 +253,8 @@ class RemoteTasks:
                     sorted(ACTIVE),
                 )
             ]
-        stand_ins = [r for r in runs if r.get("remote")]
+            # Sending one reads its config (start_for), kept beside its body.
+            stand_ins = [with_internals(db, r, ("config",)) for r in runs if r.get("remote")]
         if stand_ins:
             # Keeps the computers' reading fresh, so an offline desktop shows as one.
             self.home.placement.ask()
@@ -347,6 +372,10 @@ class RemoteTasks:
             final: dict[str, Any] = next(
                 (u for u in reversed(updates) if u["state"] in TERMINAL), {}
             )
+            refused = [e["payload"] for e in events if e.get("type") == "error"]
+            if not final and refused:
+                # Refused before it was queued there, such as while this computer is locked.
+                final = {"detail": str(refused[-1].get("detail") or "")}
             text = "".join(
                 e["payload"].get("text", "") for e in events if e.get("type") == "chat.message"
             )[:MAX_ANSWER]
@@ -419,6 +448,8 @@ class RemoteTasks:
                 self.home._finish(run["id"], "cancelled", f"Stopped on {name}.")
         elif state == "rejected":
             self.home._finish(run["id"], "failed", f"{name} refused this task: {detail}")
+        elif detail.startswith(DESKTOP_LOCKED_PREFIX):
+            self.home._finish(run["id"], "failed", locked_refusal(name))
         else:
             reason = text.strip() or detail or "it reported no reason"
             self.home._finish(run["id"], "failed", f"{name} couldn't finish this task: {reason}")
@@ -450,7 +481,9 @@ class RemoteTasks:
     def receive(self) -> None:
         """Start, stop and report the Rem tasks paired desktops handed to this one."""
         app = self._application()
-        for item in app.rem_tasks():
+        items = app.rem_tasks()
+        self.locked = frozenset(item["peer"] for item in items if item.get("locked"))
+        for item in items:
             try:
                 self.receive_one(app, item)
             except PairingError as exc:
@@ -463,6 +496,10 @@ class RemoteTasks:
                 app.finish_rem_task(
                     peer, request, "cancelled", detail=f"Stopped before it started on {app.name}"
                 )
+                return
+            if item.get("locked"):
+                # The user must unlock the sender first; the task stays queued until then.
+                app.rem_task_waiting(peer, request, locked_wait(app.name))
                 return
             try:
                 run_id = self.accept(item)
@@ -488,6 +525,8 @@ class RemoteTasks:
                 self.home.store.mutate_run(
                     run["id"], {"request_id": f"remote-stop:{request}"}, "cancel"
                 )
+            elif run["state"] == "queued" and item.get("locked"):
+                app.rem_task_waiting(peer, request, locked_wait(app.name))
             elif run["state"] == "queued" and run.get("waiting_reason"):
                 app.rem_task_waiting(peer, request, str(run["waiting_reason"]))
             return

@@ -178,6 +178,26 @@ def test_an_unsuccessful_prerequisite_holds_the_task_until_retried(
     assert len(runs(home.store, fix["id"])) == 1
 
 
+def test_dismiss_all_counts_held_tasks_and_skips_deleted_ones(home: RemHome):
+    audit = later(home, "Audit")
+    fix = after(home, "Fix", audit["id"])
+    report = later(home, "Report")
+    after(home, "Summarize", report["id"])
+    failed = run_with(home, audit["id"], "failed")
+    gone = later(home, "Gone")
+    run_with(home, gone["id"], "failed")
+    home.edit_task(gone["id"], {"request_id": "delete-gone"}, "delete")
+    gate(home)
+    assert view(home, fix["id"])["dependency"]["state"] == "held"
+
+    result = home.store.dismiss_updates({"request_id": "dismiss-all"})
+    # The failed prerequisite is an update; the task it holds needs the user and stays.
+    # A task still waiting isn't counted, and a deleted task's failure is left alone.
+    assert [item["run_id"] for item in result["dismissed"]] == [failed["id"]]
+    assert result["needs_you"] == 1
+    assert view(home, fix["id"])["dependency"]["state"] == "held"
+
+
 def test_a_retry_with_a_new_run_counts(home: RemHome):
     audit = later(home, "Audit")
     fix = after(home, "Fix", audit["id"])

@@ -4,6 +4,7 @@
 // through XWayland, which has to be decided before Chromium starts.
 const fs = require("node:fs");
 const path = require("node:path");
+const { linuxSession } = require("./linux-session.cjs");
 
 const X11_SWITCH = "--ozone-platform=x11";
 
@@ -25,14 +26,10 @@ function setWantsX11(userData, wanted) {
   }
 }
 
-function waylandDesktop(env = process.env) {
-  return Boolean(env.WAYLAND_DISPLAY) || env.XDG_SESSION_TYPE === "wayland";
-}
-
 // Whether this run has to start again on X11 before doing anything else.
 function relaunchNeeded({ userData, argv = process.argv, env = process.env, platform = process.platform, exists }) {
-  return platform === "linux" && waylandDesktop(env) && Boolean(env.DISPLAY)
+  return platform === "linux" && linuxSession({ env }).wayland && Boolean(env.DISPLAY)
     && !argv.includes(X11_SWITCH) && wantsX11(userData, { exists });
 }
 
-module.exports = { X11_SWITCH, relaunchNeeded, setWantsX11, waylandDesktop, wantsX11 };
+module.exports = { X11_SWITCH, relaunchNeeded, setWantsX11, wantsX11 };

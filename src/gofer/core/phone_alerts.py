@@ -17,6 +17,10 @@ N at the newest position, so a phone that already showed it hears the new count.
 
 Rem's questions that wait for the user while no task is stopped for them (auto mode)
 leave one notice each here too (``add_decision``), counted under the Needs you switch.
+
+The Posts publisher leaves one notice per post, account and state (``add_social``): a
+LinkedIn post due for its Publish tap, or a post that moved to Problems. They count under
+the Workflow messages switch, name no workflow, and open Posts.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from gofer.core.sqlite_busy import read_only_store
 
 ALERTS_FILE = "phone-alerts.sqlite3"
 # Notices kept; older ones are removed as new ones arrive.
@@ -43,6 +49,9 @@ WORKFLOW_REASON = "workflow"
 # A question of Rem's waiting for the user counts under the Needs you switch.
 DECISION_REASON = "needs_you"
 DECISION_SOURCE = "decision"
+# What the Posts publisher leaves; the desktop and the phone open Posts on it.
+SOCIAL_SOURCE = "social"
+SOCIAL_NAME = "Posts"
 QUESTION_LIMIT = 500
 RECOMMENDED_LIMIT = 300
 
@@ -64,6 +73,8 @@ CREATE TABLE IF NOT EXISTS alerts (
 _META = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
 # Every decision that already left a notice, kept after its notice is trimmed: one each.
 _DECIDED = "CREATE TABLE IF NOT EXISTS decision_notices (decision_id TEXT PRIMARY KEY)"
+# Every post, account and state that already left a notice, kept after it is trimmed.
+_POSTED = "CREATE TABLE IF NOT EXISTS social_notices (key TEXT PRIMARY KEY)"
 _COLUMNS = (
     "seq, reason, source, title, body, workflow_id, workflow_name, run_id, created_at, more, "
     "decision_id, recommended"
@@ -95,6 +106,7 @@ class PhoneAlertStore:
             db.execute(_SCHEMA)
             db.execute(_META)
             db.execute(_DECIDED)
+            db.execute(_POSTED)
             columns = {row[1] for row in db.execute("PRAGMA table_info(alerts)")}
             if "more" not in columns:
                 # A file from before the per-run cap.
@@ -106,6 +118,38 @@ class PhoneAlertStore:
             yield db
         finally:
             db.close()
+
+    @contextlib.contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """One write transaction: committed on leaving, rolled back on any exception.
+
+        The commit is inside the ``try`` as the add methods had it, so a failed commit
+        rolls back too.
+        """
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def _add_once(
+        self, ledger_sql: str, identity: str, row: tuple[Any, ...]
+    ) -> dict[str, Any] | None:
+        """Store ``row`` unless ``identity`` is empty or already in the ledger, ever.
+
+        ``ledger_sql`` inserts ``identity`` into its ledger table or ignores it, so a key
+        that already left a notice stores nothing, even after that notice was trimmed.
+        """
+        if not identity:
+            return None
+        with self._write() as db:
+            if not db.execute(ledger_sql, (identity,)).rowcount:
+                return None
+            seq = _insert(db, row)
+        return _alert((seq, *row))
 
     def add(
         self,
@@ -136,17 +180,13 @@ class PhoneAlertStore:
             run,
             created,
             0,
+            "",
+            "",
         )
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                row = _fold(db, row)
-                seq = _insert(db, row)
-                db.execute("COMMIT")
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-        return _alert((seq, *row, "", ""))
+        with self._write() as db:
+            row = _fold(db, row)
+            seq = _insert(db, row)
+        return _alert((seq, *row))
 
     def add_decision(
         self, *, decision_id: str, question: str, project_name: str, recommended: str
@@ -158,8 +198,6 @@ class PhoneAlertStore:
         project folder's name (empty for a question about the user), never its path.
         """
         identity = _clip(decision_id, 64)
-        if not identity:
-            return None
         created = datetime.now(UTC).isoformat(timespec="seconds")
         row: tuple[Any, ...] = (
             DECISION_REASON,
@@ -174,21 +212,35 @@ class PhoneAlertStore:
             identity,
             _clip(recommended, RECOMMENDED_LIMIT),
         )
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                fresh = db.execute(
-                    "INSERT OR IGNORE INTO decision_notices (decision_id) VALUES (?)", (identity,)
-                ).rowcount
-                if not fresh:
-                    db.execute("ROLLBACK")
-                    return None
-                seq = _insert(db, row)
-                db.execute("COMMIT")
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-        return _alert((seq, *row))
+        return self._add_once(
+            "INSERT OR IGNORE INTO decision_notices (decision_id) VALUES (?)", identity, row
+        )
+
+    def add_social(self, *, key: str, title: str, body: str) -> dict[str, Any] | None:
+        """Store one Posts notice, once per ``key`` ever (a post, account and state).
+
+        A key that already left a notice returns None and stores nothing, so an error
+        the publisher meets on every pass notifies once. The caller keeps the post's text
+        and any login out of ``title`` and ``body``.
+        """
+        identity = _clip(key, 300)
+        created = datetime.now(UTC).isoformat(timespec="seconds")
+        row: tuple[Any, ...] = (
+            WORKFLOW_REASON,
+            SOCIAL_SOURCE,
+            _clip(title, TITLE_LIMIT),
+            _clip(body, BODY_LIMIT),
+            "",
+            SOCIAL_NAME,
+            "",
+            created,
+            0,
+            "",
+            "",
+        )
+        return self._add_once(
+            "INSERT OR IGNORE INTO social_notices (key) VALUES (?)", identity, row
+        )
 
     def after(self, after: int | None) -> dict[str, Any]:
         """Notices after position ``after``, oldest first, and the position after them.
@@ -219,12 +271,11 @@ class PhoneAlertStore:
 
 
 def _insert(db: sqlite3.Connection, row: tuple[Any, ...]) -> int:
-    """Insert one notice (decision fields optional) and keep the newest ``KEEP``."""
-    full = row if len(row) == 11 else (*row, "", "")
+    """Insert one notice (all 11 fields) and keep the newest ``KEEP``."""
     cursor = db.execute(
         "INSERT INTO alerts (reason, source, title, body, workflow_id, workflow_name, "
         "run_id, created_at, more, decision_id, recommended) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        full,
+        row,
     )
     seq = int(cursor.lastrowid or 0)
     _trim(db)
@@ -247,7 +298,7 @@ def _fold(db: sqlite3.Connection, row: tuple[Any, ...]) -> tuple[Any, ...]:
     if folded:
         db.execute("DELETE FROM alerts WHERE seq=?", (folded[0],))
     body = f"And {count} more from this run."
-    return (*row[:2], "", body, *row[4:8], count)
+    return (*row[:2], "", body, *row[4:8], count, *row[9:])
 
 
 def _trim(db: sqlite3.Connection) -> None:
@@ -308,12 +359,11 @@ def _alert(row: tuple[Any, ...]) -> dict[str, Any]:
 
 def phone_paired(data_dir: Path) -> bool:
     """Whether a phone is paired with this computer, read without unlocking any keys."""
-    path = Path(data_dir) / "devices" / "devices.sqlite3"
-    if not path.is_file():
-        return False
     try:
-        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
+        db = read_only_store(Path(data_dir) / "devices" / "devices.sqlite3", timeout=2)
     except sqlite3.Error:
+        return False
+    if db is None:
         return False
     try:
         row = db.execute(

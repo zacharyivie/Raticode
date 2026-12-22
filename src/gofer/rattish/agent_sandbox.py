@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from gofer.core.provider_groups import SANDBOXED_CLI_PROVIDERS
+from gofer.core.provider_groups import SANDBOXED_CLI_PROVIDERS, provider_label
 from gofer.utils.git_pointer import NestedGitPointerUnreadable, NestedRepositoryScanTooLarge
 
 if TYPE_CHECKING:
@@ -42,15 +42,6 @@ SCRATCH_FOLDER = "run-scratch"
 SANDBOXED_PROVIDERS = SANDBOXED_CLI_PROVIDERS
 # Plain API calls: no shell and no file tools, so there is nothing to sandbox.
 NO_SHELL_PROVIDERS = frozenset({"anthropic_api", "openai_api"})
-PROVIDER_NAMES = {
-    "claude_code": "Claude Code",
-    "codex": "Codex",
-    "cursor": "Cursor",
-    "copilot": "GitHub Copilot",
-    "opencode": "OpenCode",
-    "antigravity": "Antigravity",
-    "grok": "Grok",
-}
 CODEX_FULL_ACCESS = "danger-full-access"
 CODEX_NETWORK_ON = "sandbox_workspace_write.network_access=true"
 _CODEX_BYPASS_FLAGS = frozenset({"--dangerously-bypass-approvals-and-sandbox", "--yolo"})
@@ -272,10 +263,6 @@ def sandbox_off(configuration: Mapping[str, Any]) -> bool:
     return configuration.get("sandbox") == SANDBOX_OFF
 
 
-def provider_name(subscription_id: str) -> str:
-    return PROVIDER_NAMES.get(subscription_id, subscription_id)
-
-
 def run_scratch_dir(data_dir: Path, run_id: str) -> Path:
     return data_dir / SCRATCH_FOLDER / run_id
 
@@ -324,7 +311,7 @@ def unsandboxed_reason(
     if sandbox_off(configuration):
         return "the step sets sandbox: off"
     platform = platform or sys.platform
-    name = provider_name(subscription_id)
+    name = provider_label(subscription_id)
     if subscription_id not in SANDBOXED_PROVIDERS:
         return f"{name} has no sandbox Raticode can turn on"
     if platform == "win32":
@@ -953,17 +940,17 @@ def credential_extra_path(path: Path, data_dir: Path | None = None) -> str | Non
     """Why ``path`` can't be a step's extra path: it is, holds or sits in a credential folder.
 
     Raticode's own (account folders, paired-device keys, site grants, a headless
-    secrets folder) and the home folder's (``~/.ssh``, ``~/.aws`` and the rest of
-    ``agent_credentials.HOME_SECRET_PATHS``). None when it's none of those.
+    secrets folder) and the home folder's (``~/.ssh``, ``~/.aws``, browser profiles and
+    the rest of ``agent_credentials.secret_paths``). None when it's none of those.
     """
-    from gofer.core.agent_credentials import HOME_SECRET_PATHS, inside_credential_folder
+    from gofer.core.agent_credentials import inside_credential_folder, secret_paths
 
     folder = inside_credential_folder(path, data_dir)
     if folder is not None:
         return f"{path} is or holds {folder}, where Raticode keeps credentials"
     target = Path(os.path.abspath(path.expanduser()))
     resolved = target.resolve()
-    for secret in HOME_SECRET_PATHS:
+    for secret in secret_paths():
         secret_path = Path(os.path.expanduser(secret))
         for candidate in (target, resolved):
             if candidate.is_relative_to(secret_path) or secret_path.is_relative_to(candidate):

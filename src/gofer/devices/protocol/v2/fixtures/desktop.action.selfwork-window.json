@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000309",
+  "id": "10000000-0000-4000-8000-000000000309",
+  "sequence": 309,
+  "type": "desktop.action",
+  "payload": {
+    "op": "selfwork.window",
+    "params": {
+      "action": "cancel",
+      "window_id": "window-1",
+      "rem_id": "hamtaro-1a2b"
+    }
+  }
+}

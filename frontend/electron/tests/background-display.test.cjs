@@ -12,12 +12,15 @@ const desktopEnv = {
   DBUS_SESSION_BUS_PID: "77",
   KEEP: "yes",
 };
-const xvfbArgs = ["-a", "-s", "-screen 0 1920x1080x24", "/fixture/electron", "--ozone-platform=x11", "--password-store=basic", "--no-sandbox", "test.browser.cjs"];
+const xvfbArgs = ["-a", "-n", "N", "-s", "-screen 0 1920x1080x24", "/fixture/electron", "--ozone-platform=x11", "--password-store=basic", "--no-sandbox", "test.browser.cjs"];
+// The display number xvfb-run -a starts its search from, shown as N.
+const startNumber = (args) => Number(args[args.indexOf("-n") + 1]);
+const withoutStart = (args) => args.map((arg, i) => (args[i - 1] === "-n" ? "N" : arg));
 
 test("Linux Electron tests open on a private X display and session bus, never the desktop's", () => {
   const launch = backgroundLaunch("/fixture/electron", ["--no-sandbox", "test.browser.cjs"], desktopEnv, "linux", () => "/usr/bin/dbus-run-session");
   assert.equal(launch.command, "dbus-run-session");
-  assert.deepEqual(launch.args, [`--config-file=${BUS_CONFIG}`, "--", "xvfb-run", ...xvfbArgs]);
+  assert.deepEqual(withoutStart(launch.args), [`--config-file=${BUS_CONFIG}`, "--", "xvfb-run", ...xvfbArgs]);
   assert.equal(launch.env.WAYLAND_DISPLAY, undefined);
   assert.equal(launch.env.XDG_SESSION_TYPE, "x11");
   assert.equal(launch.env.DBUS_SESSION_BUS_ADDRESS, NO_SESSION_BUS);
@@ -29,6 +32,17 @@ test("Linux Electron tests open on a private X display and session bus, never th
   assert.equal(needsBackgroundDisplay(launch.env, "linux"), false);
 });
 
+test("launches that run side by side search for a free display from different numbers", () => {
+  // xvfb-run -a checks for a lock file, then starts Xvfb: two launches searching from the
+  // same number at once could share one display, and each app would draw on the other's.
+  const launch = () => startNumber(backgroundLaunch("/fixture/electron", ["test.browser.cjs"], desktopEnv, "linux", () => "").args);
+  const numbers = Array.from({ length: 10 }, launch);
+  assert.equal(new Set(numbers).size, 10, `each launch in this process starts elsewhere: ${numbers}`);
+  // This process keeps to its own block of ten, from its pid; other test processes have other pids.
+  for (const number of numbers) assert.equal(Math.floor((number - 1000) / 10), process.pid % 4900, String(number));
+  assert.ok(numbers.every((number) => number >= 1000 && number < 50000), String(numbers));
+});
+
 test("the private bus can't start desktop services", () => {
   const config = fs.readFileSync(BUS_CONFIG, "utf8");
   assert.match(config, /<type>session<\/type>/);
@@ -38,7 +52,7 @@ test("the private bus can't start desktop services", () => {
 test("without dbus-run-session, Electron gets no session bus rather than the desktop's", () => {
   const launch = backgroundLaunch("/fixture/electron", ["--no-sandbox", "test.browser.cjs"], desktopEnv, "linux", () => "");
   assert.equal(launch.command, "xvfb-run");
-  assert.deepEqual(launch.args, xvfbArgs);
+  assert.deepEqual(withoutStart(launch.args), xvfbArgs);
   assert.equal(launch.env.DBUS_SESSION_BUS_ADDRESS, NO_SESSION_BUS);
 });
 

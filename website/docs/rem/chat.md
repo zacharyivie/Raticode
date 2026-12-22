@@ -103,12 +103,14 @@ When the Raticode window isn't focused, the desktop shows a notification for:
 | Rem waits on your approval in a browser tab | *Rem* **needs your approval in** *tab name* |
 | A Rem task finishes | The result and the task's name |
 | Self-work starts work or its tasks finish | One per self-work round: **Rem started work**, one task's result, or *N* **self-work tasks ended** with how many were done |
+| A trigger stops starting because its workflow [changed since you approved it](../workflows/triggers.md#approved-versions) or a [daily limit](../workflows/triggers.md#daily-limit) was reached | The same title as the phone's Workflow message, such as **Workflow changed since you approved it**, with the workflow's name. One per change and one per limit per day. *New in Raticode 0.8.0.* |
+| A LinkedIn post is [due for your Publish tap](../advanced/posts.md#linkedin-tap-to-publish), or a post moves to [Problems](../advanced/posts.md#notifications) | **LinkedIn post due: Publish** with the account's name, or the problem, such as **Post missed**, with Raticode's message. One per post, account and problem, never the post's text. *New in Raticode 0.8.0.* |
 
-- Notifications name the thread or tab, never what Rem or the agent wrote, like the phone's default.
+- Notifications name the thread, tab or workflow, never what Rem or the agent wrote, like the phone's default.
 - Each turn and each approval request notifies once.
 - Self-work notifies at most twice per round: once when a self-work pass starts its work, and once when that work first ends (work that ends together shares one notification; later endings in that round stay quiet). Tasks you start, and tickets you move to In progress, keep their own. The phone works differently: it alerts each finished self-work ticket on its own, and once per round of proposals.
-- Each notification shown adds one line to the [app log](../reference/settings.md#what-the-log-covers) naming its kind (run, reply, thread, approval or self-work round), never its words.
-- Clicking one brings Raticode forward and opens that thread, Rem's chat, the tab or the task.
+- Each notification shown adds one line to the [app log](../reference/settings.md#what-the-log-covers) naming its kind (run, reply, thread, approval, self-work round, trigger or post), never its words.
+- Clicking one brings Raticode forward and opens that thread, Rem's chat, the tab or the task. A trigger's opens its workflow's **Triggers**, with **Review changes** open when the workflow changed. A post's opens **Posts**.
 - Turns in Rem's worker threads aren't announced on their own; the task's notification covers them.
 - Nothing shows while the window has focus.
 - **Settings > General > Notify me when Raticode is in the background** turns all of them off. It's on by default.

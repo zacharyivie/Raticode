@@ -42,9 +42,7 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
-import stat
 import sys
 import threading
 import time
@@ -63,6 +61,7 @@ from gofer.utils.process import (
     git_push_blocked_environment,
     run_repository_git,
 )
+from gofer.utils.regular_files import read_regular
 
 log = logging.getLogger(__name__)
 
@@ -290,9 +289,8 @@ def _run_in(
                 notify=lambda message: log.info("%s", message),
             )
         try:
-            step = worktree_setup._run_command(
-                shlex.join(argv), root, env, time.monotonic() + timeout, cancel
-            )
+            # The list itself, not one shell string: see worktree_setup._run_command.
+            step = worktree_setup._run_command(argv, root, env, time.monotonic() + timeout, cancel)
         finally:
             if lease is not None:
                 lease.release()
@@ -318,22 +316,12 @@ def _read_kept(path: Path, scratch: Path, limit: int) -> bytes | None:
     try:
         if not path.resolve().is_relative_to(scratch.resolve()):
             return None
-        # Non-blocking, so a pipe the sandboxed command left in its place can't hold the
-        # backend (and every later check) waiting for a writer that never comes.
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        descriptor = os.open(path, flags)
     except OSError:
         return None
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            return None
-        with os.fdopen(descriptor, "rb", closefd=False) as source:
-            return source.read(limit + 1)[:limit]
-    except OSError:
-        return None
-    finally:
-        os.close(descriptor)
+    # A pipe the sandboxed command left in its place never holds the backend (and every
+    # later check) waiting for a writer: read_regular doesn't wait.
+    data = read_regular(path, limit)
+    return None if data is None else data[:limit]
 
 
 # A fresh worktree for each run ---------------------------------------------------------

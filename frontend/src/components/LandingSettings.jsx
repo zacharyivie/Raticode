@@ -1,6 +1,17 @@
 import { useEffect, useId, useState } from "react";
 import { apiUrl } from "../lib/api";
 
+export const LANDING_TEXT = {
+  title: "Landing",
+  description: "In a project with a worktree skill, Raticode makes each develop or maintain task's worktree from the landing branch, and after the review accepts the work it rebases the work onto that branch and fast-forwards it. Nothing is pushed.",
+  automatic: "Land finished work automatically",
+  automaticHelp: "When off, finished work stays on its task's branch and worktree for you to land, with Accept on its ticket or by hand. A task you tell Rem to land somewhere else still lands there.",
+  branch: "Default landing branch",
+  branchHelp: "For a project with no landing branch decision, when its repository has this branch. Changes save when you leave the field.",
+  projectBranch: "Landing branch",
+  projectAutomatic: "Lands automatically",
+};
+
 // Settings > Rem > Landing: where Rem tasks' finished work lands and whether Raticode lands
 // it by itself (src/gofer/ui/rem_landing.py). A project's branch is its landing branch
 // decision, so changing it here records a decision as the user's.
@@ -75,22 +86,22 @@ export default function LandingSettings() {
   }
   const busy = !settings || saving;
   return <section className="space-y-2 py-3">
-    <h3 className="text-xs font-semibold">Landing</h3>
-    <p className="text-xs text-muted">In a project with a worktree skill, Raticode makes each develop or maintain task's worktree from the landing branch, and after the review accepts the work it rebases the work onto that branch and fast-forwards it. Nothing is pushed.</p>
+    <h3 className="text-xs font-semibold">{LANDING_TEXT.title}</h3>
+    <p className="text-xs text-muted">{LANDING_TEXT.description}</p>
     <label className="flex items-center gap-2 text-xs text-ink">
-      <input type="checkbox" checked={settings?.automatic !== false} disabled={busy} aria-label="Land finished work automatically"
+      <input type="checkbox" checked={settings?.automatic !== false} disabled={busy} aria-label={LANDING_TEXT.automatic}
         onChange={event => void save({ automatic: event.target.checked })} />
-      Land finished work automatically
+      {LANDING_TEXT.automatic}
     </label>
-    <p className="text-xs text-muted">When off, finished work stays on its task's branch and worktree for you to land, with Accept on its ticket or by hand. A task you tell Rem to land somewhere else still lands there.</p>
-    <label className="block text-xs text-muted">Default landing branch
-      <BranchField label="Default landing branch" value={settings?.branch || ""} placeholder="None" disabled={busy}
+    <p className="text-xs text-muted">{LANDING_TEXT.automaticHelp}</p>
+    <label className="block text-xs text-muted">{LANDING_TEXT.branch}
+      <BranchField label={LANDING_TEXT.branch} value={settings?.branch || ""} placeholder="None" disabled={busy}
         suggestions={sharedBranches(settings?.projects || [])} onCommit={branch => save({ branch })} />
     </label>
-    <p className="text-xs text-muted">For a project with no landing branch decision, when its repository has this branch. Changes save when you leave the field.</p>
+    <p className="text-xs text-muted">{LANDING_TEXT.branchHelp}</p>
     {(settings?.projects || []).map(project => <fieldset key={project.project} className="space-y-1 rounded border border-line px-2 py-1.5">
       <legend className="px-1 text-xs font-semibold text-ink" title={project.project}>{project.name}</legend>
-      <label className="block text-xs text-muted">Landing branch
+      <label className="block text-xs text-muted">{LANDING_TEXT.projectBranch}
         <BranchField label={`${project.name} landing branch`} value={project.branch_from === "decision" ? project.branch : ""}
           placeholder={settings.branch ? `${settings.branch} (the default)` : "None"} disabled={busy}
           suggestions={project.branches || []}
@@ -98,7 +109,7 @@ export default function LandingSettings() {
       </label>
       {project.branch_missing ? <p className="text-xs text-muted">{project.branch} isn't in this repository, so nothing lands here. Choose one of its branches.</p> : null}
       {project.default_missing ? <p className="text-xs text-muted">{project.default_missing} isn't in this repository, so nothing lands here.</p> : null}
-      <label className="block text-xs text-muted">Lands automatically
+      <label className="block text-xs text-muted">{LANDING_TEXT.projectAutomatic}
         <select aria-label={`${project.name} lands automatically`} value={automaticChoice(project)} disabled={busy}
           className="mt-1 w-full rounded border border-line bg-white px-2 py-1.5 text-xs text-ink"
           onChange={event => void save({ project: project.project, automatic: event.target.value === "default" ? null : event.target.value === "on" })}>

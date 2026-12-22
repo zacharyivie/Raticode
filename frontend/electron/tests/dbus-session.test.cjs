@@ -1,5 +1,6 @@
 // The main process's small D-Bus client (dbus-session.cjs): the wire format on its own,
-// and a real conversation through a private dbus-daemon when one is installed.
+// connections against a stand-in bus socket that misbehaves on purpose, and a real
+// conversation through a private dbus-daemon when one is installed.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -7,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const {
+  DBusError,
   Variant,
   connect,
   decodeMessage,
@@ -16,7 +18,7 @@ const {
   sessionBusPath,
   splitSignature,
 } = require("../dbus-session.cjs");
-const { fakeBusSkipReason, startBus, unixSocketRefusal } = require("./fake-desktop-bus.cjs");
+const { fakeBusSkipReason, skipWithoutUnixSockets, startBus, startStandInBus, unixSocketRefusal } = require("./fake-desktop-bus.cjs");
 
 test("signatures split into complete types", () => {
   assert.deepEqual(splitSignature("sa{sv}(ii)ao"), ["s", "a{sv}", "(ii)", "ao"]);
@@ -132,6 +134,119 @@ test("connecting to a bus socket that isn't there fails plainly", async (t) => {
     return;
   }
   await assert.rejects(connect({ socketPath: path.join(os.tmpdir(), "no-bus-here") }), /ENOENT|ECONNREFUSED/);
+});
+
+/**
+ * Starts a stand-in bus for test t, or returns null where this process can't listen on a
+ * Unix socket. It needs no dbus-daemon, so it never skips for want of one.
+ */
+async function standInBus(t, options) {
+  if (await skipWithoutUnixSockets(t)) return null;
+  const bus = await startStandInBus(options);
+  t.after(() => bus.stop());
+  return bus;
+}
+
+const QUIET = { destination: "org.example.Quiet", path: "/quiet", interface: "org.example.Quiet" };
+
+test("a bus that refuses the sign-in is reported as refusing Raticode, and the socket is let go", async (t) => {
+  const bus = await standInBus(t, { authReply: "REJECTED EXTERNAL" });
+  if (!bus) return;
+  await assert.rejects(connect({ socketPath: bus.socketPath, uid: 1234 }), /refused Raticode \(REJECTED EXTERNAL\)/);
+  const peer = await bus.peer();
+  // The uid goes as hex-encoded ASCII digits, as the EXTERNAL mechanism wants.
+  assert.equal(peer.authLine, `AUTH EXTERNAL ${Buffer.from("1234", "ascii").toString("hex")}`);
+  await peer.closed;
+  assert.deepEqual(peer.messages, []);
+});
+
+test("a bus that signs Raticode in but never answers Hello times out instead of hanging", async (t) => {
+  const bus = await standInBus(t, { answerHello: false });
+  if (!bus) return;
+  await assert.rejects(connect({ socketPath: bus.socketPath, timeoutMs: 200 }), /session bus didn't answer/);
+  const peer = await bus.peer();
+  await peer.closed;
+  assert.deepEqual(peer.messages.map((message) => message.member), ["Hello"]);
+});
+
+test("a call the other side never answers fails with NoReply, and the connection keeps working", async (t) => {
+  const bus = await standInBus(t, {
+    onMessage(message, peer) {
+      if (message.member === "Echo") peer.reply(message, { signature: "s", body: [message.body[0]] });
+    },
+  });
+  if (!bus) return;
+  const client = await connect({ socketPath: bus.socketPath });
+  t.after(() => client.close());
+  assert.equal(client.name, ":1.1");
+  await assert.rejects(
+    client.call({ ...QUIET, member: "Ignored", timeoutMs: 100 }),
+    (error) => error instanceof DBusError
+      && error.dbusName === "org.freedesktop.DBus.Error.NoReply"
+      && /Ignored didn't answer/.test(error.message),
+  );
+  assert.deepEqual(await client.call({ ...QUIET, member: "Echo", signature: "s", body: ["still here"] }), ["still here"]);
+  assert.equal(client.closed, false);
+});
+
+test("the bus hanging up fails a pending call and runs onClose handlers", async (t) => {
+  const bus = await standInBus(t, {
+    onMessage(message, peer) {
+      if (message.member === "Slow") peer.close();
+    },
+  });
+  if (!bus) return;
+  const client = await connect({ socketPath: bus.socketPath });
+  const closes = [];
+  client.onClose((error) => closes.push(error));
+  await assert.rejects(client.call({ ...QUIET, member: "Slow" }), /connection closed/);
+  assert.deepEqual(closes, [null]);
+  assert.equal(client.closed, true);
+});
+
+test("a call after close() is refused at once and never reaches the bus", async (t) => {
+  const bus = await standInBus(t);
+  if (!bus) return;
+  const client = await connect({ socketPath: bus.socketPath });
+  const closes = [];
+  client.onClose((error) => closes.push(error));
+  client.close();
+  assert.equal(client.closed, true);
+  assert.deepEqual(closes, [null]);
+  await assert.rejects(client.call({ ...QUIET, member: "TooLate" }), /is closed/);
+  const peer = await bus.peer();
+  await peer.closed;
+  assert.deepEqual(peer.messages.map((message) => message.member), ["Hello"]);
+  assert.deepEqual(closes, [null]);
+});
+
+test("a garbled frame from the bus drops the connection and fails pending calls", async (t) => {
+  // A whole frame whose body string claims 1000 bytes it doesn't have.
+  const garbled = encodeMessage({ type: "signal", serial: 1, path: "/garbled", interface: "org.example.Garbled", member: "Noise", signature: "s", body: ["hi"] });
+  garbled.writeUInt32LE(1000, garbled.length - garbled.readUInt32LE(4));
+  assert.equal(messageLength(garbled), garbled.length);
+  assert.throws(() => decodeMessage(garbled), /ended early/);
+
+  const bus = await standInBus(t, {
+    onMessage(message, peer) {
+      if (message.member === "Wait") peer.send(garbled);
+    },
+  });
+  if (!bus) return;
+  const client = await connect({ socketPath: bus.socketPath });
+  const closes = [];
+  const signals = [];
+  client.onClose((error) => closes.push(error));
+  client.onSignal((message) => signals.push(message));
+  const other = client.call({ ...QUIET, member: "Other" });
+  await assert.rejects(client.call({ ...QUIET, member: "Wait" }), /ended early/);
+  await assert.rejects(other, /ended early/);
+  assert.equal(closes.length, 1);
+  assert.match(closes[0].message, /ended early/);
+  assert.equal(client.closed, true);
+  assert.deepEqual(signals, []);
+  // Raticode destroyed its socket, so the bus sees it go.
+  await (await bus.peer()).closed;
 });
 
 /** Starts a private dbus-daemon, or returns null where a test can't have one. */

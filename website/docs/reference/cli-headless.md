@@ -210,7 +210,7 @@ Raticode rattish secrets list --format json
 Raticode rattish secrets remove SERVICE_TOKEN
 ```
 
-- These save the values `secret["NAME"]` reads in the system keychain. They work without a running backend, the same as the Studio's **Workflow settings > Secrets** (from 0.5.5). See [Secrets](../workflows/inputs.md#secrets).
+- These save the values `secret["NAME"]` reads in the system keychain. They work without a running backend, the same as the Studio's **Settings > Secrets** and **Workflow settings > Secrets** (from 0.5.5). See [Secrets](../workflows/inputs.md#secrets).
 - `set` asks for the value without showing it, or reads all of standard input with `--stdin` (one trailing newline is dropped). The value never goes on the command line.
 - `list` shows names, when each was saved, and whether an environment variable with the same name is also set. No command prints a value.
 - On a server with no keychain, `set` fails with a message naming `--secrets-dir`. Put the value in a file named `workflow-secret-NAME` in the backend's [secrets folder](./headless.md#secrets-without-a-keychain) instead (from 0.5.5). `secret["NAME"]` reads it when the keychain has no saved value, before the environment variable. `list` shows only keychain names; `Raticode api GET /rattish/secrets` also lists the folder's names under `folder`.
@@ -323,6 +323,7 @@ Some of the app's endpoints have no CLI command on purpose. Each has a reason:
 | `device-link` | The encrypted link between paired devices: syncing, file transfer, cancelling a phone's request and remote jobs sent to another desktop. A script on this computer talks to the backend directly. |
 | `protocol-reply` | Replies, snapshots and progress updates the desktop sends back to a phone. |
 | `browser` | Raticode's browser tabs, which need a display. |
+| `computer-use` | Answering, resuming or stopping [RT Computer Use](../rem/computer-use.md), from the desktop's on-screen bar or the phone. Each answer approves what Rem does on your screen, so it's your tap, never a script's. |
 | `source-control` | Git. Use git directly. |
 
 Anything else the backend serves that has no command of its own is still reachable with `Raticode api`, such as log retention (`GET /retention`).
@@ -342,14 +343,15 @@ Anything else the backend serves that has no command of its own is still reachab
 | `Raticode social propose`, `Raticode social list`, `Raticode social show`, `Raticode social accounts`, `Raticode social templates`, `Raticode social times` | [Social posts](#social-posts) |
 | `Raticode projects list`, `Raticode projects setup`, `Raticode devices list`, `Raticode computers list`, `Raticode computers set`, `Raticode computers placement`, `Raticode computers place`, `Raticode computers order` | [Projects, devices, computers and live threads](#projects-devices-computers-and-live-threads) |
 | `Raticode threads follow`, `Raticode threads steering`, `Raticode threads steer`, `Raticode threads stop` | [Projects, devices, computers and live threads](#projects-devices-computers-and-live-threads) |
-| `Raticode rem say`, `Raticode rem cancel-reply`, `Raticode rem read-now`, `Raticode rem take-back`, `Raticode rem conversation-thread`, `Raticode rem messages`, `Raticode rem search`, `Raticode rem follow`, `Raticode rem notices` | [Rem from the CLI](./cli-rem.md) |
+| `Raticode rem say`, `Raticode rem cancel-reply`, `Raticode rem read-now`, `Raticode rem take-back`, `Raticode rem send-to`, `Raticode rem conversation-thread`, `Raticode rem messages`, `Raticode rem search`, `Raticode rem follow`, `Raticode rem notices` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem settings show`, `Raticode rem settings export`, `Raticode rem settings apply` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem memories list`, `Raticode rem memories add`, `Raticode rem memories edit`, `Raticode rem memories forget`, `Raticode rem memories mode`, `Raticode rem memories undo` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem decisions list`, `Raticode rem decisions show`, `Raticode rem decisions use`, `Raticode rem decisions change`, `Raticode rem decisions edit`, `Raticode rem decisions replace`, `Raticode rem decisions reject`, `Raticode rem decisions reopen`, `Raticode rem decisions forget`, `Raticode rem decisions retire`, `Raticode rem decisions add`, `Raticode rem decisions scan`, `Raticode rem decisions paths`, `Raticode rem decisions confirm-edit`, `Raticode rem decisions cancel-edit` | [Decisions from the CLI](./cli-rem.md#decisions) |
 | `Raticode rem landing show`, `Raticode rem landing set` | [Landing from the CLI](./cli-rem.md#landing) |
 | `Raticode rem screenshot-review show`, `Raticode rem screenshot-review set` | [Screenshot review from the CLI](./cli-rem.md#screenshot-review) |
 | `Raticode rem rems list`, `Raticode rem rems add`, `Raticode rem rems edit`, `Raticode rem rems remove` | [Rems from the CLI](./cli-rem.md#rems) |
-| `Raticode rem tasks list`, `Raticode rem tasks show`, `Raticode rem tasks create`, `Raticode rem tasks edit`, `Raticode rem tasks run`, `Raticode rem tasks pause`, `Raticode rem tasks resume`, `Raticode rem tasks delete`, `Raticode rem tasks wait`, `Raticode rem tasks wake`, `Raticode rem tasks make-workflow`, `Raticode rem tasks switch-over` | [Rem from the CLI](./cli-rem.md) |
+| `Raticode rem commits list`, `Raticode rem commits landing` | [Rems from the CLI](./cli-rem.md#rems) |
+| `Raticode rem tasks list`, `Raticode rem tasks show`, `Raticode rem tasks create`, `Raticode rem tasks edit`, `Raticode rem tasks run`, `Raticode rem tasks pause`, `Raticode rem tasks resume`, `Raticode rem tasks delete`, `Raticode rem tasks archive`, `Raticode rem tasks unarchive`, `Raticode rem tasks wait`, `Raticode rem tasks wake`, `Raticode rem tasks make-workflow`, `Raticode rem tasks switch-over` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode rem runs show`, `Raticode rem runs pause`, `Raticode rem runs resume`, `Raticode rem runs cancel`, `Raticode rem runs acknowledge`, `Raticode rem runs acknowledge-all`, `Raticode rem runs retry-review`, `Raticode rem runs wake`, `Raticode rem runs run-there`, `Raticode rem thread show`, `Raticode rem thread send`, `Raticode rem context` | [Rem from the CLI](./cli-rem.md) |
 | `Raticode tickets list`, `Raticode tickets show`, `Raticode tickets create`, `Raticode tickets edit`, `Raticode tickets move`, `Raticode tickets assign`, `Raticode tickets comment`, `Raticode tickets comments`, `Raticode tickets approve`, `Raticode tickets decline`, `Raticode tickets projects` | [Tickets from the CLI](./cli-rem.md#tickets) |
 | `Raticode selfwork status`, `Raticode selfwork report`, `Raticode selfwork start`, `Raticode selfwork on`, `Raticode selfwork off`, `Raticode selfwork window`, `Raticode selfwork stop-when`, `Raticode selfwork objectives`, `Raticode selfwork set`, `Raticode selfwork export`, `Raticode selfwork apply` | [Self-work from the CLI](./cli-rem.md) |

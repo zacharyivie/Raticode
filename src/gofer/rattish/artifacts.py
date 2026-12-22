@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from jsonschema.exceptions import ValidationError  # type: ignore[import-untyped]
@@ -28,7 +29,8 @@ from gofer.rattish.contracts import canonical_json_bytes, json_fingerprint
 from gofer.rattish.diagnostics import (
     RattishCompileError,
     RattishDiagnostic,
-    SourcePosition,
+    RattishError,
+    RattishParseError,
     SourceSpan,
 )
 from gofer.rattish.ir_validation import ValidatedRattishIR, copy_validated_ir
@@ -46,10 +48,16 @@ from gofer.utils.atomic_output import replace_file
 from gofer.utils.brand_compat import LEGACY_WORKSPACE_DIRECTORIES
 from gofer.utils.paths import get_data_dir
 
+if TYPE_CHECKING:
+    from gofer.rattish.workspaces import RegisteredWorkflow, RegistrySnapshot
+
 ARTIFACT_VERSION = 1
 # Cached artifacts that already passed full validation, keyed by the exact file
 # bytes and everything the validation depended on.
 VALIDATED_ARTIFACT_LIMIT = 256
+# Sources that failed to compile or parse, by the same inputs. Listings poll every
+# registered workflow every few seconds and a broken one would compile on each poll.
+REMEMBERED_FAILURE_LIMIT = 256
 
 
 class RattishArtifactError(RuntimeError):
@@ -64,14 +72,49 @@ class CompiledArtifact:
     source_path: Path
 
 
+class CompilationAssets:
+    """One request's installed schemas and contracts, shared by all its workflows.
+
+    Load lazily so missing assets still produce a diagnostic on the affected workflow.
+    A new listing checks the installed files again, even on an artifact cache hit.
+    """
+
+    @cached_property
+    def root(self) -> Path:
+        return rattish_asset_root()
+
+    @cached_property
+    def compiler_identity(self) -> AssetIdentity:
+        return _compiler_asset_identity(self.root)
+
+    @cached_property
+    def compiler(self) -> RattishCompiler:
+        return _cached_compiler(self.root, self.compiler_identity)
+
+    @cached_property
+    def providers(self) -> dict[str, ProviderContract]:
+        return _provider_contracts(self.root)
+
+    @cached_property
+    def diagnostic_identity(self) -> AssetIdentity:
+        return _asset_identity([self.root / "schemas" / "diagnostic.schema.json"])
+
+
 def compile_rattish_file(
     source_path: Path,
     *,
     data_dir: Path | None = None,
     workflow_id: str | None = None,
     project_root: Path | None = None,
+    registry: RegistrySnapshot | None = None,
+    assets: CompilationAssets | None = None,
 ) -> CompiledArtifact:
-    """Compile one source file or return its validated internal cached artifact."""
+    """Compile one source file or return its validated internal cached artifact.
+
+    registry is a registry listing already taken for this request, so compiling many
+    workflows, and the workflows they reference, reads the registry once. Without one,
+    each lookup reads it.
+    """
     resolved_data_dir = (data_dir or get_data_dir()).expanduser().resolve()
     return _compile_rattish_file(
         source_path.expanduser().resolve(),
@@ -79,6 +122,8 @@ def compile_rattish_file(
         workflow_id=workflow_id,
         project_root=project_root,
         stack=(),
+        registry=registry,
+        assets=assets or CompilationAssets(),
     )
 
 
@@ -93,9 +138,9 @@ def compile_rattish_source(
     """Compile an unsaved Rattish buffer without publishing an artifact."""
     resolved_source_path = source_path.expanduser().resolve()
     resolved_data_dir = (data_dir or get_data_dir()).expanduser().resolve()
-    asset_root = rattish_asset_root()
-    compiler = _compiler(asset_root)
-    providers = _provider_contracts(asset_root)
+    assets = CompilationAssets()
+    compiler = assets.compiler
+    providers = assets.providers
     registered = _registered_source(resolved_source_path, resolved_data_dir)
     resolved_workflow_id = (
         workflow_id
@@ -119,6 +164,7 @@ def compile_rattish_source(
         project_root=resolved_project_root,
         data_dir=resolved_data_dir,
         stack=(resolved_source_path,),
+        assets=assets,
     )
     return compiler.compile(
         source,
@@ -140,6 +186,8 @@ def _compile_rattish_file(
     workflow_id: str | None,
     project_root: Path | None,
     stack: tuple[Path, ...],
+    assets: CompilationAssets,
+    registry: RegistrySnapshot | None = None,
 ) -> CompiledArtifact:
     try:
         source_path = migrate_source(source_path)
@@ -147,10 +195,9 @@ def _compile_rattish_file(
     except (OSError, UnicodeError) as exc:
         raise RattishArtifactError(f"Could not read Rattish source {source_path}: {exc}") from exc
 
-    asset_root = rattish_asset_root()
-    compiler = _compiler(asset_root)
-    provider_contracts = _provider_contracts(asset_root)
-    registered = _registered_source(source_path, data_dir)
+    compiler = assets.compiler
+    provider_contracts = assets.providers
+    registered = _registered_source(source_path, data_dir, registry=registry)
     resolved_workflow_id = (
         workflow_id
         or (registered.workflow_id if registered is not None else None)
@@ -169,6 +216,8 @@ def _compile_rattish_file(
         project_root=resolved_project_root,
         data_dir=data_dir,
         stack=(*stack, source_path),
+        assets=assets,
+        registry=registry,
     )
     try:
         entrypoint = source_path.relative_to(resolved_project_root).as_posix()
@@ -191,18 +240,27 @@ def _compile_rattish_file(
         provider_contracts,
         referenced,
     )
-    cache_path = _cache_path(data_dir, source_path, resolved_workflow_id)
-    cached = _read_cached_artifact(
-        cache_path,
-        cache_inputs,
-        asset_root,
-        provider_contracts,
-        referenced,
-    )
+    cache_path = _cache_path(data_dir, source_path, resolved_workflow_id, registry=registry)
+    cached = _read_cached_artifact(cache_path, cache_inputs, assets, referenced)
     if cached is not None:
         return cached
 
-    result = compiler.compile(source, context)
+    # The artifact file records only successful compiles, so a broken source misses it
+    # every time. Its diagnostics depend only on these inputs; reuse them instead.
+    failure_key = (
+        cache_inputs,
+        str(source_path),
+        hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        str(assets.root),
+        assets.compiler_identity,
+        assets.diagnostic_identity,
+    )
+    _compile_failures.raise_if_remembered(failure_key)
+    try:
+        result = compiler.compile(source, context)
+    except RattishError as exc:
+        _compile_failures.remember(failure_key, exc)
+        raise
     diagnostics = tuple(item.to_json() for item in result.diagnostics)
     document = {
         "artifact_version": ARTIFACT_VERSION,
@@ -222,9 +280,124 @@ def _referenced_workflows(
     project_root: Path,
     data_dir: Path,
     stack: tuple[Path, ...],
+    assets: CompilationAssets,
+    registry: RegistrySnapshot | None = None,
 ) -> dict[tuple[str, str], ReferencedWorkflow]:
-    ast = parse_rattish(source, source_id=source_path.name)
+    """Resolve and compile the child workflows ``source`` references.
+
+    Finding the references is cached by source text. Resolving them is not: registry,
+    file and child-source changes are seen on every call.
+    """
     resolved: dict[tuple[str, str], ReferencedWorkflow] = {}
+    for reference in _workflow_references(source_path.name, source):
+        node_name, field_name, value, span = reference
+        if field_name == "workflow-id":
+            from gofer.rattish.workspaces import find_registered_workflow
+
+            try:
+                child_registration = (
+                    registry.find(value)
+                    if registry is not None
+                    else find_registered_workflow(value, registry_dir=data_dir)
+                )
+            except (ValueError, OSError) as exc:
+                raise _workflow_compile_error(
+                    "RATTISH_CHILD_WORKFLOW_UNRESOLVED",
+                    str(exc),
+                    source_path.name,
+                    span,
+                    {"node": node_name, "workflow_id": value},
+                ) from exc
+            child_path = child_registration.entrypoint.expanduser().resolve()
+            child_project_root = child_registration.project_root
+            child_id = child_registration.workflow_id
+            source_kind: Literal["registry", "project_path"] = "registry"
+            key = (source_kind, value.lower())
+            locator = child_registration.workflow_id
+        else:
+            try:
+                child_path = migrate_source(project_path(project_root, value).resolve())
+            except (ValueError, OSError) as exc:
+                raise _workflow_compile_error(
+                    "RATTISH_WORKFLOW_PATH_INVALID",
+                    str(exc),
+                    source_path.name,
+                    span,
+                    {"node": node_name, "workflow_path": value},
+                ) from exc
+            if child_path.suffix.lower() not in {".rattish", ".rad"}:
+                raise _workflow_compile_error(
+                    "RATTISH_WORKFLOW_PATH_INVALID",
+                    "Referenced workflow paths must name a .rattish source file.",
+                    source_path.name,
+                    span,
+                    {"node": node_name, "workflow_path": value},
+                )
+            child_project_root = project_root
+            child_id = _validation_workflow_id(child_path)
+            source_kind = "project_path"
+            key = (source_kind, value)
+            locator = value
+        if child_path in stack:
+            chain = [str(item) for item in (*stack, child_path)]
+            raise _workflow_compile_error(
+                "RATTISH_WORKFLOW_RECURSION",
+                "Recursive workflow reference detected: " + " -> ".join(chain),
+                source_path.name,
+                span,
+                {"node": node_name, "chain": chain},
+            )
+        try:
+            child = _compile_rattish_file(
+                child_path,
+                data_dir=data_dir,
+                workflow_id=child_id,
+                project_root=child_project_root,
+                stack=stack,
+                assets=assets,
+                registry=registry,
+            )
+        except RattishArtifactError as exc:
+            raise _workflow_compile_error(
+                "RATTISH_CHILD_WORKFLOW_UNRESOLVED",
+                str(exc),
+                source_path.name,
+                span,
+                {
+                    "node": node_name,
+                    "source_kind": source_kind,
+                    "source": locator,
+                },
+            ) from exc
+        resolved[key] = ReferencedWorkflow(
+            source_kind=source_kind,
+            source=locator,
+            source_path=child_path,
+            ir=child.ir,
+        )
+    return resolved
+
+
+# One child workflow reference: node name, field name (workflow-id or workflow-path),
+# the field's value and its span in the source.
+WorkflowReference = tuple[str, Literal["workflow-id", "workflow-path"], str, SourceSpan]
+
+
+@lru_cache(maxsize=128)
+def _workflow_references(source_id: str, source: str) -> tuple[WorkflowReference, ...]:
+    """The child workflow references in one source text, found once per text.
+
+    Workflow listings compile every registered workflow on each poll; parsing was most of
+    that work on a cache hit. lru_cache keeps no exceptions, so parse errors are kept
+    in their own memo under the same key.
+    """
+    _parse_failures.raise_if_remembered((source_id, source))
+    try:
+        ast = parse_rattish(source, source_id=source_id)
+    except RattishError as exc:
+        _parse_failures.remember((source_id, source), exc)
+        raise
+    references: list[WorkflowReference] = []
     for node in ast["nodes"]:
         fields = {
             entry["name"]["canonical"]: entry
@@ -246,85 +419,15 @@ def _referenced_workflows(
             value = value_ast.get("canonical")
         if not isinstance(value, str):
             continue
-        if id_field is not None:
-            from gofer.rattish.workspaces import find_registered_workflow
-
-            try:
-                child_registration = find_registered_workflow(value, registry_dir=data_dir)
-            except (ValueError, OSError) as exc:
-                raise _workflow_compile_error(
-                    "RATTISH_CHILD_WORKFLOW_UNRESOLVED",
-                    str(exc),
-                    source_path.name,
-                    field["value"]["span"],
-                    {"node": node["name"]["canonical"], "workflow_id": value},
-                ) from exc
-            child_path = child_registration.entrypoint.expanduser().resolve()
-            child_project_root = child_registration.project_root
-            child_id = child_registration.workflow_id
-            source_kind: Literal["registry", "project_path"] = "registry"
-            key = (source_kind, value.lower())
-            locator = child_registration.workflow_id
-        else:
-            try:
-                child_path = migrate_source(project_path(project_root, value).resolve())
-            except (ValueError, OSError) as exc:
-                raise _workflow_compile_error(
-                    "RATTISH_WORKFLOW_PATH_INVALID",
-                    str(exc),
-                    source_path.name,
-                    field["value"]["span"],
-                    {"node": node["name"]["canonical"], "workflow_path": value},
-                ) from exc
-            if child_path.suffix.lower() not in {".rattish", ".rad"}:
-                raise _workflow_compile_error(
-                    "RATTISH_WORKFLOW_PATH_INVALID",
-                    "Referenced workflow paths must name a .rattish source file.",
-                    source_path.name,
-                    field["value"]["span"],
-                    {"node": node["name"]["canonical"], "workflow_path": value},
-                )
-            child_project_root = project_root
-            child_id = _validation_workflow_id(child_path)
-            source_kind = "project_path"
-            key = (source_kind, value)
-            locator = value
-        if child_path in stack:
-            chain = [str(item) for item in (*stack, child_path)]
-            raise _workflow_compile_error(
-                "RATTISH_WORKFLOW_RECURSION",
-                "Recursive workflow reference detected: " + " -> ".join(chain),
-                source_path.name,
-                field["value"]["span"],
-                {"node": node["name"]["canonical"], "chain": chain},
+        references.append(
+            (
+                node["name"]["canonical"],
+                "workflow-id" if id_field is not None else "workflow-path",
+                value,
+                SourceSpan.from_json(value_ast["span"]),
             )
-        try:
-            child = _compile_rattish_file(
-                child_path,
-                data_dir=data_dir,
-                workflow_id=child_id,
-                project_root=child_project_root,
-                stack=stack,
-            )
-        except RattishArtifactError as exc:
-            raise _workflow_compile_error(
-                "RATTISH_CHILD_WORKFLOW_UNRESOLVED",
-                str(exc),
-                source_path.name,
-                field["value"]["span"],
-                {
-                    "node": node["name"]["canonical"],
-                    "source_kind": source_kind,
-                    "source": locator,
-                },
-            ) from exc
-        resolved[key] = ReferencedWorkflow(
-            source_kind=source_kind,
-            source=locator,
-            source_path=child_path,
-            ir=child.ir,
         )
-    return resolved
+    return tuple(references)
 
 
 # Installed assets are read-only during normal use. Include file identities so
@@ -340,11 +443,16 @@ def _asset_identity(paths: list[Path]) -> AssetIdentity:
     return tuple(identities)
 
 
-def _compiler(asset_root: Path) -> RattishCompiler:
+def _compiler_asset_identity(asset_root: Path) -> AssetIdentity:
+    """The identity of every schema and node contract the compiler is built from."""
     paths = sorted((asset_root / "schemas").glob("*.json")) + sorted(
         (asset_root / "contracts").glob("*.json")
     )
-    return _cached_compiler(asset_root, _asset_identity(paths))
+    return _asset_identity(paths)
+
+
+def _compiler(asset_root: Path) -> RattishCompiler:
+    return _cached_compiler(asset_root, _compiler_asset_identity(asset_root))
 
 
 @lru_cache(maxsize=8)
@@ -470,10 +578,15 @@ def _cache_inputs(
     )
 
 
-def _cache_path(data_dir: Path, source_path: Path, workflow_id: str) -> Path:
-    source_key = hashlib.sha256(str(source_path).encode("utf-8")).hexdigest()
-    legacy_path = data_dir / "radish" / "artifacts" / f"{source_key}.json"
-    workflow_root = registered_source_root(source_path, data_dir)
+def _cache_path(
+    data_dir: Path,
+    source_path: Path,
+    workflow_id: str,
+    *,
+    registry: RegistrySnapshot | None = None,
+) -> Path:
+    legacy_path = _unregistered_cache_path(data_dir, source_path)
+    workflow_root = registered_source_root(source_path, data_dir, registry=registry)
     if (
         workflow_root is None
         and source_path.name == "workflow.rattish"
@@ -483,9 +596,27 @@ def _cache_path(data_dir: Path, source_path: Path, workflow_id: str) -> Path:
         workflow_root = source_path.parent
     if workflow_root is None:
         return legacy_path
-    path = workflow_root / "compiled" / f"{source_key}.json"
+    path = workflow_root / "compiled" / legacy_path.name
     _move_legacy_file(legacy_path, path)
     return path
+
+
+def _unregistered_cache_path(data_dir: Path, source_path: Path) -> Path:
+    """Where a source no registered workflow owns keeps its compiled artifact."""
+    source_key = hashlib.sha256(str(source_path).encode("utf-8")).hexdigest()
+    return data_dir / "radish" / "artifacts" / f"{source_key}.json"
+
+
+def forget_unregistered_artifacts(data_dir: Path, sources: Iterable[Path]) -> None:
+    """Remove the compiled artifacts of sources about to be deleted, such as staged files.
+
+    Compiling a workflow caches each ``workflow-path`` child it reads in the data folder.
+    For a folder that is removed next, such as an import preview's, the cache would
+    only grow.
+    """
+    resolved_data_dir = data_dir.expanduser().resolve()
+    for source in sources:
+        _unregistered_cache_path(resolved_data_dir, source.resolve()).unlink(missing_ok=True)
 
 
 def _move_legacy_file(source: Path, destination: Path) -> None:
@@ -502,14 +633,14 @@ def _move_legacy_file(source: Path, destination: Path) -> None:
 def _read_cached_artifact(
     path: Path,
     cache_inputs: str,
-    asset_root: Path,
-    provider_contracts: Mapping[str, ProviderContract],
+    assets: CompilationAssets,
     referenced_workflows: Mapping[tuple[str, str], ReferencedWorkflow],
 ) -> CompiledArtifact | None:
     try:
         raw = path.read_bytes()
-        compiler = _compiler(asset_root)
-        diagnostic_identity = _asset_identity([asset_root / "schemas" / "diagnostic.schema.json"])
+        compiler = assets.compiler
+        provider_contracts = assets.providers
+        diagnostic_identity = assets.diagnostic_identity
         workflow_dependencies = {
             key: {
                 "interface_fingerprint": _workflow_interface_fingerprint(workflow.ir),
@@ -660,6 +791,50 @@ def _remember_artifact(key: ValidatedArtifactKey, entry: _ValidatedArtifact) -> 
             _validated_artifacts.popitem(last=False)
 
 
+# The error class a source failed with and its diagnostics.
+_RememberedFailure = tuple[type[RattishError], tuple[RattishDiagnostic, ...]]
+
+
+class _RememberedFailures:
+    """A bounded memo of the diagnostics Rattish source failed with, by its inputs.
+
+    Only RattishError is kept: its diagnostics follow from the inputs in the key. Read
+    failures and other errors are never kept, so the next listing tries again.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._entries: OrderedDict[Hashable, _RememberedFailure] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def raise_if_remembered(self, key: Hashable) -> None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            self._entries.move_to_end(key)
+        error_type, diagnostics = entry
+        # A fresh error each time, with its own copies of the diagnostics.
+        raise error_type(copy.deepcopy(diagnostics))
+
+    def remember(self, key: Hashable, error: RattishError) -> None:
+        if type(error) not in (RattishCompileError, RattishParseError):
+            return
+        with self._lock:
+            self._entries[key] = (type(error), copy.deepcopy(error.diagnostics))
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._limit:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_compile_failures = _RememberedFailures(REMEMBERED_FAILURE_LIMIT)
+_parse_failures = _RememberedFailures(REMEMBERED_FAILURE_LIMIT)
+
+
 def _write_json_atomic(path: Path, document: dict[str, Any]) -> None:
     try:
         replace_file(path, canonical_json_bytes(document) + b"\n")
@@ -679,30 +854,27 @@ def _validation_workflow_id(source_path: Path) -> str:
     return normalized
 
 
-def _registered_source(source_path: Path, data_dir: Path) -> Any | None:
-    from gofer.rattish.workspaces import list_registered_workflows
+def _registered_source(
+    source_path: Path,
+    data_dir: Path,
+    *,
+    registry: RegistrySnapshot | None = None,
+) -> RegisteredWorkflow | None:
+    """The registration whose entrypoint is source_path, which is already resolved."""
+    from gofer.rattish.workspaces import RegistrySnapshot
 
-    return next(
-        (
-            item
-            for item in list_registered_workflows(registry_dir=data_dir)
-            if item.entrypoint.expanduser().resolve() == source_path
-        ),
-        None,
-    )
+    if registry is None:
+        registry = RegistrySnapshot.read(data_dir)
+    return registry.by_entrypoint.get(source_path)
 
 
 def _workflow_compile_error(
     code: str,
     message: str,
     file: str,
-    span: Mapping[str, Any],
+    span: SourceSpan,
     details: dict[str, Any],
 ) -> RattishCompileError:
-    source_span = SourceSpan(
-        SourcePosition(**span["start"]),
-        SourcePosition(**span["end"]),
-    )
     return RattishCompileError(
         [
             RattishDiagnostic(
@@ -711,7 +883,7 @@ def _workflow_compile_error(
                 phase="semantic",
                 message=message,
                 file=file,
-                span=source_span,
+                span=span,
                 details=details,
             )
         ]

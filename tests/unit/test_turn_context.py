@@ -246,6 +246,44 @@ def test_standing_parts_rank_what_was_sent_over_the_last_week(tmp_path: Path) ->
     assert brain["average_chars"] == 900 and brain["sent_tokens_estimate"] == 450
 
 
+def test_standing_parts_are_kept_until_a_turn_is_written_or_ages_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gofer.core.turn_context as turn_context
+
+    _store(tmp_path, "a", "t1", {"identity": 100, "brain": 900})
+    ranked: list[int] = []
+    original = turn_context._rank_standing_parts
+
+    def counted(*args: Any) -> dict[str, Any]:
+        ranked.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(turn_context, "_rank_standing_parts", counted)
+    first = standing_parts(tmp_path)
+    assert standing_parts(tmp_path) == first and len(ranked) == 1
+    # An answer handed out is a copy: changing it changes nothing kept.
+    first["parts"].clear()
+    assert standing_parts(tmp_path)["parts"] and len(ranked) == 1
+    # Any write to the turn sizes, an update in place too, makes the next read add up again.
+    _store(tmp_path, "b", "t2", {"identity": 100})
+    assert standing_parts(tmp_path)["turns"] == 2 and len(ranked) == 2
+    six_days = (datetime.now(UTC) - timedelta(days=6, hours=23)).isoformat()
+    with usage_db(tmp_path) as db:
+        db.execute("UPDATE usage_turn_context SET observed_at=? WHERE id='a'", (six_days,))
+    assert standing_parts(tmp_path)["turns"] == 2 and len(ranked) == 3
+    assert standing_parts(tmp_path)["turns"] == 2 and len(ranked) == 3
+
+    # Two hours on, turn "a" is older than the week; nothing was written, yet it drops out.
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return datetime.now(tz) + timedelta(hours=2)
+
+    monkeypatch.setattr(turn_context, "datetime", Later)
+    assert standing_parts(tmp_path)["turns"] == 1 and len(ranked) == 4
+
+
 def test_turns_older_than_the_keep_period_are_removed(tmp_path: Path) -> None:
     _store(tmp_path, "old", "t1", {"identity": 10})
     with usage_db(tmp_path) as db:

@@ -690,9 +690,14 @@ async def test_an_unwatched_codex_app_server_starts_with_the_filter(
     app_server = args[start:]
     assert socket_filter.is_loaded(app_server)
     assert credential_mask.inner_command(app_server) == ["codex", "app-server", "-c", "a=1"]
-    assert ["--ro-bind", os.devnull, str(secret)] == next(
-        app_server[i : i + 3] for i, arg in enumerate(app_server) if arg == "--ro-bind"
-    )
+    # The secret's folder is covered (credential_mask.folder_cover), the secret left out,
+    # and so is its parent, first, so a rename outside can't undo the cover.
+    folder = os.path.realpath(tmp_path)
+    pairs = list(zip(app_server, app_server[1:], strict=False))
+    parent = str(Path(folder).parent)
+    assert pairs.index(("--tmpfs", parent)) < pairs.index(("--tmpfs", folder))
+    assert ("--remount-ro", folder) in pairs
+    assert str(secret) not in app_server
 
 
 @pytest.mark.asyncio

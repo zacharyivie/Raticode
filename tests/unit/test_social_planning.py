@@ -19,7 +19,8 @@ from gofer.social.service import SocialError, SocialService
 from gofer.social.templates import STARTERS, blanks, fill
 from gofer.social.timing import suggest_times, timing_hints
 from gofer.ui.headless import agent_request_refusal
-from tests.unit.test_social_posts import START, Clock, FakeSecrets, at, discord, linkedin
+from tests.helpers.stand_ins import MemorySecrets
+from tests.unit.test_social_posts import START, Clock, at, discord, linkedin
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def clock() -> Clock:
 
 @pytest.fixture
 def service(tmp_path: Path, clock: Clock) -> SocialService:
-    return SocialService(tmp_path / "data", secrets=FakeSecrets(), clock=clock)
+    return SocialService(tmp_path / "data", secrets=MemorySecrets(), clock=clock)
 
 
 # Templates ------------------------------------------------------------------------------

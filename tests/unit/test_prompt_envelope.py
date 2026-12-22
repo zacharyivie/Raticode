@@ -68,7 +68,8 @@ def test_codex_pins_features_the_menu_does_not_offer() -> None:
     codex = resource_cli_args("codex", AgentResources())
     for feature in ("apps", "browser_use", "computer_use", "image_generation"):
         assert f"features.{feature}=false" in codex
-    assert "tools.view_image=true" in codex
+    assert "features.view_image=true" in codex
+    assert not any(value.startswith("tools.view_image") for value in codex)
 
 
 def test_claude_file_access_includes_notebooks_and_code_intelligence() -> None:
@@ -90,6 +91,7 @@ def test_no_resources_turns_every_built_in_off() -> None:
         "web": False,
         "agents": False,
         "browser": False,
+        "computer": False,
         "skills": [],
         "mcpServers": [],
     }

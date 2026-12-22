@@ -5,7 +5,10 @@
 .usage-refresh { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border: 1px solid rgb(var(--color-line)); border-radius: 5px; }
 .usage-refresh:hover { background: rgb(var(--color-brand) / .06); }
 .usage-refresh:disabled { opacity: .6; cursor: wait; }
-.usage-tabs { display: flex; gap: 22px; border-bottom: 1px solid rgb(var(--color-line)); margin: 18px 0 15px; }
+.usage-tab-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 16px; border-bottom: 1px solid rgb(var(--color-line)); margin: 18px 0 15px; }
+.usage-tabs { display: flex; gap: 22px; }
+.usage-tab-status { margin-left: auto; padding: 8px 0; color: rgb(var(--color-muted)); font-size: 11px; white-space: nowrap; }
+.usage-tab-status:empty { padding: 0; }
 .usage-tabs button { padding: 8px 0; border-bottom: 2px solid transparent; color: rgb(var(--color-muted)); }
 .usage-tabs button[aria-selected=true] { border-bottom-color: rgb(var(--color-brand)); color: rgb(var(--color-ink)); font-weight: 600; }
 .usage-filters { display: flex; justify-content: space-between; align-items: center; gap: 12px; color: rgb(var(--color-muted)); font-size: 11px; margin-bottom: 17px; }

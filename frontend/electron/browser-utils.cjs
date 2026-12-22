@@ -2,8 +2,15 @@ const { pathToFileURL } = require("node:url");
 const legacyBrand = require("./brand-compat.json");
 // An ES module, also imported by the studio window; Electron's Node loads it with require().
 const { browserKeyBinding } = require("./browser-keys.js");
-const RATICODE_HOME_URL = "raticode://home";
-const DEFAULT_SEARCH_URL = "https://www.google.com/search?q={query}";
+// Also an ES module, shared with the address field in the studio window.
+const {
+  BROWSER_ADDRESS_REFUSAL,
+  DEFAULT_SEARCH_URL,
+  RATICODE_HOME_URL,
+  browserAddressKind,
+  browserSearchUrl,
+} = require("./browser-address.js");
+const LEGACY_HOME_URLS = legacyBrand.previousBrands.map((item) => `${item.brand}://home`);
 
 // Only documents may leave the embedded browser through a local file URL.
 // Do not let this action launch arbitrary local programs via their OS association.
@@ -17,33 +24,37 @@ function canOpenInExternalBrowser(value) {
   }
 }
 
+// The URL the browser loads for what was typed, by the rules in browser-address.js.
 function normalizeBrowserUrl(value, searchUrl = DEFAULT_SEARCH_URL) {
-  let input = String(value ?? "").trim();
-  if (/^file\/\//i.test(input)) input = input.replace(/^file/i, "file:");
-  if (/^[a-z]:[\\/]/i.test(input)) {
-    const pathname = input.replace(/\\/g, "/");
-    return `file:///${pathname.split("/").map((part, index) => index ? encodeURIComponent(part) : part).join("/")}`;
+  const input = String(value ?? "").trim();
+  switch (browserAddressKind(input, LEGACY_HOME_URLS)) {
+    case "blank":
+      return "about:blank";
+    case "windows-path": {
+      const pathname = input.replace(/\\/g, "/");
+      return `file:///${pathname.split("/").map((part, index) => index ? encodeURIComponent(part) : part).join("/")}`;
+    }
+    case "unc-path": {
+      const [host, ...parts] = input.slice(2).split(/\\/);
+      return new URL(`file://${host}/${parts.map(encodeURIComponent).join("/")}`).toString();
+    }
+    case "path":
+      return pathToFileURL(input).toString();
+    case "file":
+      return new URL(input.replace(/^file(?=\/\/)/i, "file:")).toString();
+    case "home":
+      return RATICODE_HOME_URL;
+    case "web":
+      return new URL(input).toString();
+    case "local":
+      return new URL(`http://${input}`).toString();
+    case "domain":
+      return new URL(`https://${input}`).toString();
+    case "refused":
+      throw new Error(BROWSER_ADDRESS_REFUSAL);
+    default:
+      return browserSearchUrl(input, searchUrl);
   }
-  if (/^\\\\/.test(input)) {
-    const [host, ...parts] = input.slice(2).split(/\\/);
-    return new URL(`file://${host}/${parts.map(encodeURIComponent).join("/")}`).toString();
-  }
-  if (input.startsWith("/")) return pathToFileURL(input).toString();
-  if (/^file:/i.test(input)) return new URL(input).toString();
-  if (!input || input === "about:blank") return "about:blank";
-  if (input === RATICODE_HOME_URL || legacyBrand.previousBrands.some((item) => input === `${item.brand}://home`)) return RATICODE_HOME_URL;
-  if (/^https?:\/\//i.test(input)) return new URL(input).toString();
-  if (/^(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::\d+)?(?:[/?#]|$)/i.test(input)) {
-    return new URL(`http://${input}`).toString();
-  }
-  if (/^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(input)) {
-    return new URL(`https://${input}`).toString();
-  }
-  if (/^[a-z][a-z\d+.-]*:/i.test(input)) {
-    throw new Error("Enter an http:// or https:// address, or a local file path or file:// URL.");
-  }
-  const template = typeof searchUrl === "string" && searchUrl.includes("{query}") ? searchUrl : DEFAULT_SEARCH_URL;
-  return template.replace("{query}", encodeURIComponent(input));
 }
 
 // Keys while a web page has focus. The standard browser keys come from the table in
@@ -95,26 +106,23 @@ function browserWheelZoomAction(input = {}) {
 
 function browserApplicationShortcutAction(session, input = {}, bindings = {}, platform = process.platform) {
   if (input.type !== "keyDown" || input.isAutoRepeat) return "";
+  if (["Control", "Alt", "Meta", "Shift"].includes(input.key)) return "";
   const pending = session.applicationChord;
   session.applicationChord = null;
   if (pending && pending.deadline > Date.now()) {
-    if (matchesBrowserBinding(input, pending.binding, platform)) {
-      return `command:${pending.commandId}`;
-    }
+    const match = pending.candidates.find(({ second }) => matchesBrowserBinding(input, second, platform));
+    if (match) return `command:${match.commandId}`;
   }
+  const candidates = [];
   for (const [commandId, binding] of Object.entries(bindings)) {
     const segments = String(binding ?? "").split(/\s+/).filter(Boolean);
-    if (segments.length === 2 && matchesBrowserBinding(input, segments[0], platform)) {
-      session.applicationChord = {
-        binding: segments[1],
-        commandId,
-        deadline: Date.now() + 1500,
-      };
-      return "chord-pending";
-    }
-    if (segments.length === 1 && matchesBrowserBinding(input, segments[0], platform)) {
-      return `command:${commandId}`;
-    }
+    if (!matchesBrowserBinding(input, segments[0], platform)) continue;
+    if (segments.length === 2) candidates.push({ commandId, second: segments[1] });
+    else if (segments.length === 1 && !candidates.length) return `command:${commandId}`;
+  }
+  if (candidates.length) {
+    session.applicationChord = { candidates, deadline: Date.now() + 1500 };
+    return "chord-pending";
   }
   return "";
 }
@@ -125,12 +133,13 @@ function browserSessionShortcutAction(
   platform = process.platform,
 ) {
   const browserAction = browserShortcutAction(input, platform, session.openBrowserBinding);
-  if (input.type === "keyDown" && !input.isAutoRepeat
-      && matchesBrowserBinding(input, session.applicationKeybindings?.["terminal.new"] || "Ctrl+KeyT", platform)) {
-    return "command:terminal.new";
+  const newTerminal = input.type === "keyDown" && !input.isAutoRepeat
+    && matchesBrowserBinding(input, session.applicationKeybindings?.["terminal.new"] || "Ctrl+KeyT", platform);
+  // A key the browser takes also ends any pending application sequence.
+  if (newTerminal || BROWSER_PRIORITY_ACTIONS.has(browserAction)) {
+    session.applicationChord = null;
+    return newTerminal ? "command:terminal.new" : browserAction;
   }
-  // Standard browser keys win over app bindings while a page has focus.
-  if (BROWSER_PRIORITY_ACTIONS.has(browserAction)) return browserAction;
   return browserApplicationShortcutAction(
     session,
     input,
@@ -193,6 +202,11 @@ function browserContentZoomFactor(ownerZoomFactor = 1, pageZoomFactor = 1) {
 
 function clamp(value, minimum, maximum) {
   return Math.min(Math.max(value, minimum), maximum);
+}
+
+// A promise that settles after `ms` milliseconds.
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function raticodeHomeDataUrl() {
@@ -352,6 +366,7 @@ module.exports = {
   browserSessionShortcutAction,
   browserShortcutAction,
   browserWheelZoomAction,
+  delay,
   matchesBrowserBinding,
   normalizeBrowserUrl,
   raticodeHomeDataUrl,

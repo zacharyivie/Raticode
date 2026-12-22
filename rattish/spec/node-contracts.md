@@ -467,6 +467,15 @@ execution. A bound `json` value suppresses authored `body`, and a bound `body` s
 authored `json`. Binding both is a runtime configuration error. `json` and `body` are also
 mutually exclusive when both are authored.
 
+Each `secret-fields` entry is `headers.<name>`, `params.<name>`, `url`, `json` or `body`;
+the compiler refuses any other entry with `RATTISH_INVALID_FIELD_VALUE`, whose
+`details.entry` names it. Before the request, the runtime adds the resolved value of each
+named field, after `with` bindings and `{{...}}` placeholders, to the node's sensitive
+values: the matching header or parameter whatever the case of `<name>`, the whole `url` or
+`body` text, and every string in the `json` payload. Like a `secret[...]` value, each is
+then redacted from the node's output and error, including a response that echoes it, in
+the forms the runtime redacts, and the node writes nothing to the result cache.
+
 Header names compare case-insensitively. A bound or authored `headers` map sends each name
 once, the last spelling winning, and a `json` payload adds `Content-Type: application/json`
 only when no `Content-Type` is set in any case. Output `headers` keys are lowercase field
@@ -524,8 +533,8 @@ The output is a closed object with `title`, `description`, `text`, `links`, `fin
 from the rendered page. `text` is taken from `<article>` elements when
 present, else `<main>`, else the body, leaving out `nav`, `aside`, `footer`, the page
 `header` (an article's own header stays), buttons, frames, scripts and hidden elements.
-`format: markdown` keeps headings, lists, links, emphasis, code, quotes and tables as
-Markdown; `text` drops the marks. `text` is cut to `max-chars` at a nearby space or line
+`format: markdown` keeps headings, lists, links, emphasis, code, quotes and tables (with a
+`| --- |` delimiter row after the first row) as Markdown, and images as `[image: alt]`; `text` drops the marks. `text` is cut to `max-chars` at a nearby space or line
 break. `links` holds up to 200 unique absolute `http` and `https` links from the whole page
 without fragments. `truncated` is true when the body (or the rendered HTML) passed 5 MiB or
 `text` passed `max-chars`. `likely_needs_javascript` is true when the readable text is under 200

@@ -680,6 +680,26 @@ def test_files_rem_links_show_as_attachments_the_phone_opens_by_their_link(linke
     assert result["value"]["name"] == "after fix.png"
 
 
+def test_a_file_rem_sent_to_the_phone_is_not_repeated_among_the_links(linked):
+    app, _, _, send, report, outside = linked
+    rem = app.desktop.rem
+    assert send("desktop.action", "rem.message", {"body": "Send the plan"})["ok"]
+    rem.store.messages.append(
+        {
+            "id": "sent",
+            "role": "rem",
+            "reply_to": rem.calls[-1][1]["request_id"],
+            "body": f"[Plan](<{report}>) and [notes](<{outside}>).",
+            "files": [{"path": str(report), "name": report.name, "size": report.stat().st_size}],
+            "created_at": "t9",
+        }
+    )
+    messages = send("desktop.read", "rem.home")["value"]["messages"]
+    reply = next(message for message in messages if message["id"] == "sent")
+    assert [file["name"] for file in reply["files"]] == [report.name]
+    assert [file["href"] for file in reply["linked_files"]] == [str(outside)]
+
+
 def test_worker_thread_replies_list_their_linked_files_for_the_phone(linked, tmp_path, monkeypatch):
     from tests.unit.test_rem_file_links import _worker_thread
 

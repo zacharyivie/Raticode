@@ -58,7 +58,11 @@ def app_default_selection(
     if (chosen and wanted) or provider not in CLI_PROVIDERS or not (saved_model or saved_effort):
         return chosen or None, wanted or None
     capability = provider_capability_service().cached(provider)
-    catalog = capability.models if capability and capability.discovery_status == "ready" else None
+    catalog = (
+        capability.model_choices()
+        if capability and capability.discovery_status == "ready"
+        else None
+    )
     if not chosen and saved_model:
         denied = list(preference.get("deniedModels", []))
         aliases = capability.alias_targets() if capability else {}

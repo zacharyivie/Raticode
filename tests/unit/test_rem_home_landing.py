@@ -764,3 +764,60 @@ def test_a_branch_saved_as_this_runs_is_read_again_and_let_go_when_it_isnt(
     found = home._other_branches(kept, latest, [], "prepare-the-hot-release", "dev")
     assert found == []
     assert saved(home, "prep-run")["landing_branches"] == []
+
+
+def test_a_command_with_many_folder_options_is_read_in_linear_time():
+    """Each -C used to rescan the rest of the words for a subcommand and join onto an
+    ever longer path, so this one command held the backend for 32 s."""
+    import time
+
+    started = time.monotonic()
+    assert git_writes("git " + "-C x " * 16000) == []
+    assert time.monotonic() - started < 1
+
+    started = time.monotonic()
+    writes = git_writes("git " + "-C x " * 16000 + "commit -m done")
+    assert time.monotonic() - started < 1
+    # A -C folder runs up to the subcommand, so the words are one folder, as before.
+    assert [write.folder for write in writes] == ["x" + " -C x" * 15999]
+
+
+@pytest.mark.parametrize(
+    ("command", "folder"),
+    [
+        ("git -C /a -C b commit", "/a -C b"),
+        ("cd /w && git -C x/ commit", "/w/x"),
+        ("cd /w && git -C /y commit", "/y"),
+        ("cd /w && git -C '' commit", "/w"),
+        ("git -C '' commit", ""),
+        ("git -C a -C b", None),
+    ],
+)
+def test_folder_options_name_the_same_folder_as_before(command: str, folder: str | None):
+    assert [write.folder for write in git_writes(command)] == ([] if folder is None else [folder])
+
+
+def test_one_check_reads_each_command_once(tmp_path: Path, monkeypatch):
+    import gofer.ui.rem_home_landing as landing
+
+    project = repository(tmp_path)
+    before = branch_tips(project)
+    assert before is not None
+    made = [feature(project, tmp_path, f"fix-{n}")[1] for n in range(5)]
+    # Only the last command writes, so reading each command per branch took 15 reads.
+    commands = [
+        f"git -C {q(project)} status",
+        f"git -C {q(project)} log --oneline dev",
+        " && ".join(command for group in made for command in group),
+    ]
+    calls: list[str] = []
+    read = landing.git_writes
+
+    def counted(command: str):
+        calls.append(command)
+        return read(command)
+
+    monkeypatch.setattr(landing, "git_writes", counted)
+    found = unlanded_branches(project, before, commands, integration="dev")
+    assert [item["branch"] for item in found] == [f"fix-{n}" for n in range(5)]
+    assert len(calls) == 3

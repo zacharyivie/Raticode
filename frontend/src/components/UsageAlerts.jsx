@@ -3,14 +3,23 @@ import { BellRing } from "lucide-react";
 import { apiUrl } from "../lib/api.js";
 import { SwitchControl } from "./SettingControls.jsx";
 
-const LEVEL_FIELDS = [["First alert", 0], ["Second alert", 1]];
+export const USAGE_ALERT_TEXT = {
+  title: "Limit alerts",
+  first: "First alert",
+  second: "Second alert",
+  description: "A desktop and phone notification when an account reaches these levels of its 5-hour or weekly allowance. Each level alerts once until the window resets.",
+};
+
+const LEVEL_FIELDS = [[USAGE_ALERT_TEXT.first, 0], [USAGE_ALERT_TEXT.second, 1]];
 
 // Settings > Usage: the alerts sent when an account nears its 5-hour or weekly limit.
 // The backend sends them; this only shows and saves the switch and the two levels.
 export default function UsageAlerts() {
   const [settings, setSettings] = useState(null);
   const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState(null);
+  const saving = pending !== null;
+  const levels = pending?.thresholds ?? settings?.thresholds;
   const request = useRef(null);
   const id = useId();
   useEffect(() => {
@@ -34,7 +43,7 @@ export default function UsageAlerts() {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    setSaving(true);
+    setPending(change);
     setError("");
     try {
       const response = await fetch(apiUrl("/usage/alerts"), {
@@ -47,7 +56,7 @@ export default function UsageAlerts() {
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure.message || "Could not save limit alerts.");
     } finally {
-      if (!controller.signal.aborted) setSaving(false);
+      if (!controller.signal.aborted) setPending(null);
     }
   }
 
@@ -62,15 +71,15 @@ export default function UsageAlerts() {
     <div className="usage-alerts-head">
       <BellRing aria-hidden="true" size={15} className="usage-alerts-icon" />
       <div>
-        <h3 id={`${id}-title`}>Limit alerts</h3>
-        <p id={`${id}-help`}>A desktop and phone notification when an account reaches these levels of its 5-hour or weekly allowance. Each level alerts once until the window resets.</p>
+        <h3 id={`${id}-title`}>{USAGE_ALERT_TEXT.title}</h3>
+        <p id={`${id}-help`}>{USAGE_ALERT_TEXT.description}</p>
       </div>
-      {settings ? <SwitchControl checked={settings.enabled} disabled={saving} label="Limit alerts" onChange={enabled => save({ enabled })} /> : null}
+      {settings ? <SwitchControl checked={settings.enabled} disabled={saving} label={USAGE_ALERT_TEXT.title} onChange={enabled => save({ enabled })} /> : null}
     </div>
     {error ? <p className="usage-error" role="alert">{error}</p> : null}
     {settings ? <div className="usage-alert-levels" data-off={settings.enabled ? undefined : ""}>
       {LEVEL_FIELDS.map(([label, index]) => <LevelField
-        key={label} id={`${id}-level-${index}`} label={label} value={settings.thresholds[index]}
+        key={label} id={`${id}-level-${index}`} label={label} value={levels[index]}
         disabled={!settings.enabled || saving} onCommit={value => saveLevel(index, value)}
       />)}
     </div> : null}
@@ -79,25 +88,19 @@ export default function UsageAlerts() {
 
 // Keeps what is typed until blur or Enter; a cleared or non-number entry goes back to the saved level.
 function LevelField({ id, label, value, disabled, onCommit }) {
-  const [draft, setDraft] = useState(String(value));
-  const focused = useRef(false);
+  const [draft, setDraft] = useState(null);
   const cancelled = useRef(false);
-  useEffect(() => { if (!focused.current) setDraft(String(value)); }, [value]);
   function commit() {
-    focused.current = false;
+    setDraft(null);
+    if (cancelled.current || !draft?.trim()) return;
     const parsed = Number(draft);
-    if (cancelled.current || draft.trim() === "" || !Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
-      setDraft(String(value));
-      return;
-    }
-    setDraft(String(parsed));
-    onCommit(parsed);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 100) onCommit(parsed);
   }
   return <label className="usage-alert-level" htmlFor={id}>
     <span>{label}</span>
     <span className="usage-alert-input">
-      <input id={id} inputMode="numeric" value={draft} disabled={disabled} aria-describedby={`${id}-unit`}
-        onFocus={() => { focused.current = true; cancelled.current = false; }} onBlur={commit}
+      <input id={id} inputMode="numeric" value={draft ?? String(value)} disabled={disabled} aria-describedby={`${id}-unit`}
+        onFocus={() => { cancelled.current = false; }} onBlur={commit}
         onChange={event => setDraft(event.target.value)}
         onKeyDown={event => {
           if (event.key === "Enter") event.currentTarget.blur();

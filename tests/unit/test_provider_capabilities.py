@@ -411,7 +411,7 @@ async def test_selection_validation_rejects_model_effort_not_in_host_catalog() -
 @pytest.mark.parametrize(
     ("provider", "label", "commands"),
     [
-        ("grok", "xAI Grok", [["/fake/grok", "version"], ["/fake/grok", "models"]]),
+        ("grok", "Grok", [["/fake/grok", "version"], ["/fake/grok", "models"]]),
     ],
 )
 async def test_acp_provider_catalog_preserves_custom_models_without_guessing(
@@ -790,7 +790,7 @@ async def test_catalog_starts_all_probes_before_waiting(monkeypatch, sync):
 
 def test_grok_ui_defaults_to_cli_managed_permissions() -> None:
     capability = ProviderCapability(
-        id="grok", display_name="xAI Grok", available=True, discovery_status="ready"
+        id="grok", display_name="Grok", available=True, discovery_status="ready"
     )
     assert capability.to_ui_payload()["defaultPermissionMode"] == "cli-managed"
 
@@ -936,3 +936,31 @@ def test_copilot_catalog_preserves_model_vision_support():
         }
     )
     assert [model.supports_images for model in models] == [True, False, None]
+
+
+def test_every_provider_payload_names_its_command_and_links_the_documented_setup_page() -> None:
+    """Settings › Providers' Not installed rows show these, so they match website/docs/setup.md."""
+    from pathlib import Path
+
+    from gofer.core.provider_capabilities import PROVIDER_BINARIES, PROVIDER_SETUP_URLS
+
+    setup_doc = (
+        Path(__file__).resolve().parents[2] / "website" / "docs" / "setup.md"
+    ).read_text(encoding="utf-8")
+    assert set(PROVIDER_SETUP_URLS) <= set(PROVIDER_BINARIES)
+    for provider_id, binary in PROVIDER_BINARIES.items():
+        payload = ProviderCapability(
+            id=cast(Any, provider_id),
+            display_name=provider_id,
+            available=False,
+            discovery_status="missing",
+        ).to_ui_payload(resolve_executable=False)
+        assert payload["executableName"] == binary
+        assert f"`{binary}`" in setup_doc, provider_id
+        setup_url = payload["setupUrl"]
+        if provider_id == "grok":
+            # Grok Build has no public setup page.
+            assert setup_url is None
+            continue
+        assert isinstance(setup_url, str) and setup_url.startswith("https://"), provider_id
+        assert f"]({setup_url})" in setup_doc, (provider_id, setup_url)

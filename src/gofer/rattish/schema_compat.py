@@ -32,22 +32,33 @@ _PROFILE_KEYWORDS = {
     "title",
     "type",
 }
+_MATCHES_NOTHING: Mapping[str, Any] = {"not": {}}
 
 
-def schema_accepts_schema(destination: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    """Return whether every value described by source is accepted by destination."""
+def schema_accepts_schema(
+    destination: Mapping[str, Any] | bool, source: Mapping[str, Any] | bool
+) -> bool:
+    """Return whether every value described by source is accepted by destination.
+
+    A JSON Schema boolean is a whole schema: ``true`` allows every value, like ``{}``,
+    and ``false`` allows none, so a ``false`` destination accepts only a ``false`` source.
+    """
+    if destination is False or source is False:
+        return source is False
+    destination = _as_schema(destination)
+    source = _as_schema(source)
     if not _has_constraints(destination):
         return True
     source_any_of = source.get("anyOf")
     if isinstance(source_any_of, list):
         return bool(source_any_of) and all(
-            isinstance(branch, Mapping) and schema_accepts_schema(destination, branch)
+            _is_schema(branch) and schema_accepts_schema(destination, branch)
             for branch in source_any_of
         )
     destination_any_of = destination.get("anyOf")
     if isinstance(destination_any_of, list):
         return any(
-            isinstance(branch, Mapping) and schema_accepts_schema(branch, source)
+            _is_schema(branch) and schema_accepts_schema(branch, source)
             for branch in destination_any_of
         )
     if "const" in source:
@@ -76,10 +87,10 @@ def schema_accepts_schema(destination: Mapping[str, Any], source: Mapping[str, A
         if not _object_compatible(destination, source):
             return False
     if "array" in source_types and "array" in destination_types:
-        destination_items = destination.get("items")
-        source_items = source.get("items")
-        if isinstance(destination_items, Mapping):
-            if not isinstance(source_items, Mapping):
+        if "items" in destination:
+            destination_items = destination["items"]
+            source_items = source.get("items", True)
+            if not _is_schema(destination_items) or not _is_schema(source_items):
                 return False
             if not schema_accepts_schema(destination_items, source_items):
                 return False
@@ -129,14 +140,18 @@ def _types(schema: Mapping[str, Any]) -> set[str]:
         return {raw}
     if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
         return set(raw)
-    any_of = schema.get("anyOf")
-    if isinstance(any_of, list):
-        result: set[str] = set()
-        for branch in any_of:
-            if isinstance(branch, Mapping):
-                result.update(_types(branch))
-        return result
     return set()
+
+
+def _is_schema(value: Any) -> bool:
+    return isinstance(value, (Mapping, bool))
+
+
+def _as_schema(schema: Mapping[str, Any] | bool) -> Mapping[str, Any]:
+    """Turn a boolean schema into a mapping: ``true`` allows anything, ``false`` nothing."""
+    if isinstance(schema, bool):
+        return {} if schema else _MATCHES_NOTHING
+    return schema
 
 
 def _object_compatible(destination: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
@@ -150,37 +165,25 @@ def _object_compatible(destination: Mapping[str, Any], source: Mapping[str, Any]
     for name in destination.get("required", []):
         if name not in source_required:
             return False
-    for name, source_property in source_properties.items():
-        if name in destination_properties:
-            destination_property = destination_properties[name]
-            if isinstance(source_property, Mapping) and isinstance(destination_property, Mapping):
-                if not schema_accepts_schema(destination_property, source_property):
-                    return False
-        elif destination.get("additionalProperties") is False:
-            return False
-        elif isinstance(destination.get("additionalProperties"), Mapping):
-            additional = destination["additionalProperties"]
-            if isinstance(source_property, Mapping) and not schema_accepts_schema(
-                additional, source_property
-            ):
-                return False
     source_additional = source.get("additionalProperties", True)
     destination_additional = destination.get("additionalProperties", True)
-    if source_additional is not False:
-        if destination_additional is False:
+    if not _is_schema(source_additional) or not _is_schema(destination_additional):
+        return False
+    for name, source_property in source_properties.items():
+        destination_property = destination_properties.get(name, destination_additional)
+        if not _is_schema(source_property) or not _is_schema(destination_property):
             return False
-        if isinstance(destination_additional, Mapping):
-            if source_additional is True or not isinstance(source_additional, Mapping):
-                return False
-            if not schema_accepts_schema(destination_additional, source_additional):
-                return False
-        for name, destination_property in destination_properties.items():
-            if name in source_properties or not isinstance(destination_property, Mapping):
-                continue
-            if source_additional is True or not isinstance(source_additional, Mapping):
-                return False
-            if not schema_accepts_schema(destination_property, source_additional):
-                return False
+        if not schema_accepts_schema(destination_property, source_property):
+            return False
+    if not schema_accepts_schema(destination_additional, source_additional):
+        return False
+    for name, destination_property in destination_properties.items():
+        if name in source_properties:
+            continue
+        if not _is_schema(destination_property):
+            return False
+        if not schema_accepts_schema(destination_property, source_additional):
+            return False
     return True
 
 

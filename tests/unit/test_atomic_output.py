@@ -213,6 +213,58 @@ def test_exclusive_atomic_output_preserves_concurrent_creator(tmp_path: Path) ->
     assert not list(tmp_path.glob(".note.*.tmp"))
 
 
+@pytest.mark.parametrize(
+    "operation",
+    ["read", "scan", "mkdir", "mkdir_exclusive", "unlink", "rmtree", "write", "write_exclusive"],
+)
+def test_every_helper_refuses_a_parent_folder_replaced_by_a_symlink(
+    tmp_path: Path, operation: str
+) -> None:
+    from gofer.utils import atomic_output
+
+    # Every helper first works on the real folder, so each refusal below comes from the
+    # swapped link and not from a missing path.
+    approved = tmp_path / "approved"
+    outside = tmp_path / "outside"
+    for root in (approved, outside):
+        (root / "inner" / "tree").mkdir(parents=True)
+        (root / "inner" / "keep").write_bytes(b"private")
+        (root / "inner" / "tree" / "keep").write_bytes(b"private")
+    inner = approved / "inner"
+    with atomic_output.open_binary_input(inner / "keep") as source:
+        assert source.read() == b"private"
+    with atomic_output.scandir_without_links(inner) as entries:
+        assert sorted(entry.name for entry in entries) == ["keep", "tree"]
+
+    approved.rename(tmp_path / "original")
+    approved.symlink_to(outside, target_is_directory=True)
+    before = sorted(str(path.relative_to(outside)) for path in outside.rglob("*"))
+
+    with pytest.raises(OSError):
+        if operation == "read":
+            with atomic_output.open_binary_input(inner / "keep"):
+                pytest.fail("must not read through a replaced parent")
+        elif operation == "scan":
+            with atomic_output.scandir_without_links(inner / "tree"):
+                pytest.fail("must not list through a replaced parent")
+        elif operation.startswith("mkdir"):
+            atomic_output.mkdir_without_links(
+                inner / "created", exclusive=operation == "mkdir_exclusive"
+            )
+        elif operation == "unlink":
+            atomic_output.unlink_without_links(inner / "keep")
+        elif operation == "rmtree":
+            atomic_output.remove_tree_without_links(inner / "tree")
+        else:
+            with atomic_binary_output(
+                inner / "written", exclusive=operation == "write_exclusive"
+            ) as output:
+                output.write(b"replacement")
+    assert sorted(str(path.relative_to(outside)) for path in outside.rglob("*")) == before
+    assert (outside / "inner" / "keep").read_bytes() == b"private"
+    assert (outside / "inner" / "tree" / "keep").read_bytes() == b"private"
+
+
 def test_scandir_refuses_parent_symlinks(tmp_path: Path) -> None:
     from gofer.utils.atomic_output import scandir_without_links
 
@@ -381,3 +433,65 @@ def test_other_link_failures_are_not_retried_as_a_rename(tmp_path, monkeypatch):
             output.write(b"our note")
     assert raised.value.errno == errno.EIO
     assert not list(tmp_path.iterdir())
+
+
+def _closes(monkeypatch) -> tuple[list[int], list[int]]:
+    """Record every descriptor ``os.open`` returns and every one ``os.close`` closes."""
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def recording_open(*args, **kwargs):
+        descriptor = real_open(*args, **kwargs)
+        opened.append(descriptor)
+        return descriptor
+
+    def recording_close(descriptor):
+        closed.append(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "close", recording_close)
+    return opened, closed
+
+
+@pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="POSIX directory descriptors")
+def test_open_folder_below_refuses_a_link_in_place_of_a_middle_folder(tmp_path, monkeypatch):
+    from gofer.utils.atomic_output import open_folder_below
+
+    outside = tmp_path / "outside"
+    (outside / "last").mkdir(parents=True)
+    (tmp_path / "start" / "first").mkdir(parents=True)
+    # The link points at a real folder holding the last name, so only the link refuses.
+    (tmp_path / "start" / "first" / "middle").symlink_to(outside, target_is_directory=True)
+    start = os.open(tmp_path / "start", os.O_RDONLY | os.O_DIRECTORY)
+    opened, closed = _closes(monkeypatch)
+
+    with pytest.raises(OSError) as refused:
+        open_folder_below(start, ["first", "middle", "last"])
+
+    assert refused.value.errno in {errno.ELOOP, errno.ENOTDIR}
+    assert start in closed
+    assert sorted(closed) == sorted([start, *opened])
+    with pytest.raises(OSError) as gone:
+        os.fstat(start)
+    assert gone.value.errno == errno.EBADF
+
+
+@pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="POSIX directory descriptors")
+def test_open_folder_below_keeps_only_the_last_folder_open(tmp_path, monkeypatch):
+    from gofer.utils.atomic_output import open_folder_below
+
+    (tmp_path / "start" / "first").mkdir(parents=True)
+    start = os.open(tmp_path / "start", os.O_RDONLY | os.O_DIRECTORY)
+    opened, closed = _closes(monkeypatch)
+
+    last = open_folder_below(start, ["first", "made"], create=True)
+    try:
+        assert os.path.samestat(os.fstat(last), os.stat(tmp_path / "start" / "first" / "made"))
+        assert closed == [start, opened[0]]
+        assert (tmp_path / "start" / "first" / "made").stat().st_mode & 0o777 == 0o700
+    finally:
+        os.close(last)
+    with pytest.raises(FileNotFoundError):
+        open_folder_below(os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY), ["absent"])

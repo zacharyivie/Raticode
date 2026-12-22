@@ -75,7 +75,7 @@ If you open the Raticode repository itself as a project, the starters in `rattis
 
 ## Secrets stay references
 
-A starter that needs a credential reads it with a `secret["NAME"]` reference. Copying keeps the reference as text and never looks up or writes a value. Save the value once with **Workflow settings > Secrets** or `Raticode rattish secrets set NAME`. See [Secrets](../workflows/inputs.md#secrets).
+A starter that needs a credential reads it with a `secret["NAME"]` reference. Copying keeps the reference as text and never looks up or writes a value. Save the value once in **Settings > Secrets** or `Raticode rattish secrets set NAME`. See [Secrets](../workflows/inputs.md#secrets).
 
 ## Triggers aren't copied
 

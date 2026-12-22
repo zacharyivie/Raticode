@@ -888,9 +888,9 @@ class VoiceController internal constructor(private val app: Application) {
         // The message is already in the phone's encrypted queue, so closing can't lose it.
         val close = closeSurface
         if (VoiceLogic.closeOnceQueued(overRemChat) && close != null) { overRemChat = false; close(); return }
-        val (home, refusal) = snapshotFlow { (client.desktopViews["rem.home"] as? RemHome) to client.remRefusal }
-            .first { (home, refusal) -> refusal?.first == request || VoiceLogic.reply(home, request) != null }
-        if (refusal?.first == request) state = VoiceState.Failed(text, refusal.second, true)
+        val (home, refusal) = snapshotFlow { (client.desktopViews["rem.home"] as? RemHome) to client.remUnsent[request] }
+            .first { (home, refusal) -> refusal != null || VoiceLogic.reply(home, request) != null }
+        if (refusal != null) state = VoiceState.Failed(text, refusal.detail, true)
         else replied(text, VoiceLogic.reply(home, request)!!, VoiceLogic.actions(home, request))
     }
 

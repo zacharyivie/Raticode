@@ -152,3 +152,31 @@ def test_other_runs_keep_the_model_update(
 def test_a_run_that_needs_the_user_keeps_its_question() -> None:
     run = as_self_work({"epoch": 1}, ROUTINE_RESULT)
     assert routine_update(run, "succeeded", ROUTINE_RESULT, True, None) is None
+
+
+def test_an_update_another_delivery_just_posted_is_not_written_again(
+    home: RemHome,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: deliver_outcomes read the outbox, then claimed each entry. When the
+    tick's background delivery posted one in between, it was claimed again and the chat
+    model wrote that update a second time (a flaky routine-update test under load)."""
+    prompts: list[str] = []
+    run = as_self_work(finished(home, tmp_path, prompts), ROUTINE_RESULT, self_work=None)
+    with home.store.connect() as db:
+        home.store.put(db, "runs", run)
+        home.store.enqueue_outcome(
+            db, run, state="succeeded", reason=ROUTINE_RESULT, needs_user=False
+        )
+    read_before = home.store.outbox()
+    assert [entry["run_id"] for entry in read_before] == [run["id"]]
+    home.deliver_outcomes()
+    written = len(prompts)
+    updates = len(home.store.conversation()["messages"])
+    # A caller that read the outbox before that delivery posted it.
+    monkeypatch.setattr(home.store, "outbox", lambda: read_before)
+    home.deliver_outcomes()
+    assert len(prompts) == written
+    assert len(home.store.conversation()["messages"]) == updates
+    assert not home.delivering

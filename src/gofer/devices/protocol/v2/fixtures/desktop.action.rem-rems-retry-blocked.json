@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "thread_id": null,
+  "request_id": "00000000-0000-4000-8000-000000000632",
+  "id": "10000000-0000-4000-8000-000000000632",
+  "sequence": 632,
+  "type": "desktop.action",
+  "payload": {
+    "op": "rem.rems.change",
+    "params": {
+      "action": "edit",
+      "rem_id": "hamtaro-1a2b",
+      "retry_blocked": false,
+      "revision": 2
+    }
+  }
+}

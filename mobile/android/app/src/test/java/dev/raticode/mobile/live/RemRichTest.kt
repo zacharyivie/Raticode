@@ -310,6 +310,13 @@ class RemRichTest {
         val readNow = home.copy(messages = listOf(read, ask.copy(state = "", read = true, canEdit = false), queued))
         assertEquals(RemRich.EditNotice("Rem has already read this message. Cancel the reply to change it.", false), RemRich.editNotice(edit, readNow))
         assertFalse(RemRich.unreadActions(readNow.messages[1], readNow))
+        // A message taken back or replaced elsewhere is missing, not read.
+        val gone = home.copy(messages = listOf(read, queued))
+        assertEquals(RemRich.EditNotice("This message was already edited or taken back. Stop editing to send a new message.", false),
+            RemRich.editNotice(edit, gone))
+        val recovered = edit.without(stopEditing = true)
+        assertNull(RemRich.editNotice(recovered, gone))
+        assertFalse(RemRich.messageParams("Send separately", gone, edit = recovered).has("replaces"))
         // A desktop without edit_unread gets the edit as a new message, not a replacement it can't make.
         assertEquals("""{"body":"Fix the logout page"}""", RemRich.messageParams("Fix the logout page", home.copy(editUnread = false), edit = edit).toString())
         assertNull(RemRich.editNotice(edit, home.copy(editUnread = false)))

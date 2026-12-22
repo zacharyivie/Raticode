@@ -1,6 +1,9 @@
-"""The Studio Tests panel's spending guards: cost limit, one run per workflow, the run cap, Stop.
+"""The Studio Tests panel's backend: spending guards (cost limit, one run per workflow,
+the run cap, Stop), the declared inputs the case form draws as fields, and Add to tests,
+which reads a run into a new case.
 
-Every workflow here is a bash-command that sleeps, so no test makes a model call.
+Every workflow here runs bash-commands or a stand-in for them, so no test makes a
+model call.
 """
 
 from __future__ import annotations
@@ -11,11 +14,21 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
-from gofer.rattish.test_sets import WorkflowTestError
-from gofer.rattish.workspaces import RegisteredWorkflow, create_registered_workflow
+from gofer.rattish.run_service import RattishRunResult, run_rattish_file
+from gofer.rattish.run_values import MAX_SAVED_EVENTS
+from gofer.rattish.runtime import DEFAULT_NODE_HANDLERS, HandlerResult, NodeHandlerRegistry
+from gofer.rattish.test_sets import WorkflowTestError, workflow_tests_file
+from gofer.rattish.workspaces import (
+    RattishWorkspaceError,
+    RegisteredWorkflow,
+    create_registered_workflow,
+    find_registered_workflow,
+)
 from gofer.ui import workflow_tests
+from gofer.ui.api import rattish_rerun_state
 
 SLEEPER = """Rattish: 1
 
@@ -211,6 +224,10 @@ def test_a_workflow_that_doesnt_compile_reports_an_error(tmp_path: Path) -> None
 
     assert payload["error"].startswith("The workflow doesn't compile")
     assert payload["raw"] is None
+    # No declared inputs while it doesn't compile: the case form keeps every input as JSON.
+    assert payload["inputs"] is None
+    # Nor targets, so the case form doesn't refuse a check's Looks at.
+    assert payload["targets"] is None
     assert payload["estimate"] is None and payload["revision"] is None
     assert payload["testSet"]["cases"][0]["id"] == "waits"
     with pytest.raises(WorkflowTestError, match="can't be tested"):
@@ -290,3 +307,212 @@ def test_a_run_that_fails_before_its_first_save_is_refused_and_released(
     with pytest.raises(WorkflowTestError, match="disk full"):
         start(workflow, data_dir)
     wait_for(lambda: not workflow_tests._active, "the failed run to leave the active map")
+
+
+SHAPED = """Rattish: 1
+
+Workflow:
+  name: Shaped
+  outputs:
+    Summary:
+      from: node.Score.output.stdout
+      schema: {"type": "string"}
+    raw:
+      from: node.fetch.output.stdout
+      schema: {"type": "string"}
+
+Node fetch:
+  type: bash-command
+  command: echo cats
+
+Node Score:
+  type: bash-command
+  command: echo A
+"""
+
+
+def test_the_payload_lists_what_a_check_can_look_at(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    project = tmp_path / "Shaped"
+    project.mkdir()
+    workflow = create_registered_workflow(project, "Shaped", registry_dir=data_dir)
+    workflow.entrypoint.write_text(SHAPED, encoding="utf-8")
+
+    payload = workflow_tests.workflow_tests_payload(workflow.workflow_id, data_dir)
+
+    assert payload["error"] is None
+    # Names as the run record keys them, so a suggested target always resolves.
+    assert payload["targets"] == [
+        "status",
+        "error",
+        "outputs.raw",
+        "outputs.summary",
+        "nodes.fetch",
+        "nodes.score",
+    ]
+
+
+TYPED_INPUTS = """Rattish: 1
+
+Workflow:
+  name: Typed
+  inputs:
+    topic:
+      schema: {"type": "string"}
+      required: true
+    count:
+      schema: {"type": "integer", "minimum": 1}
+      default: 3
+    tone:
+      schema: {"type": "string", "enum": ["plain", "fun"]}
+    token:
+      schema: {"type": "string", "format": "password"}
+
+Node write:
+  type: bash-command
+  command: echo hi
+"""
+
+
+def test_the_payload_lists_the_declared_inputs_for_the_case_form(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    project = tmp_path / "Typed"
+    project.mkdir()
+    workflow = create_registered_workflow(project, "Typed", registry_dir=data_dir)
+    workflow.entrypoint.write_text(TYPED_INPUTS, encoding="utf-8")
+
+    payload = workflow_tests.workflow_tests_payload(workflow.workflow_id, data_dir)
+
+    assert payload["error"] is None
+    inputs = payload["inputs"]
+    assert list(inputs) == ["count", "token", "tone", "topic"]
+    assert inputs["topic"]["type"] == "string" and inputs["topic"]["required"] is True
+    assert inputs["count"]["type"] == "integer" and inputs["count"]["default"] == 3
+    assert inputs["count"]["schema"]["minimum"] == 1
+    assert inputs["tone"]["type"] == "enum" and inputs["tone"]["choices"] == ["plain", "fun"]
+    assert "default" not in inputs["topic"]
+    # A password input is marked, so the form can say its value is stored in the file.
+    assert inputs["token"]["password"] is True
+    assert "password" not in inputs["topic"]
+
+
+# --------------------------------------------------------------------------- Add to tests
+
+WITH_INPUTS = """Rattish: 1
+
+Workflow:
+  name: Summarize
+  inputs:
+    topic:
+      schema: {"type": "string"}
+      required: true
+    token:
+      schema: {"type": "string", "format": "password"}
+      required: false
+
+Node write:
+  type: bash-command
+  command: write
+"""
+
+
+async def _topic_check(node: Any, context: Any, bindings: Any) -> HandlerResult:
+    """The node fails when the topic is "fail", so a test can make a failed run."""
+    failed = context.workflow_inputs.get("topic") == "fail"
+    result = {"stdout": "ok", "stderr": "", "exit_code": int(failed), "truncated": False}
+    return HandlerResult(not failed, result)
+
+
+def summarize_run(
+    tmp_path: Path, data_dir: Path, inputs: dict[str, Any], events: list[dict[str, Any]] | None
+) -> tuple[RegisteredWorkflow, RattishRunResult]:
+    project = tmp_path / "Summarize"
+    project.mkdir(exist_ok=True)
+    try:
+        workflow = find_registered_workflow("summarize", registry_dir=data_dir)
+    except RattishWorkspaceError:
+        workflow = create_registered_workflow(project, "Summarize", registry_dir=data_dir)
+        workflow.entrypoint.write_text(WITH_INPUTS, encoding="utf-8")
+    handlers = NodeHandlerRegistry(
+        {**DEFAULT_NODE_HANDLERS._handlers, "raticode.bash_command": _topic_check}
+    )
+
+    async def go() -> RattishRunResult:
+        return await run_rattish_file(
+            workflow.entrypoint,
+            data_dir=data_dir,
+            handlers=handlers,
+            workflow_inputs=inputs,
+            trigger_events=events,
+        )
+
+    return workflow, anyio.run(go)
+
+
+def test_add_to_tests_reads_a_runs_inputs_and_events_into_an_unsaved_case(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    events = [{"type": "webhook", "trigger_id": "hook", "payload": {"action": "publish"}}]
+    workflow, run = summarize_run(tmp_path, data_dir, {"topic": "cats", "token": "hunter2"}, events)
+    assert run.status == "passed"
+    run_id = str(run.document["run_id"])
+    tests_file = workflow_tests_file(workflow.entrypoint)
+
+    payload = workflow_tests.case_from_run_payload(workflow.workflow_id, data_dir, run_id)
+
+    short_id = run_id.rsplit("-", 1)[1][:6]
+    assert payload["case"] == {
+        "id": "case-1",
+        "name": f"From run {short_id}",
+        "inputs": {"topic": "cats"},
+        "expectStatus": "passed",
+        "checks": [],
+        "triggerEvents": events,
+    }
+    assert payload["run"] == {"id": run_id, "shortId": short_id, "status": "passed"}
+    # The password input is left out and named, never read back.
+    assert payload["withheldInputs"] == ["token"]
+    assert "hunter2" not in repr(payload)
+    # Nothing is written until the panel saves the case.
+    assert not tests_file.exists()
+
+    # The case saves as it is, and the next one gets the next free ID.
+    workflow_tests.save_workflow_tests_payload(
+        workflow.workflow_id,
+        data_dir,
+        {"testSet": {"testSetVersion": 1, "cases": [payload["case"]]}},
+    )
+    _, failed = summarize_run(tmp_path, data_dir, {"topic": "fail"}, None)
+    assert failed.status == "failed"
+    second = workflow_tests.case_from_run_payload(
+        workflow.workflow_id, data_dir, str(failed.document["run_id"])
+    )
+    assert second["case"]["id"] == "case-2"
+    assert second["case"]["expectStatus"] == "failed"
+    assert second["case"]["inputs"] == {"topic": "fail"}
+    assert "triggerEvents" not in second["case"]
+    assert second["withheldInputs"] == []
+
+
+def test_add_to_tests_refuses_a_run_without_saved_values_with_run_agains_reason(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    too_many = [{"type": "file", "path": f"/w/{index}"} for index in range(MAX_SAVED_EVENTS + 1)]
+    workflow, run = summarize_run(tmp_path, data_dir, {"topic": "cats"}, too_many)
+    assert run.document["saved_values"]["saved"] is False
+    reason = rattish_rerun_state(run.document)["reason"]
+    assert "more than the 256" in reason
+
+    with pytest.raises(WorkflowTestError) as refused:
+        workflow_tests.case_from_run_payload(
+            workflow.workflow_id, data_dir, str(run.document["run_id"])
+        )
+    assert str(refused.value) == reason
+
+    with pytest.raises(WorkflowTestError, match="not found"):
+        workflow_tests.case_from_run_payload(workflow.workflow_id, data_dir, "no-such-run")
+    with pytest.raises(WorkflowTestError, match="Invalid run ID"):
+        workflow_tests.case_from_run_payload(workflow.workflow_id, data_dir, "../escape")
+    assert not workflow_tests_file(workflow.entrypoint).exists()

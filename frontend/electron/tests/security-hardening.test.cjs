@@ -280,7 +280,8 @@ test("replacing an approved root with an outside symlink does not transfer its g
   assert.throws(() => security.resolveAllowedPath(path.join(granted, "escape.txt"), { grantId: handle.grantId }));
 });
 
-test("desktop grant registration renews an expired grant through the real Python HTTP boundary", { timeout: 15000 }, async (t) => {
+// A real backend starts here: making its stores took over 15 s on a computer short of memory.
+test("desktop grant registration renews an expired grant through the real Python HTTP boundary", { timeout: 60000 }, async (t) => {
   const { spawn } = require("node:child_process");
   const { createInterface } = require("node:readline");
   const { base, inside, outside, security } = await fixture(t);
@@ -871,10 +872,17 @@ test("the UI's API token never travels on the renderer command line", () => {
     mainWindowPlace: () => ({ read: () => null, track() {}, save() {} }),
     mainWindowOpening: () => ({ bounds: { width: 1440, height: 960 }, maximize: true }),
     MAIN_WINDOW: { minSize: { width: 640, height: 480 } }, windowBackgroundColor: () => "#1f1f1f",
+    dataFolderKey: () => "0123456789abcdef",
   });
   assert.throws(() => createWindow("http://127.0.0.1:8765", "secret-session-token"), /stop after options/);
   const args = options.webPreferences.additionalArguments;
   assert.ok(args.includes("--gofer-api-base-url=http://127.0.0.1:8765"));
+  // The page learns which data folder it shows only as a short hash, never its path.
+  assert.ok(args.includes("--gofer-data-folder-key=0123456789abcdef"));
+  const dataFolderKey = dir => mainFunction("dataFolderKey", { crypto: require("node:crypto"), getGoferDataDir: () => dir, process: { env: {} } })();
+  assert.match(dataFolderKey("/home/someone/.local/share/gofer"), /^[0-9a-f]{16}$/);
+  assert.notEqual(dataFolderKey("/data/a"), dataFolderKey("/data/b"), "each data folder has its own key");
+  assert.equal(dataFolderKey("/data/a"), dataFolderKey("/data/a"));
   assert.equal(args.some(value => /token/i.test(value) || value.includes("secret-session-token")), false);
   assert.doesNotMatch(mainSource, /createWindow\([^)]*apiToken/);
 

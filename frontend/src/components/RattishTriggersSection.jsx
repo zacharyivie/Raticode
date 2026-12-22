@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCopied } from "../lib/useCopied.js";
 import { CalendarClock, CircleAlert, Check, Copy, ExternalLink, FileSearch, Pencil, Plus, ShieldAlert, ShieldCheck, Trash2, Webhook, X } from "lucide-react";
 import { startPolling } from "../lib/refresh.js";
 import {
@@ -21,6 +22,7 @@ import {
   modelNoticeTitle,
   modelNotices,
   schedulerSummary,
+  START_AT_LOGIN_HINT,
   statusLabel,
   triggerBodyFromDraft,
   triggerConfirmText,
@@ -76,17 +78,13 @@ function StatusPill({ status }) {
 }
 
 function CopyButton({ label, value }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopied({ resetMs: 1500 });
   return (
     <button
       className={SMALL_BUTTON_CLASS}
       title={label}
       type="button"
-      onClick={async () => {
-        await navigator.clipboard?.writeText(value);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
+      onClick={() => void copy(value)}
     >
       {copied ? <Check size={12} /> : <Copy size={12} />}
       {copied ? "Copied" : label}
@@ -736,7 +734,7 @@ function TriggerCard({ reviewing, scheduler, trigger, onChanged, onEdit, onRevie
   };
 
   return (
-    <article aria-label={triggerTitle(trigger)} className="space-y-1.5 rounded-lg border border-line p-3">
+    <article aria-label={triggerTitle(trigger)} className="scroll-mt-3 space-y-1.5 rounded-lg border border-line p-3" data-trigger-id={trigger.id}>
       <div className="flex items-center gap-2">
         <Icon className="shrink-0 text-muted" size={14} />
         <h4 className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{triggerTitle(trigger)}</h4>
@@ -866,7 +864,10 @@ function ActivityList({ events, triggers }) {
   );
 }
 
-export function RattishTriggersSection({ active = true, showInputs = false, workflowId }) {
+// focus is Workflow runs' Open on one trigger, or a trigger notice's click on its
+// workflow ({ triggerId, review, seq }, triggerId empty for a notice): once the triggers
+// load, the section scrolls to it and, for review, opens its Review changes.
+export function RattishTriggersSection({ active = true, focus = null, showInputs = false, workflowId, onFocusDone }) {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [loginError, setLoginError] = useState("");
@@ -876,6 +877,7 @@ export function RattishTriggersSection({ active = true, showInputs = false, work
   // The trigger whose Review changes is open, and how it was opened.
   const [review, setReview] = useState(null);
   const generation = useRef(0);
+  const sectionRef = useRef(null);
 
   const refresh = useCallback(async () => {
     if (!workflowId) return;
@@ -915,6 +917,24 @@ export function RattishTriggersSection({ active = true, showInputs = false, work
     }
   };
 
+  const focusTriggerId = focus?.triggerId;
+  const focusReview = Boolean(focus?.review);
+  const focusSeq = focus?.seq;
+  useEffect(() => {
+    if (focusSeq === undefined || !data) return;
+    // A trigger notice names only its workflow: for an approval, the first trigger
+    // waiting for one, else the section.
+    const trigger = focusTriggerId
+      ? data.triggers?.find((item) => item.id === focusTriggerId)
+      : focusReview ? data.triggers?.find((item) => approvalNotice(item)) : null;
+    if (trigger && focusReview && approvalNotice(trigger)) setReview({ id: trigger.id, mode: "open" });
+    const section = sectionRef.current;
+    const card = [...(section?.querySelectorAll?.("[data-trigger-id]") ?? [])]
+      .find((item) => trigger && item.getAttribute("data-trigger-id") === trigger.id);
+    (card ?? section)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    onFocusDone?.();
+  }, [data, focusReview, focusSeq, focusTriggerId, onFocusDone]);
+
   const triggers = data?.triggers ?? [];
   const unsandboxed = unsandboxedSteps(data);
   const widened = widenedSteps(data);
@@ -932,7 +952,7 @@ export function RattishTriggersSection({ active = true, showInputs = false, work
   };
 
   return (
-    <section aria-label="Triggers" className="space-y-3 rounded-lg border border-line p-3" data-rattish-triggers="true">
+    <section ref={sectionRef} aria-label="Triggers" className="space-y-3 rounded-lg border border-line p-3" data-rattish-triggers="true">
       <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">Triggers</h3>
       {loadError && !data ? (
         <p className="text-xs leading-5 text-amber-700 dark:text-amber-300" role="alert">{loadError}</p>
@@ -952,9 +972,7 @@ export function RattishTriggersSection({ active = true, showInputs = false, work
             onChange={(event) => toggleLogin(event.target.checked)}
           />
         </label>
-        <p className="mt-1.5 text-xs leading-5 text-muted">
-          Starts the background scheduler when you log in, so triggers still fire after a reboot. No Raticode window is needed, but the computer has to be on and logged in.
-        </p>
+        <p className="mt-1.5 text-xs leading-5 text-muted">{START_AT_LOGIN_HINT}</p>
         {loginError ? <p className="mt-1 text-xs text-amber-700 dark:text-amber-300" role="alert">{loginError}</p> : null}
       </div>
       {reveal ? <TokenReveal reveal={reveal} onDismiss={() => setReveal(null)} /> : null}

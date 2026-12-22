@@ -1,6 +1,6 @@
 // How a ticket's patch reads in its sheet: where it lands and whether Accept can land it.
 
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+import { plural } from "./numbers.js";
 
 // One line about the merge, and whether Accept can land the branch right now.
 export function mergeStatus(patch) {

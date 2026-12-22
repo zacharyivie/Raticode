@@ -43,6 +43,13 @@ for (const platform of ["linux", "win32", "darwin"]) {
       const fixture = launchArgs.pop();
       fixtures.push(path.basename(fixture));
       assert.equal(path.dirname(fixture), __dirname);
+      // On Linux each launch names its own first display number (-n), so tests that run at
+      // once never share a screen.
+      if (platform === "linux") {
+        assert.equal(launchArgs[1], "-n");
+        assert.match(launchArgs[2], /^\d+$/);
+        launchArgs.splice(1, 2);
+      }
       assert.deepEqual(launchArgs, platform === "linux"
         ? ["-a", "-s", "-screen 0 1920x1080x24", "/fixture/electron", "--ozone-platform=x11", "--password-store=basic", "--no-sandbox"]
         : []);
